@@ -803,7 +803,7 @@ class InvestigationCaseTests(unittest.TestCase):
         ids = [m["id"] for m in suite["models"]]
         self.assertEqual(
             ids,
-            ["qwen3.5:9b", "qwen3.8:27b",
+            ["qwen3.5:9b", "qwen3.8:27b", "qwen4:35b-a3b-nvfp4",
              "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.5-flash-lite"],
         )
         local = next(m for m in suite["models"] if m["base_url"].startswith("http://"))
