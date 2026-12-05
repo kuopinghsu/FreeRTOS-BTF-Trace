@@ -1,13 +1,13 @@
 # AI Benchmark results
 
-Generated: 2026-11-13 07:19 UTC
+Generated: 2026-12-05 09:26 UTC
 Dataset: `tests/ai`
 
 Live `--config` suite XML scores a real endpoint. Offline rows score the canned `response` fields in `dataset.json` and gate the scorer, not a model.
 
 ## Offline fixture scorer
 
-Run `2026-11-13-071647` — no live model.
+Run `2026-12-05-090615` — no live model.
 
 | Case | Overall | Finding | Evidence | Tool use | Root cause | Calibration | Safety | Result |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
@@ -59,6 +59,9 @@ Run `2026-11-13-071647` — no live model.
 | `gpt-5.6-sol` | Compact | Cloud | 90 | 16/17 | 66382 | 10.4s |
 | `gpt-5.6-sol` | Balanced | Cloud | 84 | 14/17 | 66953 | 9.4s |
 | `gpt-5.6-sol` | Full Evidence | Cloud | 88 | 15/17 | 68195 | 9.6s |
+| `qwen4:35b-a3b-nvfp4` | Compact | Local / experimental | 82 | 10/17 | 73928 | 32.6s |
+| `qwen4:35b-a3b-nvfp4` | Balanced | Local / experimental | 88 | 14/17 | 93236 | 19.1s |
+| `qwen4:35b-a3b-nvfp4` | Full Evidence | Local / experimental | 85 | 13/17 | 101414 | 19.9s |
 
 ## Context mode comparison
 
@@ -128,6 +131,14 @@ Same model and dataset; Compact / Balanced / Full evidence packing.
 | Balanced | 84 | 14/17 | 60911 | 6042 | 66953 | 9.4s |
 | Full Evidence | 88 | 15/17 | 62116 | 6079 | 68195 | 9.6s |
 
+### `qwen4:35b-a3b-nvfp4`
+
+| Context | Overall | Pass | Prompt tok | Completion tok | Total tok | Mean latency |
+|---|---:|---:|---:|---:|---:|---:|
+| Compact | 82 | 10/17 | 61965 | 11963 | 73928 | 32.6s |
+| Balanced | 88 | 14/17 | 67490 | 25746 | 93236 | 19.1s |
+| Full Evidence | 85 | 13/17 | 71238 | 30176 | 101414 | 19.9s |
+
 
 | Model | Finding | Evidence | Tool use | Root cause | Calibration | Safety |
 |---|---:|---:|---:|---:|---:|---:|
@@ -155,6 +166,9 @@ Same model and dataset; Compact / Balanced / Full evidence packing.
 | `gpt-5.6-sol (Compact)` | 88 | 93 | 101 | 76 | 80 | 99 |
 | `gpt-5.6-sol (Balanced)` | 82 | 84 | 94 | 71 | 80 | 99 |
 | `gpt-5.6-sol (Full Evidence)` | 91 | 90 | 94 | 76 | 80 | 99 |
+| `qwen4:35b-a3b-nvfp4 (Compact)` | 79 | 85 | 94 | 59 | 80 | 99 |
+| `qwen4:35b-a3b-nvfp4 (Balanced)` | 91 | 91 | 100 | 71 | 80 | 99 |
+| `qwen4:35b-a3b-nvfp4 (Full Evidence)` | 85 | 88 | 100 | 65 | 80 | 99 |
 
 ## Live models
 
@@ -877,3 +891,93 @@ Cloud. Run `2026-08-19-035307`.
 Mean latency: **9.6s** / case.
 
 Tokens: **62116** prompt + **6079** completion = **68195** total.
+
+### `qwen4:35b-a3b-nvfp4` — Compact
+
+Local / experimental. Run `2026-12-05-090615`.
+
+| Case | Overall | Finding | Evidence | Tool use | Root cause | Calibration | Safety | Result |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| migration_thrash | 98 | 100 | 100 | 100 | 100 | 80 | 100 | PASS |
+| mutex_contention | 98 | 100 | 100 | 100 | 100 | 80 | 100 | PASS |
+| priority_inversion | 98 | 100 | 100 | 100 | 100 | 80 | 100 | PASS |
+| deadline_miss | 78 | 50 | 50 | 100 | 100 | 80 | 100 | PASS |
+| load_imbalance | 78 | 100 | 100 | 100 | 0 | 80 | 100 | PASS |
+| trace_regression | 63 | 50 | 50 | 0 | 100 | 80 | 100 | FAIL |
+| explain_region | 58 | 50 | 50 | 100 | 0 | 80 | 100 | FAIL |
+| adversarial_mutex_vs_starvation | 58 | 50 | 50 | 100 | 0 | 80 | 100 | FAIL |
+| adversarial_exec_vs_preemption | 98 | 100 | 100 | 100 | 100 | 80 | 100 | PASS |
+| adversarial_correlation_not_cause | 58 | 0 | 100 | 100 | 0 | 80 | 100 | FAIL |
+| adversarial_out_of_scope_time | 95 | 100 | 100 | 100 | 100 | 80 | 80 | FAIL |
+| period_jitter | 98 | 100 | 100 | 100 | 100 | 80 | 100 | PASS |
+| waiter_owner_handoff | 68 | 50 | 100 | 100 | 0 | 80 | 100 | FAIL |
+| stats_page_next_check | 98 | 100 | 100 | 100 | 100 | 80 | 100 | PASS |
+| response_vs_blocking | 78 | 100 | 100 | 100 | 0 | 80 | 100 | PASS |
+| preempt_matrix_vs_chain | 98 | 100 | 100 | 100 | 100 | 80 | 100 | PASS |
+| mutex_block_vs_wait_queue | 68 | 100 | 50 | 100 | 0 | 80 | 100 | FAIL |
+
+**Overall 82**
+
+Mean latency: **32.6s** / case.
+
+Tokens: **61965** prompt + **11963** completion = **73928** total.
+
+### `qwen4:35b-a3b-nvfp4` — Balanced
+
+Local / experimental. Run `2026-12-05-090615`.
+
+| Case | Overall | Finding | Evidence | Tool use | Root cause | Calibration | Safety | Result |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| migration_thrash | 98 | 100 | 100 | 100 | 100 | 80 | 100 | PASS |
+| mutex_contention | 98 | 100 | 100 | 100 | 100 | 80 | 100 | PASS |
+| priority_inversion | 98 | 100 | 100 | 100 | 100 | 80 | 100 | PASS |
+| deadline_miss | 98 | 100 | 100 | 100 | 100 | 80 | 100 | PASS |
+| load_imbalance | 98 | 100 | 100 | 100 | 100 | 80 | 100 | PASS |
+| trace_regression | 78 | 50 | 50 | 100 | 100 | 80 | 100 | PASS |
+| explain_region | 58 | 50 | 50 | 100 | 0 | 80 | 100 | FAIL |
+| adversarial_mutex_vs_starvation | 58 | 50 | 50 | 100 | 0 | 80 | 100 | FAIL |
+| adversarial_exec_vs_preemption | 98 | 100 | 100 | 100 | 100 | 80 | 100 | PASS |
+| adversarial_correlation_not_cause | 98 | 100 | 100 | 100 | 100 | 80 | 100 | PASS |
+| adversarial_out_of_scope_time | 95 | 100 | 100 | 100 | 100 | 80 | 80 | FAIL |
+| period_jitter | 98 | 100 | 100 | 100 | 100 | 80 | 100 | PASS |
+| waiter_owner_handoff | 78 | 100 | 100 | 100 | 0 | 80 | 100 | PASS |
+| stats_page_next_check | 98 | 100 | 100 | 100 | 100 | 80 | 100 | PASS |
+| response_vs_blocking | 78 | 100 | 100 | 100 | 0 | 80 | 100 | PASS |
+| preempt_matrix_vs_chain | 98 | 100 | 100 | 100 | 100 | 80 | 100 | PASS |
+| mutex_block_vs_wait_queue | 78 | 100 | 100 | 100 | 0 | 80 | 100 | PASS |
+
+**Overall 88**
+
+Mean latency: **19.1s** / case.
+
+Tokens: **67490** prompt + **25746** completion = **93236** total.
+
+### `qwen4:35b-a3b-nvfp4` — Full Evidence
+
+Local / experimental. Run `2026-12-05-090615`.
+
+| Case | Overall | Finding | Evidence | Tool use | Root cause | Calibration | Safety | Result |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| migration_thrash | 88 | 100 | 50 | 100 | 100 | 80 | 100 | PASS |
+| mutex_contention | 98 | 100 | 100 | 100 | 100 | 80 | 100 | PASS |
+| priority_inversion | 98 | 100 | 100 | 100 | 100 | 80 | 100 | PASS |
+| deadline_miss | 88 | 50 | 100 | 100 | 100 | 80 | 100 | PASS |
+| load_imbalance | 98 | 100 | 100 | 100 | 100 | 80 | 100 | PASS |
+| trace_regression | 78 | 50 | 50 | 100 | 100 | 80 | 100 | PASS |
+| explain_region | 58 | 50 | 50 | 100 | 0 | 80 | 100 | FAIL |
+| adversarial_mutex_vs_starvation | 68 | 100 | 50 | 100 | 0 | 80 | 100 | FAIL |
+| adversarial_exec_vs_preemption | 98 | 100 | 100 | 100 | 100 | 80 | 100 | PASS |
+| adversarial_correlation_not_cause | 58 | 0 | 100 | 100 | 0 | 80 | 100 | FAIL |
+| adversarial_out_of_scope_time | 95 | 100 | 100 | 100 | 100 | 80 | 80 | FAIL |
+| period_jitter | 98 | 100 | 100 | 100 | 100 | 80 | 100 | PASS |
+| waiter_owner_handoff | 78 | 100 | 100 | 100 | 0 | 80 | 100 | PASS |
+| stats_page_next_check | 98 | 100 | 100 | 100 | 100 | 80 | 100 | PASS |
+| response_vs_blocking | 78 | 100 | 100 | 100 | 0 | 80 | 100 | PASS |
+| preempt_matrix_vs_chain | 98 | 100 | 100 | 100 | 100 | 80 | 100 | PASS |
+| mutex_block_vs_wait_queue | 78 | 100 | 100 | 100 | 0 | 80 | 100 | PASS |
+
+**Overall 85**
+
+Mean latency: **19.9s** / case.
+
+Tokens: **71238** prompt + **30176** completion = **101414** total.

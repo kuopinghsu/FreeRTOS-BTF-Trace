@@ -30,6 +30,7 @@
   <models>
     <model id="qwen3.5:9b"/>
     <model id="qwen3.8:27b"/>
+    <model id="qwen4:35b-a3b-nvfp4"/>
 
     <!-- Gemini: same provider, two ids. They share URL and GEMINI_API_KEY.
          Both:  -m gemini-3.7-flash,gemini-3.5-flash-lite -->
