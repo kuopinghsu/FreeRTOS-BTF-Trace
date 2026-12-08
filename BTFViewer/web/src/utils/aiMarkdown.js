@@ -653,7 +653,7 @@ function toolCardsHtml(tools) {
     if (String(t.status || '') === 'failed') {
       const detail = String(t.result || t.error || '').trim()
       if (detail) {
-        html += '<p style="margin:2px 0 6px 1.2em;color:#6b7280;font-size:11px;">'
+        html += '<p style="margin:2px 0 6px 1.2em;color:#6b7280;font-size:var(--type-meta, 11px);">'
           + `${escapeHtml(detail)}</p>`
       }
     }

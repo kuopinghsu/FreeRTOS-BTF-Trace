@@ -3,6 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -28,6 +29,11 @@ class _RcHost:
 
 
 class AiRcSettingsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        uses_keychain = patch("btf_viewer_pkg.rc_secrets._uses_keychain", return_value=False)
+        uses_keychain.start()
+        self.addCleanup(uses_keychain.stop)
+
     def _host(self, rc_text: str) -> _RcHost:
         tmp = tempfile.mkdtemp()
         rc_path = os.path.join(tmp, "btf_viewer.rc")

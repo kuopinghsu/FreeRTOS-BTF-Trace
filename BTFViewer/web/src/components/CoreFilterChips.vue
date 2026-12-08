@@ -76,27 +76,27 @@ function toggle(name) {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
+  gap: var(--sp-1);
 }
 .core-filter-label {
-  font-size: 10px;
+  font-size: var(--type-micro);
   color: var(--fg-dim);
-  margin-right: 2px;
+  margin-right: var(--sp-0h);
 }
 .core-chip {
   min-width: 20px;
   height: 18px;
-  padding: 0 5px;
+  padding: 0 var(--sp-1h);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border: 1px solid var(--border);
-  border-radius: 5px;
+  border-radius: var(--app-r-sm);
   background: var(--app-surface-2, transparent);
   color: var(--accent);
   font-family: var(--font-mono, monospace);
   font-variant-numeric: tabular-nums;
-  font-size: 10px;
+  font-size: var(--type-micro);
   font-weight: 600;
   cursor: pointer;
 }
@@ -109,12 +109,12 @@ function toggle(name) {
 }
 .core-chip-clear {
   height: 18px;
-  padding: 0 7px;
+  padding: 0 var(--sp-2);
   border: 0;
   background: transparent;
   color: var(--accent);
   font-family: var(--font-ui, inherit);
-  font-size: 10px;
+  font-size: var(--type-micro);
   font-weight: 600;
   cursor: pointer;
 }

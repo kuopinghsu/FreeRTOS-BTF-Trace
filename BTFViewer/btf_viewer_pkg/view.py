@@ -3346,14 +3346,18 @@ class TimelineView(QGraphicsView):
                         self._scene.add_cursor(ns)
                         self.cursors_changed.emit(self._scene.cursor_times())
                         self._dbl_click_undo_ns = ns
-            elif (event.button() == Qt.MouseButton.RightButton
-                  and event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
-                # Plain right-click only opens the context menu (matches web
-                # viewer); "Remove nearest cursor" lives in that menu.
-                self.pre_change.emit()
-                self._scene.clear_cursors()
-                self.cursors_changed.emit(self._scene.cursor_times())
+            # Right-click is handled in contextMenuEvent (Shift clears all
+            # cursors there): Qt delivers that event on press on macOS/X11,
+            # where the menu would otherwise swallow this release.
         self._press_pos = None
+
+    def _clear_all_cursors_from_shift_click(self) -> None:
+        """Shift+right-click: clear every cursor without a menu (web parity)."""
+        if not self._scene.cursor_times():
+            return
+        self.pre_change.emit()
+        self._scene.clear_cursors()
+        self.cursors_changed.emit(self._scene.cursor_times())
 
     def set_ai_enabled(self, enabled: bool) -> None:
         """Gray out timeline AI context-menu items when Settings → AI is off."""
@@ -3379,6 +3383,13 @@ class TimelineView(QGraphicsView):
         in_label = (event.pos().x() < lw if self._scene._horizontal
                     else event.pos().y() < lw)
         if in_label:
+            event.accept()
+            return
+        # Shift+right-click clears all cursors and opens no menu (matches the
+        # web viewer and README "Clear all cursors").
+        if (event.reason() == event.Reason.Mouse
+                and event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+            self._clear_all_cursors_from_shift_click()
             event.accept()
             return
 

@@ -19,6 +19,7 @@ from ..config import (
     _DEFAULT_TIME_DECIMALS,
     _HOVER_HIGHLIGHT_ENABLED,
     _TIMESCALE_PER_PX_DEFAULT,
+    _set_ui_px_font_size,
 )
 from .base import ViewModelBase
 from .models import AppSettingsModel
@@ -204,6 +205,7 @@ class AppSettingsViewModel(ViewModelBase):
 
     @ui_font_size.setter
     def ui_font_size(self, value: int) -> None:
+        _set_ui_px_font_size(int(value))
         self._assign("ui_font_size", int(value))
 
     @property
@@ -318,6 +320,7 @@ class AppSettingsViewModel(ViewModelBase):
         m = self._model
         m.font_size = rc.get_int("view", "font_size", FONT_SIZE)
         m.ui_font_size = rc.get_int("view", "ui_font_size", UI_FONT_SIZE)
+        _set_ui_px_font_size(m.ui_font_size)
         m.max_cursors = rc.get_int("view", "max_cursors", _DEFAULT_MAX_CURSORS)
         m.label_width = max(60, min(rc.get_int("view", "label_width", LABEL_WIDTH), 600))
         m.row_height = rc.get_int("view", "row_height", ROW_HEIGHT)

@@ -173,6 +173,58 @@ def _ui_font_stylesheet_size(point_size: int = UI_FONT_SIZE) -> str:
         return f"{px}px"
     return f"{base}pt"
 
+
+# Current Settings → UI font size (pt), published by AppSettingsViewModel so
+# stylesheet helpers deep in widget code can scale without plumbing it through.
+_UI_PX_FONT_PT: int = UI_FONT_SIZE
+# Readability floor for stylesheet text (web parity: --type-micro >= 10px).
+UI_TEXT_MIN_PX = 10
+
+# Corner-radius scale, lockstep with web App.vue --app-r-* tokens.
+# Buttons use MD, text inputs SM, cards LG, dialogs XL, chips PILL.
+UI_RADIUS_XS = 3
+UI_RADIUS_SM = 4
+UI_RADIUS_MD = 6
+UI_RADIUS_LG = 9
+UI_RADIUS_XL = 14
+UI_RADIUS_PILL = 999
+UI_RADII = (0, UI_RADIUS_XS, UI_RADIUS_SM, UI_RADIUS_MD, UI_RADIUS_LG, UI_RADIUS_XL, UI_RADIUS_PILL)
+
+# Spacing scale, lockstep with web App.vue --sp-* tokens: whole steps on a 4px
+# grid (SP_1..SP_6), "H" half-steps midway to the next. 0/1px hairlines and
+# layout dimensions above 32px stay literal.
+UI_SP_0H = 2
+UI_SP_1 = 4
+UI_SP_1H = 6
+UI_SP_2 = 8
+UI_SP_2H = 10
+UI_SP_3 = 12
+UI_SP_4 = 16
+UI_SP_4H = 20
+UI_SP_5 = 24
+UI_SP_6 = 32
+UI_SPACING = (UI_SP_0H, UI_SP_1, UI_SP_1H, UI_SP_2, UI_SP_2H, UI_SP_3, UI_SP_4, UI_SP_4H, UI_SP_5, UI_SP_6)
+
+
+def _set_ui_px_font_size(point_size: int) -> None:
+    """Record the active UI font size for :func:`_ui_px`."""
+    global _UI_PX_FONT_PT
+    try:
+        _UI_PX_FONT_PT = max(6, min(int(point_size or UI_FONT_SIZE), 24))
+    except (TypeError, ValueError):
+        _UI_PX_FONT_PT = UI_FONT_SIZE
+
+
+def _ui_px(ref_px: float) -> str:
+    """Stylesheet ``font-size`` for text designed at *ref_px* at the default UI size.
+
+    Scales with Settings → UI font size (web parity: every text size derives
+    from ``--ui-font-size``) and never drops below :data:`UI_TEXT_MIN_PX`.
+    Widgets pick the new size up when they restyle or are rebuilt.
+    """
+    scale = _UI_PX_FONT_PT / max(UI_FONT_SIZE, 1)
+    return f"{max(UI_TEXT_MIN_PX, int(round(ref_px * scale)))}px"
+
 # ---- Layout ---------------------------------------------------------------
 LABEL_WIDTH              = 160  # Width of the frozen task-label column (px).
 RULER_HEIGHT             =  40  # Height of the time ruler row (px) - horizontal mode.
@@ -965,7 +1017,7 @@ STATS_PIN_SLOT_H = 22
 STATS_PIN_ICON_PX = 14
 
 _STATS_HEADER_CHIP_FRAME = (
-    " border-radius:8px; padding:2px 6px; min-height:14px;"
+    " border-radius:9px; padding:2px 6px; min-height:14px;"
     " font-size:7pt; font-weight:700;"
 )
 

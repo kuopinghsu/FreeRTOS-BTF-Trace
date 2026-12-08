@@ -440,6 +440,58 @@ def _ui_font_stylesheet_size(point_size: int = UI_FONT_SIZE) -> str:
         return f"{px}px"
     return f"{base}pt"
 
+
+# Current Settings → UI font size (pt), published by AppSettingsViewModel so
+# stylesheet helpers deep in widget code can scale without plumbing it through.
+_UI_PX_FONT_PT: int = UI_FONT_SIZE
+# Readability floor for stylesheet text (web parity: --type-micro >= 10px).
+UI_TEXT_MIN_PX = 10
+
+# Corner-radius scale, lockstep with web App.vue --app-r-* tokens.
+# Buttons use MD, text inputs SM, cards LG, dialogs XL, chips PILL.
+UI_RADIUS_XS = 3
+UI_RADIUS_SM = 4
+UI_RADIUS_MD = 6
+UI_RADIUS_LG = 9
+UI_RADIUS_XL = 14
+UI_RADIUS_PILL = 999
+UI_RADII = (0, UI_RADIUS_XS, UI_RADIUS_SM, UI_RADIUS_MD, UI_RADIUS_LG, UI_RADIUS_XL, UI_RADIUS_PILL)
+
+# Spacing scale, lockstep with web App.vue --sp-* tokens: whole steps on a 4px
+# grid (SP_1..SP_6), "H" half-steps midway to the next. 0/1px hairlines and
+# layout dimensions above 32px stay literal.
+UI_SP_0H = 2
+UI_SP_1 = 4
+UI_SP_1H = 6
+UI_SP_2 = 8
+UI_SP_2H = 10
+UI_SP_3 = 12
+UI_SP_4 = 16
+UI_SP_4H = 20
+UI_SP_5 = 24
+UI_SP_6 = 32
+UI_SPACING = (UI_SP_0H, UI_SP_1, UI_SP_1H, UI_SP_2, UI_SP_2H, UI_SP_3, UI_SP_4, UI_SP_4H, UI_SP_5, UI_SP_6)
+
+
+def _set_ui_px_font_size(point_size: int) -> None:
+    """Record the active UI font size for :func:`_ui_px`."""
+    global _UI_PX_FONT_PT
+    try:
+        _UI_PX_FONT_PT = max(6, min(int(point_size or UI_FONT_SIZE), 24))
+    except (TypeError, ValueError):
+        _UI_PX_FONT_PT = UI_FONT_SIZE
+
+
+def _ui_px(ref_px: float) -> str:
+    """Stylesheet ``font-size`` for text designed at *ref_px* at the default UI size.
+
+    Scales with Settings → UI font size (web parity: every text size derives
+    from ``--ui-font-size``) and never drops below :data:`UI_TEXT_MIN_PX`.
+    Widgets pick the new size up when they restyle or are rebuilt.
+    """
+    scale = _UI_PX_FONT_PT / max(UI_FONT_SIZE, 1)
+    return f"{max(UI_TEXT_MIN_PX, int(round(ref_px * scale)))}px"
+
 # ---- Layout ---------------------------------------------------------------
 LABEL_WIDTH              = 160  # Width of the frozen task-label column (px).
 RULER_HEIGHT             =  40  # Height of the time ruler row (px) - horizontal mode.
@@ -1232,7 +1284,7 @@ STATS_PIN_SLOT_H = 22
 STATS_PIN_ICON_PX = 14
 
 _STATS_HEADER_CHIP_FRAME = (
-    " border-radius:8px; padding:2px 6px; min-height:14px;"
+    " border-radius:9px; padding:2px 6px; min-height:14px;"
     " font-size:7pt; font-weight:700;"
 )
 
@@ -2558,7 +2610,7 @@ UI_THEME: Dict[str, Dict[str, object]] = {
         "destructive": "#FF8585",
         "ctrl_h": 28,
         "radius_ctrl": 6,
-        "radius_card": 8,
+        "radius_card": 9,
         "sp_1": 4,
         "sp_2": 8,
         "sp_3": 12,
@@ -2579,7 +2631,7 @@ UI_THEME: Dict[str, Dict[str, object]] = {
         "destructive": "#B3261E",
         "ctrl_h": 28,
         "radius_ctrl": 6,
-        "radius_card": 8,
+        "radius_card": 9,
         "sp_1": 4,
         "sp_2": 8,
         "sp_3": 12,
@@ -15776,7 +15828,7 @@ class _InfoPopup(QLabel):
         super().__init__(parent or _stable_popup_parent())
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setTextFormat(Qt.TextFormat.RichText)
-        self.setMargin(7)
+        self.setMargin(8)
         self._ss_applied_dark: Optional[bool] = None
         self._ss_applied_font: Optional[int] = None
         self._ui_font_size: int = UI_FONT_SIZE
@@ -21276,7 +21328,7 @@ def _tag_settings_button(trace, channel, callback):
     button = QToolButton()
     button.setText(_TAG_REPRESENTATION_LABELS[_tag_representation(trace, channel)] + " ▾")
     button.setAccessibleName(f"Tag settings for {channel}")
-    button.setStyleSheet("QToolButton { border: 1px solid #94a3b8; border-radius: 10px; padding: 2px 8px; }")
+    button.setStyleSheet("QToolButton { border: 1px solid #94a3b8; border-radius: 9px; padding: 2px 8px; }")
     def show_menu():
         menu = _tag_settings_menu(trace, channel, lambda command: QTimer.singleShot(0, lambda: callback(command)), button)
         menu.exec(button.mapToGlobal(button.rect().bottomLeft()))
@@ -24979,14 +25031,18 @@ class TimelineView(QGraphicsView):
                         self._scene.add_cursor(ns)
                         self.cursors_changed.emit(self._scene.cursor_times())
                         self._dbl_click_undo_ns = ns
-            elif (event.button() == Qt.MouseButton.RightButton
-                  and event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
-                # Plain right-click only opens the context menu (matches web
-                # viewer); "Remove nearest cursor" lives in that menu.
-                self.pre_change.emit()
-                self._scene.clear_cursors()
-                self.cursors_changed.emit(self._scene.cursor_times())
+            # Right-click is handled in contextMenuEvent (Shift clears all
+            # cursors there): Qt delivers that event on press on macOS/X11,
+            # where the menu would otherwise swallow this release.
         self._press_pos = None
+
+    def _clear_all_cursors_from_shift_click(self) -> None:
+        """Shift+right-click: clear every cursor without a menu (web parity)."""
+        if not self._scene.cursor_times():
+            return
+        self.pre_change.emit()
+        self._scene.clear_cursors()
+        self.cursors_changed.emit(self._scene.cursor_times())
 
     def set_ai_enabled(self, enabled: bool) -> None:
         """Gray out timeline AI context-menu items when Settings → AI is off."""
@@ -25012,6 +25068,13 @@ class TimelineView(QGraphicsView):
         in_label = (event.pos().x() < lw if self._scene._horizontal
                     else event.pos().y() < lw)
         if in_label:
+            event.accept()
+            return
+        # Shift+right-click clears all cursors and opens no menu (matches the
+        # web viewer and README "Clear all cursors").
+        if (event.reason() == event.Reason.Mouse
+                and event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+            self._clear_all_cursors_from_shift_click()
             event.accept()
             return
 
@@ -46263,7 +46326,7 @@ class _MermaidZoomDialog(QDialog):
             "Scroll to zoom. Click a task/core in the figure or a name below."
         )
         hint_fg = "#8b98a8" if self._is_dark else "#555555"
-        hint.setStyleSheet(f"color:{hint_fg};font-size:11px;")
+        hint.setStyleSheet(f"color:{hint_fg};font-size:{_ui_px(11)};")
         hint.setWordWrap(True)
         lay.addWidget(hint)
         self._scroll = QScrollArea()
@@ -48659,7 +48722,7 @@ def _ai_ev_panel_action_html(
         f'title="{text}" '
         f'style="color:{color};text-decoration:none;font-size:medium;font-weight:700;'
         f'line-height:1;border:1px solid {border};background:{bg};'
-        f'padding:2px 7px;white-space:nowrap;">{icon}</a>'
+        f'padding:2px 8px;white-space:nowrap;">{icon}</a>'
     )
 
 
@@ -49024,7 +49087,7 @@ def _ai_log_style(is_dark: bool = True) -> str:
         "h1,h2,h3,h4{margin:8px 0 4px;font-size:medium;}"
         "h1{font-size:large;}h2{font-size:large;}"
         "p{margin:4px 0;}"
-        "ul,ol{margin:4px 0 4px 18px;padding:0;}"
+        "ul,ol{margin:4px 0 4px 20px;padding:0;}"
         "li{margin:2px 0;}"
         f"pre{{background:{pre_bg};border:1px solid {pre_bd};border-radius:4px;"
         "padding:8px;margin:6px 0;white-space:pre-wrap;}"
@@ -49493,7 +49556,7 @@ def _format_ai_log_html(
         body = "<p></p>"
     _align = ' align="right"' if is_user else ""
     rows = (
-        f'<tr><td class="ai-role {role_cls}"{_align} style="padding:10px 0 3px 0;">'
+        f'<tr><td class="ai-role {role_cls}"{_align} style="padding:10px 0 4px 0;">'
         f"{label}</td></tr>"
     )
     # "Analysis completed · N.N s" then a collapsed "Tool usage · X calls /
@@ -51153,7 +51216,7 @@ def _ai_tpl_btn_style(is_dark: bool = True) -> str:
         "}"
         "QPushButton#aiTplSuggested:!disabled {"
         f"  border: 2px solid {accent};"
-        "  padding: 3px 7px;"
+        "  padding: 4px 8px;"
         "}"
     )
 
@@ -51168,8 +51231,8 @@ def _ai_intent_chip_style(is_dark: bool = True) -> str:
         "  background: transparent;"
         f"  border: 1px solid {c['border']};"
         "  border-radius: 4px;"
-        "  padding: 3px 8px;"
-        "  font-size: 11px;"
+        "  padding: 4px 8px;"
+        f"  font-size: {_ui_px(11)};"
         "}"
         "QPushButton:disabled {"
         f"  color: {muted};"
@@ -51189,7 +51252,7 @@ def _ai_log_frame_style(is_dark: bool = True) -> str:
         "QFrame#aiLogFrame {"
         f"  background-color: {c['panel']};"
         f"  border: 1px solid {c['border']};"
-        "  border-radius: 8px;"
+        "  border-radius: 9px;"
         "}"
         "QScrollArea#aiIntentScroll {"
         f"  background-color: {c['panel']};"
@@ -51216,13 +51279,13 @@ def _ai_more_menu_style(is_dark: bool = True) -> str:
         "QFrame#aiMoreMenu {"
         f"  background: {c['panel']};"
         f"  border: 1px solid {c['border']};"
-        "  border-radius: 7px;"
+        "  border-radius: 6px;"
         "}"
         "QWidget#aiMoreCol { min-width: 168px; }"
         "QLabel#aiMoreHeading, QLabel#aiMoreHeading:disabled {"
         f"  color: {muted};"
         f"  background: {c['panel']};"
-        "  font-size: 11px;"
+        f"  font-size: {_ui_px(11)};"
         "  font-weight: 600;"
         "  padding: 6px 10px 2px;"
         "}"
@@ -51231,7 +51294,7 @@ def _ai_more_menu_style(is_dark: bool = True) -> str:
         f"  background: {c['panel']};"
         "  border: none;"
         "  border-radius: 4px;"
-        "  padding: 5px 10px;"
+        "  padding: 6px 10px;"
         "  min-height: 22px;"
         "  text-align: left;"
         "}"
@@ -51461,8 +51524,8 @@ def create_ai_assistant_panel(
             self._auth_chip.setStyleSheet(
                 "QPushButton#ai_auth_chip {"
                 "  background: transparent; color: #8b98a8;"
-                "  border: 1px solid #3a4658; border-radius: 10px;"
-                "  padding: 1px 8px; font-size: 11px;"
+                "  border: 1px solid #3a4658; border-radius: 9px;"
+                f"  padding: 1px 8px; font-size: {_ui_px(11)};"
                 "}"
                 "QPushButton#ai_auth_chip:hover { color: #dbe2ea; border-color: #5b9bd5; }"
             )
@@ -51478,8 +51541,8 @@ def create_ai_assistant_panel(
             self._privacy_chip.setStyleSheet(
                 "QPushButton#ai_privacy_chip {"
                 "  background: transparent; color: #8b98a8;"
-                "  border: 1px solid #3a4658; border-radius: 10px;"
-                "  padding: 1px 8px; font-size: 11px;"
+                "  border: 1px solid #3a4658; border-radius: 9px;"
+                f"  padding: 1px 8px; font-size: {_ui_px(11)};"
                 "}"
                 "QPushButton#ai_privacy_chip:hover { color: #dbe2ea; "
                 "border-color: #5b9bd5; }"
@@ -51492,8 +51555,8 @@ def create_ai_assistant_panel(
             _chip_css = (
                 "QPushButton#%s {"
                 "  background: transparent; color: #8b98a8;"
-                "  border: 1px solid #3a4658; border-radius: 10px;"
-                "  padding: 1px 8px; font-size: 11px;"
+                "  border: 1px solid #3a4658; border-radius: 9px;"
+                f"  padding: 1px 8px; font-size: {_ui_px(11)};"
                 "}"
                 "QPushButton#%s:hover { color: #dbe2ea; border-color: #5b9bd5; }"
             )
@@ -51563,8 +51626,8 @@ def create_ai_assistant_panel(
                     btn.setStyleSheet(
                         "QPushButton#ai_action_btn {"
                         "  background: #2a6fb2; color: #ffffff;"
-                        "  border: 1px solid #1a5a9a; border-radius: 3px;"
-                        "  padding: 3px 10px; font-weight: 600;"
+                        "  border: 1px solid #1a5a9a; border-radius: 6px;"
+                        "  padding: 4px 10px; font-weight: 600;"
                         "}"
                         "QPushButton#ai_action_btn:hover { background: #1a5a9a; }"
                         "QPushButton#ai_action_btn:disabled {"
@@ -51615,10 +51678,10 @@ def create_ai_assistant_panel(
             self._intent_context.setTextFormat(Qt.TextFormat.RichText)
             self._intent_context.setWordWrap(True)
             self._intent_context.setStyleSheet(
-                "QLabel { color:#8a96a8; font-size:11px; padding:2px 0; }")
+                f"QLabel {{ color:#8a96a8; font-size:{_ui_px(11)}; padding:2px 0; }}")
             self._intent_prompt = QLabel(empty_state_message("no_ai"))
             self._intent_prompt.setStyleSheet(
-                "QLabel { color:#dbe2ea; font-size:12px; font-weight:600; padding:2px 0; }")
+                f"QLabel {{ color:#dbe2ea; font-size:{_ui_px(12)}; font-weight:600; padding:2px 0; }}")
             # Intent chip groups live inside the empty log (Web `.ai-log > .ai-empty`).
             self._intent_groups = QWidget()
             self._intent_groups.setObjectName("aiIntentGroups")
@@ -51640,7 +51703,7 @@ def create_ai_assistant_panel(
             ))
             self._intent_hint.setWordWrap(True)
             self._intent_hint.setStyleSheet(
-                "QLabel { color:#8a96a8; font-size:11px; padding:6px 0 0; }")
+                f"QLabel {{ color:#8a96a8; font-size:{_ui_px(11)}; padding:6px 0 0; }}")
             intent_lay.addWidget(self._intent_context)
             intent_lay.addWidget(self._intent_prompt)
             intent_lay.addWidget(self._intent_groups)
@@ -51727,7 +51790,7 @@ def create_ai_assistant_panel(
                     QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
                 btn.setMinimumHeight(20)
                 btn.setStyleSheet(
-                    "QPushButton { color:#8a96a8; font-size:10px; border:none;"
+                    f"QPushButton {{ color:#8a96a8; font-size:{_ui_px(10)}; border:none;"
                     " border-top:3px solid #3a4658;"
                     " padding:4px 2px 0; text-align:center;"
                     " background:transparent; }"
@@ -51761,21 +51824,21 @@ def create_ai_assistant_panel(
             self._issue_view = QLabel("")
             self._issue_view.setWordWrap(True)
             self._issue_view.setStyleSheet(
-                "color:#dbe2ea;font-size:12px;padding:4px 6px;"
+                f"color:#dbe2ea;font-size:{_ui_px(12)};padding:4px 6px;"
                 "border:1px solid #3a4658;border-radius:6px;"
             )
             self._issue_view.hide()
             g_lay.addWidget(self._issue_view)
             self._verify_hint = QLabel(VERIFY_HINT)
             self._verify_hint.setWordWrap(True)
-            self._verify_hint.setStyleSheet("color:#8a96a8;font-size:11px;")
+            self._verify_hint.setStyleSheet(f"color:#8a96a8;font-size:{_ui_px(11)};")
             self._verify_hint.hide()
             g_lay.addWidget(self._verify_hint)
             self._estimate_banner = QLabel(ESTIMATE_BANNER)
             self._estimate_banner.setWordWrap(True)
             self._estimate_banner.setStyleSheet(
                 "color:#e6d48a;background:#2a2418;border:1px solid #c9a227;"
-                "padding:4px 6px;font-size:11px;"
+                f"padding:4px 6px;font-size:{_ui_px(11)};"
             )
             self._estimate_banner.hide()
             g_lay.addWidget(self._estimate_banner)
@@ -51787,14 +51850,14 @@ def create_ai_assistant_panel(
             self._nb_collab_banner.setAttribute(
                 Qt.WidgetAttribute.WA_StyledBackground, True)
             _nbc_col = QVBoxLayout(self._nb_collab_banner)
-            _nbc_col.setContentsMargins(10, 7, 10, 8)
-            _nbc_col.setSpacing(5)
+            _nbc_col.setContentsMargins(10, 8, 10, 8)
+            _nbc_col.setSpacing(6)
             _nbc_row = QHBoxLayout()
             _nbc_row.setSpacing(8)
             self._nb_collab_lbl = QLabel("")
             self._nb_collab_lbl.setWordWrap(True)
             self._nb_collab_lbl.setTextFormat(Qt.TextFormat.RichText)
-            self._nb_collab_lbl.setStyleSheet("font-size:11px;")
+            self._nb_collab_lbl.setStyleSheet(f"font-size:{_ui_px(11)};")
             _nbc_clear = QToolButton()
             _nbc_clear.setText("✕")
             _nbc_clear.setAutoRaise(True)
@@ -51809,7 +51872,7 @@ def create_ai_assistant_panel(
             self._nb_collab_toggle.setAutoRaise(True)
             self._nb_collab_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
             self._nb_collab_toggle.setStyleSheet(
-                "QToolButton{border:none;color:#4F8BFF;font-size:11px;font-weight:600;}")
+                f"QToolButton{{border:none;color:#4F8BFF;font-size:{_ui_px(11)};font-weight:600;}}")
             self._nb_collab_toggle.clicked.connect(
                 self._toggle_notebook_collab_digest)
             self._nb_collab_toggle.setVisible(False)
@@ -51825,13 +51888,13 @@ def create_ai_assistant_panel(
             self._nb_collab_digest_lbl.setStyleSheet(
                 "QLabel{background:rgba(127,127,127,0.14);"
                 "border:1px solid rgba(127,127,127,0.35);border-radius:6px;"
-                "padding:6px 8px;font-size:11px;}")
+                f"padding:6px 8px;font-size:{_ui_px(11)};}}")
             self._nb_collab_digest_lbl.setVisible(False)
             _nbc_col.addWidget(self._nb_collab_digest_lbl)
             self._nb_collab_banner.setStyleSheet(
                 "QWidget#aiNbCollab{background:rgba(79,139,255,0.12);"
                 "border:1px solid rgba(79,139,255,0.35);"
-                "border-left:3px solid #4F8BFF;border-radius:10px;}"
+                "border-left:3px solid #4F8BFF;border-radius:9px;}"
             )
             self._nb_collab_banner.hide()
             self._nb_collab = None
@@ -51853,7 +51916,7 @@ def create_ai_assistant_panel(
             self._plan_view.setSizePolicy(
                 QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             self._plan_view.setStyleSheet(
-                "color:#8a96a8;font-size:11px;padding:1px 0;"
+                f"color:#8a96a8;font-size:{_ui_px(11)};padding:1px 0;"
             )
             plan_row.addWidget(self._plan_view)
             self._plan_host.hide()
@@ -51951,7 +52014,7 @@ def create_ai_assistant_panel(
             self._tpl_prereq.setObjectName("aiTplPrereq")
             self._tpl_prereq.setWordWrap(True)
             self._tpl_prereq.setStyleSheet(
-                "QLabel#aiTplPrereq { color:#b08900; font-size:11px; padding:0 2px; }"
+                f"QLabel#aiTplPrereq {{ color:#b08900; font-size:{_ui_px(11)}; padding:0 2px; }}"
             )
             self._tpl_prereq.hide()
             top_lay.addWidget(self._tpl_prereq)
@@ -52062,7 +52125,7 @@ def create_ai_assistant_panel(
             sr_lay.setSpacing(8)
             self._status = QLabel("")
             self._status.setObjectName("aiStatus")
-            self._status.setStyleSheet("color:#999;font-size:11px;")
+            self._status.setStyleSheet(f"color:#999;font-size:{_ui_px(11)};")
             self._status.setWordWrap(False)
             self._status.setSizePolicy(
                 QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -52070,7 +52133,7 @@ def create_ai_assistant_panel(
 
             self._usage = QLabel("")
             self._usage.setObjectName("aiUsageBar")
-            self._usage.setStyleSheet("color:#8a96a8;font-size:11px;")
+            self._usage.setStyleSheet(f"color:#8a96a8;font-size:{_ui_px(11)};")
             self._usage.setAlignment(
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self._usage.setTextInteractionFlags(
@@ -52120,8 +52183,8 @@ def create_ai_assistant_panel(
             chip = (
                 "QPushButton#%s {"
                 "  background: transparent; color: %s;"
-                "  border: 1px solid %s; border-radius: 10px;"
-                "  padding: 1px 8px; font-size: 11px;"
+                "  border: 1px solid %s; border-radius: 9px;"
+                f"  padding: 1px 8px; font-size: {_ui_px(11)};"
                 "}"
                 "QPushButton#%s:hover { color: %s; border-color: %s; }"
             )
@@ -52160,26 +52223,26 @@ def create_ai_assistant_panel(
                     ))
             if getattr(self, "_lang_value", None) is not None:
                 self._lang_value.setStyleSheet(
-                    f"color:{c['muted']};font-size:11px;")
+                    f"color:{c['muted']};font-size:{_ui_px(11)};")
             if getattr(self, "_plan_view", None) is not None:
                 self._plan_view.setStyleSheet(
-                    f"color:{c['muted']};font-size:11px;padding:1px 0;"
+                    f"color:{c['muted']};font-size:{_ui_px(11)};padding:1px 0;"
                 )
             if getattr(self, "_issue_view", None) is not None:
                 self._issue_view.setStyleSheet(
-                    f"color:{c['text']};font-size:12px;padding:4px 6px;"
+                    f"color:{c['text']};font-size:{_ui_px(12)};padding:4px 6px;"
                     f"border:1px solid {c['border']};border-radius:6px;"
                 )
             if getattr(self, "_verify_hint", None) is not None:
                 self._verify_hint.setStyleSheet(
-                    f"color:{c['muted']};font-size:11px;"
+                    f"color:{c['muted']};font-size:{_ui_px(11)};"
                 )
             if getattr(self, "_status_row", None) is not None:
                 self._status_row.setStyleSheet(
                     f"QWidget#aiStatusRow {{ border-top:1px solid {c['border']}; }}")
             self._style_status()
             if getattr(self, "_usage", None) is not None:
-                self._usage.setStyleSheet(f"color:{c['muted']};font-size:11px;")
+                self._usage.setStyleSheet(f"color:{c['muted']};font-size:{_ui_px(11)};")
             if getattr(self, "_split", None) is not None:
                 # Hairline grip paints itself (Statistics ``_StatsSectionGrip`` lockstep).
                 self._split.setStyleSheet("")
@@ -52208,17 +52271,17 @@ def create_ai_assistant_panel(
                 banner.setStyleSheet(
                     f"QWidget#aiNbCollab{{background:{c['hover']};"
                     f"border:1px solid {c['border']};"
-                    f"border-left:3px solid {c['accent']};border-radius:10px;}}")
+                    f"border-left:3px solid {c['accent']};border-radius:9px;}}")
             digest_lbl = getattr(self, "_nb_collab_digest_lbl", None)
             if digest_lbl is not None:
                 digest_lbl.setStyleSheet(
                     f"QLabel{{background:{c['panel']};border:1px solid {c['border']};"
-                    "border-radius:6px;padding:6px 8px;font-size:11px;}")
+                    f"border-radius:6px;padding:6px 8px;font-size:{_ui_px(11)};}}")
             toggle = getattr(self, "_nb_collab_toggle", None)
             if toggle is not None:
                 toggle.setStyleSheet(
                     f"QToolButton{{border:none;color:{c['accent']};"
-                    "font-size:11px;font-weight:600;}")
+                    f"font-size:{_ui_px(11)};font-weight:600;}}")
             if getattr(self, "_nb_collab", None):
                 # Re-render the inline HTML content too — its colors are
                 # baked into the text at set_notebook_collab() time.
@@ -52273,7 +52336,7 @@ def create_ai_assistant_panel(
                 f"QPushButton#aiMoreItem {{"
                 f"  color: {c['text']}; background: {c['panel']};"
                 "  border: none; border-radius: 4px;"
-                "  padding: 5px 10px; min-height: 22px; text-align: left;"
+                "  padding: 6px 10px; min-height: 22px; text-align: left;"
                 "}"
                 f"QPushButton#aiMoreItem:hover:!disabled {{ background: {c['hover']}; }}"
                 f"QPushButton#aiMoreItem:disabled {{ color: {c['muted']}; "
@@ -52282,7 +52345,7 @@ def create_ai_assistant_panel(
             heading_ss = (
                 f"QLabel#aiMoreHeading, QLabel#aiMoreHeading:disabled {{"
                 f"  color: {c['muted']}; background: {c['panel']};"
-                "  font-size: 11px; font-weight: 600; padding: 6px 10px 2px;"
+                f"  font-size: {_ui_px(11)}; font-weight: 600; padding: 6px 10px 2px;"
                 "}"
             )
             for w in menu.findChildren(QWidget):
@@ -52528,7 +52591,7 @@ def create_ai_assistant_panel(
             ui = ui_theme_tokens(bool(getattr(self, "_is_dark", True)))
             err = bool(getattr(self, "_status_is_error", False))
             status.setStyleSheet(
-                f"color:{ui['destructive'] if err else ui['fg_dim']};font-size:11px;")
+                f"color:{ui['destructive'] if err else ui['fg_dim']};font-size:{_ui_px(11)};")
 
         def _refresh_usage(self) -> None:
             bar = getattr(self, "_usage", None)
@@ -52883,7 +52946,7 @@ def create_ai_assistant_panel(
                 btn.setStyleSheet(
                     "QToolButton#aiEvExpandBtn {"
                     "  color:#8a96a8; background:#1a2230; border:1px solid #3a4658;"
-                    "  border-radius:4px; padding:2px 6px; font-size:13px; font-weight:700;"
+                    f"  border-radius:6px; padding:2px 6px; font-size:{_ui_px(13)}; font-weight:700;"
                     "}"
                     "QToolButton#aiEvExpandBtn:hover { color:#c5d0dc; border-color:#5b9bd5; }"
                 )
@@ -52891,7 +52954,7 @@ def create_ai_assistant_panel(
                 btn.setStyleSheet(
                     "QToolButton#aiEvExpandBtn {"
                     "  color:#5a6a7c; background:#ffffff; border:1px solid #c5ced9;"
-                    "  border-radius:4px; padding:2px 6px; font-size:13px; font-weight:700;"
+                    f"  border-radius:6px; padding:2px 6px; font-size:{_ui_px(13)}; font-weight:700;"
                     "}"
                     "QToolButton#aiEvExpandBtn:hover { color:#2a6fb2; border-color:#2a6fb2; }"
                 )
@@ -53163,7 +53226,7 @@ def create_ai_assistant_panel(
             for group_label, ids in AI_TEMPLATE_INTENT_GROUPS:
                 title = QLabel(group_label)
                 title.setStyleSheet(
-                    f"QLabel {{ color:{c['muted']}; font-size:11px; "
+                    f"QLabel {{ color:{c['muted']}; font-size:{_ui_px(11)}; "
                     f"padding:0 0 4px; }}")  # web `.ai-intent-group-label`
                 lay.addWidget(title)
                 # Same wrap + 4px gap as mode/template rows (web ``gap: 4px``).
@@ -53293,16 +53356,16 @@ def create_ai_assistant_panel(
             prompt = getattr(self, "_intent_prompt", None)
             if prompt is not None:
                 prompt.setStyleSheet(
-                    f"QLabel {{ color:{c['text']}; font-size:12px; "
+                    f"QLabel {{ color:{c['text']}; font-size:{_ui_px(12)}; "
                     f"font-weight:600; padding:4px 0 8px; }}")
             if lab is not None:
                 lab.setStyleSheet(
-                    f"QLabel {{ color:{c['muted']}; font-size:11px; "
+                    f"QLabel {{ color:{c['muted']}; font-size:{_ui_px(11)}; "
                     f"padding:0 0 8px; line-height:1.45; }}")
             hint = getattr(self, "_intent_hint", None)
             if hint is not None:
                 hint.setStyleSheet(
-                    f"QLabel {{ color:{c['muted']}; font-size:11px; "
+                    f"QLabel {{ color:{c['muted']}; font-size:{_ui_px(11)}; "
                     f"padding:8px 0 0; }}")
             groups = getattr(self, "_intent_groups", None)
             if groups is not None:
@@ -53888,18 +53951,18 @@ def create_ai_assistant_panel(
             text_c = _c["text"]
             chip_html = "".join(
                 f"<span style='border:1px solid {dim};border-radius:9px;"
-                f"padding:0 7px;color:{dim};margin-right:4px;'>" + html.escape(c)
+                f"padding:0 8px;color:{dim};margin-right:4px;'>" + html.escape(c)
                 + "</span>"
                 for c in chips if c)
             if h.get("stale_warning"):
                 chip_html += (
                     "<span style='border:1px solid #c9a227;border-radius:9px;"
-                    "padding:0 7px;color:#e0a030;font-weight:600;'>&#9888; "
+                    "padding:0 8px;color:#e0a030;font-weight:600;'>&#9888; "
                     + html.escape(str(h["stale_warning"])) + "</span>")
             self._nb_collab_lbl.setText(
-                f"<div style='font-size:10px;letter-spacing:.05em;color:{dim};"
+                f"<div style='font-size:{_ui_px(10)};letter-spacing:.05em;color:{dim};"
                 "text-transform:uppercase;'>Collaborating on</div>"
-                f"<div style='font-weight:650;font-size:12px;margin:1px 0 4px;"
+                f"<div style='font-weight:650;font-size:{_ui_px(12)};margin:1px 0 4px;"
                 f"color:{text_c};'>{title}</div>"
                 f"<div>{chip_html}</div>")
             self._nb_collab_toggle.setVisible(bool(self._nb_collab_digest))
@@ -54624,7 +54687,7 @@ def create_ai_assistant_panel(
                     color, weight, tick = pending, "400", sep
                 btn.setText(lab)
                 btn.setStyleSheet(
-                    "QPushButton { color:%s; font-size:10px; font-weight:%s;"
+                    f"QPushButton {{ color:%s; font-size:{_ui_px(10)}; font-weight:%s;"
                     " border:none; border-top:3px solid %s;"
                     " padding:4px 2px 0; text-align:center;"
                     " background: transparent; }"
@@ -55465,6 +55528,7 @@ def create_ai_assistant_panel(
 # ===========================================================================
 
 _PREFIX = "enc1:"
+_KEYCHAIN_PREFIX = "enc2:"
 _SALT_LEN = 16
 _NONCE_LEN = 16
 _TAG_LEN = 32
@@ -55472,12 +55536,21 @@ _DK_LEN = 32
 _PBKDF2_ITERS = 120_000
 _APP_SALT = b"BTFViewer-ai-api-key-v1"
 
-_machine_material_cache: Optional[bytes] = None
+_machine_material_cache: Dict[bool, bytes] = {}
+
+# decrypt_secret_status() results.
+SECRET_OK = "ok"
+SECRET_LEGACY = "legacy"  # readable and eligible for migration
+SECRET_UNDECRYPTABLE = "undecryptable"
+
+
+class SecretStorageError(OSError):
+    """The credential store could not provide an encryption key."""
 
 
 def is_encrypted_secret(value: Optional[str]) -> bool:
-    """True when *value* uses the ``enc1:`` storage encoding."""
-    return bool(value) and str(value).startswith(_PREFIX)
+    """True when *value* uses a supported encrypted storage format."""
+    return bool(value) and str(value).startswith((_PREFIX, _KEYCHAIN_PREFIX))
 
 
 def is_ai_api_key_option(section: str, key: str) -> bool:
@@ -55485,12 +55558,13 @@ def is_ai_api_key_option(section: str, key: str) -> bool:
     return section == "ai" and str(key).endswith("_api_key")
 
 
-def _machine_material() -> bytes:
-    global _machine_material_cache
-    if _machine_material_cache is not None:
-        return _machine_material_cache
-    parts = [
-        platform.node(),
+def _machine_material(include_host: bool = False) -> bytes:
+    """Key material; ``include_host=True`` is the pre-fix (legacy) form."""
+    cached = _machine_material_cache.get(include_host)
+    if cached is not None:
+        return cached
+    parts = [platform.node()] if include_host else []
+    parts += [
         getpass.getuser(),
         os.path.expanduser("~"),
     ]
@@ -55515,14 +55589,70 @@ def _machine_material() -> bytes:
                 parts.append(str(guid))
         except Exception:
             pass
-    _machine_material_cache = "|".join(parts).encode("utf-8", "surrogateescape")
-    return _machine_material_cache
+    material = "|".join(parts).encode("utf-8", "surrogateescape")
+    _machine_material_cache[include_host] = material
+    return material
 
 
-def _derive_key(salt: bytes) -> bytes:
+def _uses_keychain() -> bool:
+    return platform.system() == "Darwin"
+
+
+def _macos_keychain_material(*, create: bool = False) -> Optional[bytes]:
+    """Read or initialize the wrapping key without passing it on a command line."""
+    import ctypes as c
+
+    security = c.CDLL("/System/Library/Frameworks/Security.framework/Security")
+    find = security.SecKeychainFindGenericPassword
+    find.argtypes = [c.c_void_p, c.c_uint32, c.c_char_p, c.c_uint32, c.c_char_p,
+                     c.POINTER(c.c_uint32), c.POINTER(c.c_void_p), c.c_void_p]
+    find.restype = c.c_int32
+    free = security.SecKeychainItemFreeContent
+    free.argtypes = [c.c_void_p, c.c_void_p]
+    free.restype = c.c_int32
+    service = b"org.btfviewer.rc-secrets"
+    account = b"wrapping-key-v1"
+    identity = (None, len(service), service, len(account), account)
+    not_found = -25300  # errSecItemNotFound
+    duplicate = -25299  # errSecDuplicateItem
+
+    def read_key() -> Optional[bytes]:
+        size, data = c.c_uint32(), c.c_void_p()
+        status = find(*identity, c.byref(size), c.byref(data), None)
+        if status == not_found:
+            return None
+        if status != 0:
+            raise SecretStorageError(f"Unable to read BTFViewer's Keychain key ({status})")
+        try:
+            if size.value != _DK_LEN or not data.value:
+                raise SecretStorageError("Invalid BTFViewer Keychain key")
+            return c.string_at(data, size.value)
+        finally:
+            free(None, data)
+
+    key = read_key()
+    if key is not None or not create:
+        return key
+
+    add = security.SecKeychainAddGenericPassword
+    add.argtypes = [c.c_void_p, c.c_uint32, c.c_char_p, c.c_uint32, c.c_char_p,
+                    c.c_uint32, c.c_char_p, c.c_void_p]
+    add.restype = c.c_int32
+    key = secrets.token_bytes(_DK_LEN)
+    status = add(*identity, len(key), key, None)
+    if status == 0:
+        return key
+    if status == duplicate:
+        key = read_key()
+        if key is not None:
+            return key
+    raise SecretStorageError(f"Unable to save BTFViewer's Keychain key ({status})")
+
+
+def _derive_key(salt: bytes, material: bytes) -> bytes:
     return hashlib.pbkdf2_hmac(
         "sha256",
-        _machine_material() + _APP_SALT,
+        material + _APP_SALT,
         salt,
         _PBKDF2_ITERS,
         dklen=_DK_LEN,
@@ -55542,46 +55672,91 @@ def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
 
 
 def encrypt_secret(plaintext: Optional[str]) -> str:
-    """Return an ``enc1:`` blob, or ``\"\"`` for empty input."""
+    """Protect a nonempty API key using the platform's current format."""
     text = (plaintext or "").strip()
     if not text:
         return ""
     if is_encrypted_secret(text):
         return text
+    if _uses_keychain():
+        try:
+            material = _macos_keychain_material(create=True)
+        except OSError as exc:
+            raise SecretStorageError("Unable to access the macOS Keychain") from exc
+        if material is None:
+            raise SecretStorageError("Unable to access the macOS Keychain")
+        return _encrypt_rc_blob(text, material, _KEYCHAIN_PREFIX)
+    return _encrypt_rc_blob(text, _machine_material(), _PREFIX)
+
+
+def _encrypt_rc_blob(text: str, material: bytes, prefix: str) -> str:
     salt = secrets.token_bytes(_SALT_LEN)
     nonce = secrets.token_bytes(_NONCE_LEN)
-    key = _derive_key(salt)
+    key = _derive_key(salt, material)
     pt = text.encode("utf-8")
     ct = bytes(a ^ b for a, b in zip(pt, _keystream(key, nonce, len(pt))))
     tag = hmac.new(key, salt + nonce + ct, hashlib.sha256).digest()
     blob = base64.urlsafe_b64encode(salt + nonce + tag + ct).decode("ascii")
-    return _PREFIX + blob
+    return prefix + blob
+
+
+def _decrypt_with(blob: bytes, material: bytes) -> Optional[str]:
+    need = _SALT_LEN + _NONCE_LEN + _TAG_LEN
+    if len(blob) < need:
+        return None
+    salt = blob[:_SALT_LEN]
+    nonce = blob[_SALT_LEN:_SALT_LEN + _NONCE_LEN]
+    tag = blob[_SALT_LEN + _NONCE_LEN:need]
+    ct = blob[need:]
+    key = _derive_key(salt, material)
+    expect = hmac.new(key, salt + nonce + ct, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, expect):
+        return None
+    pt = bytes(a ^ b for a, b in zip(ct, _keystream(key, nonce, len(ct))))
+    return pt.decode("utf-8")
+
+
+def decrypt_secret_status(stored: Optional[str]) -> Tuple[str, str]:
+    """Return ``(plaintext, status)`` for a stored value.
+
+    *status* is :data:`SECRET_OK` (empty input and plaintext legacy values
+    included), :data:`SECRET_LEGACY` (readable and eligible for
+    re-encryption), or :data:`SECRET_UNDECRYPTABLE`
+    (plaintext is ``""``; callers must not overwrite the stored blob with it).
+    """
+    raw = stored or ""
+    if not raw or not is_encrypted_secret(raw):
+        return raw, SECRET_OK
+    try:
+        if raw.startswith(_KEYCHAIN_PREFIX):
+            if _uses_keychain():
+                material = _macos_keychain_material()
+                if material is not None:
+                    blob = base64.urlsafe_b64decode(raw[len(_KEYCHAIN_PREFIX):])
+                    text = _decrypt_with(blob, material)
+                    if text is not None:
+                        return text, SECRET_OK
+            return "", SECRET_UNDECRYPTABLE
+        blob = base64.urlsafe_b64decode(raw[len(_PREFIX):].encode("ascii"))
+        text = _decrypt_with(blob, _machine_material())
+        if text is not None:
+            return text, SECRET_LEGACY if _uses_keychain() else SECRET_OK
+        text = _decrypt_with(blob, _machine_material(include_host=True))
+        if text is not None:
+            return text, SECRET_LEGACY
+    except Exception:
+        pass
+    return "", SECRET_UNDECRYPTABLE
 
 
 def decrypt_secret(stored: Optional[str]) -> str:
-    """Decrypt an ``enc1:`` blob, or pass plaintext legacy values through."""
-    raw = stored or ""
-    if not raw:
-        return ""
-    if not is_encrypted_secret(raw):
-        return raw
-    try:
-        blob = base64.urlsafe_b64decode(raw[len(_PREFIX):].encode("ascii"))
-        need = _SALT_LEN + _NONCE_LEN + _TAG_LEN
-        if len(blob) < need:
-            return ""
-        salt = blob[:_SALT_LEN]
-        nonce = blob[_SALT_LEN:_SALT_LEN + _NONCE_LEN]
-        tag = blob[_SALT_LEN + _NONCE_LEN:need]
-        ct = blob[need:]
-        key = _derive_key(salt)
-        expect = hmac.new(key, salt + nonce + ct, hashlib.sha256).digest()
-        if not hmac.compare_digest(tag, expect):
-            return ""
-        pt = bytes(a ^ b for a, b in zip(ct, _keystream(key, nonce, len(ct))))
-        return pt.decode("utf-8")
-    except Exception:
-        return ""
+    """Decrypt a stored blob or pass plaintext legacy values through."""
+    return decrypt_secret_status(stored)[0]
+
+
+def is_undecryptable_secret(stored: Optional[str]) -> bool:
+    """True for an encrypted blob this installation cannot decrypt."""
+    return decrypt_secret_status(stored)[1] == SECRET_UNDECRYPTABLE
 # ===========================================================================
 # UX explore helpers
 # ===========================================================================
@@ -64625,7 +64800,7 @@ class _CursorButton(QPushButton):
             f"QPushButton {{ color: {c}; background: {bg}; "
             f"border: 1px solid {c}; border-right: none; "
             f"border-radius: 3px; border-top-right-radius: 0; border-bottom-right-radius: 0; "
-            f"padding: 1px 7px; font-size: {ui_fs}; "
+            f"padding: 1px 8px; font-size: {ui_fs}; "
             f"font-family: \"{_get_fixed_font_family()}\"; }}"
             f"QPushButton:hover   {{ background: {hbg}; }}"
             f"QPushButton:pressed {{ background: {pressed}; }}"
@@ -64844,7 +65019,7 @@ class _LegendTaskRow(QWidget):
         swatch = QLabel()
         swatch.setFixedSize(14, 14)
         swatch.setStyleSheet(
-            f"background:{color.name()}; border-radius:2px; border:1px solid {swatch_border};"
+            f"background:{color.name()}; border-radius:3px; border:1px solid {swatch_border};"
         )
         hl.addWidget(swatch)
 
@@ -65079,7 +65254,28 @@ class _FlowLayout(QLayout):
         return max(0, y - rect.y())
 
 
-class _CoreFilterChips(QWidget):
+class _StatsFlowHost(QWidget):
+    """Keep wrapped rows fully visible even inside a narrow, scrolling dock."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._flow = _FlowLayout(self, spacing=UI_SP_1)
+        policy = self.sizePolicy()
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+
+    def event(self, event) -> bool:
+        handled = super().event(event)
+        if event.type() in (QEvent.Type.LayoutRequest, QEvent.Type.Resize):
+            layout = self.layout()
+            if layout is not None:
+                height = layout.heightForWidth(self.width())
+                if height != self.minimumHeight():
+                    self.setMinimumHeight(height)
+        return handled
+
+
+class _CoreFilterChips(_StatsFlowHost):
     """Wrapping row of per-core toggle chips for the shared Core Filter.
 
     Web parity: ``web/src/components/CoreFilterChips.vue`` — compact chips
@@ -65104,10 +65300,6 @@ class _CoreFilterChips(QWidget):
         self._core_names: List[str] = []
         self._core_filter_keys: Optional[set] = None
         self._chips: Dict[str, QToolButton] = {}
-        self._flow = _FlowLayout(self, spacing=4)
-        sp = self.sizePolicy()
-        sp.setHeightForWidth(True)
-        self.setSizePolicy(sp)
         self._label = QLabel(label)
         self._label.setObjectName("core_chip_label")
         self._label.setVisible(bool(label))
@@ -65118,6 +65310,7 @@ class _CoreFilterChips(QWidget):
         self._all_btn.setObjectName("core_chip_clear")
         self._all_btn.setText("All")
         self._all_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self._all_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._all_btn.setToolTip("Show every core")
         self._all_btn.setVisible(False)
         self._all_btn.clicked.connect(lambda: self._emit(None))
@@ -65129,39 +65322,40 @@ class _CoreFilterChips(QWidget):
 
     def set_cores(self, core_names, core_filter_keys=None) -> None:
         """(Re)build the chip row for *core_names*; hidden for single-core traces."""
-        self._core_names = list(core_names or [])
-        # Tear the per-core chips down; keep the shared label + "All" link alive.
+        names = list(core_names or [])
+        if names == self._core_names:
+            self.set_core_filter(core_filter_keys)
+            self.setVisible(len(names) > 1)
+            return
+        self._core_names = names
+        # Keep the label and clear button. Retired chips must disappear before
+        # the new layout paints, even when Qt has yet to delete them.
         while self._flow.count():
             it = self._flow.takeAt(0)
             w = it.widget()
-            if w in (self._label, self._all_btn):
-                w.setParent(self)
-            elif w is not None:
+            if w is not None and w not in (self._label, self._all_btn):
+                w.hide()
                 w.deleteLater()
         self._chips.clear()
-        self._core_filter_keys = set(core_filter_keys) if core_filter_keys else None
         self._flow.addWidget(self._label)
         for name in self._core_names:
             b = QToolButton()
             b.setObjectName("core_chip")
             b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
             b.setCheckable(True)
-            short = self._short(name)
-            b.setText(short)
+            b.setText(self._short(name))
             b.setToolTip(name)
-            # Fixed square-ish box (web .core-chip: min-width 20px / height 18px);
-            # widen only for multi-character labels ("10", "11" …).
-            b.setFixedSize(20 if len(short) <= 1 else 14 + 8 * len(short), 20)
-            b.setChecked(self._core_filter_keys is None
-                         or name in self._core_filter_keys)
+            # Preserve the compact default while letting font and label width
+            # determine the space needed for larger text and multi-digit cores.
+            b.setMinimumSize(UI_SP_4H, UI_SP_4H)
+            b.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             b.toggled.connect(
                 lambda checked, n=name: self._on_toggle(n, checked))
             self._flow.addWidget(b)
             self._chips[name] = b
         self._flow.addWidget(self._all_btn)          # trailing, like web
-        self._all_btn.setVisible(self._core_filter_keys is not None)
+        self.set_core_filter(core_filter_keys)
         self.setVisible(len(self._core_names) > 1)
-        self._relayout()
 
     def set_core_filter(self, keys) -> None:
         """Reflect an external Core Filter change without re-emitting."""
@@ -65264,7 +65458,7 @@ class _LegendWidget(QWidget):
         hb.setSpacing(6)
         self._heatmap_banner_label = QLabel()
         self._heatmap_banner_label.setWordWrap(True)
-        self._heatmap_banner_label.setStyleSheet("color:#5B9BD5; font-size:11px;")
+        self._heatmap_banner_label.setStyleSheet(f"color:#5B9BD5; font-size:{_ui_px(11)};")
         hb.addWidget(self._heatmap_banner_label, 1)
         self._heatmap_clear_btn = QPushButton("Clear")
         self._heatmap_clear_btn.setToolTip("Show all tasks (clear Migration Filter)")
@@ -65331,7 +65525,7 @@ class _LegendWidget(QWidget):
             "Shared filter — also scopes the timeline & Cursors panel.")
         self._cores_hint.setObjectName("legend_cores_hint")
         self._cores_hint.setWordWrap(True)
-        self._cores_hint.setStyleSheet("color:#888; font-size:10px;")
+        self._cores_hint.setStyleSheet(f"color:#888; font-size:{_ui_px(10)};")
         cs_outer.addWidget(self._cores_hint)
         self._cores_section.setVisible(False)
         outer.addWidget(self._cores_section)
@@ -66747,7 +66941,7 @@ class _MetricsPlotDialog(QDialog):
         return (
             "QPushButton#plot_tab {"
             f"  border: 1px solid {border}; border-bottom: 2px solid {border};"
-            "  border-radius: 5px; padding: 3px 12px; font-weight: 600;"
+            "  border-radius: 4px; padding: 4px 12px; font-weight: 600;"
             "  background: transparent;"
             "}"
             f"QPushButton#plot_tab:hover:!checked {{ background: {hover}; }}"
@@ -67000,8 +67194,8 @@ class _IconTextButton(QWidget):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(8, 3, 10, 3)
-        lay.setSpacing(5)
+        lay.setContentsMargins(8, 4, 10, 4)
+        lay.setSpacing(6)
         icon_lbl = QLabel()
         icon_lbl.setPixmap(_svg_pixmap(icon_path, icon_color, 14))
         icon_lbl.setFixedSize(14, 14)
@@ -67747,7 +67941,7 @@ class _CompareNavPages(QWidget):
             # Section header (NoItemFlags -> disabled): full-width gray band,
             # same font as the items, bold — matches web .compare-rail-group.
             f"QListWidget#compareRail::item:disabled {{ margin: 6px 0 2px;"
-            f" padding: 4px 14px; border-radius: 0; border-left: 0;"
+            f" padding: 4px 16px; border-radius: 0; border-left: 0;"
             f" background: {_hdr_css}; color: {muted}; }}"
         )
         self._stack = QStackedWidget()
@@ -67883,7 +68077,7 @@ class _TraceCompareDialog(QDialog):
         self._formula = QLabel(COMPARE_DELTA_FORMULA)
         self._formula.setWordWrap(True)
         self._formula.setStyleSheet(
-            "QLabel { color: #8a8a8a; padding: 0 8px; font-size: 11px; }")
+            f"QLabel {{ color: #8a8a8a; padding: 0 8px; font-size: {_ui_px(11)}; }}")
         lay.addWidget(self._formula)
 
         self._decision = QWidget()
@@ -67901,15 +68095,15 @@ class _TraceCompareDialog(QDialog):
         self._dec_comparability.setStyleSheet(
             "QLabel { background: rgba(200,122,18,0.18);"
             " border-left: 3px solid #c87a12; color: #e8c9a0;"
-            " font-size: 11px; padding: 4px 8px; border-radius: 3px; }")
+            f" font-size: {_ui_px(11)}; padding: 4px 8px; border-radius: 3px; }}")
         self._dec_comparability.hide()
         self._dec_identity = QLabel("")
         self._dec_identity.setWordWrap(True)
-        self._dec_identity.setStyleSheet("QLabel { color: #9a9a9a; font-size: 11px; }")
+        self._dec_identity.setStyleSheet(f"QLabel {{ color: #9a9a9a; font-size: {_ui_px(11)}; }}")
         self._dec_verdict = QLabel("")
         self._dec_verdict.setWordWrap(True)
         self._dec_verdict.setTextFormat(Qt.TextFormat.RichText)
-        self._dec_verdict.setStyleSheet("QLabel { font-size: 12px; }")
+        self._dec_verdict.setStyleSheet(f"QLabel {{ font-size: {_ui_px(12)}; }}")
         self._dec_counts = QWidget()
         cards_layout = QHBoxLayout(self._dec_counts)
         cards_layout.setContentsMargins(0, 0, 0, 0)
@@ -67917,7 +68111,7 @@ class _TraceCompareDialog(QDialog):
         self._dec_card_values = {}
         self._dec_largest = QLabel("")
         self._dec_largest.setWordWrap(True)
-        self._dec_largest.setStyleSheet("QLabel { color: #e0e0e0; font-size: 12px; }")
+        self._dec_largest.setStyleSheet(f"QLabel {{ color: #e0e0e0; font-size: {_ui_px(12)}; }}")
         self._dec_largest_clickable = False
         self._dec_largest.mousePressEvent = (  # type: ignore[method-assign]
             lambda ev: self._on_largest_clicked(ev))
@@ -67931,24 +68125,24 @@ class _TraceCompareDialog(QDialog):
             card.setFrameShape(QFrame.Shape.StyledPanel)
             column = QVBoxLayout(card)
             heading = QLabel(title)
-            heading.setStyleSheet('font-size: 10px;')
+            heading.setStyleSheet(f'font-size: {_ui_px(10)};')
             value = self._dec_largest if key == 'mover' else QLabel('0')
             value.setTextFormat(Qt.TextFormat.PlainText)
-            value.setStyleSheet('font-size: 12px; font-weight: 600;' + (f'color: {color};' if color else ''))
+            value.setStyleSheet(f'font-size: {_ui_px(12)}; font-weight: 600;' + (f'color: {color};' if color else ''))
             column.addWidget(heading)
             column.addWidget(value)
             self._dec_card_values[key] = value
             cards_layout.addWidget(card, 2 if key == 'mover' else 1)
         self._dec_why = QLabel("")
         self._dec_why.setWordWrap(True)
-        self._dec_why.setStyleSheet("QLabel { color: #9a9a9a; font-size: 11px; }")
+        self._dec_why.setStyleSheet(f"QLabel {{ color: #9a9a9a; font-size: {_ui_px(11)}; }}")
         self._dec_next = QLabel("")
         self._dec_next.setWordWrap(True)
-        self._dec_next.setStyleSheet("QLabel { color: #b0bec5; font-size: 11px; }")
+        self._dec_next.setStyleSheet(f"QLabel {{ color: #b0bec5; font-size: {_ui_px(11)}; }}")
         self._dec_next.hide()
         self._dec_sig_note = QLabel("")
         self._dec_sig_note.setWordWrap(True)
-        self._dec_sig_note.setStyleSheet("QLabel { color: #7a8690; font-size: 10px; }")
+        self._dec_sig_note.setStyleSheet(f"QLabel {{ color: #7a8690; font-size: {_ui_px(10)}; }}")
         self._dec_sig_note.hide()
         for widget in (self._dec_counts, self._dec_verdict,
                        self._dec_next, self._dec_comparability, self._dec_identity,
@@ -68076,7 +68270,7 @@ class _TraceCompareDialog(QDialog):
         self._mig_family = QComboBox()
         self._mig_family.addItem("All families", "")
         self._mig_hint = QLabel("")
-        self._mig_hint.setStyleSheet("QLabel { color: #8a8a8a; font-size: 11px; }")
+        self._mig_hint.setStyleSheet(f"QLabel {{ color: #8a8a8a; font-size: {_ui_px(11)}; }}")
         mig_ctrl.addWidget(self._mig_view)
         mig_ctrl.addWidget(self._mig_filter)
         mig_ctrl.addWidget(self._mig_sort)
@@ -68094,7 +68288,7 @@ class _TraceCompareDialog(QDialog):
             lb = QLabel(text)
             lb.setWordWrap(True)
             lb.setStyleSheet(
-                "QLabel { color: #8a8a8a; font-size: 11px; padding: 2px 8px 0; }")
+                f"QLabel {{ color: #8a8a8a; font-size: {_ui_px(11)}; padding: 2px 8px 0; }}")
             return lb
 
         self._paired_charts = {}
@@ -68630,13 +68824,13 @@ class _TraceCompareDialog(QDialog):
             r"^Overall:\s*", "", str(notable.get("verdict") or "")).strip()
         self._dec_verdict.setStyleSheet(
             f"QLabel {{ background: rgba(0,0,0,0); border-left: 3px solid {accent};"
-            f" padding: 6px 10px; font-size: 12px;"
+            f" padding: 6px 10px; font-size: {_ui_px(12)};"
             f" background-color: {accent}1f; border-radius: 4px; }}"
         )
         self._dec_verdict.setText(
             f'<span style="font-weight:700; letter-spacing:0.6px; color:{accent};">'
             f'{glyph} {html.escape(label)}</span>'
-            + (f'<div style="margin-top:3px; color:#cfd8dc;">{html.escape(sentence)}'
+            + (f'<div style="margin-top:4px; color:#cfd8dc;">{html.escape(sentence)}'
                f'</div>' if sentence else "")
         )
         regs_now = list(data.get("regressions") or [])
@@ -68812,7 +69006,7 @@ class _ChordDiagramWidget(QWidget):
     def _view_btn_qss(self, chrome: Optional[dict] = None) -> str:
         c = chrome or _ci_chrome_colors(self)
         return (
-            "QToolButton { padding: 2px; border: 1px solid %s; border-radius: 3px;"
+            "QToolButton { padding: 2px; border: 1px solid %s; border-radius: 6px;"
             " background: %s; }"
             "QToolButton:checked { border-color: %s; }"
             "QToolButton:disabled { color: #888888; }"
@@ -69582,7 +69776,7 @@ class _CorridorTimelineCanvas(QWidget):
             "QLabel#corridorGridTip {"
             "background: palette(window); color: palette(window-text);"
             "border: 1px solid palette(mid); border-radius: 4px;"
-            f"padding: 6px 8px; font-family: \"{_get_fixed_font_family()}\"; font-size: 11px;"
+            f"padding: 6px 8px; font-family: \"{_get_fixed_font_family()}\"; font-size: {_ui_px(11)};"
             "}"
         )
         self._tip.hide()
@@ -70116,7 +70310,7 @@ def _ci_button_qss(widget: QWidget, extra: str = "") -> str:
         f"{extra}QPushButton {{"
         f"  height: {_CI_FIELD_H}px; min-height: {_CI_FIELD_H}px;"
         f"  max-height: {_CI_FIELD_H}px;"
-        f"  padding: 0px 10px; border-radius: 4px; font-size: 12px;"
+        f"  padding: 0px 10px; border-radius: 4px; font-size: {_ui_px(12)};"
         f"  background: {c['btn_bg']}; color: {c['text']};"
         f"  border: 1px solid {c['border']};"
         "}"
@@ -70135,7 +70329,7 @@ def _ci_toolbar_qss(widget: QWidget) -> str:
     return (
         "#ciToolbar QComboBox, #ciToolbar QLineEdit, #ciToolbar QPushButton {"
         f"  height: {_CI_FIELD_CONTENT_H}px; min-height: {_CI_FIELD_CONTENT_H}px;"
-        "  padding: 0px 6px; border-radius: 4px; font-size: 12px;"
+        f"  padding: 0px 6px; border-radius: 4px; font-size: {_ui_px(12)};"
         f"  background: {c['combo_bg']}; color: {c['text']};"
         f"  border: 1px solid {c['border']};"
         "}"
@@ -70150,7 +70344,7 @@ def _ci_toolbar_qss(widget: QWidget) -> str:
         f"  border-left: 1px solid {c['border']};"
         "}"
         "#ciToolbar QComboBox QAbstractItemView {"
-        "  outline: none; padding: 2px; font-size: 12px;"
+        f"  outline: none; padding: 2px; font-size: {_ui_px(12)};"
         f"  background: {c['combo_view']}; color: {c['text']};"
         f"  border: 1px solid {c['border']};"
         f"  selection-background-color: {c['combo_sel']};"
@@ -70180,13 +70374,13 @@ def _ci_combo_widget_qss(widget: QWidget) -> str:
         f"QComboBox {{ height: {_CI_FIELD_CONTENT_H}px; min-height: {_CI_FIELD_CONTENT_H}px;"
         f" padding: 0px 20px 0px 6px; border-radius: 4px;"
         f" border: 1px solid {c['border']}; background: {c['combo_bg']};"
-        f" color: {c['text']}; font-size: 12px; }}"
+        f" color: {c['text']}; font-size: {_ui_px(12)}; }}"
         "QComboBox::drop-down {"
         "  subcontrol-origin: padding; subcontrol-position: center right;"
         "  width: 16px; border: none;"
         f"  border-left: 1px solid {c['border']}; }}"
         "QComboBox QAbstractItemView {"
-        "  outline: none; padding: 2px; font-size: 12px;"
+        f"  outline: none; padding: 2px; font-size: {_ui_px(12)};"
         f"  background: {c['combo_view']}; color: {c['text']};"
         f"  border: 1px solid {c['border']};"
         f"  selection-background-color: {c['combo_sel']};"
@@ -70204,7 +70398,7 @@ def _ci_combo_menu_qss(widget: QWidget) -> str:
     return (
         "QMenu {"
         f"  background: {c['combo_view']}; color: {c['text']};"
-        f"  border: 1px solid {c['border']}; font-size: 12px;"
+        f"  border: 1px solid {c['border']}; font-size: {_ui_px(12)};"
         "  padding: 2px;"
         "}"
         "QMenu::item {"
@@ -70253,7 +70447,7 @@ def _ci_style_combo_popup(combo: QComboBox) -> None:
     view.setMaximumHeight(_CI_COMBO_POPUP_MAX_H)
     view.setStyleSheet(
         "QAbstractItemView {"
-        "  outline: none; padding: 2px; font-size: 12px;"
+        f"  outline: none; padding: 2px; font-size: {_ui_px(12)};"
         f"  background: {c['combo_view']}; color: {c['text']};"
         f"  border: 1px solid {c['border']};"
         f"  selection-background-color: {c['combo_sel']};"
@@ -70519,7 +70713,7 @@ class _CorridorInspectorDialog(QDialog):
         ov_lay.setContentsMargins(8, 8, 8, 8)
         ov_lay.setSpacing(4)
         self._ov_headline = QLabel()
-        self._ov_headline.setStyleSheet("font-size:12px; font-weight:600;")
+        self._ov_headline.setStyleSheet(f"font-size:{_ui_px(12)}; font-weight:600;")
         self._ov_headline.setWordWrap(False)
         ov_lay.addWidget(self._ov_headline)
         grid = QGridLayout()
@@ -70529,7 +70723,7 @@ class _CorridorInspectorDialog(QDialog):
         grid.setColumnStretch(1, 1)
         grid.setColumnStretch(2, 1)
         dim = (
-            f"font-size:12px; color:{_dim_css_color(self)};"
+            f"font-size:{_ui_px(12)}; color:{_dim_css_color(self)};"
             " background: transparent;"
         )
         self._ov_scope = QLabel()
@@ -70676,7 +70870,7 @@ class _CorridorInspectorDialog(QDialog):
         gp.setContentsMargins(0, 0, 0, 0)
         gp.setSpacing(1)
         meta_css = (
-            f"font-size:10px; color:{_dim_css_color(self)};"
+            f"font-size:{_ui_px(10)}; color:{_dim_css_color(self)};"
             " padding: 0px 8px;")
         self._heatmap_title = _CiElideLabel()
         self._heatmap_title.setStyleSheet(meta_css)
@@ -70687,7 +70881,7 @@ class _CorridorInspectorDialog(QDialog):
         self._bin_summary = _CiElideLabel(
             "Empty bins: no migrations in that interval")
         self._bin_summary.setStyleSheet(
-            "font-size:10px; padding: 0px 8px 2px;")
+            f"font-size:{_ui_px(10)}; padding: 0px 8px 2px;")
         gp.addWidget(self._heatmap_title)
         gp.addWidget(self._heatmap_legend)
         gp.addWidget(self._bin_summary)
@@ -70711,7 +70905,7 @@ class _CorridorInspectorDialog(QDialog):
         actions_col.setContentsMargins(8, 8, 8, 0)
         actions_col.setSpacing(6)
         self._actions_label = QLabel()
-        self._actions_label.setStyleSheet("font-weight:600; font-size:12px;")
+        self._actions_label.setStyleSheet(f"font-weight:600; font-size:{_ui_px(12)};")
         self._show_events_btn = QPushButton("Focus this window")
         self._show_events_btn.setToolTip(_CI_FOCUS_WINDOW_TIP)
         self._show_events_btn.clicked.connect(self._on_show_events)
@@ -70735,7 +70929,7 @@ class _CorridorInspectorDialog(QDialog):
         self._actions_wrap.setVisible(False)
 
         self._card_title = QLabel()
-        self._card_title.setStyleSheet("font-weight:600; font-size:12px;")
+        self._card_title.setStyleSheet(f"font-weight:600; font-size:{_ui_px(12)};")
         self._card_title.setWordWrap(True)
         self._card = QLabel()
         self._card.setWordWrap(True)
@@ -70743,7 +70937,7 @@ class _CorridorInspectorDialog(QDialog):
             Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self._card.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self._card.setStyleSheet("font-size:12px;")
+        self._card.setStyleSheet(f"font-size:{_ui_px(12)};")
         self._card.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse)
         self._card_assessment = QLabel()
@@ -70858,7 +71052,7 @@ class _CorridorInspectorDialog(QDialog):
             "QPushButton {"
             f"  background: {chrome['accent']}; color: #FFFFFF; font-weight: 600;"
             f"  border: 1px solid {chrome['accent']}; border-radius: 6px;"
-            "  padding: 4px 14px; font-size: 12px;"
+            f"  padding: 4px 16px; font-size: {_ui_px(12)};"
             "}"
             f"QPushButton:hover {{ background: {chrome['accent_hover']}; }}"
         )
@@ -70908,7 +71102,7 @@ class _CorridorInspectorDialog(QDialog):
                 f"#ciOverview {{ border: 1px solid {c['border']};"
                 f" border-radius: 6px; padding: 8px 10px; }}"
             )
-        dim = f"font-size:12px; color:{c['dim']}; background: transparent;"
+        dim = f"font-size:{_ui_px(12)}; color:{c['dim']}; background: transparent;"
         for name in ("_ov_scope", "_ov_lb", "_ov_mig", "_ov_task",
                      "_ov_path", "_ov_concern"):
             w = getattr(self, name, None)
@@ -70932,7 +71126,7 @@ class _CorridorInspectorDialog(QDialog):
                 "QPushButton {"
                 f"  background: {c['accent']}; color: #FFFFFF; font-weight: 600;"
                 f"  border: 1px solid {c['accent']}; border-radius: 6px;"
-                "  padding: 4px 14px; font-size: 12px;"
+                f"  padding: 4px 16px; font-size: {_ui_px(12)};"
                 "}"
                 f"QPushButton:hover {{ background: {c['accent_hover']}; }}"
             )
@@ -71222,7 +71416,7 @@ class _CorridorInspectorDialog(QDialog):
         """Keep field captions from shrinking under the next combo."""
         lbl.setWordWrap(False)
         lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        lbl.setStyleSheet("font-size:12px;")
+        lbl.setStyleSheet(f"font-size:{_ui_px(12)};")
         lbl.ensurePolished()
         fm = lbl.fontMetrics()
         lbl.setFixedWidth(max(fm.horizontalAdvance(lbl.text()) + 6,
@@ -73095,7 +73289,7 @@ class _AnalysisFindingsDialog(QDialog):
             # Segmented control, no accent fill — the old blue-tinted pills read
             # as three unrelated toggles (web `.analysis-queue`).
             btn.setStyleSheet(
-                f"QPushButton {{ padding: 4px 10px; border-radius: 8px;"
+                f"QPushButton {{ padding: 4px 10px; border-radius: 9px;"
                 f" border: 1px solid {border}; color: {muted};"
                 f" background: transparent; font-size: {ui_fs}; }}"
                 "QPushButton:checked {"
@@ -73149,7 +73343,7 @@ class _AnalysisFindingsDialog(QDialog):
         _CorridorInspectorDialog._pin_inspector_combo(self._sort_combo, 118)
         for lbl in (sev_lbl, ev_lbl, cat_lbl, sort_lbl):
             _CorridorInspectorDialog._pin_inspector_label(lbl)
-            lbl.setStyleSheet(f"font-size:12px; color: {muted};")
+            lbl.setStyleSheet(f"font-size:{_ui_px(12)}; color: {muted};")
         self._group_chk = QCheckBox("Group incidents")
         self._group_chk.setFont(ui_font)
         self._group_chk.setChecked(True)
@@ -73179,7 +73373,7 @@ class _AnalysisFindingsDialog(QDialog):
         list_w.setStyleSheet(
             f"QListWidget {{ padding: 4px; outline: none; border-radius: 6px;"
             f" font-size: {ui_fs}; color: {ink}; }}"
-            "QListWidget::item { padding: 2px 6px; border-radius: 5px; }"
+            "QListWidget::item { padding: 2px 6px; border-radius: 4px; }"
             "QListWidget::item:hover:!selected {"
             "  background: rgba(127, 127, 127, 0.10);"
             "}"
@@ -73422,7 +73616,7 @@ class _AnalysisFindingsDialog(QDialog):
         footer.addWidget(close_btn)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setContentsMargins(16, 16, 16, 16)
         lay.setSpacing(8)
         if self._has_ctx_strip:
             lay.addWidget(self._ctx_strip)
@@ -73663,7 +73857,7 @@ class _AnalysisFindingsDialog(QDialog):
                     " border-radius: 6px; }"
                     "QLabel { background: transparent; border: none; }")
                 hl = QHBoxLayout(hdr_w)
-                hl.setContentsMargins(9, 5, 9, 5)
+                hl.setContentsMargins(10, 6, 10, 6)
                 hl.setSpacing(8)
                 tgl = QLabel(mark)
                 tgl.setFont(ui_font)
@@ -73715,8 +73909,8 @@ class _AnalysisFindingsDialog(QDialog):
                 "QLabel { border: none; background: transparent; }")
             # Grouped rows indent under their incident header; no extra bar.
             hrow = QHBoxLayout(row_w)
-            hrow.setContentsMargins(20 if in_incident else 6, 3, 4, 3)
-            hrow.setSpacing(7)
+            hrow.setContentsMargins(20 if in_incident else 6, 4, 4, 4)
+            hrow.setSpacing(8)
             # Leading severity line — a real 2px strip (QSS `border-left` alone is
             # unreliable on a plain QFrame). Transparent when info, so every
             # title still aligns. Web `.analysis-row::before`.
@@ -73725,7 +73919,7 @@ class _AnalysisFindingsDialog(QDialog):
             sev_strip.setSizePolicy(
                 QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
             sev_strip.setStyleSheet(
-                f"background: {stripe}; border: none; border-radius: 1px;")
+                f"background: {stripe}; border: none; border-radius: 3px;")
             hrow.addWidget(sev_strip)
             _col = QWidget()
             vbox = QVBoxLayout(_col)
@@ -74815,8 +75009,12 @@ class _StatsPanel(QWidget):
         self._stats_summary = None
         while self._ilay.count():
             item = self._ilay.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+            widget = item.widget()
+            if widget is not None:
+                # A removed layout item keeps its parent and stays visible
+                # until deferred deletion. Hide it before mounting new rows.
+                widget.hide()
+                widget.deleteLater()
 
     def _meta_chip_label(self, text: str, *, kind: str, tip: str) -> QLabel:
         """Compact Scope / Filtered chip for section headers (Web parity)."""
@@ -75063,7 +75261,7 @@ class _StatsPanel(QWidget):
             return (
                 "QToolButton#stats_cat_clear {"
                 f" color:{accent}; background:transparent; border:none;"
-                f" padding:3px 6px; font-size:{ui_fs}; font-weight:600; }}"
+                f" padding:4px 6px; font-size:{ui_fs}; font-weight:600; }}"
                 "QToolButton#stats_cat_clear:hover { text-decoration:underline; }"
             )
         muted = "#9AA0A6" if dark else "#5F6368"
@@ -75078,7 +75276,7 @@ class _StatsPanel(QWidget):
                 f" border:1px solid {sep};")
         return (
             "QToolButton#stats_cat_pill {"
-            f"{body} border-radius:9px; padding:3px 8px;"
+            f"{body} border-radius:9px; padding:4px 8px;"
             f" font-size:{ui_fs}; font-weight:600; }}"
         )
 
@@ -75126,9 +75324,15 @@ class _StatsPanel(QWidget):
         """Set an explicit pixel height so drag-resize is visible (scroll inside)."""
         lo, hi = self._section_height_bounds(section_id)
         h = max(lo, min(hi, int(h)))
+        effective_height = h
+        if isinstance(table, QTableWidget) and table.rowCount():
+            minimum = table.horizontalHeader().height() + table.rowHeight(0)
+            minimum += 2 * table.frameWidth()
+            if table.horizontalScrollBarPolicy() != Qt.ScrollBarPolicy.ScrollBarAlwaysOff:
+                minimum += table.horizontalScrollBar().sizeHint().height()
+            effective_height = max(h, minimum)
         table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        table.setMinimumHeight(h)
-        table.setMaximumHeight(h)
+        table.setFixedHeight(effective_height)
         table.updateGeometry()
         host = table.parentWidget()
         if host is not None:
@@ -75302,11 +75506,11 @@ class _StatsPanel(QWidget):
             f"QTableWidget#stats_table{{background:{bg}; color:{fg}; border:none;}}"
             f"QWidget#stats_table_viewport{{background:{bg};}}"
             f"QTableWidget#stats_table::item{{color:{fg}; "
-            f"border:none; padding:0px 3px;}}"
+            f"border:none; padding:0px 4px;}}"
             # Extra trailing padding so the sort arrow sits beside the label
             # instead of over it (Qt draws the indicator on the section edge).
             f"QHeaderView#stats_table_header::section{{border:none; "
-            f"background:{hdr_bg}; color:{muted}; padding:0px 10px 0px 3px;}}"
+            f"background:{hdr_bg}; color:{muted}; padding:0px 10px 0px 4px;}}"
         )
 
     def _sync_stats_table_item_backgrounds(self, table: QTableWidget,
@@ -75356,23 +75560,22 @@ class _StatsPanel(QWidget):
 
     @staticmethod
     def _enforce_stats_table_row_geometry(table: QTableWidget) -> None:
-        """Force compact header/body row heights on every stats table.
-
-        ``QTableWidget(n, cols)`` allocates rows at the platform default height
-        before ``setDefaultSectionSize`` runs; that API only affects *new*
-        sections, so Windows ends up with taller rows in tables that never call
-        ``setRowHeight``. Centralise the fix here for all themed stats tables.
-        """
+        """Use compact stats rows with enough room for the applied fonts."""
+        table.ensurePolished()
         vh = table.verticalHeader()
+        header = table.horizontalHeader()
+        header.ensurePolished()
+        row_height = max(STATS_TABLE_ROW_H, table.fontMetrics().height() + UI_SP_0H)
+        header_height = max(STATS_TABLE_HEADER_H, header.fontMetrics().height() + UI_SP_0H)
         # Minimum first: Qt clamps defaultSectionSize to the current minimum
         # (often ~19px from the style), which leaves Windows rows tall if
         # default is set while the style minimum is still in force.
-        vh.setMinimumSectionSize(STATS_TABLE_ROW_H)
-        vh.setDefaultSectionSize(STATS_TABLE_ROW_H)
+        vh.setMinimumSectionSize(row_height)
+        vh.setDefaultSectionSize(row_height)
         vh.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
-        table.horizontalHeader().setFixedHeight(STATS_TABLE_HEADER_H)
+        header.setFixedHeight(header_height)
         for r in range(table.rowCount()):
-            table.setRowHeight(r, STATS_TABLE_ROW_H)
+            table.setRowHeight(r, row_height)
 
     def _compute_util_label_col_width(self, labels: List[str]) -> int:
         """Widest util label (capped); shared by core and task rows for bar alignment."""
@@ -75567,7 +75770,7 @@ class _StatsPanel(QWidget):
             }}
             QProgressBar::chunk {{
                 background-color: {chunk_color};
-                border-radius: 2px;
+                border-radius: 3px;
             }}
         """)
         hlay.addWidget(pbar, 1)
@@ -76262,7 +76465,7 @@ class _StatsPanel(QWidget):
         return (
             "QPushButton {"
             f" color: {fg}; background: transparent; border: 1px solid {border};"
-            " border-radius: 4px; padding: 3px 8px;"
+            " border-radius: 4px; padding: 4px 8px;"
             "}"
             f"QPushButton:hover:!disabled {{ background: {hover}; }}"
             "QPushButton:disabled { color: #858585; }"
@@ -76937,7 +77140,7 @@ class _StatsPanel(QWidget):
             help_icon.setToolTip(
                 qt_wrap_tooltip(f"Open in Statistics Reference — {help_text}"))
             help_icon.setStyleSheet(
-                f"color:#888888; font-size:{ui_fs}; padding:0 3px;"
+                f"color:#888888; font-size:{ui_fs}; padding:0 4px;"
                 " background:transparent;")
             help_filt = _StatsHelpIconClickFilter(self, section_id)
             help_icon.installEventFilter(help_filt)
@@ -77539,10 +77742,7 @@ class _StatsPanel(QWidget):
         table.horizontalHeader().setStretchLastSection(migrations)
         table.setShowGrid(False)
         table.setFrameShape(QFrame.NoFrame)
-        table.verticalHeader().setDefaultSectionSize(STATS_TABLE_ROW_H)
-        table.verticalHeader().setMinimumSectionSize(STATS_TABLE_ROW_H)
         table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
-        table.horizontalHeader().setFixedHeight(18)
         table.horizontalHeader().setSectionsClickable(True)
         table.horizontalHeader().setSortIndicatorShown(True)
         if migrations:
@@ -77769,8 +77969,6 @@ class _StatsPanel(QWidget):
             self._wire_stats_table_click_cursor(table)
 
         table.setWordWrap(False)
-        for r in range(table.rowCount()):
-            table.setRowHeight(r, STATS_TABLE_ROW_H)
 
         table.setSortingEnabled(True)
         if not migrations:
@@ -77848,6 +78046,13 @@ class _StatsPanel(QWidget):
         return host
 
     def _activate_ux_event(self, trace: "BtfTrace", ev: dict) -> None:
+        # Navigation can rebuild Statistics and delete the clicked table.
+        # Let Qt finish dispatching the click before changing the scope.
+        QTimer.singleShot(0, self, lambda: self._navigate_ux_event(trace, ev))
+
+    def _navigate_ux_event(self, trace: "BtfTrace", ev: dict) -> None:
+        if self._trace is not trace:
+            return
         start = int(ev.get("start") or 0)
         stop = int(ev.get("stop") or start)
         mk = str(ev.get("mk") or "")
@@ -77914,8 +78119,6 @@ class _StatsPanel(QWidget):
         table.verticalHeader().setVisible(False)
         table.setShowGrid(False)
         table.setFrameShape(QFrame.NoFrame)
-        table.verticalHeader().setDefaultSectionSize(STATS_TABLE_ROW_H)
-        table.verticalHeader().setMinimumSectionSize(STATS_TABLE_ROW_H)
         table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         hdr = table.horizontalHeader()
         hdr.setSectionsClickable(True)
@@ -78426,10 +78629,7 @@ class _StatsPanel(QWidget):
         table.horizontalHeader().setStretchLastSection(True)
         table.setShowGrid(False)
         table.setFrameShape(QFrame.NoFrame)
-        table.verticalHeader().setDefaultSectionSize(STATS_TABLE_ROW_H)
-        table.verticalHeader().setMinimumSectionSize(STATS_TABLE_ROW_H)
         table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
-        table.horizontalHeader().setFixedHeight(18)
         table.horizontalHeader().setSectionsClickable(True)
         table.horizontalHeader().setSortIndicatorShown(True)
         table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
@@ -78487,8 +78687,6 @@ class _StatsPanel(QWidget):
 
         table.setAlternatingRowColors(False)
         table.setWordWrap(False)
-        for r in range(table.rowCount()):
-            table.setRowHeight(r, STATS_TABLE_ROW_H)
         table.setSortingEnabled(True)
 
         table.setMouseTracking(True)
@@ -81057,10 +81255,7 @@ class _StatsPanel(QWidget):
                 tbl.verticalHeader().setVisible(False)
                 tbl.setShowGrid(False)
                 tbl.setFrameShape(QFrame.NoFrame)
-                tbl.verticalHeader().setDefaultSectionSize(STATS_TABLE_ROW_H)
-                tbl.verticalHeader().setMinimumSectionSize(STATS_TABLE_ROW_H)
                 tbl.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
-                tbl.horizontalHeader().setFixedHeight(18)
                 tbl.horizontalHeader().setSectionsClickable(True)
                 tbl.horizontalHeader().setSortIndicatorShown(True)
                 _item_bg = self._apply_stats_table_theme(tbl, _fs)
@@ -81125,10 +81320,7 @@ class _StatsPanel(QWidget):
                 tbl.verticalHeader().setVisible(False)
                 tbl.setShowGrid(False)
                 tbl.setFrameShape(QFrame.NoFrame)
-                tbl.verticalHeader().setDefaultSectionSize(STATS_TABLE_ROW_H)
-                tbl.verticalHeader().setMinimumSectionSize(STATS_TABLE_ROW_H)
                 tbl.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
-                tbl.horizontalHeader().setFixedHeight(18)
                 tbl.horizontalHeader().setSectionsClickable(True)
                 tbl.horizontalHeader().setSortIndicatorShown(True)
                 _item_bg = self._apply_stats_table_theme(tbl, _fs)
@@ -81276,10 +81468,7 @@ class _StatsPanel(QWidget):
                 tbl.verticalHeader().setVisible(False)
                 tbl.setShowGrid(False)
                 tbl.setFrameShape(QFrame.NoFrame)
-                tbl.verticalHeader().setDefaultSectionSize(STATS_TABLE_ROW_H)
-                tbl.verticalHeader().setMinimumSectionSize(STATS_TABLE_ROW_H)
                 tbl.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
-                tbl.horizontalHeader().setFixedHeight(18)
                 tbl.horizontalHeader().setSectionsClickable(True)
                 tbl.horizontalHeader().setSortIndicatorShown(True)
                 _item_bg = self._apply_stats_table_theme(tbl, _fs)
@@ -81458,10 +81647,7 @@ class _StatsPanel(QWidget):
                 table.horizontalHeader().setStretchLastSection(False)
                 table.setShowGrid(False)
                 table.setFrameShape(QFrame.NoFrame)
-                table.verticalHeader().setDefaultSectionSize(STATS_TABLE_ROW_H)
-                table.verticalHeader().setMinimumSectionSize(STATS_TABLE_ROW_H)
                 table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
-                table.horizontalHeader().setFixedHeight(18)
                 table.horizontalHeader().setSectionsClickable(True)
                 table.horizontalHeader().setSortIndicatorShown(True)
                 table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
@@ -81481,8 +81667,6 @@ class _StatsPanel(QWidget):
                         table.setItem(r, c, item)
                 table.setAlternatingRowColors(False)
                 table.setWordWrap(False)
-                for r in range(table.rowCount()):
-                    table.setRowHeight(r, STATS_TABLE_ROW_H)
                 table.resizeColumnsToContents()
                 table.setColumnWidth(3, min(table.columnWidth(3), 76))
                 table.setSortingEnabled(True)
@@ -81673,10 +81857,7 @@ class _StatsPanel(QWidget):
             tbl.verticalHeader().setVisible(False)
             tbl.setShowGrid(False)
             tbl.setFrameShape(QFrame.NoFrame)
-            tbl.verticalHeader().setDefaultSectionSize(STATS_TABLE_ROW_H)
-            tbl.verticalHeader().setMinimumSectionSize(STATS_TABLE_ROW_H)
             tbl.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
-            tbl.horizontalHeader().setFixedHeight(18)
             tbl.horizontalHeader().setSectionsClickable(True)
             tbl.horizontalHeader().setSortIndicatorShown(True)
             tbl.setToolTip(
@@ -82492,8 +82673,6 @@ class _StatsPanel(QWidget):
                     table.horizontalHeader().setStretchLastSection(True)
                     table.setShowGrid(False)
                     table.setFrameShape(QFrame.NoFrame)
-                    table.verticalHeader().setDefaultSectionSize(STATS_TABLE_ROW_H)
-                    table.verticalHeader().setMinimumSectionSize(STATS_TABLE_ROW_H)
                     table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
                     table.horizontalHeader().setSectionsClickable(True)
                     table.horizontalHeader().setSortIndicatorShown(True)
@@ -82594,8 +82773,6 @@ class _StatsPanel(QWidget):
                     table.horizontalHeader().setStretchLastSection(True)
                     table.setShowGrid(False)
                     table.setFrameShape(QFrame.NoFrame)
-                    table.verticalHeader().setDefaultSectionSize(STATS_TABLE_ROW_H)
-                    table.verticalHeader().setMinimumSectionSize(STATS_TABLE_ROW_H)
                     table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
                     table.horizontalHeader().setSectionsClickable(True)
                     table.horizontalHeader().setSortIndicatorShown(True)
@@ -82680,8 +82857,6 @@ class _StatsPanel(QWidget):
                         itable.horizontalHeader().setStretchLastSection(True)
                         itable.setShowGrid(False)
                         itable.setFrameShape(QFrame.NoFrame)
-                        itable.verticalHeader().setDefaultSectionSize(STATS_TABLE_ROW_H)
-                        itable.verticalHeader().setMinimumSectionSize(STATS_TABLE_ROW_H)
                         itable.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
                         itable.horizontalHeader().setSectionsClickable(True)
                         itable.horizontalHeader().setSortIndicatorShown(True)
@@ -82781,8 +82956,6 @@ class _StatsPanel(QWidget):
                 table.horizontalHeader().setStretchLastSection(True)
                 table.setShowGrid(False)
                 table.setFrameShape(QFrame.NoFrame)
-                table.verticalHeader().setDefaultSectionSize(STATS_TABLE_ROW_H)
-                table.verticalHeader().setMinimumSectionSize(STATS_TABLE_ROW_H)
                 table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
                 table.horizontalHeader().setSectionsClickable(True)
                 table.horizontalHeader().setSortIndicatorShown(True)
@@ -83022,10 +83195,7 @@ class _StatsPanel(QWidget):
             table.verticalHeader().setVisible(False)
             table.setShowGrid(False)
             table.setFrameShape(QFrame.NoFrame)
-            table.verticalHeader().setDefaultSectionSize(STATS_TABLE_ROW_H)
-            table.verticalHeader().setMinimumSectionSize(STATS_TABLE_ROW_H)
             table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
-            table.horizontalHeader().setFixedHeight(18)
             table.horizontalHeader().setSectionsClickable(True)
             table.horizontalHeader().setSortIndicatorShown(True)
             _item_bg = self._apply_stats_table_theme(table, _fs)
@@ -83100,10 +83270,7 @@ class _StatsPanel(QWidget):
             tbl.verticalHeader().setVisible(False)
             tbl.setShowGrid(False)
             tbl.setFrameShape(QFrame.NoFrame)
-            tbl.verticalHeader().setDefaultSectionSize(STATS_TABLE_ROW_H)
-            tbl.verticalHeader().setMinimumSectionSize(STATS_TABLE_ROW_H)
             tbl.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
-            tbl.horizontalHeader().setFixedHeight(18)
             tbl.horizontalHeader().setSectionsClickable(True)
             tbl.horizontalHeader().setSortIndicatorShown(True)
             for r, (mk, label, mask_hex, obs_str, viol_str) in enumerate(_aff_rows):
@@ -83244,15 +83411,12 @@ class _StatsPanel(QWidget):
                 tbl_sv = QTableWidget(min(len(sv), 20), 4)
                 tbl_sv.setHorizontalHeaderLabels(["Task", "Duration", "Limit", "Over by"])
                 tbl_sv.verticalHeader().setVisible(False)
-                tbl_sv.verticalHeader().setDefaultSectionSize(STATS_TABLE_ROW_H)
-                tbl_sv.verticalHeader().setMinimumSectionSize(STATS_TABLE_ROW_H)
                 tbl_sv.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
                 tbl_sv.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
                 tbl_sv.setShowGrid(False)
                 tbl_sv.setFrameShape(QFrame.NoFrame)
                 tbl_sv.setFocusPolicy(Qt.FocusPolicy.NoFocus)
                 tbl_sv.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
-                tbl_sv.horizontalHeader().setFixedHeight(18)
                 tbl_sv.horizontalHeader().setSectionsClickable(True)
                 tbl_sv.horizontalHeader().setSortIndicatorShown(True)
                 for r_i, (lbl_v, dur, lim, over, mk, start_ns, seg, dur_tu, limit_tu) in enumerate(sv[:20]):
@@ -83296,15 +83460,12 @@ class _StatsPanel(QWidget):
                 tbl_cv = QTableWidget(len(cv), 3)
                 tbl_cv.setHorizontalHeaderLabels(["Task", "CPU %", "Budget"])
                 tbl_cv.verticalHeader().setVisible(False)
-                tbl_cv.verticalHeader().setDefaultSectionSize(STATS_TABLE_ROW_H)
-                tbl_cv.verticalHeader().setMinimumSectionSize(STATS_TABLE_ROW_H)
                 tbl_cv.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
                 tbl_cv.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
                 tbl_cv.setShowGrid(False)
                 tbl_cv.setFrameShape(QFrame.NoFrame)
                 tbl_cv.setFocusPolicy(Qt.FocusPolicy.NoFocus)
                 tbl_cv.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
-                tbl_cv.horizontalHeader().setFixedHeight(18)
                 tbl_cv.horizontalHeader().setSectionsClickable(True)
                 tbl_cv.horizontalHeader().setSortIndicatorShown(True)
                 for r_i, (lbl_v, pct, bgt, mk, pct_raw, budget_raw) in enumerate(cv):
@@ -83676,44 +83837,83 @@ class _RcSettings:
             self._flush()
 
     def _migrate_encrypt_ai_api_keys(self) -> None:
-        """Rewrite plaintext ``[ai] *_api_key`` values as ``enc1:`` blobs."""
+        """Migrate readable API keys to the current platform's storage format."""
         if not self._cfg.has_section("ai"):
             return
-        changed = False
+        migrated = {}
         for key in list(self._cfg.options("ai")):
             if not is_ai_api_key_option("ai", key):
                 continue
             raw = self._cfg.get("ai", key, fallback="")
-            if not raw or is_encrypted_secret(raw):
+            if not raw:
                 continue
-            self._cfg.set("ai", key, encrypt_secret(raw))
-            changed = True
-        if changed:
+            if is_encrypted_secret(raw):
+                text, status = decrypt_secret_status(raw)
+                if status != SECRET_LEGACY or not text:
+                    continue
+                raw = text
+            try:
+                encrypted = encrypt_secret(raw)
+            except SecretStorageError as exc:
+                self._last_error = str(exc)
+                return
+            migrated[key] = encrypted
+        if migrated:
+            for key, encrypted in migrated.items():
+                self._cfg.set("ai", key, encrypted)
             self._flush()
 
-    @staticmethod
-    def _encode_rc_value(section: str, key: str, value) -> str:
+    def _encode_rc_value(self, section: str, key: str, value) -> str:
         text = "" if value is None else str(value)
-        if is_ai_api_key_option(section, key) and text.strip():
-            return encrypt_secret(text)
+        if is_ai_api_key_option(section, key):
+            if text.strip():
+                return encrypt_secret(text)
+            # get() reads an undecryptable blob as "": writing that back would
+            # erase the stored key, so keep the blob until a new key is typed.
+            current = self._cfg.get(section, key, fallback="")
+            if is_undecryptable_secret(current):
+                return current
         return text
 
     # ------------------------------------------------------------------ I/O
     def _flush(self) -> None:
-        """Write current state to disk immediately."""
+        """Write current state to disk immediately.
+
+        Written to a sibling temp file and swapped in with ``os.replace`` so a
+        crash or full disk mid-write never leaves a truncated rc file.
+        """
+        tmp_path = None
         try:
-            with open(self.RC_PATH, "w", encoding="utf-8") as fh:
+            target = os.path.realpath(self.RC_PATH)
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=".btf_viewer.rc.", suffix=".tmp", dir=os.path.dirname(target))
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write("# btf_viewer.rc - BTFViewer settings\n")
                 fh.write("# This file is managed automatically; you may edit it by hand.\n")
                 fh.write(
-                    "# [ai] *_api_key values are stored encrypted (enc1:…) for "
+                    "# [ai] *_api_key values are stored encrypted for "
                     "this machine.\n\n"
                 )
                 self._cfg.write(fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+            try:
+                os.chmod(tmp_path, os.stat(target).st_mode & 0o7777)
+            except OSError:
+                pass  # first write: keep mkstemp's owner-only mode
+            os.replace(tmp_path, target)
+            tmp_path = None
             self._dirty = False
             self._last_error = ""
-        except OSError:
+        except (OSError, ValueError, configparser.Error):
+            self._dirty = True
             self._last_error = "Unable to write settings file"
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     def flush(self) -> None:
         """Flush pending deferred writes, if any."""
@@ -83762,24 +83962,26 @@ class _RcSettings:
     # ---------------------------------------------------------------- setters
     def set(self, section: str, key: str, value, *, flush: bool = True) -> None:
         """Set *key* in *section* and optionally flush to disk."""
-        if not self._cfg.has_section(section):
-            self._cfg.add_section(section)
-        self._cfg.set(section, key, self._encode_rc_value(section, key, value))
-        if flush:
-            self._flush()
-        else:
-            self._dirty = True
+        self.set_many(section, {key: value}, flush=flush)
 
-    def set_many(self, section: str, pairs: Dict[str, str], *, flush: bool = True) -> None:
-        """Set multiple keys at once with a single disk flush."""
+    def set_many(self, section: str, pairs: Dict[str, str], *, flush: bool = True) -> bool:
+        """Set a batch and return whether it was accepted and, if requested, saved."""
+        try:
+            encoded = {key: self._encode_rc_value(section, key, value)
+                       for key, value in pairs.items()}
+        except SecretStorageError as exc:
+            self._last_error = str(exc)
+            return False
         if not self._cfg.has_section(section):
             self._cfg.add_section(section)
-        for key, value in pairs.items():
-            self._cfg.set(section, key, self._encode_rc_value(section, key, value))
+        for key, value in encoded.items():
+            self._cfg.set(section, key, value)
         if flush:
             self._flush()
+            return not self._last_error
         else:
             self._dirty = True
+        return True
 
     def prune_section(self, section: str, keep: int, *, flush: bool = True) -> None:
         """Remove the oldest entries from *section*, keeping at most *keep* entries."""
@@ -83872,7 +84074,7 @@ class _AboutDialog(QDialog):
         hdr.setObjectName("about_hdr")
         hv = QVBoxLayout(hdr)
         hv.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        hv.setContentsMargins(24, 28, 24, 22)
+        hv.setContentsMargins(24, 32, 24, 24)
         hv.setSpacing(8)
 
         icon_lbl = QLabel()
@@ -83916,7 +84118,7 @@ class _AboutDialog(QDialog):
             g = QGridLayout(w)
             g.setContentsMargins(0, 0, 0, 0)
             g.setHorizontalSpacing(16)
-            g.setVerticalSpacing(3)
+            g.setVerticalSpacing(4)
             g.setColumnStretch(1, 1)
             for r, (k, v) in enumerate(rows):
                 kl = QLabel(k); kl.setObjectName("about_key")
@@ -83963,7 +84165,7 @@ class _AboutDialog(QDialog):
         # -- Footer --------------------------------------------------------
         foot = QWidget()
         fh = QHBoxLayout(foot)
-        fh.setContentsMargins(16, 10, 16, 14)
+        fh.setContentsMargins(16, 10, 16, 16)
         fh.addStretch()
         btn = QPushButton("Close")
         btn.setObjectName("about_btn")
@@ -83988,13 +84190,13 @@ class _AboutDialog(QDialog):
                                            font-weight:600; min-width:{key_w}px; }}
             QLabel#about_body           {{ color:{body_c}; font-size:{body_fs}; }}
             QFrame#about_block          {{ background:{blk_bg}; border:1px solid {blk_bd};
-                                           border-radius:8px; }}
+                                           border-radius:9px; }}
             QFrame#about_sep            {{ border:none; background:{sep_c};
                                            max-height:1px; }}
             QPushButton#about_btn       {{ background:{btn_bg}; color:{btn_txt};
-                                           border:none; border-radius:5px;
+                                           border:none; border-radius:4px;
                                            font-size:{body_fs}; font-weight:600;
-                                           padding:0px 22px; }}
+                                           padding:0px 24px; }}
             QPushButton#about_btn:hover {{ background:{btn_hov}; }}
         """)
 
@@ -84032,7 +84234,7 @@ class _SettingsHelpLabel(QLabel):
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self.setAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        self.setStyleSheet("color:#888; font-size:11px;")
+        self.setStyleSheet(f"color:#888; font-size:{_ui_px(11)};")
         self.setText(text)
 
     def hasHeightForWidth(self) -> bool:
@@ -84238,7 +84440,7 @@ class _SettingsDialog(QDialog):
         """
         w = QWidget()
         h = QHBoxLayout(w)
-        h.setContentsMargins(0, 14, 0, 6)
+        h.setContentsMargins(0, 16, 0, 6)
         h.setSpacing(10)
         lbl = QLabel(text.upper())
         lbl.setObjectName("section_header")
@@ -84296,11 +84498,11 @@ class _SettingsDialog(QDialog):
                 QDialog                           {{ background:#252526; }}
                 QListWidget                       {{ background:#1E1E1E; border:none;
                                                      padding:8px 0; }}
-                QListWidget::item                 {{ color:#AAAAAA; padding:9px 16px;
+                QListWidget::item                 {{ color:#AAAAAA; padding:10px 16px;
                                                      font-size:{ui_fs}; }}
                 QListWidget::item:selected        {{ background:#37373D; color:#FFFFFF;
                                                      border-left:3px solid #0E4D80;
-                                                     padding-left:13px; }}
+                                                     padding-left:12px; }}
                 QListWidget::item:hover:!selected {{ background:#2A2D2E; }}
                 QFrame#vsep                       {{ border:none; background:#3A3A3A;
                                                      max-width:1px; }}
@@ -84312,16 +84514,16 @@ class _SettingsDialog(QDialog):
                 QCheckBox                         {{ font-size:{ui_fs}; spacing:8px; }}
                 QSpinBox, QDoubleSpinBox, QComboBox, QLineEdit {{
                     background:#3C3C3C; color:#D4D4D4;
-                    border:1px solid #555555; border-radius:7px;
-                    padding:3px 8px; min-height:1.3em; font-size:{ui_fs}; }}
+                    border:1px solid #555555; border-radius:4px;
+                    padding:4px 8px; min-height:1.3em; font-size:{ui_fs}; }}
                 QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QComboBox:on, QLineEdit:focus
-                                                  {{ border:2px solid #4A9EFF; padding:2px 7px; }}
+                                                  {{ border:2px solid #4A9EFF; padding:2px 8px; }}
                 QComboBox QAbstractItemView       {{ background:#3C3C3C; color:#D4D4D4;
-                                                     border:1px solid #555555; border-radius:7px;
+                                                     border:1px solid #555555; border-radius:4px;
                                                      padding:4px; outline:0;
                                                      selection-background-color:#0E4D80;
                                                      font-size:{ui_fs}; }}
-                QComboBox QAbstractItemView::item {{ padding:5px 8px; min-height:1.5em; }}
+                QComboBox QAbstractItemView::item {{ padding:6px 8px; min-height:1.5em; }}
                 QCheckBox::indicator              {{ width:15px; height:15px;
                                                      border-radius:4px;
                                                      border:1.5px solid #555555;
@@ -84329,8 +84531,8 @@ class _SettingsDialog(QDialog):
                 QCheckBox::indicator:checked      {{ background:#0E4D80;
                                                      border-color:#0E4D80; }}
                 QPushButton#btn_ok                {{ background:#0E4D80; color:#FFFFFF;
-                                                     border:none; border-radius:8px;
-                                                     padding:0px 22px;
+                                                     border:none; border-radius:9px;
+                                                     padding:0px 24px;
                                                      font-weight:600;
                                                      font-size:{ui_fs}; }}
                 QPushButton#btn_ok:hover          {{ background:#1565C0; }}
@@ -84338,8 +84540,8 @@ class _SettingsDialog(QDialog):
                 QPushButton#btn_cancel            {{ background:transparent;
                                                      color:#AAAAAA;
                                                      border:1px solid #555555;
-                                                     border-radius:8px;
-                                                     padding:0px 22px;
+                                                     border-radius:9px;
+                                                     padding:0px 24px;
                                                      font-size:{ui_fs}; }}
                 QPushButton#btn_cancel:hover      {{ background:#2A2D2E;
                                                      border-color:#888888;
@@ -84351,11 +84553,11 @@ class _SettingsDialog(QDialog):
                 QDialog                           {{ background:#FAFAFA; }}
                 QListWidget                       {{ background:#F0F0F0; border:none;
                                                      padding:8px 0; }}
-                QListWidget::item                 {{ color:#555555; padding:9px 16px;
+                QListWidget::item                 {{ color:#555555; padding:10px 16px;
                                                      font-size:{ui_fs}; }}
                 QListWidget::item:selected        {{ background:#E8ECF0; color:#1E1E1E;
                                                      border-left:3px solid #005A9E;
-                                                     padding-left:13px; }}
+                                                     padding-left:12px; }}
                 QListWidget::item:hover:!selected {{ background:#EBEBEB; }}
                 QFrame#vsep                       {{ border:none; background:#CCCCCC;
                                                      max-width:1px; }}
@@ -84367,17 +84569,17 @@ class _SettingsDialog(QDialog):
                 QCheckBox                         {{ font-size:{ui_fs}; spacing:8px; }}
                 QSpinBox, QDoubleSpinBox, QComboBox, QLineEdit {{
                     background:#FFFFFF; color:#1E1E1E;
-                    border:1px solid #AAAAAA; border-radius:7px;
-                    padding:3px 8px; min-height:1.3em; font-size:{ui_fs}; }}
+                    border:1px solid #AAAAAA; border-radius:4px;
+                    padding:4px 8px; min-height:1.3em; font-size:{ui_fs}; }}
                 QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QComboBox:on, QLineEdit:focus
-                                                  {{ border:2px solid #005A9E; padding:2px 7px; }}
+                                                  {{ border:2px solid #005A9E; padding:2px 8px; }}
                 QComboBox QAbstractItemView       {{ background:#FFFFFF; color:#1E1E1E;
-                                                     border:1px solid #CCCCCC; border-radius:7px;
+                                                     border:1px solid #CCCCCC; border-radius:4px;
                                                      padding:4px; outline:0;
                                                      selection-background-color:#005A9E;
                                                      selection-color:#FFFFFF;
                                                      font-size:{ui_fs}; }}
-                QComboBox QAbstractItemView::item {{ padding:5px 8px; min-height:1.5em; }}
+                QComboBox QAbstractItemView::item {{ padding:6px 8px; min-height:1.5em; }}
                 QCheckBox::indicator              {{ width:15px; height:15px;
                                                      border-radius:4px;
                                                      border:1.5px solid #AAAAAA;
@@ -84385,8 +84587,8 @@ class _SettingsDialog(QDialog):
                 QCheckBox::indicator:checked      {{ background:#005A9E;
                                                      border-color:#005A9E; }}
                 QPushButton#btn_ok                {{ background:#005A9E; color:#FFFFFF;
-                                                     border:none; border-radius:8px;
-                                                     padding:0px 22px;
+                                                     border:none; border-radius:9px;
+                                                     padding:0px 24px;
                                                      font-weight:600;
                                                      font-size:{ui_fs}; }}
                 QPushButton#btn_ok:hover          {{ background:#1472B5; }}
@@ -84394,8 +84596,8 @@ class _SettingsDialog(QDialog):
                 QPushButton#btn_cancel            {{ background:transparent;
                                                      color:#555555;
                                                      border:1px solid #AAAAAA;
-                                                     border-radius:8px;
-                                                     padding:0px 22px;
+                                                     border-radius:9px;
+                                                     padding:0px 24px;
                                                      font-size:{ui_fs}; }}
                 QPushButton#btn_cancel:hover      {{ background:#E5E5E5;
                                                      border-color:#888888;
@@ -84595,7 +84797,7 @@ class _SettingsDialog(QDialog):
         p2 = QWidget()
         v2 = QVBoxLayout(p2)
         v2.setContentsMargins(20, 16, 20, 12)
-        v2.setSpacing(7)
+        v2.setSpacing(8)
 
         v2.addWidget(self._section("Panels"))
         self._legend_cb = _switch("Legend panel")
@@ -85060,7 +85262,7 @@ class _SettingsDialog(QDialog):
         self._ollama_test_status.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse)
         self._ollama_test_status.setStyleSheet(
-            "color:#888; font-size:11px; padding:2px 0;")
+            f"color:#888; font-size:{_ui_px(11)}; padding:2px 0;")
         t4.addWidget(self._ollama_test_status)
         self._ai_hint = _SettingsHelpLabel("")
         t4.addWidget(self._ai_hint)
@@ -85105,7 +85307,7 @@ class _SettingsDialog(QDialog):
         footer_w = QWidget()
         footer = QHBoxLayout(footer_w)
         footer.setContentsMargins(16, 8, 16, 12)
-        footer.setSpacing(14)
+        footer.setSpacing(16)
 
         _btn_w, _btn_h = 88, 30   # minimum size for both buttons
 
@@ -85380,7 +85582,7 @@ class _SettingsDialog(QDialog):
     def _set_ai_status(self, message: str, kind: str = "info") -> None:
         color = {"ok": "#1e8449", "error": "#c0392b"}.get(kind, "#888")
         self._ollama_test_status.setStyleSheet(
-            f"color:{color}; font-size:11px; padding:2px 0;")
+            f"color:{color}; font-size:{_ui_px(11)}; padding:2px 0;")
         self._ollama_test_status.setText(message)
 
     def _ai_combo_preset_ids(self) -> List[str]:
@@ -86216,10 +86418,10 @@ class _ShortcutsDialog(QDialog):
         self.setModal(True)
         self.setStyleSheet(parent.styleSheet())
         v = QVBoxLayout(self)
-        v.setContentsMargins(18, 16, 18, 16)
+        v.setContentsMargins(20, 16, 20, 16)
         v.setSpacing(10)
         grid = QGridLayout()
-        grid.setHorizontalSpacing(18)
+        grid.setHorizontalSpacing(20)
         grid.setVerticalSpacing(6)
         for i, (keys, desc) in enumerate(SnapshotEditorDialog._SHORTCUTS):
             kb = QLabel(keys)
@@ -86404,58 +86606,58 @@ class SnapshotEditorDialog(QDialog):
         QFrame#se_rail QPushButton:checked,
         QFrame#se_group QPushButton:checked {{ background:{acc}; border-color:{acc};
             color:#FFFFFF; }}
-        QPushButton#se_icon {{ border:1px solid {border}; border-radius:7px;
+        QPushButton#se_icon {{ border:1px solid {border}; border-radius:6px;
             background:{surf2}; }}
         QPushButton#se_icon:hover {{ background:{hover}; }}
         QPushButton#se_icon:disabled {{ color:{fgdim}; }}
-        QLabel#se_micro {{ color:{fgdim}; font-size:9px; font-weight:700; }}
+        QLabel#se_micro {{ color:{fgdim}; font-size:{_ui_px(9)}; font-weight:700; }}
         QLabel#se_hint {{ color:{fgdim}; border:1px solid {border};
-            border-radius:14px; padding:4px 12px; font-size:10px; }}
+            border-radius:14px; padding:4px 12px; font-size:{_ui_px(10)}; }}
         QLabel#se_hint:hover {{ color:{fg}; }}
         QSlider {{ background:transparent; }}
-        QSlider::groove:horizontal {{ height:4px; border-radius:2px;
+        QSlider::groove:horizontal {{ height:4px; border-radius:3px;
             background:{border}; }}
-        QSlider::sub-page:horizontal {{ background:{acc}; border-radius:2px; }}
+        QSlider::sub-page:horizontal {{ background:{acc}; border-radius:3px; }}
         QSlider::handle:horizontal {{ width:13px; margin:-6px 0;
-            border-radius:7px; background:#FFFFFF; border:1px solid {acc}; }}
+            border-radius:6px; background:#FFFFFF; border:1px solid {acc}; }}
         QScrollArea#se_scroll {{ border:none; background:{mat}; }}
         QWidget#se_mat {{ background:{mat}; }}
         QFrame#se_inspector {{ background:{surf};
             border:1px solid {border}; border-radius:9px; }}
-        QFrame#se_inspector QLabel {{ color:{fg}; font-size:10px; }}
-        QFrame#se_inspector QLabel#lbl {{ color:{fgdim}; font-size:9px;
+        QFrame#se_inspector QLabel {{ color:{fg}; font-size:{_ui_px(10)}; }}
+        QFrame#se_inspector QLabel#lbl {{ color:{fgdim}; font-size:{_ui_px(9)};
             font-weight:700; }}
         QFrame#se_inspector QPushButton {{ border:1px solid {border};
-            border-radius:5px; background:{surf2}; color:{fgdim};
-            padding:2px 6px; font-size:10px; }}
+            border-radius:4px; background:{surf2}; color:{fgdim};
+            padding:2px 6px; font-size:{_ui_px(10)}; }}
         QFrame#se_inspector QPushButton:hover {{ color:{fg}; }}
         QFrame#se_inspector QPushButton:checked {{ background:{acc};
             color:#FFFFFF; border-color:{acc}; }}
         QFrame#se_inspector QLineEdit {{ background:{surf2};
-            border:1px solid {border}; border-radius:5px; color:{fg};
-            padding:3px 6px; font-size:11px; }}
+            border:1px solid {border}; border-radius:4px; color:{fg};
+            padding:4px 6px; font-size:{_ui_px(11)}; }}
         QFrame#se_cropchip {{ background:{surf};
-            border:1px solid {border}; border-radius:12px; }}
-        QFrame#se_cropchip QLabel {{ color:{fgdim}; font-size:10px; }}
+            border:1px solid {border}; border-radius:14px; }}
+        QFrame#se_cropchip QLabel {{ color:{fgdim}; font-size:{_ui_px(10)}; }}
         QFrame#se_cropchip QPushButton {{ border:none; background:transparent;
-            color:{fgdim}; font-size:13px; font-weight:700; }}
+            color:{fgdim}; font-size:{_ui_px(13)}; font-weight:700; }}
         QPushButton#btn_primary {{ background:{acc}; color:#FFFFFF; border:none;
-            border-radius:8px; padding:7px 18px; font-weight:600; }}
+            border-radius:9px; padding:8px 20px; font-weight:600; }}
         QPushButton#btn_primary:hover {{ background:{acc_hi}; }}
         QPushButton#btn_secondary {{ background:transparent; color:{fgdim};
-            border:1px solid {border}; border-radius:8px; padding:7px 16px; }}
+            border:1px solid {border}; border-radius:9px; padding:8px 16px; }}
         QPushButton#btn_secondary:hover {{ background:{hover}; color:{fg}; }}
         QLabel#se_toast {{ background:{surf}; color:{fg};
             border:1px solid {acc}; border-radius:14px;
-            padding:7px 18px; font-size:12px; font-weight:600; }}
+            padding:8px 20px; font-size:{_ui_px(12)}; font-weight:600; }}
         """
 
     def _group(self, *widgets: QWidget) -> QFrame:
         f = QFrame()
         f.setObjectName("se_group")
         h = QHBoxLayout(f)
-        h.setContentsMargins(5, 3, 5, 3)
-        h.setSpacing(3)
+        h.setContentsMargins(6, 4, 6, 4)
+        h.setSpacing(4)
         for w in widgets:
             if isinstance(w, QLayout):
                 h.addLayout(w)
@@ -86561,7 +86763,7 @@ class SnapshotEditorDialog(QDialog):
         rail.setObjectName("se_rail")
         rl = QVBoxLayout(rail)
         rl.setContentsMargins(6, 8, 6, 8)
-        rl.setSpacing(3)
+        rl.setSpacing(4)
         self._tool_btns: dict = {}
         for i, tid in enumerate(self._TOOLS):
             if i in self._RAIL_SEPS:
@@ -86695,17 +86897,17 @@ class SnapshotEditorDialog(QDialog):
         self._insp_color_row = QWidget()
         cr = QHBoxLayout(self._insp_color_row)
         cr.setContentsMargins(0, 0, 0, 0)
-        cr.setSpacing(3)
+        cr.setSpacing(4)
         cr.addWidget(self._micro("Color"))
         self._insp_swatches = QWidget()
         sw_l = QHBoxLayout(self._insp_swatches)
         sw_l.setContentsMargins(0, 0, 0, 0)
-        sw_l.setSpacing(3)
+        sw_l.setSpacing(4)
         for hexs in _SNAP_PRESET_COLORS[:10]:
             b = QPushButton()
             b.setFixedSize(15, 15)
             b.setStyleSheet(f"QPushButton{{background:{hexs};border:1px solid #888;"
-                            f"border-radius:7px;}}")
+                            f"border-radius:6px;}}")
             b.clicked.connect(lambda _c, h=hexs: self._set_shape_prop('color', QColor(h)))
             sw_l.addWidget(b)
         custom = QPushButton("…")
@@ -86728,7 +86930,7 @@ class SnapshotEditorDialog(QDialog):
         self._insp_recent_row = QWidget()
         rr = QHBoxLayout(self._insp_recent_row)
         rr.setContentsMargins(0, 0, 0, 0)
-        rr.setSpacing(3)
+        rr.setSpacing(4)
         self._insp_recent_layout = rr
         v.addWidget(self._insp_recent_row)
 
@@ -86742,7 +86944,7 @@ class SnapshotEditorDialog(QDialog):
         self._insp_dash_row = QWidget()
         dr = QHBoxLayout(self._insp_dash_row)
         dr.setContentsMargins(0, 0, 0, 0)
-        dr.setSpacing(3)
+        dr.setSpacing(4)
         dr.addWidget(self._micro("Dash"))
         self._insp_dash_solid = QPushButton("Solid")
         self._insp_dash_dashed = QPushButton("Dashed")
@@ -86771,7 +86973,7 @@ class SnapshotEditorDialog(QDialog):
         self._insp_text_row = QWidget()
         tr = QHBoxLayout(self._insp_text_row)
         tr.setContentsMargins(0, 0, 0, 0)
-        tr.setSpacing(3)
+        tr.setSpacing(4)
         self._insp_text_lbl = self._micro("Label")
         self._insp_text_edit = QLineEdit()
         self._insp_text_edit.textEdited.connect(self._on_inspector_text)
@@ -86786,7 +86988,7 @@ class SnapshotEditorDialog(QDialog):
 
         # arrange
         ar = QHBoxLayout()
-        ar.setSpacing(3)
+        ar.setSpacing(4)
         ar.addWidget(self._micro("Arrange"))
         for label, tip, arg in (("⤓", "Send to back", 'back'),
                                 ("‹", "Send backward", 'backward'),
@@ -86830,7 +87032,7 @@ class SnapshotEditorDialog(QDialog):
         f = QFrame(self._canvas)
         f.setObjectName("se_cropchip")
         h = QHBoxLayout(f)
-        h.setContentsMargins(9, 4, 5, 4)
+        h.setContentsMargins(10, 4, 6, 4)
         h.setSpacing(6)
         ic = QLabel()
         ic.setPixmap(_svg_pixmap(_IC_SNAP_CROP, '#8A8A9E' if self._dark else '#6A6A78', 12))
@@ -87108,7 +87310,7 @@ class SnapshotEditorDialog(QDialog):
             b = QPushButton()
             b.setFixedSize(15, 15)
             b.setStyleSheet(f"QPushButton{{background:{hexs};border:1px solid #888;"
-                            f"border-radius:7px;}}")
+                            f"border-radius:6px;}}")
             b.clicked.connect(lambda _c, h=hexs: self._set_shape_prop('color', QColor(h)))
             self._insp_recent_layout.addWidget(b)
         self._insp_recent_layout.addStretch()
@@ -87581,6 +87783,8 @@ class SnapshotEditorDialog(QDialog):
         y = dy - est_h // 2 if center else dy
         x = max(0, min(x, self._disp_w - est_w))
         y = max(0, min(y, self._disp_h - est_h))
+        # Sized from the annotation, not Settings → UI font size.
+        self._text_input.setProperty("btfFixedFontSize", True)
         self._text_input.setStyleSheet(
             "QLineEdit {"
             f"  color: {color.name()};"
@@ -88838,6 +89042,7 @@ class AppSettingsViewModel(ViewModelBase):
 
     @ui_font_size.setter
     def ui_font_size(self, value: int) -> None:
+        _set_ui_px_font_size(int(value))
         self._assign("ui_font_size", int(value))
 
     @property
@@ -88952,6 +89157,7 @@ class AppSettingsViewModel(ViewModelBase):
         m = self._model
         m.font_size = rc.get_int("view", "font_size", FONT_SIZE)
         m.ui_font_size = rc.get_int("view", "ui_font_size", UI_FONT_SIZE)
+        _set_ui_px_font_size(m.ui_font_size)
         m.max_cursors = rc.get_int("view", "max_cursors", _DEFAULT_MAX_CURSORS)
         m.label_width = max(60, min(rc.get_int("view", "label_width", LABEL_WIDTH), 600))
         m.row_height = rc.get_int("view", "row_height", ROW_HEIGHT)
@@ -92118,7 +92324,7 @@ class DemoMessageOverlay(QWidget):
         self._card = QWidget()
         self._card.setObjectName("demo_message_card")
         card_lay = QVBoxLayout(self._card)
-        card_lay.setContentsMargins(16, 16, 22, 16)
+        card_lay.setContentsMargins(16, 16, 24, 16)
         card_lay.setSpacing(0)
         self._label = QLabel("")
         self._label.setObjectName("demo_message_text")
@@ -92134,7 +92340,7 @@ class DemoMessageOverlay(QWidget):
             " background: rgba(20, 28, 38, 0.88);"
             " color: #e8f4ff;"
             " border: 1px solid #4a6a8a;"
-            " border-radius: 8px;"
+            " border-radius: 9px;"
             "}")
         card_lay.addWidget(self._label)
         self._opacity = QGraphicsOpacityEffect(self._card)
@@ -92295,7 +92501,7 @@ class DemoStatusBanner(QWidget):
         lang_lay.setContentsMargins(6, 0, 0, 0)
         lang_lay.setSpacing(4)
         lab = QLabel("Voice")
-        lab.setStyleSheet(f"color:{fg}; font-size:11px;")
+        lab.setStyleSheet(f"color:{fg}; font-size:{_ui_px(11)};")
         self._lang = QComboBox()
         self._lang.setObjectName("demo_lang_select")
         # macOS clips the current-item text / popup rows when the combo is forced
@@ -92311,7 +92517,7 @@ class DemoStatusBanner(QWidget):
         lay.addWidget(self._lang_wrap)
         self._hint = QLabel("Esc twice to stop")
         self._hint.setObjectName("demo_status_hint")
-        self._hint.setStyleSheet(f"color:{fg}; font-size:11px;")
+        self._hint.setStyleSheet(f"color:{fg}; font-size:{_ui_px(11)};")
         lay.addWidget(self._hint)
         self._updating_lang = False
 
@@ -94224,6 +94430,23 @@ def _critical_with_detail(parent, title: str, message: str, detail: str) -> None
     box.exec()
 
 
+class _MarksWrappedHint(QLabel):
+    """Reserve the height of wrapped help text at the dock's current width."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__(text)
+        self.setObjectName("marks_empty_hint")
+        self.setWordWrap(True)
+
+    def event(self, event) -> bool:
+        handled = super().event(event)
+        if event.type() in (QEvent.Type.Resize, QEvent.Type.FontChange, QEvent.Type.Show):
+            height = self.heightForWidth(self.width())
+            if height >= 0 and height != self.minimumHeight():
+                self.setMinimumHeight(height)
+        return handled
+
+
 class _CollapsibleCard(QWidget):
     """Right-panel collapsible section card — mirrors the web app's Marks-tab
     ``.rp-card`` (App.vue): a header button (chevron + title + optional count
@@ -94595,7 +94818,7 @@ class _MarkRowWidget(QWidget):
         badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         badge.setToolTip("Annotation" if kind == "annotation" else "Bookmark")
         badge.setStyleSheet(
-            f"background:{color}; color:#000; border-radius:8px; font-weight:700; font-size:8pt;")
+            f"background:{color}; color:#000; border-radius:9px; font-weight:700; font-size:8pt;")
         lay.addWidget(badge, 0)
 
         _mono = _get_fixed_font_family()
@@ -94613,7 +94836,7 @@ class _MarkRowWidget(QWidget):
         edit.setFrame(False)
         edit.setStyleSheet(
             "QLineEdit { background:transparent; border:1px solid transparent;"
-            f" border-radius:3px; font-family:'{_mono}'; padding:1px 4px; }}"
+            f" border-radius:4px; font-family:'{_mono}'; padding:1px 4px; }}"
             "QLineEdit:hover { border-color:rgba(127,127,127,0.5); }"
             "QLineEdit:focus { border-color:#4A9EFF; background:palette(base); }")
         edit.editingFinished.connect(self._on_edit_finished)
@@ -94661,7 +94884,7 @@ class _CursorListWidget(QWidget):
         super().__init__(parent)
         self._lay = QVBoxLayout(self)
         self._lay.setContentsMargins(2, 2, 2, 2)
-        self._lay.setSpacing(3)
+        self._lay.setSpacing(4)
         # Web `.cursor-empty-msg` is muted monospace — NOT italic (unlike the
         # Cursor-Range / Marks hints).
         self._empty = QLabel("Click timeline to place cursors")
@@ -95222,13 +95445,13 @@ class _NotebookBookmarkRow(QWidget):
         self._building = True
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(9, 9, 9, 9)
-        outer.setSpacing(7)
+        outer.setContentsMargins(10, 10, 10, 10)
+        outer.setSpacing(8)
         self.setObjectName("nb_item")
         self.setProperty("broken", bool(broken_ref_idx))
 
         top = QHBoxLayout()
-        top.setSpacing(7)
+        top.setSpacing(8)
         self._title = QLineEdit(str(bm.get("title") or ""))
         self._title.editingFinished.connect(self._emit_title)
         self._type = QComboBox()
@@ -95369,7 +95592,7 @@ class _EvidenceCard(QFrame):
         self._building = True
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(9, 9, 9, 9)
+        lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(6)
 
         top = QHBoxLayout()
@@ -95522,18 +95745,18 @@ class _NbStepTab(QWidget):
         accent, on_accent = ui["accent_ui"], ui["on_accent"]
         if self._active:
             self._badge.setStyleSheet(
-                f"background:{accent};color:{on_accent};border-radius:10px;font-weight:700;")
+                f"background:{accent};color:{on_accent};border-radius:9px;font-weight:700;")
             self._label.setStyleSheet(f"color:{accent};font-weight:700;")
         elif self._done:
             self._badge.setStyleSheet(
                 f"background:transparent;color:{accent};border:1.5px solid {accent};"
-                "border-radius:10px;font-weight:700;")
+                "border-radius:9px;font-weight:700;")
             self._label.setStyleSheet("color:palette(text);font-weight:600;")
         else:
             dim = _dim_text_color()
             self._badge.setStyleSheet(
                 f"background:transparent;color:{dim};"
-                f"border:1.5px solid {dim};border-radius:10px;")
+                f"border:1.5px solid {dim};border-radius:9px;")
             self._label.setStyleSheet(f"color:{dim};")
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
@@ -95679,14 +95902,14 @@ class _InvestigationNotebookDialog(QDialog):
             f"QFrame#nb_card[stale=\"true\"]{{border-color:{_warn};}}"
             f"QFrame#nb_card[broken=\"true\"]{{border-color:{_warn};}}"
             f"QFrame#nb_side{{border:1px solid {_dim};border-radius:9px;}}"
-            f"QLabel#nb_badge{{border:1px solid {_dim};border-radius:5px;"
+            f"QLabel#nb_badge{{border:1px solid {_dim};border-radius:4px;"
             f"padding:0 6px;color:{_dim};font-weight:700;}}"
             f"QLabel#nb_badge[kind=\"measured\"]{{color:{_acc};border-color:{_acc};}}"
             f"QLabel#nb_badge[kind=\"estimate\"]{{color:{_warn};border-color:{_warn};}}"
             f"QLabel#nb_stale{{color:{_warn};font-weight:700;}}"
             f"QLabel#nb_hint{{color:{_dim};}}"
             f"QToolButton#nb_ref_chip{{border:1px solid {_dim};"
-            f"border-radius:9px;padding:1px 7px;color:{_dim};}}"
+            f"border-radius:9px;padding:1px 8px;color:{_dim};}}"
         )
         self._render()
 
@@ -95842,7 +96065,7 @@ class _InvestigationNotebookDialog(QDialog):
     # ---- header ----
     def _build_header(self) -> QHBoxLayout:
         header = QHBoxLayout()
-        header.setContentsMargins(14, 12, 14, 10)
+        header.setContentsMargins(16, 12, 16, 10)
         header.setSpacing(8)
 
         left = QVBoxLayout()
@@ -95907,7 +96130,7 @@ class _InvestigationNotebookDialog(QDialog):
     # ---- step nav ----
     def _build_step_nav(self) -> QHBoxLayout:
         row = QHBoxLayout()
-        row.setContentsMargins(14, 0, 14, 0)
+        row.setContentsMargins(16, 0, 16, 0)
         row.setSpacing(4)
         self._step_tabs: Dict[str, _NbStepTab] = {}
         for i, sid in enumerate(_NB_STEPS):
@@ -95921,7 +96144,7 @@ class _InvestigationNotebookDialog(QDialog):
     # ---- context strip ----
     def _build_context_strip(self) -> QHBoxLayout:
         row = QHBoxLayout()
-        row.setContentsMargins(14, 6, 14, 6)
+        row.setContentsMargins(16, 6, 16, 6)
         row.setSpacing(8)
         self._ctx_trace_chip = QLabel("")
         self._ctx_trace_chip.setObjectName("nb_chip")
@@ -95953,8 +96176,8 @@ class _InvestigationNotebookDialog(QDialog):
     def _build_working_area(self) -> QWidget:
         host = QWidget()
         lay = QHBoxLayout(host)
-        lay.setContentsMargins(14, 6, 14, 6)
-        lay.setSpacing(14)
+        lay.setContentsMargins(16, 6, 16, 6)
+        lay.setSpacing(16)
 
         self._main_scroll = QScrollArea()
         self._main_scroll.setWidgetResizable(True)
@@ -95981,7 +96204,7 @@ class _InvestigationNotebookDialog(QDialog):
     # ---- footer ----
     def _build_footer(self) -> QHBoxLayout:
         row = QHBoxLayout()
-        row.setContentsMargins(14, 8, 14, 12)
+        row.setContentsMargins(16, 8, 16, 12)
         row.setSpacing(8)
         self._save_state_lbl = QLabel("Changes kept in this session")
         self._save_state_lbl.setStyleSheet(f"color:{_dim_text_color()};")
@@ -96226,7 +96449,7 @@ class _InvestigationNotebookDialog(QDialog):
         i = int(op.get("index", -1))
         w = QWidget()
         lay = QHBoxLayout(w)
-        lay.setContentsMargins(4, 3, 4, 3)
+        lay.setContentsMargins(4, 4, 4, 4)
         lay.setSpacing(0)
         cb = QCheckBox()
         cb.setChecked(i in self._ai_proposal_selected)
@@ -96239,14 +96462,14 @@ class _InvestigationNotebookDialog(QDialog):
         lay.addWidget(cb, 0, Qt.AlignmentFlag.AlignTop)
         lay.addSpacing(8)  # QCheckBox's own hit-box crowds the next widget
         col = QVBoxLayout()
-        col.setSpacing(3)
+        col.setSpacing(4)
         line = QLabel(self._proposal_op_summary(op))
         line.setWordWrap(True)
         line.setTextFormat(Qt.TextFormat.PlainText)
         col.addWidget(line)
         if op.get("status") == "needs_confirmation":
             conf = QCheckBox(f"Confirm — {op.get('reason') or ''}")
-            conf.setStyleSheet(f"color:{_palette_ui_tokens()['warning']};font-size:11px;")
+            conf.setStyleSheet(f"color:{_palette_ui_tokens()['warning']};font-size:{_ui_px(11)};")
             conf.setChecked(i in self._ai_proposal_confirmed)
 
             def _toggle_conf(checked, k=i):
@@ -96261,7 +96484,7 @@ class _InvestigationNotebookDialog(QDialog):
         elif op.get("reason"):
             n = QLabel(str(op.get("reason")))
             n.setWordWrap(True)
-            n.setStyleSheet(f"font-size:11px;color:{_dim_text_color()};")
+            n.setStyleSheet(f"font-size:{_ui_px(11)};color:{_dim_text_color()};")
             col.addWidget(n)
         lay.addLayout(col, 1)
         return w
@@ -96306,7 +96529,7 @@ class _InvestigationNotebookDialog(QDialog):
                 cl.addSpacing(2)
                 cap = QLabel(glabel)
                 cap.setStyleSheet(
-                    f"font-weight:700;font-size:10px;letter-spacing:.05em;"
+                    f"font-weight:700;font-size:{_ui_px(10)};letter-spacing:.05em;"
                     f"color:{_dim_text_color()};")
                 cl.addWidget(cap)
                 for op in ops:
@@ -96315,13 +96538,13 @@ class _InvestigationNotebookDialog(QDialog):
         if rej:
             rc = QLabel(f"Not applicable ({len(rej)})")
             rc.setStyleSheet(
-                f"font-weight:700;font-size:10px;color:{_dim_text_color()};")
+                f"font-weight:700;font-size:{_ui_px(10)};color:{_dim_text_color()};")
             cl.addWidget(rc)
             for op in rej:
                 r = QLabel(f"{self._proposal_op_summary(op)} — {op.get('reason') or ''}")
                 r.setWordWrap(True)
                 r.setTextFormat(Qt.TextFormat.PlainText)
-                r.setStyleSheet(f"font-size:11px;color:{_dim_text_color()};")
+                r.setStyleSheet(f"font-size:{_ui_px(11)};color:{_dim_text_color()};")
                 cl.addWidget(r)
         model = v.get("model") or {}
         if ok and (model.get("model") or model.get("provider")):
@@ -96331,7 +96554,7 @@ class _InvestigationNotebookDialog(QDialog):
                 + ". Added cards keep this provenance.")
             m.setWordWrap(True)
             m.setTextFormat(Qt.TextFormat.PlainText)
-            m.setStyleSheet(f"font-size:10px;color:{_dim_text_color()};")
+            m.setStyleSheet(f"font-size:{_ui_px(10)};color:{_dim_text_color()};")
             cl.addWidget(m)
         frow = QHBoxLayout()
         dis = QPushButton("Dismiss")
@@ -97477,11 +97700,11 @@ class _ExportDialog(QDialog):
                 border: 1px solid {c['border']};
                 border-radius: 9px;
             }}
-            QLabel#exp_hint {{ color: {c['dim']}; font-size: 11px; }}
+            QLabel#exp_hint {{ color: {c['dim']}; font-size: {_ui_px(11)}; }}
         """)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 14, 16, 12)
+        lay.setContentsMargins(16, 16, 16, 12)
         lay.setSpacing(12)
         # Snug + non-resizable; with a QStackedWidget the snug size is constant
         # across selections. The content minimum width below fixes the dialog
@@ -97489,7 +97712,7 @@ class _ExportDialog(QDialog):
         lay.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
 
         title = QLabel("Export")
-        title.setStyleSheet("font-weight: 650; font-size: 14px;")
+        title.setStyleSheet(f"font-weight: 650; font-size: {_ui_px(14)};")
         lay.addWidget(title)
 
         # --- Target radio "cards" (label + dim wrapped hint) -----------------
@@ -97567,7 +97790,7 @@ class _ExportDialog(QDialog):
             sl_text = "Place at least two cursors to mark the range."
         sl_lbl = QLabel(sl_text)
         sl_lbl.setWordWrap(True)
-        sl_lbl.setStyleSheet("font-size: 12px;")
+        sl_lbl.setStyleSheet(f"font-size: {_ui_px(12)};")
         sl_lay.addWidget(sl_lbl)
         sl_lay.addStretch(1)
         self._opts.addWidget(sl_page)
@@ -97593,9 +97816,9 @@ class _ExportDialog(QDialog):
         ok_btn.setText("Export")
         ok_btn.setStyleSheet(
             f"background: {c['accent']}; color: #fff; font-weight: 650;"
-            " padding: 6px 14px; border-radius: 8px;")
+            " padding: 6px 16px; border-radius: 9px;")
         bb.button(QDialogButtonBox.StandardButton.Cancel).setStyleSheet(
-            "padding: 6px 14px; border-radius: 8px;")
+            "padding: 6px 16px; border-radius: 9px;")
         bb.accepted.connect(self._accept)
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
@@ -97608,7 +97831,7 @@ class _ExportDialog(QDialog):
         card = QFrame()
         card.setObjectName("exp_target_card")
         cl = QVBoxLayout(card)
-        cl.setContentsMargins(10, 8, 10, 9)
+        cl.setContentsMargins(10, 8, 10, 10)
         cl.setSpacing(2)
         cl.addWidget(radio)
         hint = QLabel(hint_text)
@@ -97686,12 +97909,12 @@ class _CommandPaletteDialog(QDialog):
         hint.setObjectName("palette_hint")
         lay.addWidget(hint)
         self.setStyleSheet(f"""
-            QDialog {{ border-radius:12px; }}
-            QLineEdit {{ padding:7px 10px; border-radius:9px; }}
+            QDialog {{ border-radius:14px; }}
+            QLineEdit {{ padding:8px 10px; border-radius:9px; }}
             QListWidget {{ background:transparent; border:none; }}
-            QListWidget::item {{ border-radius:7px; margin:1px 0; }}
+            QListWidget::item {{ border-radius:6px; margin:1px 0; }}
             QListWidget::item:selected {{ background:{_sel_bg}; color:palette(text); }}
-            QLabel#palette_hint {{ color:{_dim_text_color()}; font-size:11px; }}
+            QLabel#palette_hint {{ color:{_dim_text_color()}; font-size:{_ui_px(11)}; }}
         """)
         self.resize(460, 392)
         self._edit.textChanged.connect(self._filter)
@@ -97748,7 +97971,7 @@ class _CommandPaletteDialog(QDialog):
             hl.addWidget(lab, 1)
             if shortcut:
                 sc = QLabel(shortcut)
-                sc.setStyleSheet(f"color:{_dim_text_color()};font-size:11px;")
+                sc.setStyleSheet(f"color:{_dim_text_color()};font-size:{_ui_px(11)};")
                 hl.addWidget(sc, 0, Qt.AlignmentFlag.AlignRight)
             item.setSizeHint(QSize(0, 30))
             self._list.addItem(item)
@@ -97929,7 +98152,7 @@ class _TraceHealthDetailDialog(QDialog):
             return f"{lo} – {hi}"
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setContentsMargins(16, 16, 16, 16)
         outer.setSpacing(0)
 
         status_row = QHBoxLayout()
@@ -97974,8 +98197,8 @@ class _TraceHealthDetailDialog(QDialog):
                 row_border = f"border-top:1px solid {c['sep']};" if i > 0 else ""
                 row.setStyleSheet(f"background:transparent; {row_border}")
                 row_lay = QHBoxLayout(row)
-                row_lay.setContentsMargins(0, 9, 0, 9)
-                row_lay.setSpacing(9)
+                row_lay.setContentsMargins(0, 10, 0, 10)
+                row_lay.setSpacing(10)
                 dot = QLabel()
                 dot.setPixmap(_status_dot_icon(
                     sev_color.get(str(chk.get("severity") or ""), c["sub_text"]), 8
@@ -98016,6 +98239,57 @@ class _TraceHealthDetailDialog(QDialog):
         self.setStyleSheet(f"QDialog {{ background:{c['menu_bg']}; }}")
         self.setMinimumWidth(400)
         self.resize(460, self.sizeHint().height())
+
+
+# ---- Live UI-font rescale for widgets styled once at construction ---------
+# Widgets restyle through _apply_theme / apply_ui_font_size when the UI font
+# changes, but some set a stylesheet only in __init__. After those hooks run,
+# any widget whose stylesheet is still byte-identical gets its px font sizes
+# rescaled. The first-seen stylesheet and its pt are kept on the widget so
+# repeated changes scale from the original values instead of compounding
+# rounding. Widgets whose text size is not the UI font (e.g. snapshot
+# annotations) opt out with the _UI_PX_FIXED_PROP property.
+_UI_PX_FIXED_PROP = "btfFixedFontSize"
+_UI_PX_REF_PROP = "btfUiPxRef"
+_UI_PX_DECL_RE = re.compile(r"(font-size\s*:\s*)(\d+)px")
+
+
+def _snapshot_px_stylesheets() -> dict:
+    """``{id(widget): (widget, styleSheet)}`` for widgets with px font sizes."""
+    out = {}
+    for w in QApplication.allWidgets():
+        ss = w.styleSheet()
+        if ss and "font-size" in ss and _UI_PX_DECL_RE.search(ss):
+            out[id(w)] = (w, ss)
+    return out
+
+
+def _rescale_stale_px_stylesheets(before: dict, old_pt: int, new_pt: int) -> int:
+    """Rescale px font sizes of widgets nobody restyled; returns how many changed."""
+    if not before or old_pt == new_pt or old_pt <= 0:
+        return 0
+    changed = 0
+    for w in QApplication.allWidgets():
+        prev = before.get(id(w))
+        if prev is None or prev[0] is not w or w.property(_UI_PX_FIXED_PROP):
+            continue
+        ss = w.styleSheet()
+        if ss != prev[1]:
+            continue  # restyled by its own hook at the new size
+        ref = w.property(_UI_PX_REF_PROP)
+        if isinstance(ref, (list, tuple)) and len(ref) == 3 and ref[2] == ss:
+            ref_ss, ref_pt = str(ref[0]), int(ref[1])
+        else:
+            ref_ss, ref_pt = ss, int(old_pt)
+        scale = new_pt / max(ref_pt, 1)
+        new_ss = _UI_PX_DECL_RE.sub(
+            lambda m: f"{m.group(1)}{max(UI_TEXT_MIN_PX, int(round(int(m.group(2)) * scale)))}px",
+            ref_ss)
+        if new_ss != ss:
+            w.setStyleSheet(new_ss)
+            changed += 1
+        w.setProperty(_UI_PX_REF_PROP, [ref_ss, ref_pt, new_ss])
+    return changed
 
 
 class MainWindow(MvvmSettingsMixin, QMainWindow):
@@ -98090,7 +98364,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self.setWindowTitle("BTFViewer")
         self.resize(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
 
-        # Apply saved theme BEFORE building the UI (affects the Qt stylesheet).
+        # Seed the styles used by widgets that set their fonts at construction.
+        self._ui_font_size_val = self._settings.get_int("view", "ui_font_size", UI_FONT_SIZE)
         self._is_dark = (self._settings.get("view", "theme", "dark") == "dark")
         self._apply_theme(self._is_dark)
 
@@ -100777,8 +101052,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             QMenuBar  {{ background:{c['mid']}; color:{c['text']}; font-size:{_ui_fs}; }}
             QMenuBar::item:selected {{ background:{c['accent']}; color:#FFFFFF; }}
             QMenu     {{ background:{c['menu_bg']}; color:{c['text']}; font-size:{_ui_fs};
-                         border:1px solid {c['sep']}; border-radius:8px; padding:5px; }}
-            QMenu::item {{ padding:5px 12px; border-radius:5px; }}
+                         border:1px solid {c['sep']}; border-radius:9px; padding:6px; }}
+            QMenu::item {{ padding:6px 12px; border-radius:4px; }}
             QMenu::item:selected {{ background:{c['accent']}; color:#FFFFFF; }}
             /* QMenu's own `color:{{c['text']}}` above is a flat override that
                otherwise wins over Qt's normal palette-driven disabled-state
@@ -100786,10 +101061,10 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                no cursor range) renders in the same color as an enabled one —
                it can't be clicked but nothing shows that. Needs its own rule. */
             QMenu::item:disabled {{ color:{c['tb_disabled']}; }}
-            QMenu::separator {{ height:1px; background:{c['sep']}; margin:5px 8px; }}
+            QMenu::separator {{ height:1px; background:{c['sep']}; margin:6px 8px; }}
             QToolBar  {{ background:{c['mid']}; color:{c['text']}; border:none; spacing:4px;
                          font-size:{_ui_fs}; }}
-            QToolBar::separator {{ width:1px; background:{c['sep']}; margin:3px 2px; }}
+            QToolBar::separator {{ width:1px; background:{c['sep']}; margin:4px 2px; }}
             QToolButton {{ font-size:{_ui_fs}; color:{c['text']}; background:transparent; }}
             QToolButton:hover    {{ background:{c['tb_hover']};      border-radius:3px; color:{c['text']}; }}
             QToolButton:pressed  {{ background:{c['tb_pressed']};    border-radius:3px; color:{c['text']}; }}
@@ -100806,7 +101081,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                (rounded pill, status-colored border/dot, hover fill). The dot
                is an icon (see _status_dot_icon), not paintable via QSS alone. */
             QToolButton#statusHealthBtn {{
-                border:1px solid {c['sep']}; border-radius:9px; padding:1px 9px;
+                border:1px solid {c['sep']}; border-radius:9px; padding:1px 10px;
                 background:{c['mid']}; color:{c['text']}; font-weight:600; font-size:{_ui_fs};
             }}
             QToolButton#statusHealthBtn:hover {{ background:{c['tb_hover']}; border-radius:9px; }}
@@ -100825,7 +101100,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 border-left:3px solid #d8a13a;
             }}
             QWidget#trace_quality_banner QLabel#trace_quality_summary {{
-                color:{c['text']}; font-size:12px;
+                color:{c['text']}; font-size:{_ui_px(12)};
             }}
             QWidget#trace_quality_details {{
                 background:transparent; color:{c['text']};
@@ -100833,7 +101108,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 border-top:1px solid {c['sep']};
             }}
             QWidget#trace_quality_details QLabel {{
-                color:{c['text']}; font-size:11px;
+                color:{c['text']}; font-size:{_ui_px(11)};
             }}
             QWidget#cursor_scope_banner {{
                 background:transparent; color:{c['text']};
@@ -100841,13 +101116,13 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 border-top:1px solid {c['sep']};
             }}
             QWidget#cursor_scope_banner QLabel#cursor_scope_prompt {{
-                color:{c['text']}; font-size:12px;
+                color:{c['text']}; font-size:{_ui_px(12)};
             }}
             QWidget#cursor_scope_banner QLabel#cursor_scope_warn {{
-                color:{c['sub_text']}; font-size:11px;
+                color:{c['sub_text']}; font-size:{_ui_px(11)};
             }}
             QWidget#cursor_scope_banner QToolButton#cursor_scope_close {{
-                background:transparent; border:none; border-radius:3px;
+                background:transparent; border:none; border-radius:6px;
                 padding:0;
             }}
             QWidget#cursor_scope_banner QToolButton#cursor_scope_close:hover {{
@@ -100859,13 +101134,13 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 border-top:1px solid {c['sep']};
             }}
             QWidget#evidence_inspector_bar QLabel#evidence_inspector_text {{
-                color:{c['sub_text']}; font-size:11px;
+                color:{c['sub_text']}; font-size:{_ui_px(11)};
                 font-family:Menlo,Consolas,Monaco,"Courier New",monospace;
             }}
             QPushButton#helper_banner_btn {{
                 background:{c['mid']}; color:{c['text']};
                 border:1px solid {c['sep']}; border-radius:4px;
-                padding:2px 8px; font-size:11px; min-height:0;
+                padding:2px 8px; font-size:{_ui_px(11)}; min-height:0;
             }}
             QPushButton#helper_banner_btn:hover {{
                 background:{c['tb_hover']};
@@ -100876,7 +101151,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             QPushButton#helper_banner_btn_primary {{
                 background:{c['tb_checked_bg']}; color:{c['tb_checked_fg']};
                 border:1px solid {c['accent']}; border-radius:4px;
-                padding:2px 8px; font-size:11px; min-height:0;
+                padding:2px 8px; font-size:{_ui_px(11)}; min-height:0;
             }}
             QPushButton#helper_banner_btn_primary:hover {{
                 background:{c['accent']};
@@ -100892,7 +101167,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 border-bottom:1px solid #2a5a70;
             }}
             QWidget#demo_status_banner QPushButton {{
-                background:transparent; border:none; border-radius:3px; padding:0;
+                background:transparent; border:none; border-radius:6px; padding:0;
                 color:#cdefff;
             }}
             QWidget#demo_status_banner QPushButton:hover {{
@@ -100903,7 +101178,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             }}
             QWidget#demo_status_banner QComboBox {{
                 background:#16303c; color:#cdefff; border:1px solid #2a5a70;
-                border-radius:4px; padding:2px 6px; min-height:20px; font-size:11px;
+                border-radius:4px; padding:2px 6px; min-height:20px; font-size:{_ui_px(11)};
             }}
             QWidget#demo_status_banner QComboBox::drop-down {{
                 border:none; width:16px;
@@ -100912,13 +101187,13 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 background:#16303c; color:#cdefff; border:1px solid #2a5a70;
                 padding:2px; outline:0;
                 selection-background-color:#2a5a70; selection-color:#ffffff;
-                font-size:11px;
+                font-size:{_ui_px(11)};
             }}
             QWidget#demo_status_banner QComboBox QAbstractItemView::item {{
                 padding:4px 8px; min-height:1.7em;
             }}
             QWidget#demo_status_banner QLabel {{
-                color:#cdefff; font-size:12px;
+                color:#cdefff; font-size:{_ui_px(12)};
             }}
             QCheckBox   {{ font-size:{_ui_fs}; }}
             QCheckBox::indicator              {{ width:14px; height:14px; border-radius:4px;
@@ -100926,11 +101201,11 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             QCheckBox::indicator:checked     {{ background:{c['accent']}; border-color:{c['accent']}; }}
             QSpinBox, QDoubleSpinBox {{ background:{c['input_bg']}; color:{c['input_fg']};
                          border:1px solid {c['input_border']}; border-radius:6px; font-size:{_ui_fs};
-                         padding:3px 8px; min-height:1.6em; }}
+                         padding:4px 8px; min-height:1.6em; }}
             QSpinBox:focus, QDoubleSpinBox:focus {{ border-color:{c['focus']}; }}
             QLineEdit   {{ background:{c['input_bg']}; color:{c['input_fg']};
                          border:1px solid {c['input_border']}; border-radius:6px;
-                         padding:3px 8px; }}
+                         padding:4px 8px; }}
             QLineEdit:focus {{ border-color:{c['focus']}; }}
             QPlainTextEdit, QTextEdit, QTextBrowser {{
                          background:{c['input_bg']}; color:{c['input_fg']};
@@ -100938,20 +101213,20 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             QPlainTextEdit:focus, QTextEdit:focus {{ border-color:{c['focus']}; }}
             QComboBox   {{ background:{c['combo_bg']}; color:{c['text']};
                          border:1px solid {c['input_border']}; border-radius:6px; font-size:{_ui_fs};
-                         padding:3px 8px; min-height:1.6em; }}
+                         padding:4px 8px; min-height:1.6em; }}
             QComboBox:focus, QComboBox:on {{ border-color:{c['focus']}; }}
             QComboBox QAbstractItemView {{ background:{c['combo_view_bg']}; color:{c['text']};
                          border:1px solid {c['sep']}; border-radius:6px; padding:4px; outline:0;
                          selection-background-color:{c['accent']}; selection-color:#FFFFFF;
                          font-size:{_ui_fs}; }}
-            QComboBox QAbstractItemView::item {{ padding:5px 8px; min-height:1.5em; }}
+            QComboBox QAbstractItemView::item {{ padding:6px 8px; min-height:1.5em; }}
             QDockWidget {{ border:1px solid {c['sep']}; }}
             QDockWidget::title {{ background:{c['dock_title_bg']}; color:{c['dock_title_fg']};
                                   padding:4px; font-size:{_ui_fs}; }}
             QMainWindow::separator {{ background:{c['sep']}; width:1px; height:1px; }}
             QPushButton {{ background:{c['mid']}; color:{c['text']};
                          border:1px solid {c['input_border']}; border-radius:6px;
-                         padding:5px 14px; font-size:{_ui_fs}; }}
+                         padding:6px 16px; font-size:{_ui_fs}; }}
             QPushButton:hover   {{ background:{c['tb_hover']}; }}
             QPushButton:pressed {{ background:{c['tb_pressed']}; color:#FFFFFF; }}
             QPushButton:focus   {{ border-color:{c['focus']}; }}
@@ -100967,13 +101242,13 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             QTableWidget#stats_table {{ background:{c['win_base']}; color:{c['text']};
                          border:none; gridline-color:transparent; }}
             QTableWidget#stats_table::item {{ color:{c['text']};
-                         border:none; padding:0px 3px; }}
+                         border:none; padding:0px 4px; }}
             QHeaderView#stats_table_header::section {{ background:{c['mid']};
-                         color:{c['muted_text']}; border:none; padding:0px 10px 0px 3px; }}
+                         color:{c['muted_text']}; border:none; padding:0px 10px 0px 4px; }}
             QLabel#marks_panel_hdr {{ color:{c['muted_text']}; font-weight:700;
-                         padding:3px 2px 2px; }}
+                         padding:4px 2px 2px; }}
             QLabel#marks_sub_hdr  {{ color:{c['muted_text']}; font-weight:600;
-                         padding:4px 2px 3px; }}
+                         padding:4px 2px 4px; }}
             QFrame#marks_divider {{ background-color:{c['sep']}; border:none;
                          min-height:1px; max-height:1px; }}
             /* Marks-tab collapsible cards — web App.vue .rp-card */
@@ -100987,7 +101262,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             QFrame#rp_card_body_sep {{ background-color:{c['sep']}; border:none;
                          min-height:1px; max-height:1px; }}
             QLabel#rp_card_count {{ color:{c['muted_text']};
-                         background:{c['mid']}; border-radius:8px;
+                         background:{c['mid']}; border-radius:9px;
                          padding:1px 6px; font-size:{_ui_fs}; }}
             /* Right-panel icon rail + per-panel header — web App.vue
                .icon-rail / .rail-btn / .rp-page-header */
@@ -101011,7 +101286,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             QPushButton#rp_expand_btn:hover {{ color:{c.get('fg', c['text'])};
                          border-color:{c.get('accent_ui', c['accent'])}; }}
             QWidget#welcome_page {{ background:{c.get('workspace', c['win_bg'])}; }}
-            QLabel#welcome_title {{ color:{c.get('fg', c['text'])}; font-size:18px;
+            QLabel#welcome_title {{ color:{c.get('fg', c['text'])}; font-size:{_ui_px(18)};
                          font-weight:700; }}
             QLabel#welcome_msg {{ color:{c.get('fg_dim', c['muted_text'])}; }}
             QToolButton#rail_collapse {{ background:transparent; border:none;
@@ -101021,7 +101296,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                          border-bottom:1px solid {c['sep']}; }}
             QLabel#rp_title {{ color:{c['text']}; font-weight:600;
                          font-size:{_ui_fs}; }}
-            QLabel#core_chip_label {{ color:{c['muted_text']}; font-size:11px; }}
+            QLabel#core_chip_label {{ color:{c['muted_text']}; font-size:{_ui_px(11)}; }}
             /* Compact square chips — mirrors web CoreFilterChips.vue .core-chip:
                blue text on a GREY outline (accent border only on hover);
                off = dim text (no strikethrough on desktop). */
@@ -101029,45 +101304,45 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                          background:transparent;
                          border:1px solid {c['sep']}; border-radius:4px;
                          padding:0; margin:0;
-                         font-family:"{_mono_fam}"; font-size:10px;
+                         font-family:"{_mono_fam}"; font-size:{_ui_px(10)};
                          font-weight:600; }}
             QToolButton#core_chip:hover {{ border-color:{_chip_accent}; }}
             QToolButton#core_chip:!checked {{ color:{c['muted_text']};
                          border-color:{c['sep']}; }}
             QToolButton#core_chip_clear {{ color:{_chip_accent};
                          background:transparent; border:none; padding:0 6px;
-                         font-size:10px; font-weight:600; }}
+                         font-size:{_ui_px(10)}; font-weight:600; }}
             QToolButton#core_chip_clear:hover {{ text-decoration:underline; }}
             /* Browser-style Find bar — web FindPanel.vue .findbar */
             QFrame#findbar {{ border:1px solid {c['input_border']};
                          border-radius:6px; background:{c['input_bg']}; }}
             QLineEdit#find_input {{ border:none; background:transparent;
-                         padding:3px 2px; }}
-            QLabel#find_status {{ color:{c['muted_text']}; font-size:10px;
+                         padding:4px 2px; }}
+            QLabel#find_status {{ color:{c['muted_text']}; font-size:{_ui_px(10)};
                          padding:0 2px; }}
             QLabel#find_mode_label {{ color:{c['muted_text']}; }}
-            QLabel#find_note {{ color:{c['muted_text']}; font-size:11px; }}
-            QLabel#find_empty_text {{ color:{c['muted_text']}; font-size:11px; }}
-            QLabel#find_mode_help {{ color:{c['muted_text']}; font-size:11px; }}
+            QLabel#find_note {{ color:{c['muted_text']}; font-size:{_ui_px(11)}; }}
+            QLabel#find_empty_text {{ color:{c['muted_text']}; font-size:{_ui_px(11)}; }}
+            QLabel#find_mode_help {{ color:{c['muted_text']}; font-size:{_ui_px(11)}; }}
             QLabel#marks_empty_hint {{ color:{c['muted_text']}; font-style:italic; }}
             QLabel#muted_mono {{ color:{c['muted_text']}; }}
             QLabel#stats_empty_hint {{ color:{c['muted_text']}; }}
             QToolButton#findbar_step {{ border:none; background:transparent;
-                         color:{c['muted_text']}; font-size:15px;
-                         padding:0 5px; }}
+                         color:{c['muted_text']}; font-size:{_ui_px(15)};
+                         padding:0 6px; }}
             QToolButton#findbar_step:hover {{ color:{c['text']}; }}
             QToolButton#findbar_step:disabled {{ color:{c['tb_disabled']}; }}
             QToolButton#find_example {{ border:1px solid {c['sep']};
-                         border-radius:9px; padding:2px 9px;
+                         border-radius:9px; padding:2px 10px;
                          color:{c['muted_text']}; font-family:"{_mono_fam}";
-                         font-size:10px; }}
+                         font-size:{_ui_px(10)}; }}
             QToolButton#find_example:hover {{ border-color:{_chip_accent};
                          color:{_chip_accent}; }}
             QTableWidget::item {{ font-size:{_ui_fs}; padding:2px 4px; }}
             QTableWidget::item:selected {{ background:{c['accent']}; color:#FFFFFF; }}
             QHeaderView::section {{ background:{c['mid']}; color:{c['text']};
                          border:none; border-bottom:1px solid {c['sep']};
-                         padding:3px 6px; font-size:{_ui_fs}; }}
+                         padding:4px 6px; font-size:{_ui_fs}; }}
             QTabWidget::pane {{ background:{c['win_bg']}; border:1px solid {c['sep']}; }}
             QTabWidget {{ background:{c['win_bg']}; }}
             QTabBar {{ background:{c['mid']}; }}
@@ -101085,9 +101360,9 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             QScrollBar:horizontal {{ background:{c['sb_bg']}; height:10px;
                                      border:none; margin:0; }}
             QScrollBar::handle:vertical   {{ background:{c['sb_handle']};
-                                             min-height:20px; border-radius:5px; margin:1px; }}
+                                             min-height:20px; border-radius:4px; margin:1px; }}
             QScrollBar::handle:horizontal {{ background:{c['sb_handle']};
-                                             min-width:20px; border-radius:5px; margin:1px; }}
+                                             min-width:20px; border-radius:4px; margin:1px; }}
             QScrollBar::handle:vertical:hover,
             QScrollBar::handle:horizontal:hover {{ background:{c['sb_handle_hov']}; }}
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical   {{ height:0; }}
@@ -101677,10 +101952,13 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         marks_host = QWidget()
         marks_host.setMinimumWidth(0)
         self._marks_host = marks_host
+        self._marks_scroll = QScrollArea()
+        self._marks_scroll.setWidgetResizable(True)
+        self._marks_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._marks_scroll.setWidget(marks_host)
         marks_v = QVBoxLayout(marks_host)
         marks_v.setContentsMargins(6, 6, 6, 6)
         marks_v.setSpacing(6)
-        marks_v.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         # In-memory open/closed state for the three Marks-tab cards (web:
         # App.vue ``marksSectionOpen``; not persisted).
         self._marks_card_state = {"cursors": True, "range": True, "marks": True}
@@ -101742,14 +102020,13 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._cursor_table.setTextElideMode(Qt.TextElideMode.ElideRight)
         self._cursor_table.horizontalHeader().setDefaultAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        _cur_vh = self._cursor_table.verticalHeader()
-        _cur_vh.setMinimumSectionSize(STATS_TABLE_ROW_H)
-        _cur_vh.setDefaultSectionSize(STATS_TABLE_ROW_H)
         self._cursor_table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._cursor_table.setSizePolicy(
             QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self._cursor_table.setCursor(Qt.CursorShape.PointingHandCursor)
         self._cursor_table.cellClicked.connect(self._on_cursor_table_clicked)
+        self._cursor_table.horizontalScrollBar().rangeChanged.connect(
+            self._fit_cursor_table_height)
         self._apply_cursor_table_columns()
         cur_v.addWidget(self._cursor_table)
 
@@ -101808,9 +102085,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._cr_max_row, self._cr_max_val = _range_row("Seg max")
         cr_v.addWidget(self._cr_max_row)
         _range_card_v.addWidget(self._cursor_range_body)
-        self._cursor_range_hint = QLabel("Place 2+ cursors to measure range")
-        self._cursor_range_hint.setObjectName("marks_empty_hint")
-        self._cursor_range_hint.setWordWrap(True)
+        self._cursor_range_hint = _MarksWrappedHint("Place 2+ cursors to measure range")
         _range_card_v.addWidget(self._cursor_range_hint)
         self._cursor_range_body.setVisible(False)
 
@@ -101839,9 +102114,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         _mark_del_key.activated.connect(self._delete_selected_mark)
         _marks_card_v.addWidget(self._marks_list, 1)
 
-        self._marks_empty_hint = QLabel(empty_state_message("no_marks"))
-        self._marks_empty_hint.setObjectName("marks_empty_hint")
-        self._marks_empty_hint.setWordWrap(True)
+        self._marks_empty_hint = _MarksWrappedHint(empty_state_message("no_marks"))
         self._marks_empty_hint.setAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         # When the list is hidden (no marks) the hint takes the list's slack so
@@ -101852,45 +102125,37 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._marks_empty_hint.setVisible(False)
         _marks_card_v.addWidget(self._marks_empty_hint, 1)
 
-        marks_io_row = QGridLayout()
-        marks_io_row.setContentsMargins(0, 0, 0, 0)
-        marks_io_row.setHorizontalSpacing(6)
-        marks_io_row.setVerticalSpacing(4)
+        marks_io_host = _StatsFlowHost()
+        marks_io_row = marks_io_host.layout()
         marks_export_btn = QPushButton("Export Marks")
         self._marks_export_btn = marks_export_btn
         marks_export_btn.setToolTip("Export Marks (bookmarks + annotations) to a CSV file")
         marks_export_btn.setEnabled(False)
         marks_export_btn.clicked.connect(self._export_marks_csv)
-        marks_io_row.addWidget(marks_export_btn, 0, 0)
         marks_import_btn = QPushButton("Import Marks")
         marks_import_btn.setToolTip("Import Marks (bookmarks + annotations) from a CSV file")
         marks_import_btn.clicked.connect(self._import_marks_csv)
-        marks_io_row.addWidget(marks_import_btn, 0, 1)
         self._marks_clear_b_btn = QPushButton("Clear B")
         self._marks_clear_b_btn.setToolTip("Clear all bookmarks (Shift+B)")
         self._marks_clear_b_btn.setEnabled(False)
         self._marks_clear_b_btn.clicked.connect(self._clear_all_bookmarks)
-        marks_io_row.addWidget(self._marks_clear_b_btn, 0, 2)
         self._marks_clear_a_btn = QPushButton("Clear A")
         self._marks_clear_a_btn.setToolTip("Clear all annotations (Shift+A)")
         self._marks_clear_a_btn.setEnabled(False)
         self._marks_clear_a_btn.clicked.connect(self._clear_all_annotations)
-        marks_io_row.addWidget(self._marks_clear_a_btn, 1, 0)
         marks_session_btn = QPushButton("Session")
         marks_session_btn.setToolTip(
             "Export portable session JSON (cursors, marks, viewport — Web compatible)")
         marks_session_btn.clicked.connect(self._export_portable_session)
-        marks_io_row.addWidget(marks_session_btn, 1, 1)
         marks_session_import_btn = QPushButton("Import Session")
         marks_session_import_btn.setToolTip("Import portable session JSON")
         marks_session_import_btn.clicked.connect(self._import_portable_session)
-        marks_io_row.addWidget(marks_session_import_btn, 1, 2)
-        for btn in (marks_import_btn, marks_export_btn,
+        for btn in (marks_export_btn, marks_import_btn,
                     self._marks_clear_b_btn, self._marks_clear_a_btn,
                     marks_session_btn, marks_session_import_btn):
-            btn.setMinimumWidth(0)
-            btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        _marks_card_v.addLayout(marks_io_row)
+            btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            marks_io_row.addWidget(btn)
+        _marks_card_v.addWidget(marks_io_host)
         marks_v.addStretch(0)
 
         # --- Find panel (tab content) — browser-style bar (web: FindPanel.vue
@@ -101906,7 +102171,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._findbar = QFrame()
         self._findbar.setObjectName("findbar")
         _fb = QHBoxLayout(self._findbar)
-        _fb.setContentsMargins(6, 3, 4, 3)
+        _fb.setContentsMargins(6, 4, 4, 4)
         _fb.setSpacing(4)
         # Inline "N / M" counter — kept as ``_find_status`` (created before the
         # input, web parity: FindPanel's counter span).
@@ -102029,7 +102294,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._panel_tabs.setTabBar(_ThemedTabBar(self._panel_tabs, expanding=True))
         self._panel_tabs.setDocumentMode(False)
         self._panel_tabs.addTab(self._stats_panel, "Statistics")
-        self._panel_tabs.addTab(marks_host, "Marks")
+        self._panel_tabs.addTab(self._marks_scroll, "Marks")
         self._panel_tabs.addTab(find_host, "Find")
         self._panel_tabs.addTab(self._legend_host, "Legend")
         self._panel_tabs.addTab(self._ai_panel, "AI")
@@ -103756,12 +104021,13 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         patch = migrate_ai_settings({**cfg, **legacy})
         if not (cfg["preset"] or patch.get("preset")):
             patch["preset"] = DEFAULT_AI_PRESET
+        saved = True
         if patch:
             cfg.update(patch)
-            s.set_many("ai", patch)
+            saved = s.set_many("ai", patch)
         extra_ids = extra_ai_preset_ids_from_settings(cfg)
         keys = self._ai_setting_keys(extra_ids)
-        if any(v for v in legacy.values()):
+        if saved and any(v for v in legacy.values()):
             # Migration is one-shot: drop the pre-preset keys from the file.
             s.align_section_keys("ai", set(keys))
             s.flush()
@@ -107899,7 +108165,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         view = getattr(self, "_view", None)
         if view is None:
             return
-        max_c = max(2, int(getattr(self, "_max_cursors_val", 4) or 4))
+        defer_refresh = self._defer_stats_refresh
+        self._defer_stats_refresh = True
         view.begin_programmatic_viewport()
         try:
             view._scene.clear_cursors()
@@ -107907,13 +108174,14 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             view._scene.add_cursor(hi)
             view.cursors_changed.emit(view._scene.cursor_times())
         finally:
+            self._defer_stats_refresh = defer_refresh
             view.end_programmatic_viewport()
         if hasattr(self, "_stats_panel"):
             self._stats_panel._scope_to_cursors = True
-            if getattr(self._stats_panel, "_scope_cb", None) is not None:
-                self._stats_panel._scope_cb.setChecked(True)
             self._stats_panel.set_cursor_times(
                 view._scene.cursor_times(), refresh_stats=True)
+            self._update_cursor_scope_banner()
+            self._refresh_trace_health()
         self._ai_zoom_to_range(lo, hi)
         mk = str(spec.get("mk") or "")
         if mk:
@@ -108949,6 +109217,9 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         # _apply_theme; accumulate and call once to avoid double-flicker.
         _need_theme = False
         _ui_font_changed = False
+        _old_ui_pt = self._ui_font_size_val
+        _px_before = (_snapshot_px_stylesheets()
+                      if vals["ui_font_size"] != _old_ui_pt else None)
         if vals["is_dark"] != self._is_dark:
             self._is_dark = vals["is_dark"]
             _need_theme = True
@@ -108962,6 +109233,10 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._stats_panel.apply_ui_font_size(self._ui_font_size_val)
         if _ui_font_changed and hasattr(self, "_cursor_bar"):
             self._cursor_bar.update_theme(self._is_dark, self._ui_font_size_val)
+        if _ui_font_changed:
+            _rescale_stale_px_stylesheets(
+                _px_before, int(_old_ui_pt or UI_FONT_SIZE),
+                int(self._ui_font_size_val or UI_FONT_SIZE))
         if vals["font_size"] != self._font_size_val:
             self._font_size_val = vals["font_size"]
             self._view.set_font_size(self._font_size_val)
@@ -109341,8 +109616,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             _ai_changed = any(
                 str(_ai_cfg.get(_key, "")) != _val for _key, _val in _ai_upd.items()
             )
-            if _ai_changed or _ai_reset:
-                self._settings.set_many("ai", _ai_upd)
+            if (_ai_changed or _ai_reset) and self._settings.set_many("ai", _ai_upd):
                 extra_ids = [row["id"] for row in dlg.ai_extra_presets]
                 self._settings.align_section_keys(
                     "ai", set(self._ai_setting_keys(extra_ids)))
@@ -109358,6 +109632,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 usage = getattr(panel, "_refresh_usage", None)
                 if callable(usage):
                     usage()
+            self._report_settings_io_failure()
             set_ai_mcp_log_enabled(bool(dlg.ai_mcp_log))
             # Tab visibility follows Enable AI even when only that flag changed.
             self._sync_panel_tab_visibility()
@@ -109649,7 +109924,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self._cursor_table.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self._cursor_table.setMinimumWidth(0)
 
     def _rebuild_cursor_table(self) -> None:
@@ -109711,13 +109986,19 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._cursor_table.setItem(row, 3, delta_item)
         # Column widths are governed by _apply_cursor_table_columns() (Task
         # stretches, the rest hug content) — no manual sizing here.
-        # Fit the table's height to its rows so the Cursors section stays
-        # content-height (no fixed reserve) like the web layout.
-        _h = self._cursor_table.horizontalHeader().height()
-        for _r in range(self._cursor_table.rowCount()):
-            _h += self._cursor_table.rowHeight(_r)
-        _h += 2 * self._cursor_table.frameWidth()
-        self._cursor_table.setFixedHeight(_h)
+        _StatsPanel._enforce_stats_table_row_geometry(self._cursor_table)
+        self._fit_cursor_table_height()
+
+    def _fit_cursor_table_height(self, *_range) -> None:
+        """Fit cursor rows and reserve room for the scrollbar when it appears."""
+        table = self._cursor_table
+        height = table.horizontalHeader().height() + 2 * table.frameWidth()
+        height += sum(table.rowHeight(r) for r in range(table.rowCount()))
+        scroll = table.horizontalScrollBar()
+        if scroll.maximum() > scroll.minimum():
+            height += scroll.sizeHint().height()
+        if height != table.minimumHeight():
+            table.setFixedHeight(height)
 
     def _on_cursor_table_clicked(self, row: int, _col: int) -> None:
         """Jump the timeline to the cursor selected in the comparison table."""
@@ -110528,8 +110809,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             "Statistics Reference — full documentation for every stat →")
         _ref_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         _ref_btn.setStyleSheet(
-            f"QPushButton {{ text-align:left; padding:9px 14px; font-weight:600;"
-            f" border:1px solid {c_key}; border-radius:8px; color:{c_key};"
+            f"QPushButton {{ text-align:left; padding:10px 16px; font-weight:600;"
+            f" border:1px solid {c_key}; border-radius:9px; color:{c_key};"
             f" background:{c_bg}; }}"
             f"QPushButton:hover {{ background:palette(midlight); }}")
 

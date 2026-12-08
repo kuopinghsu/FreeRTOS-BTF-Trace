@@ -524,7 +524,7 @@ defineExpose({ scheduleDraw })
   right: 4px;
   z-index: 2;
   display: flex;
-  gap: 4px;
+  gap: var(--sp-1);
 }
 .mini-chord-view-toggle button {
   display: flex;
@@ -535,8 +535,8 @@ defineExpose({ scheduleDraw })
   border: 1px solid var(--border);
   background: var(--tb-bg);
   color: var(--fg);
-  border-radius: 3px;
-  padding: 2px;
+  border-radius: var(--app-r-md);
+  padding: var(--sp-0h);
   cursor: pointer;
 }
 .mini-chord-view-toggle button:disabled {

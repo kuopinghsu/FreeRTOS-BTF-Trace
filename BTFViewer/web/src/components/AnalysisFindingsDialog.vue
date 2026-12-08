@@ -878,7 +878,7 @@ function moreAction(kind) {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 24px;
+  padding: var(--sp-5);
   pointer-events: none;
 }
 .analysis-tool-host-free {
@@ -897,7 +897,7 @@ function moreAction(kind) {
   flex-direction: column;
   background: var(--panel-bg);
   border: 1px solid var(--app-border-soft, var(--border));
-  border-radius: 14px;
+  border-radius: var(--app-r-xl);
   box-shadow:
     0 32px 80px -16px rgba(0, 0, 0, 0.5),
     0 0 0 1px color-mix(in srgb, var(--fg) 6%, transparent);
@@ -914,8 +914,8 @@ function moreAction(kind) {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 12px 14px;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4);
   border-bottom: 1px solid var(--border);
   flex: 0 0 auto;
   cursor: grab;
@@ -930,7 +930,7 @@ function moreAction(kind) {
 }
 
 .analysis-title {
-  font-size: 15px;
+  font-size: var(--type-xl);
   font-weight: 700;
 }
 
@@ -938,23 +938,23 @@ function moreAction(kind) {
    other pill groups; the old accent-tinted pills read as 3 separate toggles). */
 .analysis-queue {
   display: inline-flex;
-  gap: 2px;
-  margin: 8px 12px 0;
-  padding: 2px;
+  gap: var(--sp-0h);
+  margin: var(--sp-2) var(--sp-3) 0;
+  padding: var(--sp-0h);
   flex: 0 0 auto;
   align-self: flex-start;
   background: var(--app-surface-2, var(--bg));
   border: 1px solid var(--app-border-soft, var(--border));
-  border-radius: 9px;
+  border-radius: var(--app-r-lg);
 }
 
 .analysis-queue-btn {
   border: none;
   background: transparent;
   color: var(--fg-dim);
-  border-radius: 7px;
-  padding: 4px 12px;
-  font-size: 11px;
+  border-radius: var(--app-r-md);
+  padding: var(--sp-1) var(--sp-3);
+  font-size: var(--type-meta);
   cursor: pointer;
   font-variant-numeric: tabular-nums;
 }
@@ -973,22 +973,22 @@ function moreAction(kind) {
 .analysis-filters {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px 10px;
-  padding: 8px 12px 10px;
-  font-size: 11px;
+  gap: var(--sp-2) var(--sp-2h);
+  padding: var(--sp-2) var(--sp-3) var(--sp-2h);
+  font-size: var(--type-meta);
   flex: 0 0 auto;
   align-items: center;
 }
 .analysis-filter-field {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: var(--sp-1);
   color: var(--fg-dim);
 }
 .analysis-filter-label {
   flex: 0 0 auto;
   color: var(--fg-dim);
-  font-size: 11px;
+  font-size: var(--type-meta);
 }
 /* Match Toolbar DomSelect (tb-zoom-preset): compact 24px chrome. */
 .analysis-filter-select {
@@ -997,18 +997,18 @@ function moreAction(kind) {
   max-width: 120px;
   height: 24px;
   margin: 0;
-  padding: 1px 4px;
+  padding: 1px var(--sp-1);
   border: 1px solid var(--border);
-  border-radius: 3px;
+  border-radius: var(--app-r-sm);
   background: var(--panel-bg, var(--bg));
   color: var(--fg);
-  font-size: 11px;
+  font-size: var(--type-meta);
   box-sizing: border-box;
 }
 .analysis-filters :deep(.dom-select-trigger) {
   min-height: 0;
   height: 100%;
-  gap: 4px;
+  gap: var(--sp-1);
 }
 .analysis-filters :deep(.dom-select-chevron) {
   width: 10px;
@@ -1021,31 +1021,31 @@ function moreAction(kind) {
 .analysis-filter-check {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: var(--sp-1);
   color: var(--fg-dim);
-  font-size: 11px;
+  font-size: var(--type-meta);
   cursor: pointer;
   user-select: none;
 }
 .finding-strength {
-  font-size: 10px;
+  font-size: var(--type-micro);
   opacity: 0.85;
   font-weight: 600;
 }
 .analysis-incident-header {
   list-style: none;
-  margin: 8px 0 4px;
-  padding: 6px 10px;
-  border-radius: 6px;
+  margin: var(--sp-2) 0 var(--sp-1);
+  padding: var(--sp-1h) var(--sp-2h);
+  border-radius: var(--app-r-md);
   background: var(--app-surface-2, color-mix(in srgb, var(--fg) 5%, transparent));
   border: 1px solid var(--app-border-soft, var(--border));
   color: var(--fg);
   font-weight: 600;
-  font-size: 12px;
+  font-size: var(--type-body);
   cursor: pointer;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--sp-2);
 }
 .analysis-incident-header .incident-toggle {
   width: 1em;
@@ -1055,20 +1055,20 @@ function moreAction(kind) {
   margin-left: auto;
   font-weight: 500;
   color: var(--fg-dim);
-  font-size: 11px;
+  font-size: var(--type-meta);
 }
 .analysis-list li.in-incident {
-  margin-left: 10px;
+  margin-left: var(--sp-2h);
   border-left: 2px solid var(--app-border-soft, var(--border));
 }
 .finding-check-next {
-  font-size: 11px;
+  font-size: var(--type-meta);
   opacity: 0.9;
-  margin-top: 4px;
+  margin-top: var(--sp-1);
 }
 .finding-dismiss-reason {
-  margin-top: 4px;
-  font-size: 11px;
+  margin-top: var(--sp-1);
+  font-size: var(--type-meta);
   color: var(--fg-dim);
   font-style: italic;
 }
@@ -1086,7 +1086,7 @@ function moreAction(kind) {
   min-width: 200px;
   max-width: 70%;
   margin: 0;
-  padding: 6px;
+  padding: var(--sp-1h);
   list-style: none;
   overflow-y: auto;
   min-height: 0;
@@ -1120,17 +1120,17 @@ function moreAction(kind) {
 .analysis-list li {
   margin: 1px 0;
   line-height: 1.35;
-  font-size: 13px;
+  font-size: var(--type-lg);
   cursor: pointer;
-  border-radius: 5px;
-  padding: 5px 8px;
+  border-radius: var(--app-r-sm);
+  padding: var(--sp-1h) var(--sp-2);
 }
 
 /* Severity rides a 2px edge stripe, not the title colour — keeps list scanning
    calm while still flagging critical / warning / ok rows. */
 .analysis-list li.analysis-row {
   position: relative;
-  padding-left: 12px;
+  padding-left: var(--sp-3);
 }
 
 .analysis-list li.analysis-row::before {
@@ -1140,7 +1140,7 @@ function moreAction(kind) {
   top: 6px;
   bottom: 6px;
   width: 2px;
-  border-radius: 2px;
+  border-radius: var(--app-r-xs);
   background: transparent;
 }
 
@@ -1165,7 +1165,7 @@ function moreAction(kind) {
 }
 
 .finding-meta {
-  font-size: 11px;
+  font-size: var(--type-meta);
   color: var(--fg-dim);
   white-space: nowrap;
   overflow: hidden;
@@ -1176,9 +1176,9 @@ function moreAction(kind) {
 .analysis-list li.analysis-row .finding-title { color: var(--fg); }
 
 .analysis-empty {
-  font-size: 13px;
+  font-size: var(--type-lg);
   color: var(--fg-dim);
-  padding: 12px;
+  padding: var(--sp-3);
 }
 
 .analysis-detail {
@@ -1186,24 +1186,24 @@ function moreAction(kind) {
   overflow-y: auto;
   min-height: 0;
   min-width: 0;
-  padding: 12px 16px;
+  padding: var(--sp-3) var(--sp-4);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--sp-2);
 }
 
 .analysis-detail-empty {
   color: var(--fg-dim);
-  font-size: 13px;
+  font-size: var(--type-lg);
   text-align: center;
-  padding-top: 32px;
+  padding-top: var(--sp-6);
 }
 
 .analysis-detail-title {
   font-weight: 700;
-  font-size: 14px;
+  font-size: var(--type-xl);
   color: var(--fg);
-  padding-left: 9px;
+  padding-left: var(--sp-2h);
   border-left: 2px solid var(--app-border-soft, var(--border));
 }
 /* Warning / critical titles read in the normal colour — the edge stripe carries
@@ -1217,12 +1217,12 @@ function moreAction(kind) {
 
 .analysis-detail-body {
   line-height: 1.5;
-  font-size: 13px;
+  font-size: var(--type-lg);
   color: var(--fg);
 }
 
 .analysis-detail-meta {
-  font-size: 12px;
+  font-size: var(--type-body);
   color: var(--fg-dim);
   line-height: 1.4;
 }
@@ -1230,28 +1230,28 @@ function moreAction(kind) {
 .analysis-detail-meta.italic { font-style: italic; }
 
 .analysis-detail-checknext {
-  font-size: 12px;
+  font-size: var(--type-body);
   line-height: 1.4;
   color: var(--fg);
-  padding-left: 10px;
+  padding-left: var(--sp-2h);
   border-left: 2px solid var(--app-border-soft, var(--border));
 }
 
 .analysis-detail-rule {
   border: none;
   border-top: 1px solid var(--border);
-  margin: 4px 0;
+  margin: var(--sp-1) 0;
 }
 
 .analysis-detail-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: var(--sp-2);
 }
 
 .analysis-scope-text {
   width: 100%;
-  font-size: 12px;
+  font-size: var(--type-body);
   color: var(--fg-dim);
   line-height: 1.4;
 }
@@ -1259,8 +1259,8 @@ function moreAction(kind) {
 .analysis-footer {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 16px 12px;
+  gap: var(--sp-2);
+  padding: var(--sp-2h) var(--sp-4) var(--sp-3);
   border-top: 1px solid var(--border);
   flex: 0 0 auto;
 }
@@ -1269,7 +1269,7 @@ function moreAction(kind) {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: var(--sp-2);
 }
 
 .analysis-footer-spacer {
@@ -1283,9 +1283,9 @@ function moreAction(kind) {
 
 .analysis-popup-menu {
   min-width: 180px;
-  padding: 4px;
+  padding: var(--sp-1);
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--app-r-md);
   background: var(--panel-bg);
   color: var(--fg);
   box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
@@ -1295,13 +1295,13 @@ function moreAction(kind) {
 .analysis-popup-group {
   border-top: 1px solid var(--border);
   border-bottom: 1px solid var(--border);
-  margin: 4px 0;
-  padding: 4px 0;
+  margin: var(--sp-1) 0;
+  padding: var(--sp-1) 0;
 }
 
 .analysis-popup-label {
-  padding: 4px 10px;
-  font-size: 10px;
+  padding: var(--sp-1) var(--sp-2h);
+  font-size: var(--type-micro);
   letter-spacing: 0.4px;
   color: var(--fg-dim);
   text-transform: uppercase;
@@ -1313,9 +1313,9 @@ function moreAction(kind) {
   border: none;
   background: transparent;
   color: var(--fg);
-  border-radius: 4px;
-  padding: 6px 10px;
-  font-size: 12px;
+  border-radius: var(--app-r-sm);
+  padding: var(--sp-1h) var(--sp-2h);
+  font-size: var(--type-body);
   text-align: left;
   cursor: pointer;
 }
@@ -1337,9 +1337,9 @@ function moreAction(kind) {
   border: 1px solid var(--border);
   background: transparent;
   color: var(--fg);
-  border-radius: 6px;
-  padding: 8px 16px;
-  font-size: 12px;
+  border-radius: var(--app-r-md);
+  padding: var(--sp-2) var(--sp-4);
+  font-size: var(--type-body);
   cursor: pointer;
   min-height: 34px;
   white-space: nowrap;

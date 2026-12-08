@@ -71,10 +71,10 @@ const interpretedValue = computed(() => {
   pointer-events: none;
   background: var(--panel-bg);
   border: 1px solid var(--accent);
-  border-radius: 5px;
-  padding: 6px 10px;
+  border-radius: var(--app-r-sm);
+  padding: var(--sp-1h) var(--sp-2h);
   font-family: monospace;
-  font-size: 11px;
+  font-size: var(--type-meta);
   white-space: nowrap;
   box-shadow: 0 4px 16px rgba(0,0,0,0.4);
   transform: translate(10px, -50%);
@@ -82,7 +82,7 @@ const interpretedValue = computed(() => {
 
 .sti-row {
   display: flex;
-  gap: 8px;
+  gap: var(--sp-2);
   line-height: 1.6;
 }
 

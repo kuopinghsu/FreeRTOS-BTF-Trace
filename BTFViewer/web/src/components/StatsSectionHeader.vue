@@ -192,7 +192,7 @@ function onDragEnd() {
   letter-spacing: 0;
   white-space: nowrap;
   min-width: 0;
-  margin: 0 0 4px;
+  margin: 0 0 var(--sp-1);
   line-height: 1.35;
 }
 
@@ -226,7 +226,7 @@ function onDragEnd() {
 .stats-section-title {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--sp-1h);
   width: 100%;
   box-sizing: border-box;
   font-family: var(--font-ui, inherit);
@@ -234,7 +234,7 @@ function onDragEnd() {
   font-weight: 600;
   letter-spacing: 0.02em;
   color: var(--fg, #e0e0e0);
-  margin-bottom: 4px;
+  margin-bottom: var(--sp-1);
   min-height: 24px;
 }
 
@@ -256,7 +256,7 @@ function onDragEnd() {
   color: var(--fg-dim, #9e9e9e);
   cursor: grab;
   opacity: 0.7;
-  font-size: 12px;
+  font-size: var(--type-body);
   line-height: 1;
   user-select: none;
 }
@@ -283,7 +283,7 @@ function onDragEnd() {
   margin-left: auto;
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: var(--sp-0h);
   min-height: 22px;
 }
 
@@ -291,12 +291,12 @@ function onDragEnd() {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  font-size: 9px;
+  font-size: var(--type-micro);
   font-weight: 700;
   letter-spacing: 0.3px;
   text-transform: none;
-  border-radius: 8px;
-  padding: 2px 6px;
+  border-radius: var(--app-r-lg);
+  padding: var(--sp-0h) var(--sp-1h);
   min-height: 14px;
   line-height: 1.2;
   max-width: 7.5em;
@@ -322,16 +322,16 @@ function onDragEnd() {
   display: inline-flex;
   align-items: center;
   font-family: var(--font-ui, inherit);
-  font-size: 9.5px;
+  font-size: var(--type-micro);
   font-weight: 700;
   letter-spacing: 0.5px;
   text-transform: uppercase;
-  border-radius: 8px;
-  padding: 2px 7px;
+  border-radius: var(--app-r-lg);
+  padding: var(--sp-0h) var(--sp-2);
   min-height: 15px;
   line-height: 1.2;
   /* Soft tinted round-rect — lockstep with Desktop category badges
-     (stats_category_badge_stylesheet: border-radius:8px). */
+     (stats_category_badge_stylesheet: border-radius:UI_RADIUS_LG). */
   color: var(--badge-detail-fg, #c0c4c9);
   background: var(--badge-detail-bg, #303337);
   border: 1px solid var(--badge-detail-border, #565b61);
@@ -405,7 +405,7 @@ function onDragEnd() {
   padding: 0;
   margin: 0;
   border: none;
-  border-radius: 3px;
+  border-radius: var(--app-r-md);
   background: transparent;
   color: var(--fg-dim, #9e9e9e);
   cursor: pointer;

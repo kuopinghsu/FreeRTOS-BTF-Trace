@@ -195,8 +195,8 @@ defineExpose({ focusInput })
 .find-panel {
   display: flex;
   flex-direction: column;
-  gap: var(--sp-3, 12px);
-  padding: var(--sp-3, 12px);
+  gap: var(--sp-3);
+  padding: var(--sp-3);
   flex: 1;
   min-height: 0;
   font-family: var(--font-ui, inherit);
@@ -206,10 +206,10 @@ defineExpose({ focusInput })
 .findbar {
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 4px 4px 4px 8px;
+  gap: var(--sp-1);
+  padding: var(--sp-1) var(--sp-1) var(--sp-1) var(--sp-2);
   border: 1px solid var(--border);
-  border-radius: var(--app-r-1, 6px);
+  border-radius: var(--app-r-md, 6px);
   background: var(--app-surface-2, var(--bg));
 }
 .findbar:focus-within {
@@ -235,7 +235,7 @@ defineExpose({ focusInput })
   color: var(--fg);
   font-family: var(--font-mono, monospace);
   font-size: var(--type-meta, 11px);
-  padding: 3px 0;
+  padding: var(--sp-1) 0;
 }
 .findbar-input:focus { outline: none; }
 .findbar-input::-webkit-search-cancel-button { display: none; }
@@ -245,19 +245,19 @@ defineExpose({ focusInput })
   background: transparent;
   color: var(--fg-dim);
   cursor: pointer;
-  font-size: 15px;
+  font-size: var(--type-xl);
   line-height: 1;
-  padding: 0 4px;
+  padding: 0 var(--sp-1);
 }
 .findbar-clear:hover { color: var(--fg); }
 
 .findbar-count {
   font-family: var(--font-mono, monospace);
   font-variant-numeric: tabular-nums;
-  font-size: 10px;
+  font-size: var(--type-micro);
   color: var(--fg-dim);
   white-space: nowrap;
-  padding: 0 2px;
+  padding: 0 var(--sp-0h);
 }
 
 .findbar-step {
@@ -266,7 +266,7 @@ defineExpose({ focusInput })
   display: grid;
   place-items: center;
   border: 0;
-  border-radius: 4px;
+  border-radius: var(--app-r-sm);
   background: transparent;
   color: var(--fg-dim);
   cursor: pointer;
@@ -281,7 +281,7 @@ defineExpose({ focusInput })
 .find-mode-row {
   display: flex;
   align-items: center;
-  gap: var(--sp-2, 8px);
+  gap: var(--sp-2);
 }
 .find-mode-label {
   font-size: var(--type-meta, 11px);
@@ -290,9 +290,9 @@ defineExpose({ focusInput })
 }
 .find-mode {
   flex: 1;
-  padding: 4px 6px;
+  padding: var(--sp-1) var(--sp-1h);
   border: 1px solid var(--border);
-  border-radius: var(--app-r-1, 6px);
+  border-radius: var(--app-r-md, 6px);
   background: var(--app-surface-2, var(--bg));
   color: var(--fg);
   font-size: var(--type-body, 12px);
@@ -310,8 +310,8 @@ defineExpose({ focusInput })
   flex-direction: column;
   align-items: center;
   text-align: center;
-  gap: var(--sp-3, 12px);
-  padding: var(--sp-5, 24px) var(--sp-4, 16px);
+  gap: var(--sp-3);
+  padding: var(--sp-5) var(--sp-4);
   color: var(--fg-dim);
 }
 .find-empty > svg {
@@ -326,7 +326,7 @@ defineExpose({ focusInput })
 .find-examples {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: var(--sp-1h);
   justify-content: center;
 }
 .find-examples button {
@@ -334,9 +334,9 @@ defineExpose({ focusInput })
   background: var(--app-surface-2, transparent);
   color: var(--fg-dim);
   font-family: var(--font-mono, monospace);
-  font-size: 10px;
-  padding: 3px 8px;
-  border-radius: 999px;
+  font-size: var(--type-micro);
+  padding: var(--sp-1) var(--sp-2);
+  border-radius: var(--app-r-pill);
   cursor: pointer;
 }
 .find-examples button:hover {

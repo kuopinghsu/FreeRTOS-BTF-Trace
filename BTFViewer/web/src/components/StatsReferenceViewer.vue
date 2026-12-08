@@ -391,8 +391,8 @@ defineExpose({ openSection, close })
   height: 46px;
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 0 10px;
+  gap: var(--sp-1h);
+  padding: 0 var(--sp-2h);
   border-bottom: 1px solid var(--border);
   background: var(--app-surface-2, var(--panel-bg));
 }
@@ -404,7 +404,7 @@ defineExpose({ openSection, close })
   color: var(--fg-dim);
   width: 26px;
   height: 26px;
-  border-radius: 6px;
+  border-radius: var(--app-r-md);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -428,10 +428,10 @@ defineExpose({ openSection, close })
   background: transparent;
   color: var(--fg-dim);
   height: 26px;
-  padding: 0 9px;
-  border-radius: 6px;
+  padding: 0 var(--sp-2h);
+  border-radius: var(--app-r-md);
   font-family: var(--font-ui);
-  font-size: 11px;
+  font-size: var(--type-meta);
   font-weight: 600;
   cursor: pointer;
   flex: 0 0 auto;
@@ -445,7 +445,7 @@ defineExpose({ openSection, close })
 .stats-ref-breadcrumb {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 11.5px;
+  font-size: var(--type-meta);
   color: var(--fg-dim);
   white-space: nowrap;
   overflow: hidden;
@@ -458,11 +458,11 @@ defineExpose({ openSection, close })
   height: 26px;
   background: var(--bg);
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--app-r-md);
   color: var(--fg);
   font-family: var(--font-ui);
-  font-size: 11.5px;
-  padding: 0 10px;
+  font-size: var(--type-meta);
+  padding: 0 var(--sp-2h);
   outline: none;
 }
 
@@ -477,12 +477,12 @@ defineExpose({ openSection, close })
   flex: 0 0 auto;
   border-right: 1px solid var(--border);
   overflow-y: auto;
-  padding: 10px 0;
+  padding: var(--sp-2h) 0;
 }
 
 .stats-ref-toc-cat {
-  padding: 7px 10px;
-  font-size: 10px;
+  padding: var(--sp-2) var(--sp-2h);
+  font-size: var(--type-micro);
   font-weight: 700;
   letter-spacing: 0.07em;
   text-transform: uppercase;
@@ -490,11 +490,11 @@ defineExpose({ openSection, close })
 }
 
 .stats-ref-toc-row {
-  padding: 5px 10px 5px 14px;
-  border-radius: 5px;
-  margin: 0 4px;
+  padding: var(--sp-1h) var(--sp-2h) var(--sp-1h) var(--sp-4);
+  border-radius: var(--app-r-sm);
+  margin: 0 var(--sp-1);
   cursor: pointer;
-  font-size: 11.5px;
+  font-size: var(--type-meta);
   color: var(--fg-dim);
   line-height: 1.3;
 }
@@ -516,11 +516,11 @@ defineExpose({ openSection, close })
 }
 
 .stats-ref-toc-subrow {
-  padding: 4px 10px 4px 28px;
-  border-radius: 5px;
-  margin: 0 4px;
+  padding: var(--sp-1) var(--sp-2h) var(--sp-1) var(--sp-6);
+  border-radius: var(--app-r-sm);
+  margin: 0 var(--sp-1);
   cursor: pointer;
-  font-size: 10.5px;
+  font-size: var(--type-micro);
   color: var(--fg-dim);
   line-height: 1.3;
   opacity: 0.85;

@@ -1396,7 +1396,7 @@ async function onTestAi() {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 24px;
+  padding: var(--sp-5);
 }
 .settings-overlay-free {
   display: block;
@@ -1405,7 +1405,7 @@ async function onTestAi() {
 .settings-dialog {
   background: var(--bg);
   border: 1px solid var(--app-border-soft, var(--border));
-  border-radius: 14px;
+  border-radius: var(--app-r-xl);
   /* Fixed size for every settings group — tab switches must not resize.
      Wide enough for AI controls at 2× the desktop 240px field width. */
   width: min(780px, 94vw);
@@ -1426,7 +1426,7 @@ async function onTestAi() {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 13px 14px 13px 18px;
+  padding: var(--sp-3) var(--sp-4) var(--sp-3) var(--sp-4h);
   border-bottom: 1px solid var(--app-border-soft, var(--border));
   background: color-mix(in srgb, var(--panel-bg) 60%, var(--bg));
   cursor: grab;
@@ -1437,7 +1437,7 @@ async function onTestAi() {
 }
 .settings-title {
   font-weight: 650;
-  font-size: 15px;
+  font-size: var(--type-xl);
   letter-spacing: 0.01em;
 }
 .settings-body {
@@ -1450,8 +1450,8 @@ async function onTestAi() {
   flex: 0 0 148px;
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  padding: 12px 10px;
+  gap: var(--sp-1);
+  padding: var(--sp-3) var(--sp-2h);
   border-right: 1px solid var(--app-border-soft, var(--border));
   background: color-mix(in srgb, var(--panel-bg) 80%, var(--bg));
 }
@@ -1459,13 +1459,13 @@ async function onTestAi() {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: var(--sp-2h);
   border: none;
   background: transparent;
   color: var(--fg-dim);
   text-align: left;
-  padding: 8px 10px;
-  border-radius: 8px;
+  padding: var(--sp-2) var(--sp-2h);
+  border-radius: var(--app-r-lg);
   font-size: var(--ui-font-size);
   cursor: pointer;
   transition: background 0.14s ease, color 0.14s ease;
@@ -1501,21 +1501,21 @@ async function onTestAi() {
   transform: translateY(-50%);
   width: 3px;
   height: 18px;
-  border-radius: 0 3px 3px 0;
+  border-radius: 0 var(--app-r-xs) var(--app-r-xs) 0;
   background: var(--accent);
 }
 .settings-content {
   flex: 1;
   overflow: auto;
-  padding: 18px 22px 20px;
+  padding: var(--sp-4h) var(--sp-5) var(--sp-4h);
 }
 .settings-page {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--sp-2);
 }
 .settings-page--ai {
-  gap: 8px;
+  gap: var(--sp-2);
   max-width: 100%;
   /* Double the desktop wide-combo (240px); all AI fields share this width. */
   --ai-control-width: 480px;
@@ -1523,13 +1523,13 @@ async function onTestAi() {
 .settings-form {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: var(--sp-2h);
   width: 100%;
 }
 .settings-form-row {
   display: grid;
   grid-template-columns: 110px var(--ai-control-width, 480px);
-  column-gap: 12px;
+  column-gap: var(--sp-3);
   align-items: center;
   width: 100%;
   justify-content: start;
@@ -1552,12 +1552,12 @@ async function onTestAi() {
   padding-top: 1px;
 }
 .settings-form-row--top .settings-form-label {
-  padding-top: 6px;
+  padding-top: var(--sp-1h);
 }
 .settings-form-field {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: var(--sp-1);
   min-width: 0;
   width: 100%;
 }
@@ -1587,9 +1587,9 @@ async function onTestAi() {
 .settings-section {
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin: 18px 0 8px;
-  font-size: 11px;
+  gap: var(--sp-2h);
+  margin: var(--sp-4h) 0 var(--sp-2);
+  font-size: var(--type-meta);
   font-weight: 700;
   letter-spacing: 0.06em;
   text-transform: uppercase;
@@ -1608,7 +1608,7 @@ async function onTestAi() {
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 6px;
+  gap: var(--sp-1h);
   width: var(--ai-control-width, 480px);
   max-width: 100%;
   min-width: 0;
@@ -1616,37 +1616,37 @@ async function onTestAi() {
 }
 .settings-auth-status {
   margin: 0;
-  font-size: 11px;
+  font-size: var(--type-meta);
   line-height: 1.4;
   color: var(--fg-dim);
   word-break: break-word;
 }
 .settings-help {
-  margin: 4px 0 0;
-  font-size: 11px;
+  margin: var(--sp-1) 0 0;
+  font-size: var(--type-meta);
   line-height: 1.45;
   color: var(--fg-dim);
   word-break: break-word;
   overflow-wrap: anywhere;
 }
 .settings-help code {
-  font-size: 10px;
+  font-size: var(--type-micro);
   background: rgba(127, 127, 127, 0.15);
-  padding: 0 3px;
-  border-radius: 3px;
+  padding: 0 var(--sp-1);
+  border-radius: var(--app-r-xs);
 }
 .settings-ai-test {
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 6px;
-  margin-top: 4px;
+  gap: var(--sp-1h);
+  margin-top: var(--sp-1);
   width: 100%;
 }
 .settings-ai-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: var(--sp-2);
   align-items: center;
 }
 .settings-file-input {
@@ -1655,13 +1655,13 @@ async function onTestAi() {
 .settings-test-status {
   margin: 0;
   min-height: 40px;
-  font-size: 11px;
+  font-size: var(--type-meta);
   line-height: 1.45;
   color: var(--fg-dim);
   word-break: break-word;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
-  padding: 4px 0;
+  padding: var(--sp-1) 0;
 }
 .settings-test-status.ok { color: #1e8449; }
 .settings-test-status.error { color: #c0392b; }
@@ -1669,21 +1669,21 @@ async function onTestAi() {
   display: grid;
   grid-template-columns: 1fr 110px 36px;
   align-items: center;
-  gap: 10px;
+  gap: var(--sp-2h);
   font-size: var(--ui-font-size);
 }
 .settings-row.col {
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 4px;
+  gap: var(--sp-1);
   width: 100%;
 }
 .settings-row.col .settings-label {
   flex: 0 0 auto;
   line-height: 1.3;
   color: var(--fg-dim);
-  font-size: 12px;
+  font-size: var(--type-body);
   text-align: left;
 }
 .settings-row.col .settings-input.wide,
@@ -1697,12 +1697,12 @@ async function onTestAi() {
 .settings-textarea {
   width: 100%;
   min-height: 72px;
-  padding: 8px 10px;
+  padding: var(--sp-2) var(--sp-2h);
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: var(--app-r-md);
   background: var(--bg);
   color: var(--fg);
-  font-size: 12px;
+  font-size: var(--type-body);
   font-family: var(--font-mono, monospace);
   resize: vertical;
   transition: border-color 0.14s ease, box-shadow 0.14s ease;
@@ -1720,9 +1720,9 @@ async function onTestAi() {
 }
 .settings-input {
   width: 110px;
-  padding: 5px 10px;
+  padding: var(--sp-1h) var(--sp-2h);
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: var(--app-r-sm);
   background: var(--tb-bg);
   color: var(--fg);
   font-size: var(--ui-font-size);
@@ -1742,7 +1742,7 @@ async function onTestAi() {
 .settings-model-wrap {
   display: flex;
   align-items: stretch;
-  gap: 6px;
+  gap: var(--sp-1h);
   width: 100%;
   max-width: 280px;
   grid-column: 2 / 4;
@@ -1773,7 +1773,7 @@ async function onTestAi() {
   flex: 1;
   min-width: 0;
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: var(--app-r-md);
   background: var(--tb-bg);
   transition: border-color 0.14s ease, box-shadow 0.14s ease;
 }
@@ -1786,7 +1786,7 @@ async function onTestAi() {
   flex: 1;
   min-width: 0;
   width: 100%;
-  padding: 4px 4px 4px 8px;
+  padding: var(--sp-1) var(--sp-1) var(--sp-1) var(--sp-2);
   border: 0;
   background: transparent;
   color: var(--fg);
@@ -1811,20 +1811,20 @@ async function onTestAi() {
 }
 .settings-combo-list {
   margin: 0;
-  padding: 5px;
+  padding: var(--sp-1h);
   list-style: none;
   overflow: auto;
   background: var(--tb-bg);
   color: var(--fg);
   border: 1px solid var(--app-border-soft, var(--border));
-  border-radius: 9px;
+  border-radius: var(--app-r-lg);
   box-shadow: 0 16px 40px -10px rgba(0, 0, 0, 0.4),
               0 0 0 1px color-mix(in srgb, var(--fg) 5%, transparent);
   font-size: var(--ui-font-size);
 }
 .settings-combo-list li {
-  padding: 6px 10px;
-  border-radius: 6px;
+  padding: var(--sp-1h) var(--sp-2h);
+  border-radius: var(--app-r-md);
   cursor: pointer;
   white-space: normal;
   overflow-wrap: anywhere;
@@ -1846,7 +1846,7 @@ async function onTestAi() {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: 7px;
+  border-radius: var(--app-r-md);
   border: 1px solid var(--border);
   background: var(--tb-bg);
   color: var(--fg);
@@ -1862,19 +1862,19 @@ async function onTestAi() {
 }
 .settings-unit {
   color: var(--fg-dim);
-  font-size: 12px;
+  font-size: var(--type-body);
   min-width: 36px;
 }
 .settings-check {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: var(--sp-2h);
   font-size: var(--ui-font-size);
   color: var(--fg);
   cursor: pointer;
 }
 .settings-check.indent {
-  padding-left: 12px;
+  padding-left: var(--sp-3);
 }
 /* Checkbox → toggle switch */
 .settings-check input[type="checkbox"] {
@@ -1885,7 +1885,7 @@ async function onTestAi() {
   width: 34px;
   height: 20px;
   margin: 0;
-  border-radius: 999px;
+  border-radius: var(--app-r-pill);
   background: color-mix(in srgb, var(--fg-dim) 45%, transparent);
   border: 1px solid var(--app-border-soft, var(--border));
   cursor: pointer;
@@ -1918,8 +1918,8 @@ async function onTestAi() {
 .settings-footer {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 12px 16px 14px;
+  gap: var(--sp-2h);
+  padding: var(--sp-3) var(--sp-4) var(--sp-4);
   border-top: 1px solid var(--app-border-soft, var(--border));
   background: color-mix(in srgb, var(--panel-bg) 60%, var(--bg));
 }
@@ -1927,8 +1927,8 @@ async function onTestAi() {
   flex: 1;
 }
 .settings-btn {
-  border-radius: 8px;
-  padding: 7px 18px;
+  border-radius: var(--app-r-lg);
+  padding: var(--sp-2) var(--sp-4h);
   font-size: var(--ui-font-size);
   font-weight: 550;
   cursor: pointer;

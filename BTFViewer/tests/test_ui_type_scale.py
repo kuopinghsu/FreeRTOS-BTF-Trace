@@ -1,0 +1,118 @@
+"""Settings → UI font size scales desktop stylesheet text (web type-scale parity)."""
+from __future__ import annotations
+
+import ast
+import os
+import re
+import sys
+import unittest
+from pathlib import Path
+
+BTF_ROOT = Path(__file__).resolve().parents[1]
+if str(BTF_ROOT) not in sys.path:
+    sys.path.insert(0, str(BTF_ROOT))
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from btf_viewer_pkg._bootstrap import install  # noqa: E402
+
+install()
+
+from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
+
+from btf_viewer_pkg import config as _config  # noqa: E402
+from btf_viewer_pkg.config import (  # noqa: E402
+    UI_FONT_SIZE,
+    UI_TEXT_MIN_PX,
+    _set_ui_px_font_size,
+    _ui_px,
+)
+from btf_viewer_pkg.mainwindow import (  # noqa: E402
+    _UI_PX_FIXED_PROP,
+    _rescale_stale_px_stylesheets,
+    _snapshot_px_stylesheets,
+)
+
+PKG = BTF_ROOT / "btf_viewer_pkg"
+# Qt widget modules. Exported HTML reports keep fixed sizes on purpose.
+QT_MODULES = ("ai_assistant.py", "stats.py", "mainwindow.py", "demo_inapp.py")
+EXPORT_FUNCS = {"write_statistics_html_report"}
+PX = re.compile(r"font-size\s*:\s*\d+(?:\.\d+)?px")
+
+
+class UiPxHelperTests(unittest.TestCase):
+    def tearDown(self) -> None:
+        _set_ui_px_font_size(UI_FONT_SIZE)
+
+    def test_default_size_keeps_reference_px(self) -> None:
+        _set_ui_px_font_size(UI_FONT_SIZE)
+        self.assertEqual(_ui_px(11), "11px")
+        self.assertEqual(_ui_px(13), "13px")
+
+    def test_scales_with_ui_font_and_keeps_floor(self) -> None:
+        _set_ui_px_font_size(UI_FONT_SIZE * 1.5)
+        self.assertEqual(_ui_px(12), "18px")
+        _set_ui_px_font_size(6)
+        self.assertEqual(_ui_px(11), f"{UI_TEXT_MIN_PX}px")
+        self.assertEqual(_ui_px(9), f"{UI_TEXT_MIN_PX}px")
+
+    def test_settings_view_model_publishes_size(self) -> None:
+        from btf_viewer_pkg.mvvm.app_settings import AppSettingsViewModel
+        vm = AppSettingsViewModel()
+        vm.ui_font_size = 12
+        self.assertEqual(_config._UI_PX_FONT_PT, 12)
+
+
+class NoFixedPxInQtModulesTests(unittest.TestCase):
+    def test_qt_stylesheets_use_ui_px(self) -> None:
+        offenders = []
+        for name in QT_MODULES:
+            src = (PKG / name).read_text(encoding="utf-8")
+            skip = []
+            for node in ast.walk(ast.parse(src)):
+                if isinstance(node, ast.FunctionDef) and node.name in EXPORT_FUNCS:
+                    skip.append((node.lineno, node.end_lineno))
+            for i, line in enumerate(src.splitlines(), 1):
+                if PX.search(line) and not any(a <= i <= b for a, b in skip):
+                    offenders.append(f"{name}:{i}: {line.strip()[:80]}")
+        self.assertEqual(offenders, [])
+
+
+class StaleStylesheetRescaleTests(unittest.TestCase):
+    _app: QApplication | None = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._app = QApplication.instance() or QApplication([])
+
+    def _label(self, ss: str) -> QLabel:
+        lbl = QLabel("x")
+        lbl.setStyleSheet(ss)
+        self.addCleanup(lbl.deleteLater)
+        return lbl
+
+    def test_stale_restyled_and_fixed_widgets(self) -> None:
+        stale = self._label("color:#888; font-size:11px;")
+        restyled = self._label("font-size:11px;")
+        fixed = self._label("font-size:20px;")
+        fixed.setProperty(_UI_PX_FIXED_PROP, True)
+        before = _snapshot_px_stylesheets()
+        restyled.setStyleSheet("font-size:16px;")  # its own hook ran
+        _rescale_stale_px_stylesheets(before, 8, 12)
+        self.assertEqual(stale.styleSheet(), "color:#888; font-size:16px;")
+        self.assertEqual(restyled.styleSheet(), "font-size:16px;")
+        self.assertEqual(fixed.styleSheet(), "font-size:20px;")
+
+    def test_round_trip_restores_original_sizes(self) -> None:
+        lbl = self._label("font-size:11px; padding:2px;")
+        tiny = self._label("font-size:9px;")
+        for old, new in ((8, 13), (13, 7), (7, 8)):
+            _rescale_stale_px_stylesheets(_snapshot_px_stylesheets(), old, new)
+        # Scaled from the stored original each time, so no rounding drift.
+        self.assertEqual(lbl.styleSheet(), "font-size:11px; padding:2px;")
+        # Text is never rescaled below the readability floor.
+        self.assertEqual(tiny.styleSheet(), f"font-size:{UI_TEXT_MIN_PX}px;")
+
+
+if __name__ == "__main__":
+    unittest.main()

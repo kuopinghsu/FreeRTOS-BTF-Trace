@@ -22,6 +22,26 @@ export {
   CPU_LOAD_ROW_H,
 }
 
+/** Fit the largest readable grid-label set above its grid lines. */
+export function cpuLoadGridLabels(height, uiFontSize) {
+  // Match --type-micro and allow room for the monospace font's full line box.
+  const labelHeight = Math.max(10, uiFontSize * 0.84) * 1.2
+  const halfLabel = labelHeight / 2
+  const sets = [[0, 25, 50, 75], [0, 50], [50], [25], [0]]
+  for (const set of sets) {
+    const labels = set.map(pct => ({
+      pct,
+      label: String(pct),
+      y: height * (1 - pct / 100) - 2 - halfLabel,
+    }))
+    if (labels.every(({ y }, i) => (
+      y - halfLabel >= 0 && y + halfLabel <= height
+      && (i === 0 || labels[i - 1].y - y >= labelHeight + 1)
+    ))) return labels
+  }
+  return []
+}
+
 export function cpuLoadRowsViewportHeight(
   visibleRows = CPU_LOAD_MAX_VISIBLE_ROWS,
   allExpanded = true,

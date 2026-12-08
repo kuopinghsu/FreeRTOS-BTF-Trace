@@ -11422,7 +11422,7 @@ defineExpose({
   display: flex;
   flex-direction: column;
   padding: 0;
-  font-size: 11px;
+  font-size: var(--type-meta);
   font-family: monospace;
   overflow: hidden;
   flex: 1;
@@ -11433,9 +11433,9 @@ defineExpose({
 .stats-scope-row {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: var(--sp-1);
   margin: 0;
-  padding: 8px 10px 6px;
+  padding: var(--sp-2) var(--sp-2h) var(--sp-1h);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
@@ -11444,7 +11444,7 @@ defineExpose({
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 8px 10px;
+  padding: var(--sp-2) var(--sp-2h);
 }
 
 /* ---- Investigation-category filter pills ---- */
@@ -11452,8 +11452,8 @@ defineExpose({
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
-  padding: 7px 10px;
+  gap: var(--sp-1h);
+  padding: var(--sp-2) var(--sp-2h);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
@@ -11461,16 +11461,16 @@ defineExpose({
 .stats-cat-pill {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: var(--sp-1h);
   border: 1px solid var(--border);
   background: transparent;
   color: var(--fg-dim);
   font-family: var(--font-ui, inherit);
-  font-size: 10px;
+  font-size: var(--type-micro);
   font-weight: 600;
   letter-spacing: 0.02em;
-  padding: 3px 8px;
-  border-radius: 999px;
+  padding: var(--sp-1) var(--sp-2);
+  border-radius: var(--app-r-pill);
   cursor: pointer;
 }
 .stats-cat-pill:hover { color: var(--fg); }
@@ -11478,7 +11478,7 @@ defineExpose({
 .stats-cat-count {
   font-family: var(--font-mono, monospace);
   font-variant-numeric: tabular-nums;
-  font-size: 9px;
+  font-size: var(--type-micro);
   opacity: 0.75;
 }
 
@@ -11500,10 +11500,10 @@ defineExpose({
   background: transparent;
   color: var(--accent);
   font-family: var(--font-ui, inherit);
-  font-size: 10px;
+  font-size: var(--type-micro);
   font-weight: 600;
   cursor: pointer;
-  padding: 3px 4px;
+  padding: var(--sp-1) var(--sp-1);
 }
 .stats-cat-clear:hover { text-decoration: underline; }
 
@@ -11522,12 +11522,12 @@ defineExpose({
 .stats-scope-top {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--sp-2);
 }
 
 .stats-scope-actions {
   display: flex;
-  gap: 2px;
+  gap: var(--sp-0h);
   margin-left: auto;
   flex-shrink: 0;
   align-items: center;
@@ -11544,12 +11544,12 @@ defineExpose({
 .stats-section-find-input {
   width: 100%;
   box-sizing: border-box;
-  padding: 3px 8px;
+  padding: var(--sp-1) var(--sp-2);
   border: 1px solid var(--border, #555);
-  border-radius: 4px;
+  border-radius: var(--app-r-sm);
   background: var(--panel-bg, transparent);
   color: var(--fg);
-  font-size: 11px;
+  font-size: var(--type-meta);
   line-height: 1.3;
 }
 
@@ -11568,17 +11568,17 @@ defineExpose({
   max-height: 14rem;
   overflow: auto;
   margin: 0;
-  padding: 2px 0;
+  padding: var(--sp-0h) 0;
   list-style: none;
   background: var(--panel-bg, #1e1e1e);
   border: 1px solid var(--border, #555);
-  border-radius: 4px;
+  border-radius: var(--app-r-sm);
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
 }
 
 .stats-section-find-item {
-  padding: 4px 8px;
-  font-size: 11px;
+  padding: var(--sp-1) var(--sp-2);
+  font-size: var(--type-meta);
   color: var(--fg);
   cursor: pointer;
   white-space: nowrap;
@@ -11600,8 +11600,8 @@ defineExpose({
   border: none;
   background: transparent;
   color: var(--fg-dim);
-  padding: 2px 4px;
-  border-radius: 3px;
+  padding: var(--sp-0h) var(--sp-1);
+  border-radius: var(--app-r-md);
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -11630,7 +11630,7 @@ defineExpose({
 .stats-scope-check {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--sp-1h);
   color: var(--fg);
   font-size: var(--type-meta, 11px);
   cursor: pointer;
@@ -11651,9 +11651,9 @@ defineExpose({
 
 .stats-scope-filtered {
   display: inline-block;
-  margin-left: 6px;
-  padding: 0 6px;
-  border-radius: 999px;
+  margin-left: var(--sp-1h);
+  padding: 0 var(--sp-1h);
+  border-radius: var(--app-r-pill);
   border: 1px solid var(--accent);
   color: var(--fg);
   font-size: var(--type-meta, 11px);
@@ -11678,24 +11678,24 @@ defineExpose({
 .stats-sep {
   height: 1px;
   background: var(--border);
-  margin: 6px 0;
+  margin: var(--sp-1h) 0;
   flex-shrink: 0;
 }
 
 .stats-summary .summary-sep {
-  margin: 3px 0;
+  margin: var(--sp-1) 0;
 }
 
 .stats-section-title {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: var(--sp-1);
   font-size: var(--type-meta, 11px);
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.05em;
   color: var(--fg-dim);
-  margin-bottom: 4px;
+  margin-bottom: var(--sp-1);
 }
 
 .stats-section-title.collapsible {
@@ -11733,9 +11733,9 @@ defineExpose({
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  margin: 0 0 6px;
-  font-size: 11px;
+  gap: var(--sp-1h);
+  margin: 0 0 var(--sp-1h);
+  font-size: var(--type-meta);
   color: var(--fg-dim);
 }
 .migration-summary-text,
@@ -11748,9 +11748,9 @@ defineExpose({
   border: 1px solid var(--border);
   background: transparent;
   color: var(--fg);
-  border-radius: 4px;
-  padding: 2px 8px;
-  font-size: 11px;
+  border-radius: var(--app-r-md);
+  padding: var(--sp-0h) var(--sp-2);
+  font-size: var(--type-meta);
 }
 .migration-summary-btn:disabled {
   opacity: 0.45;
@@ -11762,7 +11762,7 @@ defineExpose({
   font-size: var(--type-meta, 11px);
   font-style: italic;
   line-height: 1.4;
-  margin: 0 0 4px;
+  margin: 0 0 var(--sp-1);
 }
 
 .stats-settings-link {
@@ -11784,7 +11784,7 @@ defineExpose({
 }
 
 .priority-hint {
-  margin: 0 0 6px;
+  margin: 0 0 var(--sp-1h);
   line-height: 1.35;
 }
 
@@ -11818,7 +11818,7 @@ defineExpose({
   color: #E85D5D;
 }
 .sync-issue-row td { color: #E8C84A; }
-.sync-issues-wrap { margin-top: 6px; }
+.sync-issues-wrap { margin-top: var(--sp-1h); }
 .sync-issues-table td.sync-status-error,
 .sync-issues-table td.sync-status-warning { font-weight: 600; }
 
@@ -11826,8 +11826,8 @@ defineExpose({
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  padding: 4px 0 2px;
+  gap: var(--sp-1h);
+  padding: var(--sp-1) 0 var(--sp-0h);
 }
 .health-banner-row .health-banner {
   flex: 1 1 auto;
@@ -11835,8 +11835,8 @@ defineExpose({
   padding: 0;
 }
 .health-banner {
-  font-size: 11px;
-  padding: 4px 0 2px;
+  font-size: var(--type-meta);
+  padding: var(--sp-1) 0 var(--sp-0h);
   font-weight: 500;
 }
 .health-banner.health-good { color: #5FCF6F; }
@@ -11848,8 +11848,8 @@ defineExpose({
   display: inline-block;
   font-size: var(--type-meta, 11px);
   font-weight: 700;
-  padding: 1px 4px;
-  border-radius: 3px;
+  padding: 1px var(--sp-1);
+  border-radius: var(--app-r-xs);
   cursor: help;
   letter-spacing: 0.03em;
 }
@@ -11867,20 +11867,20 @@ defineExpose({
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
+  gap: var(--sp-1);
 }
 .tick-dist-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: var(--sp-1h);
   background: var(--tick-dist-bg);
   border: 1px solid var(--tick-dist-border);
-  border-radius: 4px;
+  border-radius: var(--app-r-md);
   color: var(--tick-dist-fg);
   cursor: pointer;
-  font-size: 11px;
+  font-size: var(--type-meta);
   font-weight: 600;
-  padding: 3px 8px;
+  padding: var(--sp-1) var(--sp-2);
   flex-shrink: 0;
 }
 .tick-dist-icon {
@@ -11902,7 +11902,7 @@ defineExpose({
 .stats-util-scroll {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: var(--sp-1);
   flex-shrink: 0;
   width: 100%;
   box-sizing: border-box;
@@ -11912,7 +11912,7 @@ defineExpose({
 .task-stat-row {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: var(--sp-1h);
   height: 16px;
   min-height: 16px;
   max-height: 16px;
@@ -11961,7 +11961,7 @@ defineExpose({
 .prog-bar {
   flex: 1 1 0;
   height: 8px;
-  border-radius: 4px;
+  border-radius: var(--app-r-sm);
   background: var(--border);
   overflow: hidden;
   min-width: 24px;
@@ -11970,7 +11970,7 @@ defineExpose({
 .prog-fill {
   height: 100%;
   background: #5FCF6F;
-  border-radius: 4px;
+  border-radius: var(--app-r-sm);
   transition: width 0.2s;
 }
 
@@ -11999,7 +11999,7 @@ defineExpose({
 
 .stats-table-wrap {
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--app-r-md);
   overflow: auto;
 }
 
@@ -12008,7 +12008,7 @@ defineExpose({
   flex-shrink: 0;
   cursor: row-resize;
   position: relative;
-  margin-top: 2px;
+  margin-top: var(--sp-0h);
 }
 
 .stats-section-resizer::before {
@@ -12050,7 +12050,7 @@ defineExpose({
 
 .stats-table th,
 .stats-table td {
-  padding: 3px 5px;
+  padding: var(--sp-1) var(--sp-1h);
   border-bottom: 1px solid var(--border);
   text-align: right;
   white-space: nowrap;
@@ -12147,8 +12147,8 @@ defineExpose({
 .stats-export-row {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 6px 10px 8px;
+  gap: var(--sp-1);
+  padding: var(--sp-1h) var(--sp-2h) var(--sp-2);
   border-top: 1px solid var(--border);
   flex-shrink: 0;
 }
@@ -12156,8 +12156,8 @@ defineExpose({
 .stats-export-anon {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  font-size: 11px;
+  gap: var(--sp-1h);
+  font-size: var(--type-meta);
   color: var(--fg-dim);
   cursor: pointer;
   user-select: none;
@@ -12173,13 +12173,13 @@ defineExpose({
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  padding: 3px 8px;
+  gap: var(--sp-1h);
+  padding: var(--sp-1) var(--sp-2);
   background: transparent;
   border: 1px solid var(--border);
-  border-radius: 4px;
+  border-radius: var(--app-r-md);
   color: var(--fg-dim);
-  font-size: 11px;
+  font-size: var(--type-meta);
   cursor: pointer;
 }
 
@@ -12192,8 +12192,8 @@ defineExpose({
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 6px;
-  padding: 4px 0 8px;
+  gap: var(--sp-1h);
+  padding: var(--sp-1) 0 var(--sp-2);
 }
 
 .stats-tool-btn {
@@ -12201,13 +12201,13 @@ defineExpose({
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  padding: 3px 8px;
+  gap: var(--sp-1h);
+  padding: var(--sp-1) var(--sp-2);
   background: transparent;
   border: 1px solid var(--border);
-  border-radius: 4px;
+  border-radius: var(--app-r-md);
   color: var(--fg);
-  font-size: 11px;
+  font-size: var(--type-meta);
   white-space: nowrap;
   cursor: pointer;
 }
@@ -12251,7 +12251,7 @@ defineExpose({
   flex-direction: column;
   background: var(--panel-bg);
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: var(--app-r-xl);
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
   overflow: hidden;
 }
@@ -12260,8 +12260,8 @@ defineExpose({
 .plot-dialog-footer {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 12px 14px;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4);
 }
 
 .plot-dialog-header {
@@ -12277,7 +12277,7 @@ defineExpose({
 }
 
 .plot-dialog-title {
-  font-size: 14px;
+  font-size: var(--type-xl);
   font-weight: 700;
   color: var(--fg);
 }
@@ -12291,8 +12291,8 @@ defineExpose({
   border: 1px solid var(--border);
   background: transparent;
   color: var(--fg);
-  border-radius: 6px;
-  padding: 6px 10px;
+  border-radius: var(--app-r-md);
+  padding: var(--sp-1h) var(--sp-2h);
   cursor: pointer;
 }
 
@@ -12303,8 +12303,8 @@ defineExpose({
 .plot-tab-row {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 0 14px 10px;
+  gap: var(--sp-1h);
+  padding: 0 var(--sp-4) var(--sp-2h);
   border-bottom: 1px solid var(--border);
 }
 
@@ -12313,9 +12313,9 @@ defineExpose({
   border-bottom: 2px solid var(--border);
   background: transparent;
   color: var(--fg);
-  border-radius: 6px;
-  padding: 4px 12px 3px;
-  font-size: 12px;
+  border-radius: var(--app-r-md);
+  padding: var(--sp-1) var(--sp-3) var(--sp-1);
+  font-size: var(--type-body);
   font-weight: 600;
   cursor: pointer;
 }
@@ -12334,9 +12334,9 @@ defineExpose({
 .plot-scope-banner {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 10px 14px;
-  font-size: 11px;
+  gap: var(--sp-2h);
+  padding: var(--sp-2h) var(--sp-4);
+  font-size: var(--type-meta);
   line-height: 1.35;
 }
 
@@ -12358,8 +12358,8 @@ defineExpose({
   text-transform: uppercase;
   letter-spacing: 0.05em;
   font-size: var(--type-meta, 11px);
-  padding: 3px 8px;
-  border-radius: 4px;
+  padding: var(--sp-1) var(--sp-2);
+  border-radius: var(--app-r-sm);
 }
 
 .plot-scope-cursor .plot-scope-badge {
@@ -12385,14 +12385,14 @@ defineExpose({
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 12px 14px;
+  gap: var(--sp-2h);
+  padding: var(--sp-3) var(--sp-4);
   overflow: auto;
 }
 
 .plot-card {
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--app-r-lg);
   background: color-mix(in srgb, var(--panel-bg) 70%, var(--bg));
   overflow: hidden;
 }
@@ -12412,9 +12412,9 @@ defineExpose({
   align-items: center;
   justify-content: center;
   min-height: 160px;
-  padding: 24px 16px;
+  padding: var(--sp-5) var(--sp-4);
   color: var(--fg-dim);
-  font-size: 12px;
+  font-size: var(--type-body);
   font-style: italic;
   text-align: center;
 }
@@ -12426,27 +12426,27 @@ defineExpose({
 .plot-histogram-toolbar {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: var(--sp-3);
   flex-wrap: wrap;
-  padding: 6px 8px 4px;
+  padding: var(--sp-1h) var(--sp-2) var(--sp-1);
 }
 
 .plot-scale-label {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 11px;
+  gap: var(--sp-1h);
+  font-size: var(--type-meta);
   color: var(--fg-dim);
 }
 
 .plot-scale-select {
-  font-size: 11px;
+  font-size: var(--type-meta);
   font-family: inherit;
   color: var(--fg);
   background: var(--bg);
   border: 1px solid var(--border);
-  border-radius: 4px;
-  padding: 2px 6px;
+  border-radius: var(--app-r-sm);
+  padding: var(--sp-0h) var(--sp-1h);
 }
 
 .plot-histogram-caption {
@@ -12488,7 +12488,7 @@ defineExpose({
 }
 
 .plot-crosshair-tip-text {
-  font-size: 11px;
+  font-size: var(--type-meta);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   fill: var(--fg);
 }
@@ -12505,7 +12505,7 @@ defineExpose({
 
 .plot-axis-text,
 .plot-ref-text {
-  font-size: 11px;
+  font-size: var(--type-meta);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
@@ -12522,23 +12522,23 @@ defineExpose({
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 4px;
-  padding: 4px 0 8px;
+  gap: var(--sp-1);
+  padding: var(--sp-1) 0 var(--sp-2);
 }
 
 .distrib-selectors {
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 6px;
+  gap: var(--sp-1h);
   min-width: 0;
 }
 
 .distrib-selectors label {
   display: flex;
   align-items: center;
-  gap: 6px;
-  font-size: 12px;
+  gap: var(--sp-1h);
+  font-size: var(--type-body);
   flex: 1 1 0;
   min-width: 0;
 }
@@ -12552,7 +12552,7 @@ defineExpose({
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 6px;
+  gap: var(--sp-1h);
 }
 
 .distrib-actions .stats-tool-btn {
@@ -12562,7 +12562,7 @@ defineExpose({
 
 .distrib-hist {
   min-height: 200px;
-  margin-top: 4px;
+  margin-top: var(--sp-1);
 }
 
 .distrib-hist-svg {
@@ -12578,8 +12578,8 @@ defineExpose({
 }
 
 .stats-stale-banner {
-  padding: 6px 10px;
-  font-size: 11px;
+  padding: var(--sp-1h) var(--sp-2h);
+  font-size: var(--type-meta);
   color: #e6a23c;
   background: rgba(230, 162, 60, 0.12);
   border-bottom: 1px solid rgba(230, 162, 60, 0.35);
@@ -12588,10 +12588,10 @@ defineExpose({
 .stats-guide-btn {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  font-size: 11px;
-  padding: 2px 8px;
-  border-radius: 4px;
+  gap: var(--sp-1);
+  font-size: var(--type-meta);
+  padding: var(--sp-0h) var(--sp-2);
+  border-radius: var(--app-r-md);
   border: 1px solid var(--border, #3a4658);
   background: transparent;
   color: var(--text-muted, #9aabb8);
@@ -12604,38 +12604,38 @@ defineExpose({
   border-color: var(--accent, #2a6fb2);
 }
 .stats-guide-caret {
-  font-size: 9px;
+  font-size: var(--type-micro);
   opacity: 0.8;
 }
 
 .stats-symptom-dropdown {
-  padding: 8px;
+  padding: var(--sp-2);
   border-bottom: 1px solid var(--border, #3a4658);
   background: var(--panel-alt, rgba(0, 0, 0, 0.08));
 }
 
 .stats-symptom-rec {
-  margin: 0 0 8px;
-  font-size: 11px;
+  margin: 0 0 var(--sp-2);
+  font-size: var(--type-meta);
   opacity: 0.9;
 }
 
 .stats-symptom-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
-  gap: 8px;
+  gap: var(--sp-2);
 }
 
 .stats-symptom-card {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: var(--sp-1);
   text-align: left;
-  padding: 8px;
-  border-radius: 6px;
+  padding: var(--sp-2);
+  border-radius: var(--app-r-md);
   border: 1px solid var(--border, #3a4658);
   background: var(--panel, transparent);
-  font-size: 11px;
+  font-size: var(--type-meta);
   cursor: pointer;
   color: inherit;
 }
@@ -12648,7 +12648,7 @@ defineExpose({
 }
 .stats-symptom-card span {
   opacity: 0.75;
-  font-size: 10px;
+  font-size: var(--type-micro);
 }
 
 @media (max-width: 720px) {
@@ -12660,7 +12660,7 @@ defineExpose({
   .plot-dialog-header,
   .plot-dialog-footer,
   .plot-dialog-body {
-    padding: 10px;
+    padding: var(--sp-2h);
   }
 }
 </style>

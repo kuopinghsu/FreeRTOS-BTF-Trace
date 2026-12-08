@@ -53,7 +53,7 @@ class _InfoPopup(QLabel):
         super().__init__(parent or _stable_popup_parent())
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setTextFormat(Qt.TextFormat.RichText)
-        self.setMargin(7)
+        self.setMargin(8)
         self._ss_applied_dark: Optional[bool] = None
         self._ss_applied_font: Optional[int] = None
         self._ui_font_size: int = UI_FONT_SIZE

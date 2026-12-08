@@ -193,10 +193,10 @@ defineExpose({ rowEl })
   width: calc(100% - 4px);
   height: 20px;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--app-r-lg);
   background: var(--panel-bg);
   color: var(--fg);
-  font-size: 9px;
+  font-size: var(--type-micro);
 }
 
 .ruler-corner {
@@ -261,12 +261,12 @@ defineExpose({ rowEl })
   transform: translateX(-50%);
   width: 8px;
   height: 8px;
-  border-radius: 1px;
+  border-radius: var(--app-r-xs);
   z-index: 1;
 }
 
 .interval-swatch {
-  border-radius: 2px;
+  border-radius: var(--app-r-xs);
 }
 
 .expand-arrow {
@@ -302,8 +302,8 @@ defineExpose({ rowEl })
 :deep(.tag-representation-select .dom-select-trigger) {
   min-height: 20px;
   height: 20px;
-  padding: 0 6px;
-  border-radius: 10px;
-  font-size: 10px;
+  padding: 0 var(--sp-1h);
+  border-radius: var(--app-r-lg);
+  font-size: var(--type-micro);
 }
 </style>

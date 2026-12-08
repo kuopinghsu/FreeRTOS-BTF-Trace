@@ -829,34 +829,39 @@ watch(
 
 <style scoped>
 /* Match desktop QToolBar: 18px icons, 4px spacing, compact padding, 3px radius. */
+.toolbar,
+.tb-overflow-panel {
+  --tb-control-height: max(calc(18px + 2 * var(--sp-1)), calc(1.2em + 2 * var(--sp-1)));
+}
 .toolbar {
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 2px 6px;
+  gap: var(--sp-1);
+  padding: var(--sp-0h) var(--sp-1h);
   background: var(--tb-bg);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
   user-select: none;
   container-type: inline-size;
   container-name: toolbar;
-  font-size: 11px;
+  font-size: var(--type-meta);
 }
 
 .tb-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  padding: 3px;
+  gap: var(--sp-1);
+  padding: var(--sp-1);
   min-width: 24px;
-  min-height: 24px;
+  min-height: var(--tb-control-height);
   border: none;
-  border-radius: 3px;
+  border-radius: var(--app-r-md);
   background: transparent;
   color: var(--fg);
   font-size: inherit;
   font-family: inherit;
+  line-height: 1.2;
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
@@ -887,10 +892,10 @@ watch(
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   min-width: 28px;
-  padding-inline: 6px;
+  padding-inline: var(--sp-1h);
 }
 .tb-btn-labeled {
-  padding-inline: 6px;
+  padding-inline: var(--sp-1h);
 }
 .tb-label {
   font-size: inherit;
@@ -915,25 +920,26 @@ watch(
   width: 1px;
   height: 18px;
   background: var(--border);
-  margin: 3px 2px;
+  margin: var(--sp-1) var(--sp-0h);
   flex-shrink: 0;
 }
 .tb-zoom-preset {
-  height: 24px;
   min-width: 100px;
   max-width: 110px;
   margin: 0;
-  padding: 1px 4px;
-  border: 1px solid var(--border);
-  border-radius: 3px;
-  background: var(--tb-bg);
-  color: var(--fg);
-  font-size: inherit;
-  font-family: inherit;
-  cursor: pointer;
+  font: inherit;
+  line-height: 1.2;
   flex-shrink: 0;
 }
-.tb-zoom-preset:hover:not(.disabled) {
+.tb-zoom-preset :deep(.dom-select-trigger) {
+  min-height: var(--tb-control-height);
+  padding: 0 var(--sp-1);
+  border: 1px solid var(--border);
+  border-radius: var(--app-r-sm);
+  background: var(--tb-bg);
+  color: var(--fg);
+}
+.tb-zoom-preset :deep(.dom-select-trigger:hover:not(:disabled)) {
   background: var(--tb-btn-hover);
 }
 .tb-zoom-preset.disabled {
@@ -947,7 +953,7 @@ watch(
 .tb-group {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: var(--sp-1);
   flex-shrink: 0;
 }
 
@@ -966,14 +972,14 @@ watch(
   z-index: 50;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: var(--sp-1);
   min-width: 200px;
   max-height: 70vh;
   overflow-y: auto;
-  padding: 6px;
+  padding: var(--sp-1h);
   background: var(--tb-bg);
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--app-r-md);
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
 }
 .tb-overflow-panel .tb-group {
@@ -981,7 +987,7 @@ watch(
 }
 .tb-overflow-panel .tb-group + .tb-group {
   border-top: 1px solid var(--border);
-  padding-top: 4px;
+  padding-top: var(--sp-1);
 }
 .tb-overflow-panel .tb-sep {
   display: none;
@@ -997,18 +1003,18 @@ watch(
   display: inline-flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 2px;
-  font-size: 11px;
+  gap: var(--sp-0h);
+  font-size: var(--type-meta);
   background: var(--accent);
   color: #000;
-  padding: 3px 8px 4px;
-  border-radius: 6px;
+  padding: var(--sp-1) var(--sp-2) var(--sp-1);
+  border-radius: var(--app-r-md);
   min-width: 110px;
 }
 .loading-badge-text {
   display: flex;
   justify-content: space-between;
-  gap: 6px;
+  gap: var(--sp-1h);
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
@@ -1020,7 +1026,7 @@ watch(
 }
 .loading-badge-bar {
   height: 3px;
-  border-radius: 2px;
+  border-radius: var(--app-r-xs);
   background: rgba(0,0,0,0.2);
   overflow: hidden;
 }
@@ -1028,7 +1034,7 @@ watch(
   display: block;
   height: 100%;
   background: rgba(0,0,0,0.55);
-  border-radius: 2px;
+  border-radius: var(--app-r-xs);
   transition: width 0.15s ease;
 }
 .file-btn {
@@ -1039,14 +1045,14 @@ watch(
   background: none;
   border: none;
   color: var(--accent);
-  font-size: 13px;
+  font-size: var(--type-lg);
   font-weight: 700;
   font-family: inherit;
   cursor: pointer;
-  padding: 3px;
+  padding: var(--sp-1);
   min-width: 24px;
   min-height: 24px;
-  border-radius: 3px;
+  border-radius: var(--app-r-md);
   white-space: nowrap;
   display: inline-flex;
   align-items: center;
@@ -1072,9 +1078,9 @@ watch(
   align-items: center;
   justify-content: center;
   height: 22px;
-  padding: 2px 7px;
-  margin: 0 2px;
-  border-radius: 8px;
+  padding: var(--sp-0h) var(--sp-2);
+  margin: 0 var(--sp-0h);
+  border-radius: var(--app-r-lg);
   border: 1px solid var(--badge-detail-border, #565B61);
   background: var(--badge-detail-bg, #303337);
   color: var(--badge-detail-fg, #C0C4C9);
@@ -1105,11 +1111,11 @@ watch(
   appearance: none;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: var(--sp-1);
   height: 22px;
-  padding: 2px 7px;
-  margin: 0 2px;
-  border-radius: 8px;
+  padding: var(--sp-0h) var(--sp-2);
+  margin: 0 var(--sp-0h);
+  border-radius: var(--app-r-lg);
   border: 1px solid var(--badge-filtered-border, rgba(212, 172, 13, 0.45));
   background: var(--badge-filtered-bg, rgba(230, 180, 60, 0.16));
   color: var(--badge-filtered-fg, #e0c070);

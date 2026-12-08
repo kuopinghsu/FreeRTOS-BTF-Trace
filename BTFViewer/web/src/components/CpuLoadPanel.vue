@@ -102,7 +102,8 @@
               v-for="grid in row.gridLabels"
               :key="`${row.key}-label-${grid.pct}`"
               x="4"
-              :y="grid.y - 2"
+              :y="grid.y"
+              dominant-baseline="central"
               class="cpu-load-grid-label"
             >
               {{ grid.label }}
@@ -198,6 +199,7 @@ import {
   CPU_LOAD_COLLAPSED_H,
   cursorRangeShade,
   cpuLoadRangeShadePaint,
+  cpuLoadGridLabels,
   getPlacedCursorRange,
   loadAtNs,
 } from '../utils/cpuLoadHelpers.js'
@@ -230,6 +232,8 @@ const props = defineProps({
   hoverTime: { type: Number, default: null },
   marks: { type: Array, default: () => [] },
   cpuLoadRowH: { type: Number, default: 30 },
+  /** Settings → UI font size (px); sizes the 0/25/50/75 grid labels. */
+  uiFontSize: { type: Number, default: 12 },
   layoutRev: { type: Number, default: 0 },
   migratedOnlyFilter: { type: Boolean, default: false },
   taskFilterKeys: { type: Array, default: null },
@@ -437,7 +441,7 @@ const rowModels = computed(() => {
       pctCursor,
       pctTitle,
       gridLines: collapsed ? [] : [0.25, 0.5, 0.75, 1].map(pct => ({ pct, y: height - pct * height })),
-      gridLabels: collapsed ? [] : [0, 25, 50, 75].map(pct => ({ pct, label: `${pct}`, y: height - (pct / 100) * height })),
+      gridLabels: collapsed ? [] : cpuLoadGridLabels(height, props.uiFontSize),
     }
   })
 })
@@ -643,7 +647,7 @@ defineExpose({ panelRef })
 
 .cpu-load-title {
   color: var(--fg-dim);
-  font-size: 10px;
+  font-size: var(--type-micro);
   font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -653,15 +657,15 @@ defineExpose({ panelRef })
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 6px 10px 4px;
+  gap: var(--sp-2);
+  padding: var(--sp-1h) var(--sp-2h) var(--sp-1);
   border-bottom: 1px solid var(--border);
 }
 
 .cpu-load-title-group {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--sp-1h);
   min-width: 0;
 }
 
@@ -674,7 +678,7 @@ defineExpose({ panelRef })
   height: 18px;
   padding: 0;
   border: 1px solid transparent;
-  border-radius: 3px;
+  border-radius: var(--app-r-md);
   background: transparent;
   color: var(--fg-dim);
   cursor: pointer;
@@ -693,9 +697,9 @@ defineExpose({ panelRef })
   border: 1px solid var(--border);
   background: transparent;
   color: var(--fg-dim);
-  border-radius: 4px;
-  padding: 2px 8px;
-  font-size: 10px;
+  border-radius: var(--app-r-md);
+  padding: var(--sp-0h) var(--sp-2);
+  font-size: var(--type-micro);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   cursor: pointer;
 }
@@ -710,8 +714,8 @@ defineExpose({ panelRef })
 .cpu-load-rows {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 6px 0 0;
+  gap: var(--sp-0h);
+  padding: var(--sp-1h) 0 0;
   overflow-y: auto;
   flex: 1;
   min-height: 0;
@@ -728,9 +732,9 @@ defineExpose({ panelRef })
   box-sizing: border-box;
   display: grid;
   grid-template-columns: 10px 9px minmax(0, 1fr) 96px;
-  column-gap: 6px;
+  column-gap: var(--sp-1h);
   align-items: center;
-  padding: 0 8px;
+  padding: 0 var(--sp-2);
   border: 0;
   border-right: 1px solid var(--border);
   background: color-mix(in srgb, var(--panel-bg) 84%, var(--bg));
@@ -767,13 +771,13 @@ defineExpose({ panelRef })
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 11px;
+  font-size: var(--type-meta);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
 .cpu-load-pct {
   color: #4CAF50;
-  font-size: 10px;
+  font-size: var(--type-micro);
   text-align: right;
   white-space: nowrap;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -814,7 +818,7 @@ defineExpose({ panelRef })
 
 .cpu-load-grid-label {
   fill: var(--fg-dim);
-  font-size: 7px;
+  font-size: var(--type-micro);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
@@ -874,7 +878,7 @@ defineExpose({ panelRef })
 
   .cpu-load-label {
     grid-template-columns: 10px 9px minmax(0, 1fr) 88px;
-    padding: 0 6px;
+    padding: 0 var(--sp-1h);
   }
 }
 </style>

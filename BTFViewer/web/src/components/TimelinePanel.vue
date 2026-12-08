@@ -3195,18 +3195,18 @@ canvas {
   z-index: 10100;
   background: var(--panel-bg);
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--app-r-md);
   box-shadow: 0 4px 16px rgba(0,0,0,0.4);
-  padding: 4px 0;
+  padding: var(--sp-1) 0;
   min-width: 160px;
-  font-size: 12px;
+  font-size: var(--type-body);
 }
 
 .ctx-item {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 14px;
+  gap: var(--sp-2);
+  padding: var(--sp-1h) var(--sp-4);
   cursor: pointer;
   color: var(--fg);
   transition: background 0.08s;
@@ -3216,7 +3216,7 @@ canvas {
 .scrollbar-track {
   position: absolute;
   z-index: 15;
-  border-radius: 4px;
+  border-radius: var(--app-r-sm);
   background: transparent;
   transition: background 0.15s;
 }
@@ -3249,7 +3249,7 @@ canvas {
 .scrollbar-thumb {
   position: absolute;
   background: var(--sb-thumb, rgba(128, 128, 128, 0.45));
-  border-radius: 3px;
+  border-radius: var(--app-r-xs);
   transition: background 0.1s;
 }
 .scrollbar-thumb:hover,
@@ -3279,17 +3279,17 @@ canvas {
   bottom: 18px;
   right: 18px;
   z-index: 50;
-  border-radius: 6px;
+  border-radius: var(--app-r-md);
   border: 1px solid var(--border, rgba(128, 128, 128, 0.35));
   background: var(--panel-bg, #1e1e1e);
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
-  padding: 3px;
+  padding: var(--sp-1);
   pointer-events: none;
 }
 
 .overview-canvas {
   display: block;
-  border-radius: 3px;
+  border-radius: var(--app-r-xs);
   pointer-events: auto;
   cursor: pointer;
 }
@@ -3310,7 +3310,7 @@ canvas {
 }
 .ctx-sep {
   height: 1px;
-  margin: 4px 0;
+  margin: var(--sp-1) 0;
   background: var(--border);
   flex-shrink: 0;
 }

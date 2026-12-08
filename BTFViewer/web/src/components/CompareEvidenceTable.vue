@@ -98,16 +98,16 @@ function download() {
 }
 </script>
 <style scoped>
-.compare-evidence { margin: 12px 0; font-size: 12px; line-height: 1.45; }
-summary { font-size: 14px; font-weight: 600; cursor: pointer; }
-.evidence-controls { display: flex; gap: 8px; margin: 6px 0; }
-input, select, button { color: inherit; background: var(--panel-bg); border: 1px solid var(--border); border-radius: 3px; font: inherit; }
+.compare-evidence { margin: var(--sp-3) 0; font-size: var(--type-body); line-height: 1.45; }
+summary { font-size: var(--type-xl); font-weight: 600; cursor: pointer; }
+.evidence-controls { display: flex; gap: var(--sp-2); margin: var(--sp-1h) 0; }
+input, select, button { color: inherit; background: var(--panel-bg); border: 1px solid var(--border); border-radius: var(--app-r-xs); font: inherit; }
 .evidence-scroll { overflow: auto; }
-table { width: 100%; border-collapse: collapse; font-size: 12px; }
-th, td { padding: 4px 6px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+table { width: 100%; border-collapse: collapse; font-size: var(--type-body); }
+th, td { padding: var(--sp-1) var(--sp-1h); border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
 th:first-child, td:first-child { text-align: left; position: sticky; left: 0; background: var(--panel-bg); }
 th button { border: 0; cursor: pointer; }
 tr:hover td, tr:focus-within td, tr.selected td { background: color-mix(in srgb, var(--fg) 6%, var(--panel-bg)); }
-p { color: var(--fg-dim); font-size: 11px; }
+p { color: var(--fg-dim); font-size: var(--type-meta); }
 @media print { .evidence-controls { display:none; } tr:hover td, tr:focus-within td { background:white; } }
 </style>

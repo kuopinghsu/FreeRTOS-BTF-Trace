@@ -15,6 +15,11 @@ from btf_viewer_pkg.rc_secrets import (  # noqa: E402
 
 
 class RcSecretsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        uses_keychain = mock.patch("btf_viewer_pkg.rc_secrets._uses_keychain", return_value=False)
+        uses_keychain.start()
+        self.addCleanup(uses_keychain.stop)
+
     def test_roundtrip(self) -> None:
         blob = encrypt_secret("sk-test-key")
         self.assertTrue(is_encrypted_secret(blob))
@@ -48,6 +53,23 @@ class RcSecretsTests(unittest.TestCase):
         self.assertTrue(is_ai_api_key_option("ai", "gemini_api_key"))
         self.assertFalse(is_ai_api_key_option("ai", "gemini_model"))
         self.assertFalse(is_ai_api_key_option("view", "theme_api_key"))
+
+    def test_macos_use_of_keychain_and_no_fallback(self) -> None:
+        from btf_viewer_pkg import rc_secrets as rc
+
+        with mock.patch.object(rc, "_uses_keychain", return_value=True), \
+                mock.patch.object(rc, "_macos_keychain_material", return_value=b"a" * 32) as key:
+            blob = rc.encrypt_secret("sk-test-key")
+            self.assertTrue(blob.startswith("enc2:"))
+            key.assert_called_once_with(create=True)
+            self.assertEqual(rc.decrypt_secret_status(blob), ("sk-test-key", rc.SECRET_OK))
+            key.assert_called_with()
+            key.return_value = b"b" * 32
+            self.assertEqual(rc.decrypt_secret_status(blob), ("", rc.SECRET_UNDECRYPTABLE))
+            key.return_value = None
+            self.assertEqual(rc.decrypt_secret(blob), "")
+            with self.assertRaises(rc.SecretStorageError):
+                rc.encrypt_secret("sk-replacement")
 
 
 if __name__ == "__main__":

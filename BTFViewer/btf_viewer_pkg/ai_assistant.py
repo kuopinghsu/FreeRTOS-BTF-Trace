@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from ._imports import *  # noqa: F403,F401
 from .config import UI_FONT_SIZE, _application_ui_font, _svg_icon, rasterize_svg_pixmap
+from .config import _ui_px
 from .empty_state import empty_state_message
 from .ui_theme import status_cue_text, ui_theme_tokens
 from .ai_mermaid import (
@@ -281,7 +282,7 @@ class _MermaidZoomDialog(QDialog):
             "Scroll to zoom. Click a task/core in the figure or a name below."
         )
         hint_fg = "#8b98a8" if self._is_dark else "#555555"
-        hint.setStyleSheet(f"color:{hint_fg};font-size:11px;")
+        hint.setStyleSheet(f"color:{hint_fg};font-size:{_ui_px(11)};")
         hint.setWordWrap(True)
         lay.addWidget(hint)
         self._scroll = QScrollArea()
@@ -2679,7 +2680,7 @@ def _ai_ev_panel_action_html(
         f'title="{text}" '
         f'style="color:{color};text-decoration:none;font-size:medium;font-weight:700;'
         f'line-height:1;border:1px solid {border};background:{bg};'
-        f'padding:2px 7px;white-space:nowrap;">{icon}</a>'
+        f'padding:2px 8px;white-space:nowrap;">{icon}</a>'
     )
 
 
@@ -3044,7 +3045,7 @@ def _ai_log_style(is_dark: bool = True) -> str:
         "h1,h2,h3,h4{margin:8px 0 4px;font-size:medium;}"
         "h1{font-size:large;}h2{font-size:large;}"
         "p{margin:4px 0;}"
-        "ul,ol{margin:4px 0 4px 18px;padding:0;}"
+        "ul,ol{margin:4px 0 4px 20px;padding:0;}"
         "li{margin:2px 0;}"
         f"pre{{background:{pre_bg};border:1px solid {pre_bd};border-radius:4px;"
         "padding:8px;margin:6px 0;white-space:pre-wrap;}"
@@ -3513,7 +3514,7 @@ def _format_ai_log_html(
         body = "<p></p>"
     _align = ' align="right"' if is_user else ""
     rows = (
-        f'<tr><td class="ai-role {role_cls}"{_align} style="padding:10px 0 3px 0;">'
+        f'<tr><td class="ai-role {role_cls}"{_align} style="padding:10px 0 4px 0;">'
         f"{label}</td></tr>"
     )
     # "Analysis completed · N.N s" then a collapsed "Tool usage · X calls /
@@ -5173,7 +5174,7 @@ def _ai_tpl_btn_style(is_dark: bool = True) -> str:
         "}"
         "QPushButton#aiTplSuggested:!disabled {"
         f"  border: 2px solid {accent};"
-        "  padding: 3px 7px;"
+        "  padding: 4px 8px;"
         "}"
     )
 
@@ -5188,8 +5189,8 @@ def _ai_intent_chip_style(is_dark: bool = True) -> str:
         "  background: transparent;"
         f"  border: 1px solid {c['border']};"
         "  border-radius: 4px;"
-        "  padding: 3px 8px;"
-        "  font-size: 11px;"
+        "  padding: 4px 8px;"
+        f"  font-size: {_ui_px(11)};"
         "}"
         "QPushButton:disabled {"
         f"  color: {muted};"
@@ -5209,7 +5210,7 @@ def _ai_log_frame_style(is_dark: bool = True) -> str:
         "QFrame#aiLogFrame {"
         f"  background-color: {c['panel']};"
         f"  border: 1px solid {c['border']};"
-        "  border-radius: 8px;"
+        "  border-radius: 9px;"
         "}"
         "QScrollArea#aiIntentScroll {"
         f"  background-color: {c['panel']};"
@@ -5236,13 +5237,13 @@ def _ai_more_menu_style(is_dark: bool = True) -> str:
         "QFrame#aiMoreMenu {"
         f"  background: {c['panel']};"
         f"  border: 1px solid {c['border']};"
-        "  border-radius: 7px;"
+        "  border-radius: 6px;"
         "}"
         "QWidget#aiMoreCol { min-width: 168px; }"
         "QLabel#aiMoreHeading, QLabel#aiMoreHeading:disabled {"
         f"  color: {muted};"
         f"  background: {c['panel']};"
-        "  font-size: 11px;"
+        f"  font-size: {_ui_px(11)};"
         "  font-weight: 600;"
         "  padding: 6px 10px 2px;"
         "}"
@@ -5251,7 +5252,7 @@ def _ai_more_menu_style(is_dark: bool = True) -> str:
         f"  background: {c['panel']};"
         "  border: none;"
         "  border-radius: 4px;"
-        "  padding: 5px 10px;"
+        "  padding: 6px 10px;"
         "  min-height: 22px;"
         "  text-align: left;"
         "}"
@@ -5481,8 +5482,8 @@ def create_ai_assistant_panel(
             self._auth_chip.setStyleSheet(
                 "QPushButton#ai_auth_chip {"
                 "  background: transparent; color: #8b98a8;"
-                "  border: 1px solid #3a4658; border-radius: 10px;"
-                "  padding: 1px 8px; font-size: 11px;"
+                "  border: 1px solid #3a4658; border-radius: 9px;"
+                f"  padding: 1px 8px; font-size: {_ui_px(11)};"
                 "}"
                 "QPushButton#ai_auth_chip:hover { color: #dbe2ea; border-color: #5b9bd5; }"
             )
@@ -5498,8 +5499,8 @@ def create_ai_assistant_panel(
             self._privacy_chip.setStyleSheet(
                 "QPushButton#ai_privacy_chip {"
                 "  background: transparent; color: #8b98a8;"
-                "  border: 1px solid #3a4658; border-radius: 10px;"
-                "  padding: 1px 8px; font-size: 11px;"
+                "  border: 1px solid #3a4658; border-radius: 9px;"
+                f"  padding: 1px 8px; font-size: {_ui_px(11)};"
                 "}"
                 "QPushButton#ai_privacy_chip:hover { color: #dbe2ea; "
                 "border-color: #5b9bd5; }"
@@ -5512,8 +5513,8 @@ def create_ai_assistant_panel(
             _chip_css = (
                 "QPushButton#%s {"
                 "  background: transparent; color: #8b98a8;"
-                "  border: 1px solid #3a4658; border-radius: 10px;"
-                "  padding: 1px 8px; font-size: 11px;"
+                "  border: 1px solid #3a4658; border-radius: 9px;"
+                f"  padding: 1px 8px; font-size: {_ui_px(11)};"
                 "}"
                 "QPushButton#%s:hover { color: #dbe2ea; border-color: #5b9bd5; }"
             )
@@ -5583,8 +5584,8 @@ def create_ai_assistant_panel(
                     btn.setStyleSheet(
                         "QPushButton#ai_action_btn {"
                         "  background: #2a6fb2; color: #ffffff;"
-                        "  border: 1px solid #1a5a9a; border-radius: 3px;"
-                        "  padding: 3px 10px; font-weight: 600;"
+                        "  border: 1px solid #1a5a9a; border-radius: 6px;"
+                        "  padding: 4px 10px; font-weight: 600;"
                         "}"
                         "QPushButton#ai_action_btn:hover { background: #1a5a9a; }"
                         "QPushButton#ai_action_btn:disabled {"
@@ -5635,10 +5636,10 @@ def create_ai_assistant_panel(
             self._intent_context.setTextFormat(Qt.TextFormat.RichText)
             self._intent_context.setWordWrap(True)
             self._intent_context.setStyleSheet(
-                "QLabel { color:#8a96a8; font-size:11px; padding:2px 0; }")
+                f"QLabel {{ color:#8a96a8; font-size:{_ui_px(11)}; padding:2px 0; }}")
             self._intent_prompt = QLabel(empty_state_message("no_ai"))
             self._intent_prompt.setStyleSheet(
-                "QLabel { color:#dbe2ea; font-size:12px; font-weight:600; padding:2px 0; }")
+                f"QLabel {{ color:#dbe2ea; font-size:{_ui_px(12)}; font-weight:600; padding:2px 0; }}")
             # Intent chip groups live inside the empty log (Web `.ai-log > .ai-empty`).
             self._intent_groups = QWidget()
             self._intent_groups.setObjectName("aiIntentGroups")
@@ -5660,7 +5661,7 @@ def create_ai_assistant_panel(
             ))
             self._intent_hint.setWordWrap(True)
             self._intent_hint.setStyleSheet(
-                "QLabel { color:#8a96a8; font-size:11px; padding:6px 0 0; }")
+                f"QLabel {{ color:#8a96a8; font-size:{_ui_px(11)}; padding:6px 0 0; }}")
             intent_lay.addWidget(self._intent_context)
             intent_lay.addWidget(self._intent_prompt)
             intent_lay.addWidget(self._intent_groups)
@@ -5747,7 +5748,7 @@ def create_ai_assistant_panel(
                     QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
                 btn.setMinimumHeight(20)
                 btn.setStyleSheet(
-                    "QPushButton { color:#8a96a8; font-size:10px; border:none;"
+                    f"QPushButton {{ color:#8a96a8; font-size:{_ui_px(10)}; border:none;"
                     " border-top:3px solid #3a4658;"
                     " padding:4px 2px 0; text-align:center;"
                     " background:transparent; }"
@@ -5781,21 +5782,21 @@ def create_ai_assistant_panel(
             self._issue_view = QLabel("")
             self._issue_view.setWordWrap(True)
             self._issue_view.setStyleSheet(
-                "color:#dbe2ea;font-size:12px;padding:4px 6px;"
+                f"color:#dbe2ea;font-size:{_ui_px(12)};padding:4px 6px;"
                 "border:1px solid #3a4658;border-radius:6px;"
             )
             self._issue_view.hide()
             g_lay.addWidget(self._issue_view)
             self._verify_hint = QLabel(VERIFY_HINT)
             self._verify_hint.setWordWrap(True)
-            self._verify_hint.setStyleSheet("color:#8a96a8;font-size:11px;")
+            self._verify_hint.setStyleSheet(f"color:#8a96a8;font-size:{_ui_px(11)};")
             self._verify_hint.hide()
             g_lay.addWidget(self._verify_hint)
             self._estimate_banner = QLabel(ESTIMATE_BANNER)
             self._estimate_banner.setWordWrap(True)
             self._estimate_banner.setStyleSheet(
                 "color:#e6d48a;background:#2a2418;border:1px solid #c9a227;"
-                "padding:4px 6px;font-size:11px;"
+                f"padding:4px 6px;font-size:{_ui_px(11)};"
             )
             self._estimate_banner.hide()
             g_lay.addWidget(self._estimate_banner)
@@ -5807,14 +5808,14 @@ def create_ai_assistant_panel(
             self._nb_collab_banner.setAttribute(
                 Qt.WidgetAttribute.WA_StyledBackground, True)
             _nbc_col = QVBoxLayout(self._nb_collab_banner)
-            _nbc_col.setContentsMargins(10, 7, 10, 8)
-            _nbc_col.setSpacing(5)
+            _nbc_col.setContentsMargins(10, 8, 10, 8)
+            _nbc_col.setSpacing(6)
             _nbc_row = QHBoxLayout()
             _nbc_row.setSpacing(8)
             self._nb_collab_lbl = QLabel("")
             self._nb_collab_lbl.setWordWrap(True)
             self._nb_collab_lbl.setTextFormat(Qt.TextFormat.RichText)
-            self._nb_collab_lbl.setStyleSheet("font-size:11px;")
+            self._nb_collab_lbl.setStyleSheet(f"font-size:{_ui_px(11)};")
             _nbc_clear = QToolButton()
             _nbc_clear.setText("✕")
             _nbc_clear.setAutoRaise(True)
@@ -5829,7 +5830,7 @@ def create_ai_assistant_panel(
             self._nb_collab_toggle.setAutoRaise(True)
             self._nb_collab_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
             self._nb_collab_toggle.setStyleSheet(
-                "QToolButton{border:none;color:#4F8BFF;font-size:11px;font-weight:600;}")
+                f"QToolButton{{border:none;color:#4F8BFF;font-size:{_ui_px(11)};font-weight:600;}}")
             self._nb_collab_toggle.clicked.connect(
                 self._toggle_notebook_collab_digest)
             self._nb_collab_toggle.setVisible(False)
@@ -5845,13 +5846,13 @@ def create_ai_assistant_panel(
             self._nb_collab_digest_lbl.setStyleSheet(
                 "QLabel{background:rgba(127,127,127,0.14);"
                 "border:1px solid rgba(127,127,127,0.35);border-radius:6px;"
-                "padding:6px 8px;font-size:11px;}")
+                f"padding:6px 8px;font-size:{_ui_px(11)};}}")
             self._nb_collab_digest_lbl.setVisible(False)
             _nbc_col.addWidget(self._nb_collab_digest_lbl)
             self._nb_collab_banner.setStyleSheet(
                 "QWidget#aiNbCollab{background:rgba(79,139,255,0.12);"
                 "border:1px solid rgba(79,139,255,0.35);"
-                "border-left:3px solid #4F8BFF;border-radius:10px;}"
+                "border-left:3px solid #4F8BFF;border-radius:9px;}"
             )
             self._nb_collab_banner.hide()
             self._nb_collab = None
@@ -5873,7 +5874,7 @@ def create_ai_assistant_panel(
             self._plan_view.setSizePolicy(
                 QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             self._plan_view.setStyleSheet(
-                "color:#8a96a8;font-size:11px;padding:1px 0;"
+                f"color:#8a96a8;font-size:{_ui_px(11)};padding:1px 0;"
             )
             plan_row.addWidget(self._plan_view)
             self._plan_host.hide()
@@ -5971,7 +5972,7 @@ def create_ai_assistant_panel(
             self._tpl_prereq.setObjectName("aiTplPrereq")
             self._tpl_prereq.setWordWrap(True)
             self._tpl_prereq.setStyleSheet(
-                "QLabel#aiTplPrereq { color:#b08900; font-size:11px; padding:0 2px; }"
+                f"QLabel#aiTplPrereq {{ color:#b08900; font-size:{_ui_px(11)}; padding:0 2px; }}"
             )
             self._tpl_prereq.hide()
             top_lay.addWidget(self._tpl_prereq)
@@ -6082,7 +6083,7 @@ def create_ai_assistant_panel(
             sr_lay.setSpacing(8)
             self._status = QLabel("")
             self._status.setObjectName("aiStatus")
-            self._status.setStyleSheet("color:#999;font-size:11px;")
+            self._status.setStyleSheet(f"color:#999;font-size:{_ui_px(11)};")
             self._status.setWordWrap(False)
             self._status.setSizePolicy(
                 QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -6090,7 +6091,7 @@ def create_ai_assistant_panel(
 
             self._usage = QLabel("")
             self._usage.setObjectName("aiUsageBar")
-            self._usage.setStyleSheet("color:#8a96a8;font-size:11px;")
+            self._usage.setStyleSheet(f"color:#8a96a8;font-size:{_ui_px(11)};")
             self._usage.setAlignment(
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self._usage.setTextInteractionFlags(
@@ -6140,8 +6141,8 @@ def create_ai_assistant_panel(
             chip = (
                 "QPushButton#%s {"
                 "  background: transparent; color: %s;"
-                "  border: 1px solid %s; border-radius: 10px;"
-                "  padding: 1px 8px; font-size: 11px;"
+                "  border: 1px solid %s; border-radius: 9px;"
+                f"  padding: 1px 8px; font-size: {_ui_px(11)};"
                 "}"
                 "QPushButton#%s:hover { color: %s; border-color: %s; }"
             )
@@ -6180,26 +6181,26 @@ def create_ai_assistant_panel(
                     ))
             if getattr(self, "_lang_value", None) is not None:
                 self._lang_value.setStyleSheet(
-                    f"color:{c['muted']};font-size:11px;")
+                    f"color:{c['muted']};font-size:{_ui_px(11)};")
             if getattr(self, "_plan_view", None) is not None:
                 self._plan_view.setStyleSheet(
-                    f"color:{c['muted']};font-size:11px;padding:1px 0;"
+                    f"color:{c['muted']};font-size:{_ui_px(11)};padding:1px 0;"
                 )
             if getattr(self, "_issue_view", None) is not None:
                 self._issue_view.setStyleSheet(
-                    f"color:{c['text']};font-size:12px;padding:4px 6px;"
+                    f"color:{c['text']};font-size:{_ui_px(12)};padding:4px 6px;"
                     f"border:1px solid {c['border']};border-radius:6px;"
                 )
             if getattr(self, "_verify_hint", None) is not None:
                 self._verify_hint.setStyleSheet(
-                    f"color:{c['muted']};font-size:11px;"
+                    f"color:{c['muted']};font-size:{_ui_px(11)};"
                 )
             if getattr(self, "_status_row", None) is not None:
                 self._status_row.setStyleSheet(
                     f"QWidget#aiStatusRow {{ border-top:1px solid {c['border']}; }}")
             self._style_status()
             if getattr(self, "_usage", None) is not None:
-                self._usage.setStyleSheet(f"color:{c['muted']};font-size:11px;")
+                self._usage.setStyleSheet(f"color:{c['muted']};font-size:{_ui_px(11)};")
             if getattr(self, "_split", None) is not None:
                 # Hairline grip paints itself (Statistics ``_StatsSectionGrip`` lockstep).
                 self._split.setStyleSheet("")
@@ -6228,17 +6229,17 @@ def create_ai_assistant_panel(
                 banner.setStyleSheet(
                     f"QWidget#aiNbCollab{{background:{c['hover']};"
                     f"border:1px solid {c['border']};"
-                    f"border-left:3px solid {c['accent']};border-radius:10px;}}")
+                    f"border-left:3px solid {c['accent']};border-radius:9px;}}")
             digest_lbl = getattr(self, "_nb_collab_digest_lbl", None)
             if digest_lbl is not None:
                 digest_lbl.setStyleSheet(
                     f"QLabel{{background:{c['panel']};border:1px solid {c['border']};"
-                    "border-radius:6px;padding:6px 8px;font-size:11px;}")
+                    f"border-radius:6px;padding:6px 8px;font-size:{_ui_px(11)};}}")
             toggle = getattr(self, "_nb_collab_toggle", None)
             if toggle is not None:
                 toggle.setStyleSheet(
                     f"QToolButton{{border:none;color:{c['accent']};"
-                    "font-size:11px;font-weight:600;}")
+                    f"font-size:{_ui_px(11)};font-weight:600;}}")
             if getattr(self, "_nb_collab", None):
                 # Re-render the inline HTML content too — its colors are
                 # baked into the text at set_notebook_collab() time.
@@ -6293,7 +6294,7 @@ def create_ai_assistant_panel(
                 f"QPushButton#aiMoreItem {{"
                 f"  color: {c['text']}; background: {c['panel']};"
                 "  border: none; border-radius: 4px;"
-                "  padding: 5px 10px; min-height: 22px; text-align: left;"
+                "  padding: 6px 10px; min-height: 22px; text-align: left;"
                 "}"
                 f"QPushButton#aiMoreItem:hover:!disabled {{ background: {c['hover']}; }}"
                 f"QPushButton#aiMoreItem:disabled {{ color: {c['muted']}; "
@@ -6302,7 +6303,7 @@ def create_ai_assistant_panel(
             heading_ss = (
                 f"QLabel#aiMoreHeading, QLabel#aiMoreHeading:disabled {{"
                 f"  color: {c['muted']}; background: {c['panel']};"
-                "  font-size: 11px; font-weight: 600; padding: 6px 10px 2px;"
+                f"  font-size: {_ui_px(11)}; font-weight: 600; padding: 6px 10px 2px;"
                 "}"
             )
             for w in menu.findChildren(QWidget):
@@ -6548,7 +6549,7 @@ def create_ai_assistant_panel(
             ui = ui_theme_tokens(bool(getattr(self, "_is_dark", True)))
             err = bool(getattr(self, "_status_is_error", False))
             status.setStyleSheet(
-                f"color:{ui['destructive'] if err else ui['fg_dim']};font-size:11px;")
+                f"color:{ui['destructive'] if err else ui['fg_dim']};font-size:{_ui_px(11)};")
 
         def _refresh_usage(self) -> None:
             bar = getattr(self, "_usage", None)
@@ -6903,7 +6904,7 @@ def create_ai_assistant_panel(
                 btn.setStyleSheet(
                     "QToolButton#aiEvExpandBtn {"
                     "  color:#8a96a8; background:#1a2230; border:1px solid #3a4658;"
-                    "  border-radius:4px; padding:2px 6px; font-size:13px; font-weight:700;"
+                    f"  border-radius:6px; padding:2px 6px; font-size:{_ui_px(13)}; font-weight:700;"
                     "}"
                     "QToolButton#aiEvExpandBtn:hover { color:#c5d0dc; border-color:#5b9bd5; }"
                 )
@@ -6911,7 +6912,7 @@ def create_ai_assistant_panel(
                 btn.setStyleSheet(
                     "QToolButton#aiEvExpandBtn {"
                     "  color:#5a6a7c; background:#ffffff; border:1px solid #c5ced9;"
-                    "  border-radius:4px; padding:2px 6px; font-size:13px; font-weight:700;"
+                    f"  border-radius:6px; padding:2px 6px; font-size:{_ui_px(13)}; font-weight:700;"
                     "}"
                     "QToolButton#aiEvExpandBtn:hover { color:#2a6fb2; border-color:#2a6fb2; }"
                 )
@@ -7183,7 +7184,7 @@ def create_ai_assistant_panel(
             for group_label, ids in AI_TEMPLATE_INTENT_GROUPS:
                 title = QLabel(group_label)
                 title.setStyleSheet(
-                    f"QLabel {{ color:{c['muted']}; font-size:11px; "
+                    f"QLabel {{ color:{c['muted']}; font-size:{_ui_px(11)}; "
                     f"padding:0 0 4px; }}")  # web `.ai-intent-group-label`
                 lay.addWidget(title)
                 # Same wrap + 4px gap as mode/template rows (web ``gap: 4px``).
@@ -7313,16 +7314,16 @@ def create_ai_assistant_panel(
             prompt = getattr(self, "_intent_prompt", None)
             if prompt is not None:
                 prompt.setStyleSheet(
-                    f"QLabel {{ color:{c['text']}; font-size:12px; "
+                    f"QLabel {{ color:{c['text']}; font-size:{_ui_px(12)}; "
                     f"font-weight:600; padding:4px 0 8px; }}")
             if lab is not None:
                 lab.setStyleSheet(
-                    f"QLabel {{ color:{c['muted']}; font-size:11px; "
+                    f"QLabel {{ color:{c['muted']}; font-size:{_ui_px(11)}; "
                     f"padding:0 0 8px; line-height:1.45; }}")
             hint = getattr(self, "_intent_hint", None)
             if hint is not None:
                 hint.setStyleSheet(
-                    f"QLabel {{ color:{c['muted']}; font-size:11px; "
+                    f"QLabel {{ color:{c['muted']}; font-size:{_ui_px(11)}; "
                     f"padding:8px 0 0; }}")
             groups = getattr(self, "_intent_groups", None)
             if groups is not None:
@@ -7908,18 +7909,18 @@ def create_ai_assistant_panel(
             text_c = _c["text"]
             chip_html = "".join(
                 f"<span style='border:1px solid {dim};border-radius:9px;"
-                f"padding:0 7px;color:{dim};margin-right:4px;'>" + html.escape(c)
+                f"padding:0 8px;color:{dim};margin-right:4px;'>" + html.escape(c)
                 + "</span>"
                 for c in chips if c)
             if h.get("stale_warning"):
                 chip_html += (
                     "<span style='border:1px solid #c9a227;border-radius:9px;"
-                    "padding:0 7px;color:#e0a030;font-weight:600;'>&#9888; "
+                    "padding:0 8px;color:#e0a030;font-weight:600;'>&#9888; "
                     + html.escape(str(h["stale_warning"])) + "</span>")
             self._nb_collab_lbl.setText(
-                f"<div style='font-size:10px;letter-spacing:.05em;color:{dim};"
+                f"<div style='font-size:{_ui_px(10)};letter-spacing:.05em;color:{dim};"
                 "text-transform:uppercase;'>Collaborating on</div>"
-                f"<div style='font-weight:650;font-size:12px;margin:1px 0 4px;"
+                f"<div style='font-weight:650;font-size:{_ui_px(12)};margin:1px 0 4px;"
                 f"color:{text_c};'>{title}</div>"
                 f"<div>{chip_html}</div>")
             self._nb_collab_toggle.setVisible(bool(self._nb_collab_digest))
@@ -8644,7 +8645,7 @@ def create_ai_assistant_panel(
                     color, weight, tick = pending, "400", sep
                 btn.setText(lab)
                 btn.setStyleSheet(
-                    "QPushButton { color:%s; font-size:10px; font-weight:%s;"
+                    f"QPushButton {{ color:%s; font-size:{_ui_px(10)}; font-weight:%s;"
                     " border:none; border-top:3px solid %s;"
                     " padding:4px 2px 0; text-align:center;"
                     " background: transparent; }"

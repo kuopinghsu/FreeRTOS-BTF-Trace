@@ -206,7 +206,7 @@ function run() {
 .exp-dialog {
   background: var(--panel-bg);
   border: 1px solid var(--app-border-soft, var(--border));
-  border-radius: 14px;
+  border-radius: var(--app-r-xl);
   width: min(460px, calc(100vw - 32px));
   overflow: hidden;
   box-shadow: 0 32px 80px -16px rgba(0, 0, 0, 0.5);
@@ -220,35 +220,35 @@ function run() {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 13px 14px;
+  padding: var(--sp-3) var(--sp-4);
   border-bottom: 1px solid var(--app-border-soft, var(--border));
   background: color-mix(in srgb, var(--panel-bg) 55%, var(--bg));
 }
-.exp-title { font-weight: 650; font-size: 14px; }
+.exp-title { font-weight: 650; font-size: var(--type-xl); }
 .exp-close {
   background: none;
   border: none;
   color: var(--fg-dim);
   cursor: pointer;
-  font-size: 16px;
+  font-size: var(--type-title);
 }
-.exp-body { padding: 14px; display: flex; flex-direction: column; gap: 12px; }
-.exp-targets { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.exp-body { padding: var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-3); }
+.exp-targets { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--sp-1h); }
 .exp-target {
   display: flex;
-  gap: 9px;
+  gap: var(--sp-2h);
   align-items: flex-start;
-  padding: 9px 10px;
+  padding: var(--sp-2h) var(--sp-2h);
   border: 1px solid var(--border);
-  border-radius: 9px;
+  border-radius: var(--app-r-lg);
   cursor: pointer;
 }
 .exp-target:hover:not(.disabled) { background: var(--tb-btn-hover, var(--bg)); }
 .exp-target.disabled { opacity: 0.5; cursor: default; }
-.exp-target input { margin-top: 2px; }
-.exp-target-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.exp-target-label { font-size: 13px; font-weight: 600; }
-.exp-target-hint { font-size: 11px; color: var(--fg-dim); line-height: 1.4; }
+.exp-target input { margin-top: var(--sp-0h); }
+.exp-target-text { display: flex; flex-direction: column; gap: var(--sp-0h); min-width: 0; }
+.exp-target-label { font-size: var(--type-lg); font-weight: 600; }
+.exp-target-hint { font-size: var(--type-meta); color: var(--fg-dim); line-height: 1.4; }
 
 /* One shared grid cell: every panel overlaps, so the box is always as tall as
    the tallest panel (the workspace summary) and the dialog never resizes when
@@ -265,40 +265,40 @@ function run() {
 .exp-opts {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 10px;
+  gap: var(--sp-1h);
+  padding: var(--sp-2h);
   border: 1px solid var(--app-border-soft, var(--border));
-  border-radius: 9px;
+  border-radius: var(--app-r-lg);
   background: color-mix(in srgb, var(--panel-bg) 40%, var(--bg));
 }
-.exp-check, .exp-radio { font-size: 12px; display: flex; align-items: center; gap: 7px; }
-.exp-summary { margin: 4px 0 0; padding-left: 18px; font-size: 11px; color: var(--fg-dim); line-height: 1.6; }
-.exp-anon { display: flex; flex-direction: column; gap: 3px; }
+.exp-check, .exp-radio { font-size: var(--type-body); display: flex; align-items: center; gap: var(--sp-2); }
+.exp-summary { margin: var(--sp-1) 0 0; padding-left: var(--sp-4h); font-size: var(--type-meta); color: var(--fg-dim); line-height: 1.6; }
+.exp-anon { display: flex; flex-direction: column; gap: var(--sp-1); }
 .exp-anon .exp-check { font-weight: 550; }
-.exp-anon-hint { margin: 0 0 0 24px; font-size: 11px; color: var(--fg-dim); line-height: 1.45; }
-.exp-range { font-size: 12px; margin: 0; }
+.exp-anon-hint { margin: 0 0 0 var(--sp-5); font-size: var(--type-meta); color: var(--fg-dim); line-height: 1.45; }
+.exp-range { font-size: var(--type-body); margin: 0; }
 .exp-range.muted { color: var(--fg-dim); }
 .exp-range code {
   font-family: var(--font-mono, monospace);
   background: color-mix(in srgb, var(--fg) 10%, transparent);
-  padding: 1px 5px;
-  border-radius: 5px;
+  padding: 1px var(--sp-1h);
+  border-radius: var(--app-r-sm);
 }
 .exp-footer {
   display: flex;
   justify-content: flex-end;
-  gap: 8px;
-  padding: 12px 14px;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4);
   border-top: 1px solid var(--app-border-soft, var(--border));
   background: color-mix(in srgb, var(--panel-bg) 55%, var(--bg));
 }
 .exp-btn {
-  padding: 6px 14px;
+  padding: var(--sp-1h) var(--sp-4);
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: var(--app-r-lg);
   background: var(--panel-bg);
   color: var(--fg);
-  font-size: 12px;
+  font-size: var(--type-body);
   font-weight: 550;
   cursor: pointer;
 }

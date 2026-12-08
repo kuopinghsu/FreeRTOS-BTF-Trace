@@ -14,6 +14,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 BTF_ROOT = Path(__file__).resolve().parents[1]
@@ -108,6 +109,9 @@ class AiDynamicPresetTests(unittest.TestCase):
         _app()
 
     def setUp(self) -> None:
+        uses_keychain = patch("btf_viewer_pkg.rc_secrets._uses_keychain", return_value=False)
+        uses_keychain.start()
+        self.addCleanup(uses_keychain.stop)
         tmp = tempfile.mkdtemp()
         self._rc_path = os.path.join(tmp, "btf_viewer.rc")
         with open(self._rc_path, "w", encoding="utf-8") as fh:

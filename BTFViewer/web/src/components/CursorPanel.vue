@@ -167,14 +167,14 @@ const deltas = computed(() => {
   display: flex;
   flex-direction: column;
   gap: 1px;
-  padding: var(--sp-2, 8px);
+  padding: var(--sp-2);
 }
 
 .cursor-empty-msg {
   display: flex;
   align-items: flex-start;
-  gap: 8px;
-  padding: var(--sp-3, 12px);
+  gap: var(--sp-2);
+  padding: var(--sp-3);
   color: var(--fg-dim);
   font-size: var(--type-meta, 11px);
   line-height: 1.45;
@@ -190,9 +190,9 @@ const deltas = computed(() => {
 .cursor-row {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 5px 6px;
-  border-radius: var(--app-r-1, 6px);
+  gap: var(--sp-2);
+  padding: var(--sp-1h) var(--sp-1h);
+  border-radius: var(--app-r-md, 6px);
 }
 .cursor-row:hover {
   background: var(--app-hover-bg, rgba(127,127,127,0.08));
@@ -213,10 +213,10 @@ const deltas = computed(() => {
   border: none;
   cursor: pointer;
   color: var(--fg-dim);
-  font-size: 14px;
+  font-size: var(--type-xl);
   line-height: 1;
-  padding: 0 4px;
-  border-radius: 4px;
+  padding: 0 var(--sp-1);
+  border-radius: var(--app-r-sm);
   opacity: 0;
 }
 .cursor-row:hover .cursor-del { opacity: 0.7; }
@@ -228,10 +228,10 @@ const deltas = computed(() => {
 
 .cursor-badge {
   color: #000;
-  padding: 1px 6px;
-  border-radius: 4px;
+  padding: 1px var(--sp-1h);
+  border-radius: var(--app-r-sm);
   font-weight: 700;
-  font-size: 10px;
+  font-size: var(--type-micro);
   min-width: 24px;
   text-align: center;
 }
@@ -250,17 +250,17 @@ const deltas = computed(() => {
 .delta-sep {
   height: 1px;
   background: var(--border);
-  margin: 4px 0;
+  margin: var(--sp-1) 0;
 }
 
 .delta-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--sp-1h);
   color: var(--fg-dim);
   font-family: var(--font-mono, monospace);
   font-variant-numeric: tabular-nums;
-  padding: 2px 6px;
+  padding: var(--sp-0h) var(--sp-1h);
 }
 
 .delta-label {
@@ -275,35 +275,35 @@ const deltas = computed(() => {
 
 .delta-freq {
   color: var(--fg-dim);
-  font-size: 10px;
+  font-size: var(--type-micro);
 }
 
 .comparison-block {
-  padding: 6px 8px 4px;
+  padding: var(--sp-1h) var(--sp-2) var(--sp-1);
   border-top: 1px solid var(--border);
 }
 .comparison-title {
-  font-size: 10px;
+  font-size: var(--type-micro);
   font-weight: 600;
   color: var(--fg-dim);
-  margin-bottom: 4px;
-  padding: 0 4px;
+  margin-bottom: var(--sp-1);
+  padding: 0 var(--sp-1);
 }
 
 .cursor-core-filter {
-  padding: 2px 4px 6px;
+  padding: var(--sp-0h) var(--sp-1) var(--sp-1h);
 }
 
 .comparison-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 10px;
+  font-size: var(--type-micro);
 }
 .comparison-table th {
   text-align: left;
   color: var(--fg-dim);
   font-weight: 500;
-  padding: 2px 4px;
+  padding: var(--sp-0h) var(--sp-1);
   border-bottom: 1px solid var(--border);
 }
 .comparison-row {
@@ -313,7 +313,7 @@ const deltas = computed(() => {
   background: var(--tb-btn-hover);
 }
 .comparison-table td {
-  padding: 3px 4px;
+  padding: var(--sp-1) var(--sp-1);
   vertical-align: top;
 }
 .task-cell {
@@ -324,16 +324,16 @@ const deltas = computed(() => {
 }
 
 .cursor-actions {
-  padding: var(--sp-2, 8px);
+  padding: var(--sp-2);
   border-top: 1px solid var(--app-border-soft, var(--border));
 }
 
 .action-btn {
   font-family: var(--font-ui, inherit);
   font-size: var(--type-meta, 11px);
-  padding: 4px 10px;
+  padding: var(--sp-1) var(--sp-2h);
   border: 1px solid var(--border);
-  border-radius: var(--app-r-1, 6px);
+  border-radius: var(--app-r-md, 6px);
   background: transparent;
   color: var(--fg);
   cursor: pointer;

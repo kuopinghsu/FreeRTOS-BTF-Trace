@@ -494,7 +494,7 @@ describe('inspectorViewportBanner', () => {
     assert.match(statsPy, /ciToolbarScroll/)
     assert.match(statsPy, /_CI_TOOLBAR_H = _CI_FIELD_H \+ 2 \* _CI_TOOLBAR_PAD/)
     assert.match(ciVue, /min-height: 26px/)
-    assert.match(ciVue, /padding: 2px 0/)
+    assert.match(ciVue, /padding: var\(--sp-0h\) 0/)
     assert.match(ciVue, /Investigate with AI/)
     assert.match(ciVue, /Handoff suspects only/)
     assert.match(ciVue, /Filter paths by task name or ID/)

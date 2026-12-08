@@ -112,7 +112,7 @@ function ensureStyle() {
   left: 0; top: 0;
   max-width: min(28rem, calc(100vw - 16px));
   margin: 0; padding: 0.35em 0.6em;
-  border-radius: 4px;
+  border-radius: var(--app-r-sm, 4px);
   background: var(--fg, #1a1a1a);
   color: var(--bg, #f7f7f7);
   box-shadow: 0 2px 8px rgba(0,0,0,0.28);

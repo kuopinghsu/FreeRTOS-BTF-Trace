@@ -138,6 +138,24 @@ export function tryParseBtfInt(s) {
   return null
 }
 
+/**
+ * True when *s* is a well-formed BTF integer (decimal or 0x hex) whose value
+ * a JS number cannot hold exactly (|n| > 2^53 − 1). `tryParseBtfInt` returns
+ * null for such decimals but a rounded number for such hex tokens.
+ */
+export function isUnsafeBtfInt(s) {
+  const t = String(s ?? '').trim()
+  let big
+  if (/^[-+]?\d+$/.test(t)) big = BigInt(t.replace(/^\+/, ''))
+  else if (/^[-+]?0[xX][0-9a-fA-F]+$/.test(t)) {
+    const neg = t.startsWith('-')
+    big = BigInt(t.replace(/^[-+]/, ''))
+    if (neg) big = -big
+  } else return false
+  const max = BigInt(Number.MAX_SAFE_INTEGER)
+  return big > max || big < -max
+}
+
 /** Canonical sync-object pointer key (lowercase ``0x…``) from decimal or hex. */
 export function normalizeSyncPtr(raw) {
   const n = tryParseBtfInt(raw == null || raw === '' ? '0' : raw)

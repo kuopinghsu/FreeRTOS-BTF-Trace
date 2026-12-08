@@ -142,7 +142,7 @@ onMounted(() => inputRef.value?.focus())
 .jump-dialog {
   background: var(--panel-bg);
   border: 1px solid var(--app-border-soft, var(--border));
-  border-radius: 14px;
+  border-radius: var(--app-r-xl);
   min-width: 320px;
   max-width: 420px;
   overflow: hidden;
@@ -159,28 +159,28 @@ onMounted(() => inputRef.value?.focus())
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 13px 14px;
+  padding: var(--sp-3) var(--sp-4);
   border-bottom: 1px solid var(--app-border-soft, var(--border));
   background: color-mix(in srgb, var(--panel-bg) 55%, var(--bg));
 }
-.jump-title { font-weight: 650; font-size: 14px; }
+.jump-title { font-weight: 650; font-size: var(--type-xl); }
 .jump-close {
   background: none;
   border: none;
   color: var(--fg-dim);
   cursor: pointer;
-  font-size: 16px;
+  font-size: var(--type-title);
 }
-.jump-body { padding: 14px; display: flex; flex-direction: column; gap: 8px; }
-.jump-label { font-size: 12px; color: var(--fg-dim); }
+.jump-body { padding: var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-2); }
+.jump-label { font-size: var(--type-body); color: var(--fg-dim); }
 .jump-input {
-  padding: 7px 10px;
+  padding: var(--sp-2) var(--sp-2h);
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: var(--app-r-sm);
   background: var(--bg);
   color: var(--fg);
   font-family: var(--font-mono, monospace);
-  font-size: 13px;
+  font-size: var(--type-lg);
   transition: border-color 0.14s ease, box-shadow 0.14s ease;
 }
 .jump-input:focus {
@@ -188,23 +188,23 @@ onMounted(() => inputRef.value?.focus())
   border-color: var(--accent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 24%, transparent);
 }
-.jump-error { font-size: 12px; color: var(--semantic-error, #e07070); }
-.jump-quick { display: flex; gap: 8px; }
+.jump-error { font-size: var(--type-body); color: var(--semantic-error, #e07070); }
+.jump-quick { display: flex; gap: var(--sp-2); }
 .jump-footer {
   display: flex;
   justify-content: flex-end;
-  gap: 8px;
-  padding: 12px 14px;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4);
   border-top: 1px solid var(--app-border-soft, var(--border));
   background: color-mix(in srgb, var(--panel-bg) 55%, var(--bg));
 }
 .jump-btn {
-  padding: 6px 14px;
+  padding: var(--sp-1h) var(--sp-4);
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: var(--app-r-lg);
   background: var(--panel-bg);
   color: var(--fg);
-  font-size: 12px;
+  font-size: var(--type-body);
   font-weight: 550;
   cursor: pointer;
   transition: background 0.14s ease, border-color 0.14s ease, filter 0.14s ease, transform 0.06s ease;

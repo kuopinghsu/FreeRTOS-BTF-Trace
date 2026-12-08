@@ -250,10 +250,10 @@ const tooltip = computed(() => (
 <style scoped>
 /* Match desktop _LoadBalanceGaugeWidget: one card, two columns, thin arcs. */
 .lb-cluster {
-  margin: 2px 0 10px;
-  padding: 6px 8px 6px;
+  margin: var(--sp-0h) 0 var(--sp-2h);
+  padding: var(--sp-1h) var(--sp-2) var(--sp-1h);
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: var(--app-r-lg);
   background: var(--panel-bg);
 }
 
@@ -268,7 +268,7 @@ const tooltip = computed(() => (
 
 .lb-row {
   display: flex;
-  gap: 8px;
+  gap: var(--sp-2);
   align-items: stretch;
 }
 
@@ -281,14 +281,14 @@ const tooltip = computed(() => (
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 4px;
+  gap: var(--sp-1);
   min-height: 16px;
-  margin-bottom: 2px;
-  padding: 0 2px;
+  margin-bottom: var(--sp-0h);
+  padding: 0 var(--sp-0h);
 }
 
 .lb-heading {
-  font-size: 10px;
+  font-size: var(--type-micro);
   font-weight: 600;
   color: var(--fg);
   overflow: hidden;
@@ -298,10 +298,10 @@ const tooltip = computed(() => (
 
 .lb-chip {
   flex-shrink: 0;
-  font-size: 9px;
+  font-size: var(--type-micro);
   font-weight: 700;
-  border-radius: 8px;
-  padding: 1px 6px;
+  border-radius: var(--app-r-lg);
+  padding: 1px var(--sp-1h);
   line-height: 1.35;
 }
 
@@ -342,7 +342,7 @@ const tooltip = computed(() => (
 .lb-score {
   fill: #1a8a2a;
   font-family: system-ui, -apple-system, sans-serif;
-  font-size: 12px;
+  font-size: var(--type-body);
   font-weight: 700;
 }
 
@@ -357,17 +357,17 @@ const tooltip = computed(() => (
 .lb-caption {
   text-align: center;
   color: var(--fg-dim);
-  font-size: 9px;
+  font-size: var(--type-micro);
   line-height: 1.3;
   margin-top: 0;
-  padding: 0 2px;
+  padding: 0 var(--sp-0h);
 }
 
 .lb-alert {
-  margin: 6px 0 2px;
-  padding: 2px 8px;
-  border-radius: 5px;
-  font-size: 9px;
+  margin: var(--sp-1h) 0 var(--sp-0h);
+  padding: var(--sp-0h) var(--sp-2);
+  border-radius: var(--app-r-sm);
+  font-size: var(--type-micro);
   font-weight: 700;
   line-height: 1.35;
   text-align: center;
@@ -378,9 +378,9 @@ const tooltip = computed(() => (
 
 .lb-meta {
   text-align: center;
-  margin-top: 4px;
+  margin-top: var(--sp-1);
   color: var(--fg-dim);
-  font-size: 10px;
+  font-size: var(--type-micro);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 </style>

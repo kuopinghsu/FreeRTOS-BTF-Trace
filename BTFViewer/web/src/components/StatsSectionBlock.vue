@@ -93,7 +93,7 @@ defineExpose({ setDragging, sectionId: props.sectionId })
 .stats-section-block.drag-over {
   outline: 1px dashed var(--accent, #7ec8e3);
   outline-offset: 2px;
-  border-radius: 4px;
+  border-radius: var(--app-r-sm);
 }
 
 .stats-section-block.dragging {
@@ -103,7 +103,7 @@ defineExpose({ setDragging, sectionId: props.sectionId })
 .stats-sep {
   height: 1px;
   background: var(--border, #333);
-  margin: 8px 0 6px;
+  margin: var(--sp-2) 0 var(--sp-1h);
   flex-shrink: 0;
 }
 </style>

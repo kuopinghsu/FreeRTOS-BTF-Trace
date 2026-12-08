@@ -15,7 +15,7 @@
 import { bisectLeft, bisectRight } from '../utils/bisect.js'
 import { applyBtfVersionWarning } from '../utils/btfMeta.js'
 import { makeLodSummary, segmentStartsF64, LOD_SUMMARY_BINS, LOD_SUMMARY_BINS_ULTRA } from '../utils/lod.js'
-import { parseTaskName, taskMergeKey, taskSortKey, resetStiColors, tryParseBtfInt } from '../utils/colors.js'
+import { parseTaskName, taskMergeKey, taskSortKey, resetStiColors, tryParseBtfInt, isUnsafeBtfInt } from '../utils/colors.js'
 import { buildMigrationIndex, prepareFullTraceStats } from '../utils/migrationAnalysis.js'
 import { analyzeTickHealth, tickExpectedPeriod } from '../utils/tickHealth.js'
 import {
@@ -158,6 +158,8 @@ export async function parseBtf(text, progressCallback, { includeUxEvents = true 
   await yieldToHost()
 
   let skippedLines = 0
+  let unsafeTimeLines = 0
+  let unsafeTimeExample = ''
   const textLen = text.length
   let pos = 0
   let lineIndex = 0
@@ -194,8 +196,15 @@ export async function parseBtf(text, progressCallback, { includeUxEvents = true 
           skippedLines++
         } else {
           const t = tryParseBtfInt(parts[0])
-          if (t == null) {
+          // Hex beyond 2^53 parses to a rounded (unsafe) number; decimal to null.
+          const unsafe = t == null ? isUnsafeBtfInt(parts[0]) : !Number.isSafeInteger(t)
+          if (t == null || unsafe) {
             skippedLines++
+            if (unsafe) {
+              // Beyond 2^53: a JS number would drop or round it silently.
+              if (!unsafeTimeLines) unsafeTimeExample = parts[0].trim()
+              unsafeTimeLines++
+            }
           } else {
             const evType = parts[3].trim()
 
@@ -653,6 +662,11 @@ export async function parseBtf(text, progressCallback, { includeUxEvents = true 
   }
 
   applyBtfVersionWarning(meta)
+  if (unsafeTimeLines) {
+    meta._timestampWarning = `Skipped ${unsafeTimeLines.toLocaleString('en-US')} line(s) whose timestamp `
+      + `(e.g. ${unsafeTimeExample}) exceeds 2^53 and cannot be represented exactly in the web viewer. `
+      + 'Open the trace in the desktop app, or rebase timestamps to start near 0.'
+  }
 
   progress(99, 'Preparing statistics…')
   await yieldToHost()

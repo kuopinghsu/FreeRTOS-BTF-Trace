@@ -1137,7 +1137,7 @@ def _tag_settings_button(trace, channel, callback):
     button = QToolButton()
     button.setText(_TAG_REPRESENTATION_LABELS[_tag_representation(trace, channel)] + " ▾")
     button.setAccessibleName(f"Tag settings for {channel}")
-    button.setStyleSheet("QToolButton { border: 1px solid #94a3b8; border-radius: 10px; padding: 2px 8px; }")
+    button.setStyleSheet("QToolButton { border: 1px solid #94a3b8; border-radius: 9px; padding: 2px 8px; }")
     def show_menu():
         menu = _tag_settings_menu(trace, channel, lambda command: QTimer.singleShot(0, lambda: callback(command)), button)
         menu.exec(button.mapToGlobal(button.rect().bottomLeft()))

@@ -117,13 +117,13 @@ const options = computed(() => {
 })
 </script>
 <style scoped>
-:deep(.dom-select-trigger) { border-radius: 999px; min-height: 22px; font-size: 11px; }
+:deep(.dom-select-trigger) { border-radius: var(--app-r-pill); min-height: 22px; font-size: var(--type-meta); }
 .tag-alias-overlay { position: fixed; inset: 0; z-index: 13000; display: grid; place-items: center; background: #0008; }
-.tag-alias-dialog { width: min(400px, calc(100vw - 48px)); padding: 20px; border-radius: 12px; border: 1px solid var(--border); background: var(--panel-bg, #252525); color: var(--fg, #eee); box-shadow: 0 12px 40px #0005; }
-.tag-alias-dialog h3 { margin: 0 0 12px; }
-.tag-alias-dialog label { display: block; margin-bottom: 6px; }
-.tag-alias-dialog input { box-sizing: border-box; width: 100%; padding: 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg, #181818); color: inherit; }
-.tag-alias-help { font-size: 12px; color: var(--fg-dim, #aaa); }
-.tag-alias-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
-.tag-alias-actions button { padding: 6px 14px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg, #181818); color: inherit; cursor: pointer; }
+.tag-alias-dialog { width: min(400px, calc(100vw - 48px)); padding: var(--sp-4h); border-radius: var(--app-r-xl); border: 1px solid var(--border); background: var(--panel-bg, #252525); color: var(--fg, #eee); box-shadow: 0 12px 40px #0005; }
+.tag-alias-dialog h3 { margin: 0 0 var(--sp-3); }
+.tag-alias-dialog label { display: block; margin-bottom: var(--sp-1h); }
+.tag-alias-dialog input { box-sizing: border-box; width: 100%; padding: var(--sp-2); border-radius: var(--app-r-sm); border: 1px solid var(--border); background: var(--bg, #181818); color: inherit; }
+.tag-alias-help { font-size: var(--type-body); color: var(--fg-dim, #aaa); }
+.tag-alias-actions { display: flex; justify-content: flex-end; gap: var(--sp-2); margin-top: var(--sp-4); }
+.tag-alias-actions button { padding: var(--sp-1h) var(--sp-4); border: 1px solid var(--border); border-radius: var(--app-r-md); background: var(--bg, #181818); color: inherit; cursor: pointer; }
 </style>

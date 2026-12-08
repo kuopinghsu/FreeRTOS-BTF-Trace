@@ -1878,7 +1878,7 @@ function onScoreBaseline() {
   background: var(--panel-bg);
   color: var(--fg);
   border: 1px solid var(--app-border-soft, var(--border));
-  border-radius: 14px;
+  border-radius: var(--app-r-xl);
   box-shadow:
     0 32px 80px -16px rgba(0, 0, 0, 0.5),
     0 0 0 1px color-mix(in srgb, var(--fg) 6%, transparent);
@@ -1886,7 +1886,7 @@ function onScoreBaseline() {
   flex-direction: column;
   overflow: hidden;
   resize: both;
-  font-size: 13px;
+  font-size: var(--type-lg);
   animation: compare-pop 0.18s cubic-bezier(0.32, 0.72, 0, 1);
 }
 
@@ -1894,8 +1894,8 @@ function onScoreBaseline() {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 12px 14px;
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
   cursor: grab;
@@ -1906,7 +1906,7 @@ function onScoreBaseline() {
 }
 
 .compare-dialog-title {
-  font-size: 15px;
+  font-size: var(--type-xl);
   font-weight: 700;
   flex: none;
 }
@@ -1922,8 +1922,8 @@ function onScoreBaseline() {
   color: var(--fg);
   width: 16px;
   height: 16px;
-  border-radius: 3px;
-  font-size: 14px;
+  border-radius: var(--app-r-md);
+  font-size: var(--type-xl);
   line-height: 1;
   padding: 0;
   cursor: pointer;
@@ -1939,9 +1939,9 @@ function onScoreBaseline() {
 .compare-scope {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 8px 14px 0;
-  font-size: 12px;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-4) 0;
+  font-size: var(--type-body);
   color: var(--fg-dim);
   cursor: pointer;
   flex-shrink: 0;
@@ -1956,16 +1956,16 @@ function onScoreBaseline() {
 }
 
 .compare-formula {
-  padding: 4px 14px 0;
-  font-size: 11px;
+  padding: var(--sp-1) var(--sp-4) 0;
+  font-size: var(--type-meta);
   color: var(--fg-dim);
   flex-shrink: 0;
 }
 
 /* metric-shorthand note under the specific table it applies to */
 .compare-page-note {
-  margin: 6px 2px 0;
-  font-size: 11px;
+  margin: var(--sp-1h) var(--sp-0h) 0;
+  font-size: var(--type-meta);
   color: var(--fg-dim);
 }
 
@@ -1976,17 +1976,17 @@ function onScoreBaseline() {
 }
 
 .compare-chart {
-  margin: 8px 0 4px;
-  padding: 6px 0 2px;
+  margin: var(--sp-2) 0 var(--sp-1);
+  padding: var(--sp-1h) 0 var(--sp-0h);
 }
 
 .compare-chart-head {
   display: flex;
   justify-content: space-between;
   align-items: baseline;
-  gap: 8px;
-  margin-bottom: 6px;
-  font-size: 11px;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-1h);
+  font-size: var(--type-meta);
 }
 
 .compare-chart-title {
@@ -1998,14 +1998,14 @@ function onScoreBaseline() {
   color: var(--fg-dim);
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--sp-1h);
 }
 
 .swatch {
   display: inline-block;
   width: 10px;
   height: 8px;
-  border-radius: 2px;
+  border-radius: var(--app-r-xs);
 }
 
 .swatch-a { background: var(--compare-a); }
@@ -2015,9 +2015,9 @@ function onScoreBaseline() {
 .p99-chart-row {
   display: grid;
   grid-template-columns: 78px 1fr 52px;
-  gap: 8px;
+  gap: var(--sp-2);
   align-items: center;
-  margin: 2px 0;
+  margin: var(--sp-0h) 0;
 }
 
 .p99-chart-row {
@@ -2025,7 +2025,7 @@ function onScoreBaseline() {
 }
 
 .chart-label {
-  font-size: 11px;
+  font-size: var(--type-meta);
   color: var(--fg);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2035,19 +2035,19 @@ function onScoreBaseline() {
 .util-chart-bars {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: var(--sp-1);
 }
 
 .util-track {
   height: var(--std-bar-h);
-  border-radius: 3px;
+  border-radius: var(--app-r-xs);
   background: color-mix(in srgb, var(--fg) 12%, transparent);
   overflow: hidden;
 }
 
 .util-fill {
   height: 100%;
-  border-radius: 3px;
+  border-radius: var(--app-r-xs);
   min-width: 2px;
 }
 
@@ -2057,7 +2057,7 @@ function onScoreBaseline() {
 .chart-pct {
   display: flex;
   flex-direction: column;
-  font-size: 10px;
+  font-size: var(--type-micro);
   line-height: 1.2;
 }
 
@@ -2067,8 +2067,8 @@ function onScoreBaseline() {
 .p99-axis {
   display: flex;
   justify-content: space-between;
-  font-size: 10px;
-  margin: 0 96px 2px 96px;
+  font-size: var(--type-micro);
+  margin: 0 96px var(--sp-0h) 96px;
 }
 
 .p99-improved { color: var(--compare-a); }
@@ -2078,7 +2078,7 @@ function onScoreBaseline() {
   position: relative;
   height: 18px;
   background: color-mix(in srgb, var(--fg) 8%, transparent);
-  border-radius: 3px;
+  border-radius: var(--app-r-xs);
 }
 
 .p99-mid {
@@ -2102,7 +2102,7 @@ function onScoreBaseline() {
 .p99-bar.regressed { background: var(--compare-b); }
 
 .p99-change {
-  font-size: 10px;
+  font-size: var(--type-micro);
 }
 
 .p99-change.improved { color: var(--compare-a); }
@@ -2111,67 +2111,67 @@ function onScoreBaseline() {
 .compare-mig-controls {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: var(--sp-2);
   align-items: center;
-  margin: 8px 0 4px;
+  margin: var(--sp-2) 0 var(--sp-1);
 }
 
 .compare-mig-select {
-  padding: 4px 6px;
+  padding: var(--sp-1) var(--sp-1h);
   border: 1px solid var(--border);
-  border-radius: 4px;
+  border-radius: var(--app-r-sm);
   background: var(--bg);
   color: var(--fg);
-  font-size: 11px;
+  font-size: var(--type-meta);
 }
 
 .compare-mig-hint {
-  font-size: 11px;
+  font-size: var(--type-meta);
   color: var(--fg-dim);
 }
 
 .compare-decision {
-  margin: 8px 0 4px;
+  margin: var(--sp-2) 0 var(--sp-1);
 }
 .compare-decision-identity {
   color: var(--fg-dim);
-  font-size: 11px;
-  margin-top: 8px;
+  font-size: var(--type-meta);
+  margin-top: var(--sp-2);
 }
 .compare-decision-sig {
-  margin-top: 4px;
+  margin-top: var(--sp-1);
   color: var(--fg-dim);
-  font-size: 10px;
+  font-size: var(--type-micro);
 }
 
 /* Verdict banner — the answer as the hero. Glyph carries meaning w/o colour. */
 .compare-verdict-banner {
   display: flex;
-  gap: 11px;
+  gap: var(--sp-3);
   align-items: flex-start;
-  padding: 12px 14px;
-  border-radius: 8px;
+  padding: var(--sp-3) var(--sp-4);
+  border-radius: var(--app-r-lg);
   border: 1px solid var(--border);
   background: color-mix(in srgb, var(--fg) 6%, transparent);
 }
 .compare-verdict-glyph {
-  font-size: 15px;
+  font-size: var(--type-xl);
   line-height: 1.25;
   flex: none;
 }
 .compare-verdict-main {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: var(--sp-1);
   min-width: 0;
 }
 .compare-verdict-label {
   font-weight: 700;
-  font-size: 13px;
+  font-size: var(--type-lg);
   letter-spacing: 0.05em;
 }
 .compare-verdict-sentence {
-  font-size: 12px;
+  font-size: var(--type-body);
   color: var(--fg);
   max-width: 68ch;
 }
@@ -2203,26 +2203,26 @@ function onScoreBaseline() {
 .compare-cards {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
-  gap: 10px;
-  margin-top: 12px;
+  gap: var(--sp-2h);
+  margin-top: var(--sp-3);
 }
 .compare-card {
   border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 10px 12px;
+  border-radius: var(--app-r-lg);
+  padding: var(--sp-2h) var(--sp-3);
   background: var(--panel-bg);
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: var(--sp-1);
 }
 .compare-card-k {
-  font-size: 10px;
+  font-size: var(--type-micro);
   letter-spacing: 0.09em;
   text-transform: uppercase;
   color: var(--fg-dim);
 }
 .compare-card-v {
-  font-size: 20px;
+  font-size: var(--type-display);
   font-weight: 600;
   line-height: 1.05;
   font-variant-numeric: tabular-nums;
@@ -2231,7 +2231,7 @@ function onScoreBaseline() {
 .compare-card.tone-improved .compare-card-v { color: var(--semantic-improvement, #3cb371); }
 .compare-card.tone-warn .compare-card-v { color: var(--semantic-warning, #e67e22); }
 .compare-card-mover .compare-card-v {
-  font-size: 13px;
+  font-size: var(--type-lg);
   font-weight: 600;
   white-space: normal;
   word-break: break-word;
@@ -2243,28 +2243,28 @@ function onScoreBaseline() {
   border-color: var(--accent);
 }
 
-.compare-next-btn { display:flex; align-items:baseline; gap:8px; margin-top:12px; padding:8px 10px; border-left:2px solid var(--compare-b); background:var(--panel-bg); color:var(--fg-dim); font-size:11px; }
+.compare-next-btn { display:flex; align-items:baseline; gap:var(--sp-2); margin-top:var(--sp-3); padding:var(--sp-2) var(--sp-2h); border-left:2px solid var(--compare-b); background:var(--panel-bg); color:var(--fg-dim); font-size:var(--type-meta); }
 .compare-next-btn strong, .next-chevron { color:var(--compare-b); }
 .next-chevron { display:inline-grid; place-items:center; width:16px; height:16px; border:1px solid var(--compare-b); border-radius:50%; }
 
 .compare-allmetrics {
-  margin-top: 14px;
+  margin-top: var(--sp-4);
 }
 .compare-allmetrics > summary {
   cursor: pointer;
-  font-size: 11px;
+  font-size: var(--type-meta);
   font-weight: 600;
   color: var(--fg-dim);
-  padding: 6px 0;
+  padding: var(--sp-1h) 0;
   border-top: 1px solid var(--border);
 }
 .compare-allmetrics > summary:hover {
   color: var(--fg);
 }
 .compare-comparability-warn {
-  margin: 0 0 8px;
-  padding: 8px 10px;
-  border-radius: 6px;
+  margin: 0 0 var(--sp-2);
+  padding: var(--sp-2) var(--sp-2h);
+  border-radius: var(--app-r-md);
   background: rgba(200, 122, 18, 0.16);
   border-left: 3px solid #c87a12;
   color: var(--fg, #e8c9a0);
@@ -2273,19 +2273,19 @@ function onScoreBaseline() {
   font-weight: 700;
 }
 .compare-comparability-warn ul {
-  margin: 4px 0 0;
-  padding-left: 18px;
+  margin: var(--sp-1) 0 0;
+  padding-left: var(--sp-4h);
 }
 .compare-comparability-warn li {
   margin: 1px 0;
 }
 .compare-strip {
-  margin: 8px 14px 0;
-  padding: 8px 10px;
-  border-radius: 6px;
+  margin: var(--sp-2) var(--sp-4) 0;
+  padding: var(--sp-2) var(--sp-2h);
+  border-radius: var(--app-r-md);
   background: color-mix(in srgb, var(--accent, #3498db) 12%, transparent);
   color: var(--fg-dim);
-  font-size: 12px;
+  font-size: var(--type-body);
   line-height: 1.45;
   flex-shrink: 0;
 }
@@ -2293,8 +2293,8 @@ function onScoreBaseline() {
 .compare-select-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 12px;
-  padding: 12px 14px;
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
@@ -2302,8 +2302,8 @@ function onScoreBaseline() {
 .compare-select-label {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: 11px;
+  gap: var(--sp-2);
+  font-size: var(--type-meta);
   color: var(--fg-dim);
   flex: 1;
   min-width: 200px;
@@ -2312,12 +2312,12 @@ function onScoreBaseline() {
 .compare-select {
   flex: 1;
   min-width: 0;
-  padding: 4px 6px;
+  padding: var(--sp-1) var(--sp-1h);
   border: 1px solid var(--border);
-  border-radius: 4px;
+  border-radius: var(--app-r-sm);
   background: var(--bg);
   color: var(--fg);
-  font-size: 11px;
+  font-size: var(--type-meta);
 }
 
 .compare-body {
@@ -2331,20 +2331,20 @@ function onScoreBaseline() {
   flex: none;
   width: 178px;
   overflow-y: auto;
-  padding: 6px;
+  padding: var(--sp-1h);
   border-right: 1px solid var(--border);
   border-top: 1px solid var(--border);
 }
 
 /* Non-interactive section header — same font as the items, gray band. */
 .compare-rail-group {
-  font-size: 11px;
+  font-size: var(--type-meta);
   font-weight: 700;
   text-transform: uppercase;
   color: var(--fg-dim);
   background: color-mix(in srgb, var(--fg) 8%, transparent);
-  margin: 8px -6px 3px;
-  padding: 4px 14px;
+  margin: var(--sp-2) -6px var(--sp-1);
+  padding: var(--sp-1) var(--sp-4);
 }
 .compare-rail-group:first-child {
   margin-top: 0;
@@ -2359,10 +2359,10 @@ function onScoreBaseline() {
   border-left: 2px solid transparent;
   background: transparent;
   color: var(--fg);
-  font-size: 11px;
+  font-size: var(--type-meta);
   line-height: 1.3;
-  padding: 4px 8px;
-  border-radius: 4px;
+  padding: var(--sp-1) var(--sp-2);
+  border-radius: var(--app-r-sm);
   cursor: pointer;
 }
 .compare-rail-item:hover:not(.active) {
@@ -2381,15 +2381,15 @@ function onScoreBaseline() {
   min-width: 0;
   min-height: 0;
   overflow: auto;
-  padding: 4px 14px 14px;
+  padding: var(--sp-1) var(--sp-4) var(--sp-4);
   border-top: 1px solid var(--border);
 }
 
 .compare-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 12px;
-  margin-top: 10px;
+  font-size: var(--type-body);
+  margin-top: var(--sp-2h);
 }
 
 .compare-table th.col-a { box-shadow: inset 0 2px 0 var(--cmp-a, #4F8BFF); }
@@ -2397,19 +2397,19 @@ function onScoreBaseline() {
 
 .compare-legend {
   display: flex;
-  gap: 14px;
+  gap: var(--sp-4);
   flex-wrap: wrap;
   align-items: center;
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 11px;
+  font-size: var(--type-meta);
   color: var(--fg-dim);
   cursor: default;
 }
 .compare-legend-id {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--sp-1h);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2417,7 +2417,7 @@ function onScoreBaseline() {
 .compare-legend-dot {
   width: 9px;
   height: var(--std-bar-h);
-  border-radius: 3px;
+  border-radius: var(--app-r-xs);
   flex: none;
 }
 .compare-legend-a .compare-legend-dot { background: var(--cmp-a, #4F8BFF); }
@@ -2434,7 +2434,7 @@ function onScoreBaseline() {
   cursor: not-allowed;
 }
 .compare-ai-hint {
-  font-size: 10px;
+  font-size: var(--type-micro);
   color: var(--accent);
   align-self: center;
 }
@@ -2449,7 +2449,7 @@ function onScoreBaseline() {
 
 .compare-table th,
 .compare-table td {
-  padding: 4px 6px;
+  padding: var(--sp-1) var(--sp-1h);
   border-bottom: 1px solid var(--border);
   text-align: right;
   white-space: nowrap;
@@ -2503,15 +2503,15 @@ function onScoreBaseline() {
 .compare-empty {
   text-align: center !important;
   color: var(--fg-dim);
-  padding: 16px 6px !important;
+  padding: var(--sp-4) var(--sp-1h) !important;
 }
 
 .compare-dialog-footer {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 8px;
-  padding: 10px 16px 12px;
+  gap: var(--sp-2);
+  padding: var(--sp-2h) var(--sp-4) var(--sp-3);
   border-top: 1px solid var(--border);
   flex-shrink: 0;
 }
@@ -2519,7 +2519,7 @@ function onScoreBaseline() {
 .compare-footer-left,
 .compare-footer-right {
   display: flex;
-  gap: 8px;
+  gap: var(--sp-2);
   flex-wrap: wrap;
   align-items: center;
 }
@@ -2528,14 +2528,14 @@ function onScoreBaseline() {
 .compare-export-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--sp-1h);
   appearance: none;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--app-r-md);
   background: transparent;
   color: var(--fg);
-  font-size: 12px;
-  padding: 8px 16px;
+  font-size: var(--type-body);
+  padding: var(--sp-2) var(--sp-4);
   min-height: 34px;
   white-space: nowrap;
   flex: 0 0 auto;

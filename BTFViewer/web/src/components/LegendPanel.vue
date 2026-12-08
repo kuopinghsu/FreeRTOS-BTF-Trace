@@ -184,7 +184,7 @@ const showCoreFilter = computed(() => (props.trace?.coreNames?.length ?? 0) > 1)
   flex-direction: column;
   flex: 1;
   min-height: 0;
-  padding: var(--sp-3, 12px);
+  padding: var(--sp-3);
   font-family: var(--font-ui, inherit);
   font-size: var(--type-meta, 11px);
 }
@@ -199,17 +199,17 @@ const showCoreFilter = computed(() => (props.trace?.coreNames?.length ?? 0) > 1)
   font-weight: 600;
   letter-spacing: 0.01em;
   color: var(--fg);
-  margin-bottom: var(--sp-2, 8px);
+  margin-bottom: var(--sp-2);
 }
 
 .legend-search-wrap {
   display: flex;
   align-items: center;
-  gap: 6px;
-  margin-bottom: var(--sp-2, 8px);
-  padding: 4px 8px;
+  gap: var(--sp-1h);
+  margin-bottom: var(--sp-2);
+  padding: var(--sp-1) var(--sp-2);
   border: 1px solid var(--border);
-  border-radius: var(--app-r-1, 6px);
+  border-radius: var(--app-r-md, 6px);
   background: var(--app-surface-2, var(--tb-bg));
 }
 .legend-search-wrap:focus-within {
@@ -227,7 +227,7 @@ const showCoreFilter = computed(() => (props.trace?.coreNames?.length ?? 0) > 1)
   flex: 1;
   min-width: 0;
   box-sizing: border-box;
-  padding: 2px 0;
+  padding: var(--sp-0h) 0;
   border: 0;
   background: transparent;
   color: var(--fg);
@@ -240,8 +240,8 @@ const showCoreFilter = computed(() => (props.trace?.coreNames?.length ?? 0) > 1)
 .migrated-filter {
   display: flex;
   align-items: center;
-  gap: 6px;
-  margin-bottom: var(--sp-2, 8px);
+  gap: var(--sp-1h);
+  margin-bottom: var(--sp-2);
   font-size: var(--type-meta, 11px);
   color: var(--fg);
   cursor: pointer;
@@ -251,14 +251,14 @@ const showCoreFilter = computed(() => (props.trace?.coreNames?.length ?? 0) > 1)
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  margin-bottom: var(--sp-2, 8px);
-  padding: 4px 6px 4px 9px;
-  border-radius: 999px;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-2);
+  padding: var(--sp-1) var(--sp-1h) var(--sp-1) var(--sp-2h);
+  border-radius: var(--app-r-pill);
   background: var(--app-sel-bg, rgba(79, 139, 255, 0.12));
   border: 1px solid var(--app-accent-line, rgba(79, 139, 255, 0.35));
   font-family: var(--font-mono, monospace);
-  font-size: 10px;
+  font-size: var(--type-micro);
   color: var(--accent);
 }
 
@@ -267,10 +267,10 @@ const showCoreFilter = computed(() => (props.trace?.coreNames?.length ?? 0) > 1)
   border: 1px solid var(--border);
   background: transparent;
   color: var(--fg-dim);
-  border-radius: var(--app-r-1, 6px);
-  padding: 2px 8px;
+  border-radius: var(--app-r-md, 6px);
+  padding: var(--sp-0h) var(--sp-2);
   font-family: var(--font-ui, inherit);
-  font-size: 10px;
+  font-size: var(--type-micro);
   cursor: pointer;
 }
 .heatmap-filter-clear:hover {
@@ -291,7 +291,7 @@ const showCoreFilter = computed(() => (props.trace?.coreNames?.length ?? 0) > 1)
 }
 
 .legend-empty {
-  margin: var(--sp-3, 12px) var(--sp-2, 8px);
+  margin: var(--sp-3) var(--sp-2);
   font-size: var(--type-meta, 11px);
   color: var(--fg-dim);
   opacity: 0.75;
@@ -301,16 +301,16 @@ const showCoreFilter = computed(() => (props.trace?.coreNames?.length ?? 0) > 1)
 
 .legend-cores {
   flex-shrink: 0;
-  margin-top: var(--sp-3, 12px);
-  padding-top: var(--sp-2, 8px);
+  margin-top: var(--sp-3);
+  padding-top: var(--sp-2);
   border-top: 1px solid var(--app-border-soft, var(--border));
 }
 
 .legend-cores-header {
   display: flex;
   align-items: center;
-  gap: 6px;
-  margin-bottom: 2px;
+  gap: var(--sp-1h);
+  margin-bottom: var(--sp-0h);
 }
 
 .legend-cores-title {
@@ -321,16 +321,16 @@ const showCoreFilter = computed(() => (props.trace?.coreNames?.length ?? 0) > 1)
 .legend-cores-count {
   font-family: var(--font-mono, monospace);
   font-variant-numeric: tabular-nums;
-  font-size: 9px;
+  font-size: var(--type-micro);
   color: var(--fg-dim);
   background: var(--app-surface-3, var(--tb-btn-hover));
-  padding: 1px 6px;
-  border-radius: 999px;
+  padding: 1px var(--sp-1h);
+  border-radius: var(--app-r-pill);
 }
 
 .legend-cores-hint {
-  margin: 0 0 6px;
-  font-size: 9px;
+  margin: 0 0 var(--sp-1h);
+  font-size: var(--type-micro);
   color: var(--fg-dim);
   opacity: 0.75;
   line-height: 1.3;
@@ -339,9 +339,9 @@ const showCoreFilter = computed(() => (props.trace?.coreNames?.length ?? 0) > 1)
 .legend-item {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 4px 6px;
-  border-radius: var(--app-r-1, 6px);
+  gap: var(--sp-2);
+  padding: var(--sp-1) var(--sp-1h);
+  border-radius: var(--app-r-md, 6px);
   cursor: pointer;
   transition: background 0.08s;
 }
@@ -365,7 +365,7 @@ const showCoreFilter = computed(() => (props.trace?.coreNames?.length ?? 0) > 1)
 .swatch {
   width: 10px;
   height: 10px;
-  border-radius: 3px;
+  border-radius: var(--app-r-xs);
   flex-shrink: 0;
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.2);
 }

@@ -201,7 +201,7 @@ function onTriggerKeydown(ev) {
   margin: 0;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--sp-1h);
   padding: 0;
   border: 0;
   border-radius: inherit;
@@ -236,19 +236,19 @@ function onTriggerKeydown(ev) {
 /* Teleported list — must match page theme and appear in tab capture. */
 .dom-select-list {
   margin: 0;
-  padding: 4px 0;
+  padding: var(--sp-1) 0;
   list-style: none;
   overflow: auto;
   background: var(--tb-bg, var(--panel-bg, var(--input-bg, #2a2a2a)));
   color: var(--fg, #ddd);
   border: 1px solid var(--border, #555);
-  border-radius: 4px;
+  border-radius: var(--app-r-sm);
   box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
   font-size: var(--ui-font-size, 13px);
   z-index: 12050;
 }
 .dom-select-list li {
-  padding: 5px 10px;
+  padding: var(--sp-1h) var(--sp-2h);
   cursor: pointer;
   white-space: nowrap;
   overflow: hidden;

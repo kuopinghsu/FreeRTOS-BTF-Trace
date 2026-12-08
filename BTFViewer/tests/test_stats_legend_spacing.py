@@ -37,6 +37,10 @@ class TestStatsLegendSpacing(unittest.TestCase):
 
     def test_enforce_stats_table_row_geometry_shrinks_platform_defaults(self) -> None:
         table = QTableWidget(5, 3)
+        font = table.font()
+        font.setPixelSize(9)
+        table.setFont(font)
+        table.horizontalHeader().setFont(font)
         # Simulate Windows-ish default rows taller than the stats design size.
         for r in range(table.rowCount()):
             table.setRowHeight(r, 28)

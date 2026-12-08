@@ -313,7 +313,7 @@ defineExpose({ focusAnnotation })
 .mark-list {
   overflow-y: auto;
   flex: 1;
-  padding: var(--sp-2, 8px);
+  padding: var(--sp-2);
   display: flex;
   flex-direction: column;
   gap: 1px;
@@ -323,9 +323,9 @@ defineExpose({ focusAnnotation })
   position: relative;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 5px 6px;
-  border-radius: var(--app-r-1, 6px);
+  gap: var(--sp-2);
+  padding: var(--sp-1h) var(--sp-1h);
+  border-radius: var(--app-r-md, 6px);
   cursor: pointer;
   transition: background 0.08s;
 }
@@ -337,7 +337,7 @@ defineExpose({ focusAnnotation })
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 9px;
+  font-size: var(--type-micro);
   font-weight: 700;
   color: #000;
   flex-shrink: 0;
@@ -361,7 +361,7 @@ defineExpose({ focusAnnotation })
 .mark-time {
   font-family: var(--font-mono, monospace);
   font-variant-numeric: tabular-nums;
-  font-size: 10px;
+  font-size: var(--type-micro);
   min-width: 68px;
   flex-shrink: 0;
 }
@@ -370,11 +370,11 @@ defineExpose({ focusAnnotation })
   flex: 1;
   background: transparent;
   border: 1px solid transparent;
-  border-radius: 4px;
+  border-radius: var(--app-r-sm);
   color: var(--fg);
   font-size: var(--type-meta, 11px);
   font-family: var(--font-ui, inherit);
-  padding: 2px 5px;
+  padding: var(--sp-0h) var(--sp-1h);
   min-width: 0;
 }
 .mark-label:hover {
@@ -391,8 +391,8 @@ defineExpose({ focusAnnotation })
   border: none;
   cursor: pointer;
   color: var(--fg-dim);
-  padding: 1px 4px;
-  border-radius: 4px;
+  padding: 1px var(--sp-1);
+  border-radius: var(--app-r-md);
   font-size: var(--type-body, 13px);
   line-height: 1;
   flex-shrink: 0;
@@ -412,8 +412,8 @@ defineExpose({ focusAnnotation })
 .mark-empty {
   display: flex;
   align-items: flex-start;
-  gap: 8px;
-  padding: var(--sp-3, 12px);
+  gap: var(--sp-2);
+  padding: var(--sp-3);
   color: var(--fg-dim);
   font-size: var(--type-meta, 11px);
   line-height: 1.45;
@@ -430,8 +430,8 @@ defineExpose({ focusAnnotation })
 .marks-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--sp-1, 4px);
-  padding: var(--sp-2, 8px);
+  gap: var(--sp-1);
+  padding: var(--sp-2);
   border-top: 1px solid var(--app-border-soft, var(--border));
   flex-shrink: 0;
 }
@@ -439,10 +439,10 @@ defineExpose({ focusAnnotation })
 .action-btn {
   flex: 1 1 calc(33.333% - 4px);
   min-width: 4.5rem;
-  padding: 4px 8px;
+  padding: var(--sp-1) var(--sp-2);
   background: transparent;
   border: 1px solid var(--border);
-  border-radius: var(--app-r-1, 6px);
+  border-radius: var(--app-r-md, 6px);
   color: var(--fg-dim);
   cursor: pointer;
   font-family: var(--font-ui, inherit);

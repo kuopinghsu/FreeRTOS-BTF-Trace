@@ -10,6 +10,9 @@ import os
 import sys
 import unittest
 from pathlib import Path
+from itertools import combinations
+
+from tests import destroy_qt_widget
 
 BTF_ROOT = Path(__file__).resolve().parents[1]
 if str(BTF_ROOT) not in sys.path:
@@ -21,7 +24,7 @@ from btf_viewer_pkg._bootstrap import install  # noqa: E402
 
 install()
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication, QToolButton  # noqa: E402
 
 from btf_viewer_pkg.mainwindow import MainWindow, _CoreFilterChips  # noqa: E402
 from btf_viewer_pkg.parser import _parse_btf  # noqa: E402
@@ -75,6 +78,44 @@ class CoreFilterChipsUnitTest(unittest.TestCase):
         w = _CoreFilterChips()
         w.set_cores(["Core_0"], None)
         self.assertFalse(w.isVisibleTo(None))
+
+    def test_refresh_reuses_chips_and_hides_buttons_from_previous_trace(self) -> None:
+        w = _CoreFilterChips()
+        self.addCleanup(destroy_qt_widget, w)
+        names = [f"Core_{n}" for n in range(8)]
+        w.set_cores(names)
+        w.show()
+        self._app.processEvents()
+        original = dict(w._chips)
+        seen = []
+        w.core_filter_changed.connect(seen.append)
+        w.set_cores(names, ["Core_0"])
+        self.assertEqual(w._chips, original)
+        self.assertTrue(original["Core_0"].isChecked())
+        self.assertFalse(original["Core_1"].isChecked())
+        self.assertEqual(seen, [])
+
+        w.set_cores(["Core_10", "Core_11"])
+        self.assertTrue(all(b.isHidden() for b in original.values()))
+        self._app.processEvents()
+        self.assertEqual({b for b in w.findChildren(QToolButton) if b.isVisible()},
+                         set(w._chips.values()))
+
+    def test_large_core_chips_wrap_without_overlap(self) -> None:
+        w = _CoreFilterChips()
+        self.addCleanup(destroy_qt_widget, w)
+        w.setStyleSheet("font-size: 25px")
+        w.set_cores([f"Core_{n}" for n in range(8, 16)], ["Core_8"])
+        w.resize(170, 240)
+        w.show()
+        self._app.processEvents()
+        widgets = [w._label, *w._chips.values(), w._all_btn]
+        self.assertGreater(len({b.y() for b in w._chips.values()}), 1)
+        for a, b in combinations(widgets, 2):
+            self.assertFalse(a.geometry().intersects(b.geometry()))
+        for b in w._chips.values():
+            self.assertGreaterEqual(b.height(), b.fontMetrics().height())
+            self.assertGreaterEqual(b.width(), b.fontMetrics().horizontalAdvance(b.text()))
 
 
 class CursorChipsIntegrationTest(unittest.TestCase):

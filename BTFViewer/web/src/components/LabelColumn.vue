@@ -244,10 +244,10 @@ function taskRowKey(row) {
   max-width: 88px;
   height: 20px;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--app-r-lg);
   background: var(--panel-bg);
   color: var(--fg);
-  font-size: 10px;
+  font-size: var(--type-micro);
 }
 /* Expanded STI tag row: the control drops to its own line below the label
    (see .label-sti-tag-expanded below), so it no longer needs to hug the
@@ -259,8 +259,8 @@ function taskRowKey(row) {
 .label-row {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 0 8px;
+  gap: var(--sp-1h);
+  padding: 0 var(--sp-2);
   cursor: pointer;
   font-size: v-bind('layout().labelFontSize + "px"');
   color: var(--fg);
@@ -283,11 +283,11 @@ function taskRowKey(row) {
 
 .label-core {
   font-weight: 600;
-  font-size: 12px;
+  font-size: var(--type-body);
 }
 
 .label-core-task {
-  padding-left: 24px;
+  padding-left: var(--sp-5);
 }
 
 .label-sti {
@@ -306,7 +306,7 @@ function taskRowKey(row) {
 .label-sti-tag-top {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--sp-1h);
   min-width: 0;
   flex: 1;
 }
@@ -319,9 +319,9 @@ function taskRowKey(row) {
   flex-direction: column;
   align-items: stretch;
   justify-content: flex-start;
-  gap: 4px;
-  padding-top: 6px;
-  padding-bottom: 6px;
+  gap: var(--sp-1);
+  padding-top: var(--sp-1h);
+  padding-bottom: var(--sp-1h);
 }
 /* Keep the top line's own height (icon + text) instead of growing to fill
    the tall row -- only the column's flex-direction changed, not how much
@@ -341,7 +341,7 @@ function taskRowKey(row) {
 }
 
 .sti-wave-icon {
-  font-size: 12px;
+  font-size: var(--type-body);
   color: #5BC8FF;
   flex-shrink: 0;
 }
@@ -354,7 +354,7 @@ function taskRowKey(row) {
 }
 
 .expand-arrow {
-  font-size: 9px;
+  font-size: var(--type-micro);
   opacity: 0.6;
   flex-shrink: 0;
 }
@@ -362,12 +362,12 @@ function taskRowKey(row) {
 .task-swatch {
   width: 10px;
   height: 10px;
-  border-radius: 2px;
+  border-radius: var(--app-r-xs);
   flex-shrink: 0;
 }
 
 .sti-dot {
-  font-size: 9px;
+  font-size: var(--type-micro);
   color: var(--accent);
   flex-shrink: 0;
 }
@@ -386,7 +386,7 @@ function taskRowKey(row) {
 
 .label-text.sti {
   font-style: italic;
-  font-size: 10px;
+  font-size: var(--type-micro);
 }
 </style>
 
@@ -394,8 +394,8 @@ function taskRowKey(row) {
 :deep(.tag-representation-select .dom-select-trigger) {
   min-height: 20px;
   height: 20px;
-  padding: 0 6px;
-  border-radius: 10px;
-  font-size: 10px;
+  padding: 0 var(--sp-1h);
+  border-radius: var(--app-r-lg);
+  font-size: var(--type-micro);
 }
 </style>

@@ -65,17 +65,17 @@ const showStrip = computed(() =>
 .analysis-context-strip {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: var(--sp-1h);
   align-items: center;
-  padding: 4px 8px;
-  font-size: 11px;
+  padding: var(--sp-1) var(--sp-2);
+  font-size: var(--type-meta);
   line-height: 1.35;
   border-bottom: 1px solid var(--border, #3a4658);
   background: transparent;
 }
 .ctx-chip {
-  padding: 2px 6px;
-  border-radius: 4px;
+  padding: var(--sp-0h) var(--sp-1h);
+  border-radius: var(--app-r-sm);
   background: color-mix(in srgb, var(--fg) 8%, transparent);
   color: var(--fg-dim);
   max-width: 100%;
@@ -90,9 +90,9 @@ const showStrip = computed(() =>
 .ctx-recalc,
 .ctx-clear {
   margin-left: auto;
-  font-size: 11px;
-  padding: 2px 8px;
-  border-radius: 4px;
+  font-size: var(--type-meta);
+  padding: var(--sp-0h) var(--sp-2);
+  border-radius: var(--app-r-sm);
   border: 1px solid var(--accent, #2a6fb2);
   background: transparent;
   color: var(--accent, #5b9bd5);

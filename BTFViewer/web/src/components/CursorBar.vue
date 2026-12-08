@@ -76,7 +76,7 @@ function pillStyle(slotIndex) {
 .cursor-bar {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: var(--sp-1);
   min-width: 0;
   overflow-x: auto;
   overflow-y: hidden;
@@ -96,15 +96,15 @@ function pillStyle(slotIndex) {
   background: var(--pill-bg);
   color: var(--pill-color);
   font: inherit;
-  font-size: 11px;
+  font-size: var(--type-meta);
   line-height: 1.2;
   cursor: pointer;
-  padding: 1px 7px;
+  padding: 1px var(--sp-2);
 }
 
 .cursor-pill-badge {
   border-right: none;
-  border-radius: 3px 0 0 3px;
+  border-radius: var(--app-r-xs) 0 0 var(--app-r-xs);
   white-space: nowrap;
 }
 
@@ -113,8 +113,8 @@ function pillStyle(slotIndex) {
 }
 
 .cursor-pill-del {
-  border-radius: 0 3px 3px 0;
-  padding: 1px 4px;
+  border-radius: 0 var(--app-r-xs) var(--app-r-xs) 0;
+  padding: 1px var(--sp-1);
   min-width: 18px;
 }
 
@@ -133,14 +133,14 @@ function pillStyle(slotIndex) {
 .cursor-deltas {
   display: inline-flex;
   align-items: center;
-  gap: 12px;
-  padding: 0 4px;
+  gap: var(--sp-3);
+  padding: 0 var(--sp-1);
   color: var(--fg);
   white-space: nowrap;
   flex-shrink: 0;
 }
 
 .cursor-delta {
-  font-size: 11px;
+  font-size: var(--type-meta);
 }
 </style>

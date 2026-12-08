@@ -2614,9 +2614,6 @@ function triggerDownload(blob) {
   --se-fg-dim:      var(--fg-dim, #8a8ab0);
   --se-accent:      var(--accent, #4f8bff);
   /* Radii track the shared modern-dialog family (SettingsDialog = 14). */
-  --se-radius:      14px;
-  --se-radius-sm:   9px;
-  --se-radius-xs:   6px;
   --se-ring:        0 0 0 3px color-mix(in srgb, var(--accent, #4f8bff) 30%, transparent);
 }
 
@@ -2632,7 +2629,7 @@ function triggerDownload(blob) {
     "footer  footer";
   background: var(--se-surface);
   border: 1px solid var(--se-border-soft);
-  border-radius: var(--se-radius);
+  border-radius: var(--app-r-xl);
   box-shadow:
     0 32px 80px -12px rgba(0, 0, 0, 0.6),
     0 0 0 1px color-mix(in srgb, #fff 5%, transparent),
@@ -2658,8 +2655,8 @@ function triggerDownload(blob) {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
-  padding: 8px 10px;
+  gap: var(--sp-1);
+  padding: var(--sp-2) var(--sp-2h);
   background: linear-gradient(180deg, var(--se-surface), var(--se-surface-2));
   border-bottom: 1px solid var(--se-border-soft);
   flex-shrink: 0;
@@ -2677,8 +2674,8 @@ function triggerDownload(blob) {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 3px;
-  padding: 8px 6px;
+  gap: var(--sp-1);
+  padding: var(--sp-2) var(--sp-1h);
   background: var(--se-surface-2);
   border-right: 1px solid var(--se-border-soft);
   overflow-y: auto;
@@ -2691,7 +2688,7 @@ function triggerDownload(blob) {
   place-items: center;
   background: transparent;
   border: 1px solid transparent;
-  border-radius: var(--se-radius-xs);
+  border-radius: var(--app-r-md);
   color: var(--se-fg-dim);
   cursor: pointer;
   transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
@@ -2715,27 +2712,27 @@ function triggerDownload(blob) {
   width: 20px;
   height: 1px;
   background: var(--se-border-soft);
-  margin: 4px 0;
+  margin: var(--sp-1) 0;
 }
 
 /* ── Zoom control group ────────────────────────────────────────────────────── */
 .se-zoom {
   display: flex;
-  gap: 2px;
-  padding: 3px;
+  gap: var(--sp-0h);
+  padding: var(--sp-1);
   background: var(--se-surface-2);
   border: 1px solid var(--se-border-soft);
-  border-radius: var(--se-radius-sm);
+  border-radius: var(--app-r-lg);
 }
 .se-zoom .se-tbtn { height: 28px; }
 .se-zoom-btn {
   min-width: 26px;
-  padding: 0 6px;
-  font-size: 15px;
+  padding: 0 var(--sp-1h);
+  font-size: var(--type-xl);
 }
 .se-zoom-val {
   min-width: 48px;
-  font-size: 11px;
+  font-size: var(--type-meta);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
@@ -2746,11 +2743,11 @@ function triggerDownload(blob) {
   z-index: 20;
   display: flex;
   align-items: center;
-  gap: 3px;
-  padding: 3px 5px;
+  gap: var(--sp-1);
+  padding: var(--sp-1) var(--sp-1h);
   background: var(--se-surface-2);
   border: 1px solid var(--se-border-soft);
-  border-radius: var(--se-radius-sm);
+  border-radius: var(--app-r-lg);
 }
 .se-style .se-tbtn { height: 28px; }
 .se-style-swatch {
@@ -2758,7 +2755,7 @@ function triggerDownload(blob) {
   height: 22px;
   padding: 0;
   border: 2px solid color-mix(in srgb, #fff 30%, transparent);
-  border-radius: var(--se-radius-xs);
+  border-radius: var(--app-r-md);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, #000 25%, transparent);
   cursor: pointer;
 }
@@ -2766,22 +2763,22 @@ function triggerDownload(blob) {
   width: 1px;
   height: 18px;
   background: var(--se-border-soft);
-  margin: 0 3px;
+  margin: 0 var(--sp-1);
 }
 .se-style-val {
   min-width: 20px;
   text-align: center;
-  font-size: 11px;
+  font-size: var(--type-meta);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   color: var(--se-fg);
 }
 .se-style-dash {
   height: 24px;
-  padding: 0 9px;
-  font-size: 11px;
+  padding: 0 var(--sp-2h);
+  font-size: var(--type-meta);
   font-weight: 500;
-  border-radius: var(--se-radius-xs);
+  border-radius: var(--app-r-md);
 }
 .se-style-dash.on {
   background: var(--se-accent);
@@ -2795,14 +2792,14 @@ function triggerDownload(blob) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: var(--sp-1h);
   height: 32px;
-  padding: 0 10px;
+  padding: 0 var(--sp-2h);
   background: transparent;
   border: 1px solid transparent;
-  border-radius: var(--se-radius-xs);
+  border-radius: var(--app-r-md);
   color: var(--se-fg-dim);
-  font-size: 12px;
+  font-size: var(--type-body);
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
@@ -2814,7 +2811,7 @@ function triggerDownload(blob) {
 
 
 .se-tbtn.icon-btn {
-  padding: 0 7px;
+  padding: 0 var(--sp-2);
 }
 
 .se-tbtn :deep(svg) {
@@ -2853,8 +2850,8 @@ function triggerDownload(blob) {
 .se-footer {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 10px 12px 12px;
+  gap: var(--sp-2);
+  padding: var(--sp-2h) var(--sp-3) var(--sp-3);
   background: linear-gradient(0deg, var(--se-surface), var(--se-surface-2));
   border-top: 1px solid var(--se-border-soft);
   flex-shrink: 0;
@@ -2863,11 +2860,11 @@ function triggerDownload(blob) {
 .se-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--sp-1h);
   height: 34px;
-  padding: 0 18px;
-  border-radius: var(--se-radius-xs);
-  font-size: 12px;
+  padding: 0 var(--sp-4h);
+  border-radius: var(--app-r-md);
+  font-size: var(--type-body);
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
@@ -2914,14 +2911,14 @@ function triggerDownload(blob) {
 .se-hint {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: var(--sp-2);
   height: 30px;
-  padding: 0 12px;
+  padding: 0 var(--sp-3);
   background: transparent;
   border: 1px solid var(--se-border-soft);
-  border-radius: 999px;
+  border-radius: var(--app-r-pill);
   color: var(--se-fg-dim);
-  font-size: 11px;
+  font-size: var(--type-meta);
   font-weight: 500;
   cursor: pointer;
   transition: color 0.14s ease, border-color 0.14s ease;
@@ -2929,9 +2926,9 @@ function triggerDownload(blob) {
 .se-hint:hover { color: var(--se-fg); border-color: var(--se-border); }
 .se-hint kbd {
   font-family: ui-monospace, "SF Mono", Menlo, monospace;
-  font-size: 10px;
-  padding: 1px 5px;
-  border-radius: 4px;
+  font-size: var(--type-micro);
+  padding: 1px var(--sp-1h);
+  border-radius: var(--app-r-sm);
   border: 1px solid var(--se-border-soft);
   background: var(--se-surface-2);
 }
@@ -2943,11 +2940,11 @@ function triggerDownload(blob) {
   z-index: 200;
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
-  padding: 10px;
+  gap: var(--sp-1h);
+  padding: var(--sp-2h);
   background: var(--se-surface);
   border: 1px solid var(--se-border-soft);
-  border-radius: var(--se-radius-sm);
+  border-radius: var(--app-r-lg);
   width: 178px;
   box-shadow: 0 16px 40px -8px rgba(0, 0, 0, 0.55),
               0 0 0 1px color-mix(in srgb, #fff 5%, transparent);
@@ -2962,15 +2959,15 @@ function triggerDownload(blob) {
   z-index: 7;
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 5px 6px 5px 10px;
+  gap: var(--sp-2);
+  padding: var(--sp-1h) var(--sp-1h) var(--sp-1h) var(--sp-2h);
   background: color-mix(in srgb, var(--se-surface) 92%, transparent);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
   border: 1px solid var(--se-border);
-  border-radius: 999px;
+  border-radius: var(--app-r-pill);
   color: var(--se-fg-dim);
-  font-size: 11px;
+  font-size: var(--type-meta);
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   box-shadow: 0 8px 22px -10px rgba(0, 0, 0, 0.55);
@@ -2982,10 +2979,10 @@ function triggerDownload(blob) {
   place-items: center;
   padding: 0;
   border: 0;
-  border-radius: 999px;
+  border-radius: var(--app-r-pill);
   background: transparent;
   color: var(--se-fg-dim);
-  font-size: 13px;
+  font-size: var(--type-lg);
   line-height: 1;
   cursor: pointer;
 }
@@ -3060,10 +3057,10 @@ function triggerDownload(blob) {
 .se-color-recent {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: var(--sp-1h);
   width: 100%;
-  padding-top: 8px;
-  margin-top: 2px;
+  padding-top: var(--sp-2);
+  margin-top: var(--sp-0h);
   border-top: 1px solid var(--se-border-soft);
 }
 
@@ -3085,7 +3082,7 @@ function triggerDownload(blob) {
      viewport — plain `center` would clip the top / left and block scrolling. */
   align-items: safe center;
   justify-content: safe center;
-  padding: 28px;
+  padding: var(--sp-6);
   min-height: 0;
   background: color-mix(in srgb, var(--se-surface-2) 82%, #000);
   /* Checkerboard so transparency is visible */
@@ -3104,7 +3101,7 @@ function triggerDownload(blob) {
 
 /* ── Canvas wrap ───────────────────────────────────────────────────────────── */
 .se-canvas-wrap {
-  border-radius: 4px;
+  border-radius: var(--app-r-sm);
   box-shadow:
     0 18px 48px -12px rgba(0, 0, 0, 0.62),
     0 0 0 1px color-mix(in srgb, #fff 10%, transparent);
@@ -3112,7 +3109,7 @@ function triggerDownload(blob) {
 
 .se-canvas-wrap canvas {
   display: block;
-  border-radius: 4px;
+  border-radius: var(--app-r-sm);
 }
 
 /* ── Floating text input ───────────────────────────────────────────────────── */
@@ -3121,7 +3118,7 @@ function triggerDownload(blob) {
   background: transparent;
   /* Accent dashes read on both light and dark screenshots. */
   border: 1px dashed var(--se-accent);
-  border-radius: 2px;
+  border-radius: var(--app-r-sm);
   outline: none;
   resize: none;
   overflow: hidden;
@@ -3145,11 +3142,11 @@ function triggerDownload(blob) {
   backdrop-filter: blur(12px) saturate(1.2);
   -webkit-backdrop-filter: blur(12px) saturate(1.2);
   border: 1px solid color-mix(in srgb, var(--se-accent) 45%, transparent);
-  border-radius: 999px;
+  border-radius: var(--app-r-pill);
   color: color-mix(in srgb, var(--se-accent) 85%, var(--se-fg));
-  font-size: 13px;
+  font-size: var(--type-lg);
   font-weight: 500;
-  padding: 8px 20px;
+  padding: var(--sp-2) var(--sp-4h);
   pointer-events: none;
   white-space: nowrap;
   z-index: 200;
@@ -3184,13 +3181,13 @@ function triggerDownload(blob) {
   z-index: 6;
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  padding: 10px;
+  gap: var(--sp-2);
+  padding: var(--sp-2h);
   background: color-mix(in srgb, var(--se-surface) 96%, transparent);
   backdrop-filter: blur(14px) saturate(1.2);
   -webkit-backdrop-filter: blur(14px) saturate(1.2);
   border: 1px solid var(--se-border);
-  border-radius: var(--se-radius-sm);
+  border-radius: var(--app-r-lg);
   box-shadow: 0 18px 44px -14px rgba(0, 0, 0, 0.6),
               0 0 0 1px color-mix(in srgb, #fff 5%, transparent);
   user-select: none;
@@ -3200,13 +3197,13 @@ function triggerDownload(blob) {
 .se-insp-head {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--sp-2);
 }
 
-.se-insp-title { font-size: 12px; font-weight: 600; color: var(--se-fg); }
+.se-insp-title { font-size: var(--type-body); font-weight: 600; color: var(--se-fg); }
 
 .se-insp-dims {
-  font-size: 11px;
+  font-size: var(--type-meta);
   color: var(--se-fg-dim);
   font-variant-numeric: tabular-nums;
 }
@@ -3221,7 +3218,7 @@ function triggerDownload(blob) {
   padding: 0;
   background: transparent;
   border: 1px solid transparent;
-  border-radius: var(--se-radius-xs);
+  border-radius: var(--app-r-md);
   color: var(--se-fg-dim);
   cursor: pointer;
   transition: background 0.12s ease, color 0.12s ease;
@@ -3236,11 +3233,11 @@ function triggerDownload(blob) {
   display: grid;
   grid-template-columns: 44px 1fr auto;
   align-items: center;
-  gap: 8px;
+  gap: var(--sp-2);
 }
 
 .se-insp-lbl {
-  font-size: 10px;
+  font-size: var(--type-micro);
   font-weight: 600;
   letter-spacing: 0.03em;
   text-transform: uppercase;
@@ -3249,7 +3246,7 @@ function triggerDownload(blob) {
 }
 
 .se-insp-val {
-  font-size: 11px;
+  font-size: var(--type-meta);
   color: var(--se-fg-dim);
   font-variant-numeric: tabular-nums;
   min-width: 16px;
@@ -3262,7 +3259,7 @@ function triggerDownload(blob) {
   grid-column: 2 / -1;
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: var(--sp-1);
   align-items: center;
 }
 
@@ -3324,11 +3321,11 @@ function triggerDownload(blob) {
   margin-left: auto;
   background: var(--se-surface-2);
   border: 1px solid var(--se-border-soft);
-  border-radius: var(--se-radius-xs);
+  border-radius: var(--app-r-md);
   color: var(--se-fg-dim);
   font: 400 10px/1 ui-monospace, "SF Mono", Menlo, monospace;
   text-transform: uppercase;
-  padding: 4px 6px;
+  padding: var(--sp-1) var(--sp-1h);
   box-sizing: border-box;
 }
 .se-insp-hex:focus {
@@ -3342,28 +3339,28 @@ function triggerDownload(blob) {
   grid-column: 2 / -1;
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
-  padding-top: 6px;
+  gap: var(--sp-1);
+  padding-top: var(--sp-1h);
   border-top: 1px dashed var(--se-border-soft);
 }
 
 .se-insp-seg {
   grid-column: 2 / -1;
   display: flex;
-  gap: 2px;
-  padding: 2px;
+  gap: var(--sp-0h);
+  padding: var(--sp-0h);
   background: var(--se-surface-2);
   border: 1px solid var(--se-border-soft);
-  border-radius: var(--se-radius-xs);
+  border-radius: var(--app-r-md);
 }
 .se-insp-seg button {
   flex: 1;
   height: 22px;
   background: transparent;
   border: 0;
-  border-radius: 4px;
+  border-radius: var(--app-r-md);
   color: var(--se-fg-dim);
-  font-size: 11px;
+  font-size: var(--type-meta);
   font-weight: 500;
   cursor: pointer;
   transition: background 0.12s ease, color 0.12s ease;
@@ -3375,10 +3372,10 @@ function triggerDownload(blob) {
   width: 100%;
   background: var(--se-surface-2);
   border: 1px solid var(--se-border-soft);
-  border-radius: var(--se-radius-xs);
+  border-radius: var(--app-r-md);
   color: var(--se-fg);
-  padding: 4px 7px;
-  font-size: 12px;
+  padding: var(--sp-1) var(--sp-2);
+  font-size: var(--type-body);
   box-sizing: border-box;
   transition: border-color 0.14s ease, box-shadow 0.14s ease;
 }
@@ -3391,16 +3388,16 @@ function triggerDownload(blob) {
 .se-insp-zrow {
   grid-column: 2 / -1;
   display: flex;
-  gap: 3px;
+  gap: var(--sp-1);
 }
 .se-insp-zrow button {
   flex: 1;
   height: 24px;
   background: var(--se-surface-2);
   border: 1px solid var(--se-border-soft);
-  border-radius: var(--se-radius-xs);
+  border-radius: var(--app-r-md);
   color: var(--se-fg-dim);
-  font-size: 12px;
+  font-size: var(--type-body);
   line-height: 1;
   cursor: pointer;
   transition: color 0.12s ease, border-color 0.12s ease;
@@ -3415,7 +3412,7 @@ function triggerDownload(blob) {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 24px;
+  padding: var(--sp-5);
   background: color-mix(in srgb, #000 45%, transparent);
   backdrop-filter: blur(3px);
   -webkit-backdrop-filter: blur(3px);
@@ -3425,10 +3422,10 @@ function triggerDownload(blob) {
   width: min(460px, 100%);
   max-height: 100%;
   overflow-y: auto;
-  padding: 16px 18px;
+  padding: var(--sp-4) var(--sp-4h);
   background: var(--se-surface);
   border: 1px solid var(--se-border);
-  border-radius: var(--se-radius);
+  border-radius: var(--app-r-xl);
   box-shadow: 0 24px 60px -18px rgba(0, 0, 0, 0.7);
   animation: se-pop 0.16s ease;
 }
@@ -3437,48 +3434,48 @@ function triggerDownload(blob) {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 13px;
+  font-size: var(--type-lg);
   font-weight: 600;
   color: var(--se-fg);
-  margin-bottom: 12px;
+  margin-bottom: var(--sp-3);
 }
 
 .se-sc-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 6px 18px;
+  gap: var(--sp-1h) var(--sp-4h);
 }
 @media (max-width: 520px) { .se-sc-grid { grid-template-columns: 1fr; } }
 
 .se-sc-row {
   display: flex;
   align-items: baseline;
-  gap: 8px;
-  font-size: 12px;
+  gap: var(--sp-2);
+  font-size: var(--type-body);
   color: var(--se-fg-dim);
 }
 .se-sc-row kbd {
   flex-shrink: 0;
   font-family: ui-monospace, "SF Mono", Menlo, monospace;
-  font-size: 10px;
+  font-size: var(--type-micro);
   color: var(--se-fg);
   background: var(--se-surface-2);
   border: 1px solid var(--se-border-soft);
   border-bottom-width: 2px;
-  border-radius: 4px;
-  padding: 2px 6px;
+  border-radius: var(--app-r-sm);
+  padding: var(--sp-0h) var(--sp-1h);
   white-space: nowrap;
 }
 
 .se-sc-clear {
-  margin-top: 14px;
+  margin-top: var(--sp-4);
   width: 100%;
   height: 30px;
   background: transparent;
   border: 1px solid var(--se-border-soft);
-  border-radius: var(--se-radius-xs);
+  border-radius: var(--app-r-md);
   color: var(--se-fg-dim);
-  font-size: 12px;
+  font-size: var(--type-body);
   font-weight: 500;
   cursor: pointer;
 }
