@@ -143,7 +143,8 @@ function sortKeys(v) {
 function sanitizeAttachmentName(name) {
   let base = String(name || '').replace(/\\/g, '/')
   base = base.slice(base.lastIndexOf('/') + 1).trim().replace(/^\.+/, '') || 'attachment'
-  base = [...base].filter(c => /[a-zA-Z0-9\-._ ()]/.test(c)).join('').trim()
+  // Unicode letters/digits, as desktop str.isalnum() keeps.
+  base = [...base].filter(c => /[\p{L}\p{N}\-._ ()]/u.test(c)).join('').trim()
   return base || 'attachment'
 }
 

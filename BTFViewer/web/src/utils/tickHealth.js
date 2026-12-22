@@ -2,6 +2,9 @@
  * Tick-gap / trace-health analysis from STI TICK timestamps.
  */
 
+import { tryParseBtfInt } from './colors.js'
+import { roundHalfEven } from './numericFormat.js'
+
 export const DEFAULT_TICK_PERIOD = 1000
 export const DEFAULT_TICK_HZ = 1000
 const TICK_RATE_META_KEYS = new Set([
@@ -21,8 +24,9 @@ export function tickExpectedPeriod(trace) {
   const meta = trace?.meta || {}
   for (const [key, value] of Object.entries(meta)) {
     if (!TICK_RATE_META_KEYS.has(String(key).toLowerCase())) continue
-    const hz = parseInt(String(value).trim().toLowerCase().replace(/hz$/, '').trim(), 10)
-    if (Number.isFinite(hz) && hz > 0) return { period: perS / hz, source: 'metadata' }
+    // Strict int (hex ok), as desktop _try_parse_btf_int.
+    const hz = tryParseBtfInt(String(value).trim().toLowerCase().replace(/hz$/, '').trim())
+    if (hz != null && hz > 0) return { period: perS / hz, source: 'metadata' }
   }
   return { period: perS / DEFAULT_TICK_HZ, source: 'default' }
 }
@@ -98,7 +102,7 @@ export function analyzeTickHealth(tickTimes, tickCounts = null, expectedPeriod =
     sumDelta += delta
     if (delta > maxGap) maxGap = delta
     if (delta > threshold) {
-      const missed = Math.max(0, Math.round(delta / expectedPeriod) - 1)
+      const missed = Math.max(0, roundHalfEven(delta / expectedPeriod) - 1)
       missedTotal += missed
       largeGaps.push({
         start: tickTimes[i - 1],
@@ -131,7 +135,7 @@ export function analyzeTickHealth(tickTimes, tickCounts = null, expectedPeriod =
   return {
     tickCount: tickTimes.length,
     expectedPeriod,
-    avgPeriod: Math.round(avgPeriod),
+    avgPeriod: roundHalfEven(avgPeriod),
     maxGap,
     largeGaps,
     missedTicksEstimate: missedTotal,

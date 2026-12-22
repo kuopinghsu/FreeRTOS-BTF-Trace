@@ -19,7 +19,9 @@ install()
 from btf_viewer_pkg.parser import (  # noqa: E402
     BtfTrace,
     TaskSegment,
+    _deadline_limit_ns,
     _deadline_violations,
+    _task_display_name,
     _task_merge_key,
 )
 
@@ -64,6 +66,21 @@ class DeadlineNsScaleTests(unittest.TestCase):
         self.assertIsNotNone(rows[0][6])
         self.assertEqual(rows[0][7], 2)  # dur_tu
         self.assertEqual(rows[0][8], 1)  # limit_tu (1000 ns → 1 µs)
+
+    def test_a_deadline_by_id_goes_before_one_by_name(self) -> None:
+        limits = {"Runner": 50, "Runner[1]": 20, "Hex[0x8]": 7, "Plain": 9}
+        for raw, want in (
+                ("[0/1]Runner", 20), ("Runner[2]", 50), ("Runner", 50), ("[1/0x8]Hex", 7),
+                ("Plain(3)", 9), ("Runner2[1]", 0), ("Hex[9]", 0)):
+            got = _deadline_limit_ns(limits, _task_merge_key(raw), _task_display_name(raw))
+            self.assertEqual(got, want, raw)
+
+        def limits_shown(deadlines: dict) -> set:
+            rows = _deadline_violations(_us_trace_with_slices(), 0.0, deadlines)["slice_violations"]
+            return {r[2] for r in rows}
+
+        self.assertEqual(limits_shown({"CS": 1000}), {"1.000 µs"})
+        self.assertEqual(limits_shown({"CS": 1000, "CS[16]": 500}), {"500.000 ns"})
 
 
 if __name__ == "__main__":

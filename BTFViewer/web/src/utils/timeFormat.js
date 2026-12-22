@@ -26,32 +26,16 @@ export function nsToTraceUnits(ns, scale = 'ns') {
 }
 
 /**
+ * Desktop `_format_time` parity: convert to ns, pick the s / ms / µs / ns tier
+ * and always print `decimals` places ("480.000 µs", "2.000 µs"), half-up on the
+ * exact value like Python `_round_half_up`. Same as {@link formatTimeFixed}.
  * @param {number} t       Timestamp in trace time-scale units.
  * @param {string} scale   Trace timeScale string (e.g. 'ns', 'us', 'ms').
  * @param {number} [decimals=3]
  * @returns {string}
  */
 export function formatTime(t, scale, decimals = 3) {
-  // Base unit (no auto-scaling needed): print whole values as-is, but round
-  // fractional ones to `decimals` places — otherwise raw floats (e.g. hover-time
-  // pixel-to-time conversions) leak binary-fp noise like "0.30000000000000004".
-  const base = (v, unit) => `${Number.isInteger(v) ? v : v.toFixed(decimals)} ${unit}`
-  if (scale === 'ns') {
-    if (t >= 1e9) return `${(t / 1e9).toFixed(decimals)} s`
-    if (t >= 1e6) return `${(t / 1e6).toFixed(decimals)} ms`
-    if (t >= 1e3) return `${(t / 1e3).toFixed(decimals)} µs`
-    return base(t, 'ns')
-  }
-  if (scale === 'us') {
-    if (t >= 1e6) return `${(t / 1e6).toFixed(decimals)} s`
-    if (t >= 1e3) return `${(t / 1e3).toFixed(decimals)} ms`
-    return base(t, 'µs')
-  }
-  if (scale === 'ms') {
-    if (t >= 1e3) return `${(t / 1e3).toFixed(decimals)} s`
-    return base(t, 'ms')
-  }
-  return `${t} ${scale}`
+  return formatTimeFixed(t, scale, decimals)
 }
 
 /**

@@ -151,6 +151,37 @@ class UxExploreTest(unittest.TestCase):
         self.assertNotIn("\x00", task_inspector_line("\x00267\x00Med", ["warn"]))
         self.assertIn("Med[267]", task_inspector_line("\x00267\x00Med", ["warn"]))
 
+    def test_incident_markers_are_findings_and_anomalies(self) -> None:
+        from btf_viewer_pkg.ux_explore import incident_overlay_times
+
+        # Ordinary slices, one long slice and one long gap of A[1]; B[2] is
+        # longer still, but no finding names it first.
+        evs = [_ev("exec", "A[1]", i * 1000, 10) for i in range(300)]
+        evs += [_ev("exec", "A[1]", 500_100, 90), _ev("block", "A[1]", 400_000, 700),
+                _ev("exec", "B[2]", 600_000, 5000)]
+        findings = [
+            {"id": "exec_max", "title": "Largest execution-time maxima",
+             "text": "Longest observed slices: A[1] (Max 90), B[2] (Max 80)"},
+            {"id": "blocking", "title": "Off-CPU", "text": "A[1] (n=1, Max 700)"},
+            {"id": "exec_max", "title": "Timed", "text": "A[1] at jump:77"},
+            {"id": "top_cpu", "title": "Highest CPU consumers", "text": "B[2] (99%)"},
+            {"id": "exec_max", "title": "Gone", "text": "C[3] (Max 1)"},
+            "not a finding",
+        ]
+        block = next(e for e in evs if e["kind"] == "block")
+        times = incident_overlay_times(findings, evs)
+        # The finding's own time, then the slice and the gap the others report.
+        self.assertEqual(times[:3], [77.0, 500_100.0, float(block["jump_ns"])])
+        anomalies = {float(e["jump_ns"]) for e in detect_timeline_anomalies(evs)}
+        self.assertEqual(set(times[3:]), anomalies - set(times[:3]))
+        self.assertIn(600_000.0, times)
+        # The trace's first slices are ordinary: they used to be marked.
+        self.assertNotIn(0.0, times)
+        self.assertEqual(incident_overlay_times([], []), [])
+        self.assertEqual(incident_overlay_times(None, None), [])
+        waits = [{"waiter": "A[1]", "object": "m", "start": 42, "duration": 9, "jump_ns": 42}]
+        self.assertEqual(incident_overlay_times([], [], waits), [42.0])
+
     def test_parse_signed_delta_and_regressions(self) -> None:
         self.assertEqual(parse_signed_delta("+12.3 µs")[0], 12300.0)
         self.assertEqual(parse_signed_delta("−2")[0], -2.0)
@@ -649,6 +680,37 @@ class UxExploreTest(unittest.TestCase):
         )
         self.assertTrue(any(e.get("kind") == "deadline" for e in found))
         self.assertTrue(any(e.get("kind") == "mutex_block" for e in found))
+
+    def test_anomaly_limits_are_the_same_time_in_every_trace_unit(self) -> None:
+        # One timeline, written in ns and in µs. Four gaps, wakeups, core hops
+        # and ISR slices are 0.2 ms apart; four more are 2 ms apart.
+        def timeline(per_unit: int) -> list:
+            evs = []
+            for kind, name in (("block", "B{}[2]"), ("inter", "I{}[3]"),
+                               ("migration", "M[4]"), ("exec", "uart_isr[5]")):
+                for i in range(4):
+                    task = name.format(i)
+                    for base, step in ((0, 200_000), (100_000_000, 2_000_000)):
+                        evs.append(_ev(kind, task, (base + i * step) // per_unit, 50_000 // per_unit))
+            evs += [_ev("exec", "A[1]", at // per_unit, 1_000_000 // per_unit)
+                    for at in (200_000_000, 210_000_000, 260_000_000)]
+            return evs
+
+        want = None
+        for scale, per_unit in (("ns", 1), ("us", 1000)):
+            found = detect_timeline_anomalies(
+                timeline(per_unit), 40, deadlines={"A[1]": 20_000_000}, time_scale=scale)
+            got = [(e["kind"], e["task"], e["start"] * per_unit, e["reason"]) for e in found]
+            bursts = [g for g in got if "within" in g[3]]
+            self.assertEqual(sorted(g[3] for g in bursts), [
+                "4 ISRs within 1 ms", "4 migrations within 1 ms",
+                "4 preemptions within 1 ms", "4 wakeups within 1 ms"], scale)
+            self.assertEqual({g[2] for g in bursts}, {0}, scale)
+            self.assertEqual(
+                [g for g in got if g[0] == "deadline"],
+                [("deadline", "A[1]", 211_000_000, "deadline miss (50.000 ms > 20.000 ms)")], scale)
+            want = want or got
+            self.assertEqual(got, want)
 
 
 if __name__ == "__main__":

@@ -11,12 +11,15 @@ import re
 from bisect import bisect_right
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
+from .config import FINDING_SECTION_MAP
 from .parser import (
+    _deadline_limit_ns,
     _is_idle_task_name,
     _parse_task_name,
     _seg_fully_in_range,
     _task_display_name,
 )
+from .timeline_util import _format_time, _from_ns
 
 KIND_SECTION = {
     "exec": "exec",
@@ -196,13 +199,35 @@ def collect_worst_events(events: Sequence[dict], limit: int = 12) -> List[dict]:
     return ranked
 
 
+def _deadline_misses(
+    responses: Optional[Sequence[dict]], deadlines: Optional[dict], time_scale: str,
+) -> Iterator[Tuple[dict, float]]:
+    """The *responses* over their task's deadline, each with that limit.
+
+    Settings store deadlines in nanoseconds; durations and the limits given
+    here are in trace units.
+    """
+    limits: Dict[str, float] = {}
+    for ev in (responses or []) if deadlines else []:
+        mk = str(ev.get("mk") or "")
+        if mk not in limits:
+            limits[mk] = _from_ns(
+                _deadline_limit_ns(deadlines, mk, str(ev.get("task") or "")), time_scale)
+        if limits[mk] and int(ev.get("duration") or 0) > limits[mk]:
+            yield ev, limits[mk]
+
+
 def detect_timeline_anomalies(
     events: Sequence[dict],
     limit: int = 12,
     mutex_waits: Optional[Sequence[dict]] = None,
     deadlines: Optional[dict] = None,
+    time_scale: str = "ns",
 ) -> List[dict]:
-    """Flag long tails (mean+3σ or ≥ p99) and migration bursts."""
+    """Flag long tails (mean+3σ or ≥ p99), bursts and missed *deadlines* (ns).
+
+    *time_scale* is the unit of the event times (``trace.time_scale``).
+    """
     lim = max(1, min(40, int(limit or 12)))
     rows = [e for e in (events or []) if isinstance(e, dict)]
     flagged: List[dict] = []
@@ -254,15 +279,15 @@ def detect_timeline_anomalies(
         if float(best.get("duration") or 0) > 0:
             _add(best, f"longest {KIND_LABEL.get(kind, kind)} in scope")
 
-    bursts = _migration_bursts(rows)
+    bursts = _migration_bursts(rows, time_scale=time_scale)
     for ev in bursts:
         _add(ev, ev.get("reason") or "migration burst")
-    for ev in _kind_bursts(rows, "block", BURST_WINDOW_NS, 4, "preemption burst"):
+    for ev in _kind_bursts(rows, "block", BURST_WINDOW_NS, 4, "preemption burst", time_scale):
         _add(ev, ev.get("reason") or "preemption burst")
-    for ev in _kind_bursts(rows, "inter", BURST_WINDOW_NS, 4, "wakeup burst"):
+    for ev in _kind_bursts(rows, "inter", BURST_WINDOW_NS, 4, "wakeup burst", time_scale):
         _add(ev, ev.get("reason") or "wakeup burst")
     isr_rows = [e for e in rows if e.get("kind") == "exec" and _is_isr_name(e.get("task"))]
-    for ev in _kind_bursts(isr_rows, "exec", BURST_WINDOW_NS, 3, "ISR burst"):
+    for ev in _kind_bursts(isr_rows, "exec", BURST_WINDOW_NS, 3, "ISR burst", time_scale):
         item = dict(ev)
         item["kind"] = "isr"
         _add(item, ev.get("reason") or "ISR burst")
@@ -311,20 +336,11 @@ def detect_timeline_anomalies(
             item["task"] = best_w.get("waiter") or best_w.get("task")
             item["mk"] = best_w.get("waiter_mk") or best_w.get("mk")
             _add(item, f"mutex wait spike on {best_w.get('object') or 'mutex'}")
-    dl_map = {
-        str(k): int(v) for k, v in (deadlines or {}).items()
-        if int(v or 0) > 0
-    }
-    if dl_map:
-        for ev in resp_events:
-            mk = str(ev.get("mk") or "")
-            lim_ns = dl_map.get(mk) or dl_map.get(str(ev.get("task") or ""))
-            dur = int(ev.get("duration") or 0)
-            if not lim_ns or dur <= lim_ns:
-                continue
-            item = dict(ev)
-            item["kind"] = "deadline"
-            _add(item, f"deadline miss ({dur} > {lim_ns})")
+    for ev, limit_tu in _deadline_misses(resp_events, deadlines, time_scale):
+        item = dict(ev)
+        item["kind"] = "deadline"
+        _add(item, f"deadline miss ({_format_time(int(ev['duration']), time_scale)} > "
+                   f"{_format_time(limit_tu, time_scale)})")
     for ev in core_busy_anomalies(rows):
         _add(ev, ev.get("reason") or "CPU utilization spike")
     for ev in idle_gap_anomalies(rows):
@@ -518,6 +534,49 @@ def merge_incident_overlay_times(
         if len(out) >= lim:
             break
     return out
+
+
+def finding_task(finding: dict) -> str:
+    """The task a finding is about, or else the one it names first."""
+    named = _TASK_RE.search(f"{finding.get('title') or ''} {finding.get('text') or ''}")
+    return str(finding.get("task") or "").strip() or (named.group(1) if named else "")
+
+
+def finding_worst_event(finding: dict, events: Optional[Sequence[dict]]) -> Optional[dict]:
+    """The longest slice or off-CPU gap of the task a finding names first.
+
+    None for findings about anything else: a share or rate over the whole scope
+    has no single moment.
+    """
+    kind = FINDING_SECTION_MAP.get(str(finding.get("id") or ""))
+    if kind not in ("exec", "block"):
+        return None
+    task = finding_task(finding)
+    pool = [
+        e for e in events or []
+        if isinstance(e, dict) and e.get("kind") == kind and _event_matches_task(e, task)
+    ]
+    return max(pool, key=lambda e: float(e.get("duration") or 0), default=None)
+
+
+def incident_overlay_times(
+    findings: Optional[Sequence[dict]],
+    events: Optional[Sequence[dict]],
+    mutex_waits: Optional[Sequence[dict]] = None,
+    deadlines: Optional[dict] = None,
+    time_scale: str = "ns",
+) -> List[float]:
+    """Times the timeline marks: the findings', then the Timeline Anomalies table's."""
+    times = finding_overlay_times(findings)
+    for finding in findings or []:
+        if isinstance(finding, dict) and not finding_overlay_times([finding]):
+            worst = finding_worst_event(finding, events)
+            if worst is not None:
+                times.append(float(worst["jump_ns"]))
+    return merge_incident_overlay_times(
+        detect_timeline_anomalies(events or [], mutex_waits=mutex_waits, deadlines=deadlines,
+                                  time_scale=time_scale),
+        times)
 
 
 def task_inspector_line(
@@ -2069,7 +2128,10 @@ def _event_matches_task(ev: dict, task: str) -> bool:
     ) or t in str(ev.get("task") or "").lower()
 
 
-def _migration_bursts(events: Sequence[dict], window_ns: int = 1000) -> List[dict]:
+def _migration_bursts(
+    events: Sequence[dict], window_ns: int = BURST_WINDOW_NS, time_scale: str = "ns",
+) -> List[dict]:
+    window = _from_ns(window_ns, time_scale)
     by_mk: Dict[str, List[dict]] = {}
     for ev in events:
         if ev.get("kind") != "migration":
@@ -2085,7 +2147,7 @@ def _migration_bursts(events: Sequence[dict], window_ns: int = 1000) -> List[dic
             j = i
             while j + 1 < len(group) and (
                     float(group[j + 1].get("start") or 0)
-                    - float(group[i].get("start") or 0) <= window_ns):
+                    - float(group[i].get("start") or 0) <= window):
                 j += 1
             count = j - i + 1
             if count >= 3:
@@ -2305,13 +2367,17 @@ def harvest_mutex_holds(
 
 def pair_mutex_waits(
     holds: Sequence[dict], slack_ns: int = MUTEX_HANDOFF_SLACK_NS,
+    time_scale: str = "ns",
 ) -> List[dict]:
-    """Heuristic: the next distinct acquirer of a mutex waited out the prior hold."""
+    """Heuristic: the next distinct acquirer of a mutex waited out the prior hold.
+
+    *slack_ns* is real time; the holds are in *time_scale* units.
+    """
     by_obj: Dict[str, List[dict]] = {}
     for h in holds or []:
         if isinstance(h, dict):
             by_obj.setdefault(str(h.get("object") or ""), []).append(h)
-    slack = max(0, int(slack_ns or 0))
+    slack = _from_ns(max(0, int(slack_ns or 0)), time_scale)
     waits: List[dict] = []
     for obj, group in by_obj.items():
         group = sorted(group, key=lambda x: int(x.get("start") or 0))
@@ -2562,7 +2628,9 @@ def _kind_bursts(
     window_ns: int,
     min_count: int,
     label: str,
+    time_scale: str = "ns",
 ) -> List[dict]:
+    window = _from_ns(window_ns, time_scale)
     group = sorted(
         [e for e in events or [] if isinstance(e, dict) and e.get("kind") == kind],
         key=lambda e: float(e.get("start") or 0),
@@ -2575,7 +2643,7 @@ def _kind_bursts(
         j = i
         while j + 1 < len(group) and (
                 float(group[j + 1].get("start") or 0)
-                - float(group[i].get("start") or 0) <= window_ns):
+                - float(group[i].get("start") or 0) <= window):
             j += 1
         count = j - i + 1
         if count >= min_count:
@@ -3465,8 +3533,10 @@ def compare_analysis_tables(
     """
     evs_a = harvest_ux_events(trace_a, lo_a, hi_a)
     evs_b = harvest_ux_events(trace_b, lo_b, hi_b)
-    waits_a = pair_mutex_waits(harvest_mutex_holds(trace_a, lo_a, hi_a))
-    waits_b = pair_mutex_waits(harvest_mutex_holds(trace_b, lo_b, hi_b))
+    waits_a = pair_mutex_waits(
+        harvest_mutex_holds(trace_a, lo_a, hi_a), time_scale=trace_a.time_scale)
+    waits_b = pair_mutex_waits(
+        harvest_mutex_holds(trace_b, lo_b, hi_b), time_scale=trace_b.time_scale)
     ra = analyze_response_times(evs_a).get("rows") or []
     rb = analyze_response_times(evs_b).get("rows") or []
     by_a = {str(r.get("task") or r.get("mk")): r for r in ra}
@@ -3504,22 +3574,19 @@ def compare_analysis_tables(
             "name": name, "total_a": ta, "total_b": tb, "delta_ns": ta - tb,
         })
     mutex_rows.sort(key=lambda r: -abs(int(r.get("delta_ns") or 0)))
-    dl_map = {
-        str(k): int(v) for k, v in (deadlines or {}).items() if int(v or 0) > 0
-    }
-    misses_a = misses_b = 0
-    if dl_map:
-        for ev in analyze_response_times(evs_a).get("events") or []:
-            lim = dl_map.get(str(ev.get("mk") or "")) or dl_map.get(str(ev.get("task") or ""))
-            if lim and int(ev.get("duration") or 0) > lim:
-                misses_a += 1
-        for ev in analyze_response_times(evs_b).get("events") or []:
-            lim = dl_map.get(str(ev.get("mk") or "")) or dl_map.get(str(ev.get("task") or ""))
-            if lim and int(ev.get("duration") or 0) > lim:
-                misses_b += 1
+    scale_a = getattr(trace_a, "time_scale", None) or "ns"
+    scale_b = getattr(trace_b, "time_scale", None) or "ns"
+
+    def _misses(evs: Sequence[dict], scale: str) -> int:
+        if not deadlines:
+            return 0
+        responses = analyze_response_times(evs).get("events")
+        return sum(1 for _ in _deadline_misses(responses, deadlines, scale))
+
+    misses_a, misses_b = _misses(evs_a, scale_a), _misses(evs_b, scale_b)
     shared = recurring_patterns_across(
-        detect_timeline_anomalies(evs_a, 12, waits_a, dl_map),
-        detect_timeline_anomalies(evs_b, 12, waits_b, dl_map),
+        detect_timeline_anomalies(evs_a, 12, waits_a, deadlines, scale_a),
+        detect_timeline_anomalies(evs_b, 12, waits_b, deadlines, scale_b),
     )
     unlimited = row_limit is None
     n = 15

@@ -129,24 +129,22 @@ AI 面板會依目前的追蹤資料與調查狀態建立分析內容。
 完整流程為：
 
 ```text
-初步判斷 → 界定範圍 → 調查 → 驗證 → 實驗 → 比較
+初步判斷 → 界定範圍 → 調查 → 驗證 → 提出實驗 → 比較
 ```
 
 已經取得的證據應繼續沿用，不應在每個階段重新執行相同檢查。
 
 **Context**
 
-這一列用來顯示目前的分析階段、範圍、焦點、內容模式與隱私狀態。需要確認
-AI 會收到哪些資料時再展開。
+面板標題列會顯示下一次請求使用的設定：
 
-主要內容包括：
+-   服務提供者與登入狀態；
+-   隱私狀態：🟢 Local、🟡 Cloud 或 🔴 Sensitive；
+-   內容模式：Compact、Balanced 或 Full Evidence。
 
--   目前的追蹤資料；
--   完整追蹤資料或 C1–Cn 範圍；
--   工作、核心與遷移篩選條件；
--   目前選取的工作或分析結果；
--   內容模式；
--   AI 端點與隱私狀態。
+點選任一標籤即可在 **Settings → AI** 中修改。提出第一個問題之前，面板也會顯示目前的追蹤資料、分析範圍（完整追蹤資料或 C1–Cn），以及工作、核心與遷移篩選條件。
+
+每則 AI 回覆都有 **View request context** 連結，可查看該次請求實際送出的內容：內容模式、語言、分析範圍、篩選條件、分析結果、追蹤時間單位、隱私狀態、端點與範本；若有調查摘要，也會一併列出。
 
 **Clear**
 
@@ -294,7 +292,7 @@ BTFViewer 有多個 AI 入口。這些入口的差別主要是「會帶入哪一
 | 3 | **Verify finding** | 判斷目前分析結果獲得支持、遭到否定，或證據仍不足 |
 | 4 | `correlate_events` + `query_raw_metric` | 整合選定工作的執行、阻塞、遷移、同步與優先權繼承證據 |
 | 5 | `find_critical_path` / `detect_priority_inversion` | 必要時檢查搶佔、阻塞與優先權反轉路徑 |
-| 6 | `build_task_dependency_graph` / `analyze_temporal_causality` | 整理 BTF 中實際記錄的相依與時間先後關係 |
+| 6 | `build_task_dependency_graph` | 整理 BTF 中實際記錄的等待、搶佔、遷移與優先權繼承關係 |
 | 7 | `rank_root_causes` / `challenge_conclusion` | 排列可能解釋，並檢查合理的其他原因 |
 | 8 | `find_related_findings` / `compare_tasks` | 檢查相關分析結果，或比較可疑工作 |
 | 9 | `set_cursors` / `zoom_to_range` / `highlight_task` | 把最重要的證據帶回時間軸 |
@@ -302,8 +300,6 @@ BTFViewer 有多個 AI 入口。這些入口的差別主要是「會帶入哪一
 | 11 | `generate_report` / `close_investigation` / `export_investigation` | 調查完成後保存結果 |
 
 這個順序不代表每次都必須執行所有工具。調查規劃器應沿用既有證據，並略過與目前問題無關的步驟。
-
-
 
 只看各個按鈕名稱仍然不容易理解 AI
 的用途。下面把常用功能放回完整分析流程中。
@@ -396,7 +392,6 @@ Analysis Finding
 | --- | --- | --- |
 | 測試一個具體想法 | **What-if** → `what_if` | 將工作固定在特定核心、提高優先權、降低競爭 |
 | 排列多個改善方案 | **Optimize** → `optimize_experiment` | 比較工作配置、競爭、優先權或遷移修改 |
-| 只需要定性建議 | `optimize` | 說明可能的改善方向，不進行實驗評分 |
 | 決定下一項實機測試 | `recommend_experiments` | 把估算結果轉成實際驗證實驗 |
 
 閱讀結果時，應比較實際量測的 **baseline** 與 **simulated** 估算值。依問題不同，可檢查遷移次數、Off-CPU 間隔、負載平衡分數與實驗成本。
@@ -557,11 +552,10 @@ BTFViewer
 
 如果要使用高可信度的因果結論，應有可回到時間軸核對的證據，並完成驗證，而不是只有合理的文字說明。
 
-#### Apply、Skip 與 Undo
+#### 檢視器操作與 Undo
 
-只讀取證據的工具可以直接執行。
-
-會改變檢視器狀態的操作可能顯示為操作卡：
+讀取證據的工具與改變檢視器的操作，都會在 AI 提出時直接執行，並列在該回答的
+**Tool Usage** 卡片中：
 
 -   **Navigation**：移動或縮放時間軸。
 -   **Scope**：修改分析範圍。
@@ -570,8 +564,13 @@ BTFViewer
 -   **Export**：儲存報告或調查資料。
 -   **Calculation**：執行證據計算或估算。
 
-按 **Apply** 套用變更，按 **Skip** 保持目前畫面不變。支援的操作可以用
-**Undo** 還原縮放、游標、反白、分析範圍與篩選條件等狀態。
+如果某個回答改變了檢視器，它的卡片會有 **Undo** 連結。不論該回答執行了多少操作，
+按下後都會把縮放、版面、游標、標記、反白、分析範圍與篩選條件還原到回答之前的狀態。
+只讀取證據的回答沒有可還原的內容，連結會留在最後一個改變檢視器的回答上。如果您中途
+停止了回答，請使用提問框上方的 **Undo last actions**。
+
+您在那之後自行新增、移動或刪除的游標與標記會保持不變。按下 **Undo** 之後，可再按
+`Ctrl+Z` 把該回答的游標與標記找回來。
 
 ------------------------------------------------------------------------
 
@@ -600,7 +599,7 @@ BTFViewer
 
 這些工具讀取證據，不會改變追蹤資料。
 
--   `query_raw_metric`：取得目前分析範圍內的執行時間、阻塞、遷移、同步、優先權繼承、啟動與可執行等待等資料。
+-   `query_raw_metric`：取得目前分析範圍內各工作的執行時間、阻塞、遷移、同步、優先權繼承、啟動與可執行等待等資料，以及依核心／IRQ 彙總的中斷延遲（metric `interrupt_latency`，task `*`）。
 -   `search_timeline`：搜尋時間軸事件並回傳時間點。
 -   `analyze_distribution`：計算百分位數、離散程度、變異係數與離群值。
 -   `analyze_periodicity`：檢查週期與時間抖動。
@@ -611,21 +610,18 @@ BTFViewer
 
 -   `detect_anomalies`：排列目前值得注意的分析結果。
 -   `cluster_findings`：把彼此相關的分析結果分組。
--   `cluster_incidents`：把時間上接近的事件整理成同一事件群組。
--   `investigate`：針對某項分析結果建立調查關係。
--   `plan_investigation`：選擇下一項值得進行的檢查。
+-   `investigate`：針對某項分析結果建立假設、證據鏈與下一步檢查。
 -   `suggest_scope`：建議較適合的時間範圍。
--   `correlate_events`：把同一事件附近的執行、阻塞、遷移、同步與優先權資料整理在一起。
+-   `correlate_events`：把某個工作的執行、阻塞、遷移、同步、優先權與搜尋結果整理成一份依時間排序的事件清單。
 -   `find_related_findings`：找出與目前問題相關的其他分析結果。
 -   `find_critical_path`：檢查事件附近的阻塞、搶佔與互斥鎖關係。
 -   `build_task_dependency_graph`：整理追蹤資料中可觀察到的等待、搶佔、遷移與優先權繼承關係。
--   `analyze_temporal_causality`：依實際時間順序建立事件先後關係。
 -   `build_causal_chain`：整理因果、相關與時間關係，避免把單純相關直接當成因果。
 -   `rank_root_causes`：依現有證據排列可能的原因。
 
 #### 4. 驗證與反證
 
--   `verify_claim`：檢查一項說法，回傳支持、部分支持或不支持。
+-   `verify_claim`：檢查一項說法，回傳 confirmed（成立）、rejected（不成立）或 inconclusive（無法判定）。
 -   `detect_contradictions`：尋找與目前解釋矛盾的證據。
 -   `challenge_conclusion`：提出合理的替代解釋與缺少的證據。
 -   `assess_evidence_sufficiency`：判斷應停止調查、繼續收集證據，或修改假設。
@@ -649,10 +645,8 @@ BTFViewer
 這一類工具應在證據已經足夠後使用。
 
 -   `what_if`：估算一項具體修改可能造成的變化。
--   `optimize`：提供可考慮的改善方向。
 -   `optimize_experiment`：排列值得測試的候選修改。
 -   `recommend_experiments`：建議可用來驗證的實驗。
--   `generate_experiment_plan`：產生較具體的韌體或測試步驟。
 -   `validate_experiment`：比較先前預測與重新量測的實際結果。
 -   `record_experiment_outcome`：記錄實驗結果，供後續相似案例參考。
 -   `find_similar_investigations`：尋找特徵相似的既有調查紀錄。
@@ -669,6 +663,14 @@ BTFViewer
 #### 輔助工具
 
 -   `interpret_query`：先解讀一般文字問題，再準備適合的調查要求。
+
+**相容別名。** 下列五個舊工具名稱在已儲存的流程或舊模型呼叫時仍可執行，但不會另外提供給模型；每一個都由清單中的工具負責相同工作：
+
+-   `plan_investigation` → `investigate`
+-   `optimize` → `optimize_experiment`
+-   `generate_experiment_plan` → `recommend_experiments`
+-   `cluster_incidents` → `cluster_findings`
+-   `analyze_temporal_causality` → `correlate_events`
 
 ------------------------------------------------------------------------
 
@@ -733,6 +735,7 @@ AI 面板會顯示目前使用本機或雲端服務。把追蹤資料衍生資�
 -   透過 Import… 加入的每個預設集都會被移除；
 -   預設集清單會還原為四個內建項目（Custom、Ollama、OpenAI、Gemini）；
 -   目前的 AI 調查／對話內容會被清除；
+-   AI 儲存的內容會被清除：已儲存的知識、自訂調查範本、基準設定檔、實驗紀錄與調查記憶；
 -   已儲存的 API 金鑰與權杖會被清除，內建預設集與匯入的預設集都包含在內。
 
 如同 Import，Reset to Defaults 只會變更對話框內容，直到按下
@@ -836,7 +839,7 @@ BTFViewer 使用一份共用的 **Investigation Case（調查案例）**
 - 假設與目前狀態：
   - `supported`
   - `possible`
-  - `need evidence`
+  - `need_evidence`
   - `rejected`
 - 支持與相反證據；
 - 證據關係圖；
@@ -953,7 +956,7 @@ flowchart TD
 
 | 工具／輔助功能 | 用途 | 結果 |
 | --- | --- | --- |
-| `plan_investigation` | 依問題與分析結果排列假設，規劃低成本證據查詢順序 | 調查步驟 |
+| `investigate` | 針對分析結果建立假設、證據鏈與建議的下一步檢查 | 調查步驟 |
 | `suggest_scope` | 建議工作、相關工作、證據時間點，或沿用目前游標 | 建議分析範圍 |
 | `detect_contradictions` | 檢查現有證據是否削弱目前解釋 | `SUPPORTED`、`CONTRADICTED` 或 `INSUFFICIENT` |
 | `assess_evidence_sufficiency` | 判斷目前證據是否足夠 | 停止、繼續或修正假設 |
@@ -963,7 +966,7 @@ flowchart TD
 | `find_similar_investigations` | 比對目前特徵與已記錄的實驗結果 | 相似案例 |
 | `regression_localize` | 依 A/B 差異找出可能相關的工作、區段與機制 | 效能退步範圍 |
 | `build_causal_chain` | 整理因果、相關與時間先後關係 | 證據關係鏈 |
-| `generate_experiment_plan` | 排列綁核、競爭、優先權等可測試實驗 | 候選實驗 |
+| `recommend_experiments` | 建議綁核、競爭、優先權等可用來驗證的實驗 | 候選實驗 |
 | `record_experiment_outcome` | 保存實際量測到的實驗結果 | 可再次使用的調查紀錄 |
 | `score_investigation_metrics` | 結案時由主程式計算，不提供模型直接呼叫 | 調查品質指標 |
 
@@ -1029,13 +1032,13 @@ AI 對話適合探索問題，但最後的工程結果應另外保存。
 
 | 引擎 | 可以提供什麼 | 重要限制 |
 | --- | --- | --- |
-| `analyze_temporal_causality` | 根據已記錄證據與 `jump:TIME` 建立時間先後關係 | 不是核心事件重播 |
+| `correlate_events` | 依時間排列工作附近已記錄的執行、阻塞、遷移、同步與優先權繼承事件 | 只呈現先後順序，不代表因果；不是核心事件重播 |
 | `build_task_dependency_graph` | 整理工作附近的同步、搶佔、遷移與優先權繼承關係 | 不是完整 ISR 或核心物件關係圖 |
 | `decompose_response_time` | 依現有分析結果估算各因素的相對占比 | 不是 cycle-accurate 的回應時間重建 |
 | `rank_root_causes` | 排列假設或分析結果群組 | 排名不是機率 |
 | `investigation_memory` | 在本機保存與取回調查內容 | 不是團隊共用知識庫 |
-| `cluster_incidents` | 依時間接近程度整理事件 | 不能證明事件具有共同原因 |
-| `analyze_distribution` | 分析 BTF 實際提供的樣本分布 | 無法產生追蹤資料／解析器沒有提供的序列 |
+| `cluster_findings` | 把相關的分析結果整理成同一事件 | 不能證明事件具有共同原因 |
+| `analyze_distribution` | 分析 BTF 實際提供的樣本分布 | 無法產生追蹤資料／解析器沒有提供的序列；中斷延遲請改用 `query_raw_metric` |
 | `analyze_periodicity` | 分析事件到達間隔與時間抖動 | 不是核心計時器模型 |
 | `simulate_schedule` | What-if 估算內部使用的輔助功能 | 不是 RTOS 排程器模擬器，也不是使用者工具 |
 
@@ -1045,30 +1048,28 @@ BTFViewer 不會重建未記錄的核心內部狀態、不會檢查 ELF／原始
 
 ### 完整工具名稱
 
-這一節提供給實作與除錯使用。一般使用者讀完上一節即可。
+這一節提供給實作與除錯使用。一般使用者讀到 [AI 工具](#ai-tools) 即可。
 
   ---------------------------------------------------------------------------------------------------
   Tool                            Tool                            Tool
   ------------------------------- ------------------------------- -----------------------------------
   `add_annotation`                `analyze_distribution`          `analyze_periodicity`
 
-  `analyze_temporal_causality`    `analyze_traces`                `assess_evidence_sufficiency`
+  `analyze_traces`                `assess_evidence_sufficiency`   `baseline_score`
 
-  `baseline_score`                `bookmark_finding`              `build_causal_chain`
+  `bookmark_finding`              `build_causal_chain`            `build_task_dependency_graph`
 
-  `build_task_dependency_graph`   `challenge_conclusion`          `check_budget`
+  `challenge_conclusion`          `check_budget`                  `clear_marks`
 
-  `clear_marks`                   `close_investigation`           `cluster_findings`
+  `close_investigation`           `cluster_findings`              `compare_performance`
 
-  `cluster_incidents`             `compare_performance`           `compare_tasks`
+  `compare_tasks`                 `correlate_events`              `decompose_response_time`
 
-  `correlate_events`              `decompose_response_time`       `detect_anomalies`
+  `detect_anomalies`              `detect_contradictions`         `detect_priority_inversion`
 
-  `detect_contradictions`         `detect_priority_inversion`     `explain_finding`
+  `explain_finding`               `export_investigation`          `export_report`
 
-  `export_investigation`          `export_report`                 `find_critical_path`
-
-  `find_related_findings`         `find_similar_investigations`   `generate_experiment_plan`
+  `find_critical_path`            `find_related_findings`         `find_similar_investigations`
 
   `generate_fingerprint`          `generate_report`               `highlight_task`
 
@@ -1076,20 +1077,21 @@ BTFViewer 不會重建未記錄的核心內部狀態、不會檢查 ELF／原始
 
   `manage_hypotheses`             `open_corridor_inspector`       `open_statistics_section`
 
-  `optimize`                      `optimize_experiment`           `plan_investigation`
+  `optimize_experiment`           `query_raw_metric`              `rank_root_causes`
 
-  `query_raw_metric`              `rank_root_causes`              `recommend_experiments`
+  `recommend_experiments`         `record_experiment_outcome`     `regression_explain`
 
-  `record_experiment_outcome`     `regression_explain`            `regression_localize`
+  `regression_localize`           `reset_view`                    `search_timeline`
 
-  `reset_view`                    `search_timeline`               `set_cursors`
+  `set_cursors`                   `set_view_mode`                 `suggest_scope`
 
-  `set_view_mode`                 `suggest_scope`                 `summarize_investigation_context`
+  `summarize_investigation_context``trigger_compare`               `validate_experiment`
 
-  `trigger_compare`               `validate_experiment`           `verify_claim`
+  `verify_claim`                  `what_if`                       `zoom_to_range`
 
-  `what_if`                       `zoom_to_range`                 
   ---------------------------------------------------------------------------------------------------
+
+[AI 工具](#ai-tools) 一節列出的五個相容別名仍可執行，但不會提供給模型。
 
 如果模型不支援原生工具呼叫，BTFViewer
 可使用相容的備援格式。需要大量工具操作的調查，仍應優先使用工具呼叫較可靠的模型。
@@ -1109,15 +1111,18 @@ CLI 是桌面版功能，不需要在網頁版提供相同命令。
 -   模型或工具修改是否破壞調查流程；
 -   儲存的調查是否仍可重現。
 
+不能只憑 `btf_viewer.html` 判斷每個 CLI 命令都可使用。
+
 ------------------------------------------------------------------------
 
+<a id="benchmark-suite" name="benchmark-suite"></a>
 <a id="benchmark-results" name="benchmark-results"></a>
 
 ### 基準測試結果
 
 BTFViewer 的基準測試用來確認 AI 模型能否可靠分析已知的 BTF 追蹤問題。它的目的是評估**模型是否適合 BTFViewer**，不是一般用途的大型語言模型排行榜。
 
-以下結果記錄於 **2026-09-04**，共使用 **17 個測試案例**。除非另外說明，模型比較採用 **Full evidence**。
+以下結果記錄於 **2026-09-04**，共使用 **17 個測試案例**；`qwen4:35b-a3b-nvfp4` 於 **2026-12-05** 加入。除非另外說明，模型比較採用 **Full evidence**。
 
 #### 分數代表什麼
 
@@ -1144,6 +1149,7 @@ BTFViewer 的基準測試用來確認 AI 模型能否可靠分析已知的 BTF �
 | `qwen3.5:9b` | 本機／實用 | 83 | 13/17 | 26.5 秒 | Balanced 模式通過 15 個案例 |
 | `qwen3.6:35b-a3b` | 本機／實驗 | 84 | 13/17 | 24.8 秒 | Balanced 模式同樣通過 13 個案例，平均耗時 15.3 秒 |
 | `qwen3.8:27b` | 本機／高延遲 | 88 | 15/17 | 109.0 秒 | Full Evidence 模式的本機最高分 |
+| `qwen4:35b-a3b-nvfp4` | 本機／實驗 | 85 | 13/17 | 19.9 秒 | Balanced 模式的本機最高分：88 分（14/17），平均 19.1 秒 |
 | `gemini-3.5-flash-lite` | 雲端／低延遲 | 86 | 14/17 | **3.0 秒** | 目前記錄中速度最快的內建雲端參考 |
 | `gemini-3.7-flash` | 雲端 | 86 | **15/17** | 6.1 秒 | 內建 Gemini 參考模型中通過案例最多 |
 | `gemini-3.8-flash` | 雲端 | 85 | 14/17 | 9.1 秒 | Balanced／Full evidence 表現較穩定；Compact 的記錄結果較弱 |
@@ -1155,6 +1161,7 @@ BTFViewer 的基準測試用來確認 AI 模型能否可靠分析已知的 BTF �
 | `qwen3.5:9b` | 82 | 91 | 59 | 80 |
 | `qwen3.6:35b-a3b` | 85 | 88 | 59 | 80 |
 | `qwen3.8:27b` | 85 | **94** | 71 | 80 |
+| `qwen4:35b-a3b-nvfp4` | 85 | 88 | 65 | 80 |
 | `gemini-3.5-flash-lite` | 82 | **94** | 65 | 80 |
 | `gemini-3.7-flash` | **91** | 91 | 59 | 80 |
 | `gemini-3.8-flash` | 88 | 91 | 59 | 80 |
@@ -1170,12 +1177,13 @@ BTFViewer 的基準測試用來確認 AI 模型能否可靠分析已知的 BTF �
 
 測試結果顯示，模型較大或提供更多內容，不代表 BTFViewer 的調查結果一定更好。
 
-在 Balanced 模式下，`qwen3.5:9b` 通過 15 個案例，平均每個案例耗時 26.2 秒。`qwen3.6:35b-a3b` 通過 13 個案例，平均耗時 15.3 秒，是此模式下最快的本機模型。
+在 Balanced 模式下，`qwen3.5:9b` 通過 15 個案例，平均每個案例耗時 26.2 秒。`qwen3.6:35b-a3b` 通過 13 個案例，平均耗時 15.3 秒，是此模式下最快的本機模型。`qwen4:35b-a3b-nvfp4` 的 88 分是此模式下本機模型的最高分，通過 14 個案例，平均耗時 19.1 秒。
 
 **雲端使用方面**，幾個 Gemini 模型的 Overall 很接近，但特性不同。`gemini-3.5-flash-lite` 的記錄速度最快，`gemini-3.7-flash` 則完成最多測試案例。因此選擇模型時，不應只比較 Overall，也應同時看成功案例數與延遲。
 
 **原因判斷尤其值得注意。** 部分模型可以正確找到異常，也能引用有效證據，但在判斷真正原因時分數較低。因此 BTFViewer 會把「提出解釋」與「驗證／尋找相反證據」分成不同步驟，不應把第一次解釋直接當成結論。
 
+<a id="context-mode-benchmarking" name="context-mode-benchmarking"></a>
 #### 內容模式比較
 
 BTFViewer 提供三種 AI 內容模式：
@@ -1191,7 +1199,7 @@ BTFViewer 提供三種 AI 內容模式：
 - Compact 對所有受測模型都使用較少 Token。
 - Token 較少不一定代表速度更快。
 - 提供更多內容也不一定得到更好的結果。
-- 本機 Compact 結果分別為 `qwen3.5:9b` 的 67 分（6/17）、`qwen3.6:35b-a3b` 的 69 分（7/17），以及 `qwen3.8:27b` 的 77 分（10/17）。
+- 本機 Compact 結果分別為 `qwen3.5:9b` 的 67 分（6/17）、`qwen3.6:35b-a3b` 的 69 分（7/17），`qwen3.8:27b` 的 77 分（10/17），以及 `qwen4:35b-a3b-nvfp4` 的 82 分（10/17）。
 - `gemini-3.8-flash` 在 Compact 的記錄結果明顯低於 Balanced 與 Full evidence。
 
 實際使用時，可以把 **Balanced** 當成一般調查的起點；遇到證據較分散或問題較複雜時，再改用 **Full evidence**。Compact 適合問題明確，而且希望降低 Token 使用量的情況。

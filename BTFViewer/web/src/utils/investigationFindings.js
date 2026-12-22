@@ -80,6 +80,7 @@ export const RULE_CATALOG = Object.freeze(Object.fromEntries([
   specOf('period_instability', 'warning', 'jitter', 'period_instability', 'inter-arrival CV and missed/extra activations vs nominal period', 'Period / Jitter'),
   specOf('deadlines', 'error', 'deadline', 'execution_time_high', 'measured slice / CPU budget vs the configured limit', 'Deadlines / CPU budget'),
   specOf('tick_health', 'warning', 'health', 'period_instability', 'TICK interval CV and large gaps vs the nominal period', 'Trace Health (TICK)'),
+  specOf('irq_latency', 'warning', 'latency', 'latency_outlier', 'observed interrupt deadline-to-handler p99/max vs a heuristic tail', 'Interrupt Latency'),
   specOf('missed_ticks', 'warning', 'health', 'long_gap', 'large TICK gaps vs the nominal period', 'Trace Health (TICK)'),
   specOf('long_gap', 'info', 'general', 'long_gap', 'longest unscheduled interval vs the analysed span', 'Scheduling Load Over Time'),
   specOf('sync_bounce', 'warning', 'sync', 'migration_frequent', 'sync-object core bounces vs zero', 'Mutex / Semaphore'),

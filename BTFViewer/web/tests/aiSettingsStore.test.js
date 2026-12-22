@@ -220,7 +220,7 @@ describe('AI settings storage', () => {
   // localStorage entries. Desktop mirrors this with clear_section("ai") +
   // _clear_template_history() / _restore_ai_split() in mainwindow.py.
 
-  it('clearAiPersistentState removes all six aux keys and leaves unrelated storage alone', () => {
+  it('clearAiPersistentState removes every aux key and leaves unrelated storage alone', () => {
     withMemoryLocalStorage(() => {
       saveAiBaselineProfile({ samples: 3, tasks: {} })
       saveAiUserInvestigationTemplates([{ id: 't1', label: 'T1', steps: ['a'] }])
@@ -228,6 +228,8 @@ describe('AI settings storage', () => {
       saveAiRecentTemplates(['explain_task', 'verify_claim'])
       saveAiTemplateUsage({ explain_task: 3 })
       saveAiSplitBottom(180)
+      globalThis.localStorage.setItem('btf-experiment-outcomes', '[{"id":"E1"}]')
+      globalThis.localStorage.setItem('btf-investigation-memory', '[{"note":"bus lock"}]')
       globalThis.localStorage.setItem('unrelated-test-key', 'keep')
 
       clearAiPersistentState()
@@ -236,6 +238,8 @@ describe('AI settings storage', () => {
       assert.equal(globalThis.localStorage.getItem('btf-viewer-ai-user-templates-v1'), null)
       assert.equal(globalThis.localStorage.getItem('btf-viewer-ai-user-knowledge-v1'), null)
       assert.equal(globalThis.localStorage.getItem('btf-viewer-ai-split-bottom-v1'), null)
+      assert.equal(globalThis.localStorage.getItem('btf-experiment-outcomes'), null)
+      assert.equal(globalThis.localStorage.getItem('btf-investigation-memory'), null)
       assert.equal(globalThis.localStorage.getItem('btf.ai.recentTemplates'), null)
       assert.equal(globalThis.localStorage.getItem('btf.ai.templateUsage'), null)
       assert.equal(globalThis.localStorage.getItem('unrelated-test-key'), 'keep')

@@ -174,6 +174,18 @@ Use `btf_traceTAG()` or `btf_traceINTERVAL_*()` only when the caller already hol
 
 The demo uses tag 0 for heap bytes and interval IDs 0–11 for its test regions.
 
+### Interrupt latency
+
+Ports can record an explicitly measured request-to-ISR-entry duration using
+`btf_trace_interrupt_latency(irq_id, request_ticks, entry_ticks)`. Both
+endpoints are 32-bit samples of the same synchronized trace clock. Capture
+entry before the trace lock; call only from a FreeRTOS-safe ISR. The
+recorder stores the unsigned 32-bit difference, which remains correct
+across one counter wrap. A delta greater than 2³¹−1 ticks is rejected as
+an inverted sample and counted; `traceEND()` prints the dropped-sample
+total. See [INTERRUPT_LATENCY.md](INTERRUPT_LATENCY.md)
+for RV64 demo configuration, measurement boundaries and report commands.
+
 ## 6. Meet the SMP requirements
 
 Trace hooks run from two contexts:

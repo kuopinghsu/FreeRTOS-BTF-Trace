@@ -92,7 +92,7 @@ BTFViewer 先依追蹤資料中的排程事件，重建工作連續執行的區�
 
 **小樣本提示：** BTFViewer 使用上述最近排名法（每個 p50/p95/p99 欄位標題的提示文字都會說明）。若表格中有樣本數少於 20（p95 與 p99 等於 Max）或介於 20–99（p99 等於 Max）的列，表格下方的說明會列出受影響的列數。
 
-**追蹤解析度：** 當大量樣本落在顯示刻度的一個單位以內（`us` → 1 µs、`ms` → 1 ms，即匯出時間戳記所在的格線）時，Execution Time 與 Off-CPU Gap 會顯示提示。此比例偏高時，該數值附近的百分位數描述的是時間戳記格線，而非工作行為——這類情況應改用更細的擷取時鐘或加裝儀器的 Interval。
+**追蹤解析度：** 當至少 15% 的樣本落在追蹤的時間戳記格線以內時，Execution Time 與 Off-CPU Gap 會顯示提示。格線是所有已記錄區段邊界都能整除的最大步距——例如 `us` 追蹤中每個時間戳記的個位數都是 0 時，格線為 10 µs。時間戳記以一個原生單位遞增的追蹤不會顯示此提示。出現提示時，格線附近的百分位數描述的是時間戳記格線，而非工作行為——這類情況應改用更細的擷取時鐘或加裝儀器的 Interval。
 
 工作表格中的 **CPU%** 通常為「工作使用 CPU 的時間 ÷ 分析範圍實際時間 × 100」。一般工作排名不列出 IDLE 與 TICK，但分母不會扣除這些時間。多核心系統可同時執行多個工作，因此所有工作的 CPU% 相加可能超過 100%。
 
@@ -129,8 +129,6 @@ BTFViewer 先依追蹤資料中的排程事件，重建工作連續執行的區�
 **如何使用：** 先看狀態。若為 **Caution** 或 **Insufficient data**，展開各項檢查以檢視其時間範圍、受影響的核心或工作，以及它所限制的指標清單——這些區段會顯示 *Insufficient data* 或受限說明，而非數值。警告不會使仍可計算的指標被隱藏。
 
 **指標可用性：** 檢查清單下方會將每一類指標標示為 *available*、*limited* 或 *unavailable*，並附上原因，例如 *unavailable — no TICK events* 或 *limited — create→first run only; no named resume events*。HTML 報告與 AI 證據包中也會出現相同清單。
-
-<a id="statistics-task_health" name="statistics-task_health"></a>
 
 ## 1. OVERVIEW — 整體狀態
 
@@ -173,6 +171,7 @@ BTFViewer 先依追蹤資料中的排程事件，重建工作連續執行的區�
 
 ![TICK 間隔散佈圖與直方圖](../images/stats/stats-tick.svg)
 
+<a id="statistics-task_health" name="statistics-task_health"></a>
 ### 工作健康狀態（Task Health）
 
 **這項統計代表什麼**
@@ -243,7 +242,7 @@ BTFViewer 先依追蹤資料中的排程事件，重建工作連續執行的區�
 
 ## 3. TIMING — 工作延遲與時間變異
 
-這些區段說明工作何時執行、執行多久，以及離開 CPU 多久。各指標使用的時間邊界不同，不應互相替代。
+這些區段說明工作何時執行、執行多久，以及離開 CPU 多久。中斷延遲是例外：它依核心與 IRQ 量測計時器中斷的進入時間，而不是某個工作。各指標使用的時間邊界不同，不應互相替代。
 
 ![相鄰工作區段的執行時間、離開 CPU 間隔與到達間隔](../images/slice-timing-metrics.png)
 
@@ -317,6 +316,47 @@ L_{dispatch} = t_{switch-in} - t_{ready}
 `SR0[271]` 的分布圖包含建立、暫停及繼續執行等生命週期事件。可藉此區分派送路徑是否持續偏慢，或只有少數孤立的排程延遲。
 
 ![SR0[271] 的派送延遲分布](../images/stats/stats-dispatch-sr0.svg)
+
+<a id="statistics-irq_latency" name="statistics-irq_latency"></a>
+### 中斷延遲（Interrupt Latency）
+
+**這項統計代表什麼**
+
+依服務核心與 IRQ，彙總 `interrupt_latency` STI 樣本。每一筆樣本是目標端記錄的計時器期限到處理常式進入的時間。它不是 ISR 執行時間、工作派送延遲，也不是核心 tick hook 之間的間隔。
+
+量測方式為：
+
+```math
+L_{\mathrm{IRQ}} = T_{\mathrm{entry}} - T_{\mathrm{request}}
+```
+
+`T_request` 是已設定的計時器期限。`T_entry` 在保存上下文並完成中斷分類之後、取得追蹤鎖之前取樣。因此，儲存的持續時間包含保存上下文與擷取負擔、中斷遮蔽、排程或負載延遲，以及計時器傳遞延遲；不包含之後序列化的追蹤寫入。
+
+這些樣本由內附的 RV64 示範探針（`IRQ_LATENCY=1`；請參閱儲存庫根目錄的 `INTERRUPT_LATENCY.md`）記錄。單核心系統中，Core 0 的機器計時器同時驅動 FreeRTOS tick 並提供延遲樣本。SMP 中，每個核心都以共用計數器量測自己的計時器延遲。只有 Core 0 會增加核心 tick；其他核心使用獨立的量測計時器，返回時不要求排程切換。
+
+![從計時器期限到處理常式進入的中斷延遲，以及單核心與 SMP 時序](../images/stats/stats-irq-latency-model.svg)
+
+此圖是示意時序，不是基準測試結果。橙色表示量到的延遲。綠色表示處理常式進入之後的 ISR 處理時間，這項統計並不量測該段時間。
+
+每一筆樣本儲存在 STI 註記中：
+
+```text
+irq:<id> ticks:<elapsed> hz:<counter frequency>
+```
+
+持續時間為 `ticks * 1e9 / hz` 奈秒。示範環境的 20 MHz 計時器中，一個 tick 是 50 ns。持續時間不是由 STI 標記時間推算。標記時間是較晚的追蹤寫入時間，因此分析範圍依該標記篩選。點選資料列可開啟直方圖；點選圖上的點會跳到該樣本標記。
+
+若寫入比較值時已經逾期，量到的是期限遲到並包含追趕，不是待處理訊號已維持的實體時間。持續時間為零的樣本有效。最大值是觀察到的最大值，不是保證上界。
+
+**欄位：** Count、Min、Avg、p50、p95、p99、Max，以及 Jitter（`Max − Min`）。百分位使用最近秩。沒有這類 STI 事件的追蹤會顯示空白區段。格式錯誤的 `interrupt_latency` 註記會被排除，區段會回報捨棄的列數。若註記無法解析，追蹤健康狀態會將此指標標為受限或不可用。
+
+![2 核心 IRQ_LATENCY 擷取的中斷延遲表](../images/stats/stats-irq-latency.svg)
+
+這次擷取中，兩個核心的最短值同為 2.95 us，但尾端與抖動不同。這個型態表示應先比較各核心，再於時間軸檢查最差標記。它本身不是最壞情況中斷延遲的保證。
+
+**如何使用：** 在同一分析範圍比較各核心與 IRQ。先看 p95、p99 與 Max，再看平均值。點選資料列可開啟該核心與 IRQ 的直方圖與散佈圖。多數樣本靠近最短值、少數落在尾端，表示大多數處理常式及時進入，只有少數被延遲。點選圖上的點會跳到該樣本標記。尾端偏高，或最大值超過一個 tick，通常表示處理常式因中斷被遮蔽或核心忙碌而延後執行。接著查看追蹤健康狀態與排程負載。不要用標記時間減去樣本值來回推請求時刻。
+
+![2 核心擷取中 Core_0 IRQ 7 的中斷延遲直方圖](../images/stats/stats-irq-latency-core0.svg)
 
 <a id="statistics-block" name="statistics-block"></a>
 ### Off-CPU 間隔（Off-CPU Gap）
@@ -419,7 +459,7 @@ g_k = t_{start,k+1} - t_{end,k}
 
 **計算方式：** 週期 `T` 取到達間隔的 p50（也就是**週期／抖動**中的「Expected」）。格線為 `anchor + k·T`，錨定在目前分析範圍內的第一次啟動。對啟動時刻 `t`，誤差為 `min_k |t − (anchor + k·T)|`，即到最近格線點的距離。Min／Avg／Max／Jitter／σ／p50／p95／p99 欄彙整此誤差分布，Max 最大者排在最前。每個工作至少需三次啟動。
 
-**如何使用：** 接近零的列代表工作緊貼排程。Max 大而 p50 小是偶發滑移；p50 本身就大則是穩定的相位漂移——檢查該工作的釋放路徑與延誤它的低優先權工作。與 **Dispatch / Scheduling Latency**（就緒→執行）及 **Ready-Gap** 比較，判斷延遲釋放是工作本身還是排程器造成。點選列可開啟啟動延遲分布圖，並在 **Timeline** 上突顯該工作。
+**如何使用：** 接近零的列代表工作緊貼排程。Max 大而 p50 小是偶發滑移；p50 本身就大則是穩定的相位漂移——檢查該工作的釋放路徑與延誤它的低優先權工作。與 **Dispatch / Scheduling Latency**（就緒→執行）及 **Ready-Gap** 比較，判斷延遲釋放是工作本身還是排程器造成。點選列可開啟擬合週期偏差分布圖，並在 **Timeline** 上突顯該工作。
 
 <a id="statistics-ready_gap" name="statistics-ready_gap"></a>
 ### 就緒間隔（Ready-Gap / Starvation）
@@ -428,7 +468,7 @@ g_k = t_{start,k+1} - t_{end,k}
 
 針對每個工作，統計它在「可執行卻未取得 CPU」狀態下離開 CPU 的時間——一種飢餓（starvation）檢視。就緒間隔又長又頻繁，代表工作想要 CPU 卻沒拿到。
 
-**計算方式：** 建立在與 **Switch Reason Breakdown**相同的離開 CPU 間隔分類器之上。工作連續兩段之間的每個間隔會被標為 `preempted`（其他工作在其核心上執行）、`blocked`（該區段以 STI take/recv 結束）、`suspended`（STI suspend）、`period_wait`（整段只有 IDLE 執行）或 `unknown`。就緒間隔保留 `preempted` / `blocked` / `unknown`，捨棄 `suspended` / `period_wait`（工作自願離開 CPU）。欄位：間隔數、最長單一間隔、總計、平均、p95，以及 **% preempt**——被搶佔部分佔總計的比例，用以區分排程飢餓（比例高）與鎖競爭（比例低）。依最長間隔排序。
+**計算方式：** 建立在與 **Switch Reason Breakdown**相同的離開 CPU 間隔分類器之上。工作連續兩段之間的每個間隔會被標為 `preempted`（其他工作在其核心上執行）、`blocked`（該區段以 STI take/recv 結束）、`suspended`（STI suspend）、`period_wait`（IDLE 佔間隔至少 80%）或 `unknown`。就緒間隔保留 `preempted` / `blocked` / `unknown`，捨棄 `suspended` / `period_wait`（工作自願離開 CPU）。欄位：間隔數、最長單一間隔、總計、平均、p95，以及 **% preempt**——被搶佔部分佔總計的比例，用以區分排程飢餓（比例高）與鎖競爭（比例低）。依最長間隔排序。
 
 **如何使用：** 依「最長」或「總計」排序。**% preempt**高指向優先權或親和性——對照**Preemption Chain Analysis**與工作優先權。**% preempt**低代表間隔多半是 `blocked`；追進**Mutex / Semaphore**與**Waiter × Owner**。此處的 `blocked` 是啟發式判斷（區段結尾附近的 STI take/recv），非核心記錄的等待。點選列可開啟就緒間隔分布圖，並在 **Timeline** 上突顯該工作。
 
@@ -608,11 +648,11 @@ g_k = t_{start,k+1} - t_{end,k}
 
 **這項統計代表什麼**
 
-針對每個工作，統計分析範圍內每次內容切換離開 CPU 的原因：**Preempted**（切出期間有其他一般工作在原核心執行——非自願）、**Blocked**（該核心上出現 STI `take` / `recv` 結束此區段）、**Suspended**（該工作的 STI `suspend`）、**Period**（整段間隔只有 IDLE 執行——工作正在兩次啟動之間）、或 **Other**（沒有訊號——涵蓋不完整、擷取缺口，或未記錄的原因）。**Preempt/s** 是非自願切換速率，最值得用來排序。
+針對每個工作，統計分析範圍內每次內容切換離開 CPU 的原因：**Preempted**（切出期間有其他一般工作在原核心執行——非自願）、**Blocked**（該核心上出現 STI `take` / `recv` 結束此區段）、**Suspended**（該工作的 STI `suspend`）、**Period**（沒有其他一般工作執行，且 IDLE 佔間隔至少 80%——工作正在兩次啟動之間）、或 **Other**（沒有訊號——涵蓋不完整、擷取缺口，或未記錄的原因）。**Preempt/s** 是非自願切換速率，最值得用來排序。
 
 非自願搶佔次數是第一線的即時性指標；數值偏高或持續上升，通常代表排程 thrash、tick 調得過密，或 lock convoy。
 
-**計算方式：** 依上述優先順序，使用同核心區段重疊與距離區段結尾約 50 個原生時間單位內的 STI 事件，為每個連續區段之間的離開 CPU 間隔分類。這是啟發式篩選，不是核心記錄的原因。
+**計算方式：** 每個連續區段之間的離開 CPU 間隔，依 Preempted、Suspended、Blocked、Period、Other 的順序檢查，取第一個符合的原因；判斷依據為同核心區段重疊與距離區段結尾約 50 個原生時間單位內的 STI 事件。這是啟發式篩選，不是核心記錄的原因。
 
 **如何使用：** 依 **Preempted** 或**Preempt/s** 排序。點選任一列可在 **Timeline** 上突顯該工作。對照**Preemption Matrix**與**Preemption Chain Analysis**找出干擾工作，並檢查工作優先權。週期性工作在兩次工作之間睡眠時，**Period** 次數偏高是正常的。
 
@@ -640,7 +680,7 @@ g_k = t_{start,k+1} - t_{end,k}
 
 追蹤資料沒有核心等待佇列，因此這不是工作實際阻塞於 Mutex 的精確記錄。可用它找出可能的資源競爭，再回到時間軸確認。
 
-**計算方式：** 依同步物件將完成的持有區段排序。不同工作在前一個持有者之後取得同一物件時，視為可能的交接，並依可觀察的持有與取得順序推估等待區間；結果再依可能的等待工作、物件與前一個持有者彙整。
+**計算方式：** 依同步物件將完成的持有區段排序。不同工作在前一個持有者釋放後 1 ms 內取得同一物件時，視為可能的交接，並依可觀察的持有與取得順序推估等待區間；結果再依可能的等待工作、物件與前一個持有者彙整。
 
 **如何使用：** Total 可找出累積競爭，Max 與尾端數值可找出嚴重事件。使用前應先檢查 **Mutex / Semaphore** 配對品質，再搭配**等待工作 × 持有者**、**優先權繼承**與 **Timeline**。點選列可開啟等待時間分布圖。這是資源競爭推估，不是精確的核心Off-CPU 間隔。
 
@@ -655,7 +695,7 @@ g_k = t_{start,k+1} - t_{end,k}
 
 數值大或重複出現的儲存格，代表值得優先檢查的工作組合；若兩次取得之間存在未記錄事件，仍不能證明直接的等待者與持有者關係。
 
-**計算方式：** 橫列為可能的等待工作，直欄為前一個持有者。完成持有後，下一個取得物件的不同工作會累加到對應儲存格；同一工作再次取得，不建立跨工作交接。
+**計算方式：** 橫列為可能的等待工作，直欄為前一個持有者。完成持有後 1 ms 內，下一個取得物件的不同工作會累加到對應儲存格；同一工作再次取得，不建立跨工作交接。
 
 **如何使用：** 大型儲存格表示某組工作在同一物件或一組物件附近反覆交接。開啟最長事件，確認兩個工作操作相同物件，再檢查優先權與時間順序是否支持等待者／持有者的判讀。
 
@@ -672,7 +712,7 @@ g_k = t_{start,k+1} - t_{end,k}
 
 **區間種類：** **Kind** 欄顯示每個物件的持有時間樣本實際量測什麼，因為相同的配對在不同物件類型代表不同意義：`mutex · hold`（持有者 take→give）、`sem · take→give`、`sem · give→take`（signal/wait 區間——give 先發生），以及 `queue · send→recv`。只在相同區間種類的列之間比較持有時間。
 
-**未計入的部分：** 由非 take 工作執行的 mutex give、跨越游標範圍的區間，以及 `create` 後 1 µs 內由核心自行發出的 give，都不計入持有時間樣本；表格下方說明會列出數量。同一個 handle 被刪除後再建立時，前一段生命週期會保留為獨立一列並標示 `(gen N)`，配對與持有時間不會混用兩個物件。
+**未計入的部分：** 由非 take 工作執行的 mutex give、跨越游標範圍的區間，以及 `create` 後由核心自行發出的 give（mutex 為任何 take 之前的第一個 give，不論追蹤記錄得多晚；semaphore 為 `create` 後 1 µs 內的 give），都不計入持有時間樣本；表格下方說明會列出數量。同一個 handle 被刪除後再建立時，前一段生命週期會保留為獨立一列並標示 `(gen N)`，配對與持有時間不會混用兩個物件。
 
 **欄位：** 除了 `Avg hold`，表格也提供 **p95 hold**/**p99 hold**——持有時間分布的尾端，即使平均值看起來正常，單一異常的長持有也會顯現。**Overlap**（原名 *Waiters*）是在先前的 take 尚未結束時又 take 該物件的不同工作數；**MaxNest**是同時開啟的 take 最深疊層。兩者皆以整條追蹤計算，而非目前分析範圍。STI `take` 事件代表取得，而不是開始等待，因此 overlap 代表遞迴或遺失的 `give`——不是競爭次數。等待時間請看**Mutex 阻塞**。
 
@@ -850,6 +890,8 @@ O_{switch} = t_{next\ start} - t_{previous\ end}
 
 將觀察到的執行片段時間與 CPU 占比，和 **Settings → Display** 中設定的各工作門檻比較。
 
+每行輸入一個截止時間，格式為 `TaskName=nanoseconds`。只寫名稱（例如 `Runner`）會套用到所有同名工作；加上 ID（例如 `Runner[1]`）則只套用到該工作，並優先採用。
+
 - **Deadline violation** 表示觀察到的執行片段超過設定的時間門檻。
 - **CPU budget violation** 表示工作在目前分析範圍內的 CPU 占比超過設定限制。
 
@@ -866,12 +908,13 @@ O_{switch} = t_{next\ start} - t_{previous\ end}
 | 統計 | 需要 | 搭配確認 |
 |---|---|---|
 | 核心使用率 | 各核心執行片段、分析範圍時間 | 核心時間分布、工作 × 核心、核心使用率隨時間變化 |
-| 追蹤健康狀態 | TICK 事件 | 核心時間分布、Timeline |
+| 追蹤健康狀態（TICK） | TICK 事件 | 核心時間分布、Timeline |
 | 工作健康狀態 | 多項時間與排程統計 | 分數所指向的原始統計 |
 | 異常／最差事件／重複模式 | 各種衍生樣本 | **Timeline** 與該列來源統計 |
 | 回應時間 | 相鄰工作執行片段 | 執行、阻塞、派送、Interval |
 | 執行時間 | 區段起訖 | 分布、Interval、Tag |
 | 派送延遲 | 就緒 STI／建立事件與切入事件 | 搶佔、核心負載、Timeline |
+| 中斷延遲 | 含 ticks 與 Hz 的 `interrupt_latency` STI 註記 | 追蹤健康檢查、排程負載、Timeline |
 | Off-CPU 間隔 | 相鄰工作執行片段 | 搶佔、Mutex 阻塞、週期 |
 | 關鍵路徑 | 回應區間與重疊證據 | 執行、阻塞、搶佔、遷移 |
 | 週期／到達間隔 | 相鄰啟動時間 | 統一抖動、截止時間、核心負載 |
@@ -896,7 +939,7 @@ O_{switch} = t_{next\ start} - t_{previous\ end}
 
 統計資料位於右側面板。標題會顯示 **Full Trace** 或目前的 **C1–Cn** 游標範圍；套用工作、核心或遷移篩選時，也會顯示 **Filtered**。分析範圍與篩選條件會直接改變納入計算的樣本，判讀任何數值前都應先確認。
 
-放置至少兩個游標並啟用 **Limit to C1–Cn**，即可針對該範圍重新計算統計資料與分析結果。工具列右側圖示前方的 **C1–Cn** 狀態晶片在限定開啟時使用統計範圍的識別色，關閉時使用較淡的 Detail 色彩，可點選切換。清除游標範圍後會返回 Full Trace。此功能適合分離啟動、穩定運作、過載與恢復等不同階段。
+放置至少兩個游標並啟用 **Limit to C1–Cn**，即可針對該範圍重新計算統計資料與分析結果。限定開啟時，工具列右側圖示前方會出現 **C1–Cn** 狀態晶片；點選即可關閉限定。清除游標範圍後會返回 Full Trace。此功能適合分離啟動、穩定運作、過載與恢復等不同階段。
 
 | 控制項 | 功能 |
 |---|---|
@@ -979,7 +1022,7 @@ flowchart TD
 - 清單依嚴重程度排序，再依幅度、證據持續時間與證據品質排序。
 - 沒有任何規則觸發時，清單會顯示 **No findings under the current rules**——這不代表完全沒有問題。
 
-發現項目涵蓋負載平衡、主要 CPU 使用工作、已觀察執行時間最大值、離開 CPU 間隔、頻繁核心遷移、截止時間、TICK 健康狀態與同步問題。負載平衡良好或中等時仍可能顯示資訊，讓使用者可查看負載平衡分數、母體標準差與 Gini 係數。
+規則涵蓋負載平衡、主要 CPU 使用工作、執行時間最大值與 p95 超標、離開 CPU 間隔與喚醒延遲離群值、優先權反轉、核心遷移頻繁與突發、週期不穩定、截止時間、TICK 健康狀態與遺漏 tick、中斷延遲、長時間空白，以及同步問題。負載平衡良好或中等時仍會產生一則資訊性結果，讓使用者可查看負載平衡分數、母體標準差與 Gini 係數。
 
 <a id="analysis-context-strip" name="analysis-context-strip"></a>
 ### 分析脈絡列（Analysis Context strip）
@@ -998,7 +1041,7 @@ flowchart TD
 ### 流程 A：第一次檢查不熟悉的追蹤資料
 
 1. 將分析範圍限制在有意義的工作負載階段。
-2. 使用**追蹤健康狀態**確認 TICK 型態與資料缺口是否合理。
+2. 先查看**追蹤健康檢查**狀態，再開啟**追蹤健康狀態（TICK）**，確認 TICK 型態與資料缺口是否合理。
 3. 使用**核心使用率**、**核心時間分布**與**同時作用中的核心分布**了解整體負載。
 4. 使用**時間軸異常**、**最差事件**與**工作健康狀態**選出優先檢查的工作或時間範圍。
 5. 查看相關的**執行時間**、**Off-CPU 間隔**、**回應時間**或**週期**分布。
@@ -1052,7 +1095,7 @@ flowchart TD
 
 ## 進階分析教學
 
-以下內容提供較完整的操作與判讀方式，可搭配後方各統計區段使用。
+以下內容提供較完整的操作與判讀方式，可搭配前面的各統計區段說明使用。
 
 ### 核心遷移分析
 
@@ -1065,7 +1108,9 @@ flowchart TD
 3. 開啟 **Migration & Corridor Inspector**。工作區分成三欄：**核心路徑**、**遷移熱圖**與**拓樸**，預設寬度比為 **1 : 2 : 1**。可拖曳分隔線調整欄寬；桌面版儲存在 `btf_viewer.rc`，網頁版儲存在 `localStorage`。路徑表格欄位可拖曳標題分隔線調整寬度；點選標題排序時寬度維持不變。拓樸可切換 **Circle（圓形）** 與 **Matrix（矩陣）** 檢視，切換圖示固定在右上角。超過 16 個核心時會改用矩陣檢視。點選熱圖儲存格後，右側會顯示 **Path info（路徑資訊）**。拓樸與路徑資訊共用右欄，一次只顯示其中一種。
 4. 檢查所選路徑的 ping-pong、中位停留時間與短停留比例。
 5. **交接** 是同步擁有權啟發式關聯，不是量測到的快取行搬移。
-6. 使用 **Show events**檢查相關 **Timeline** 視窗。**Filter Timeline**是持續的工作篩選；Inspector 篩選只作用於對話框內。**Analysis Scope** 預設使用 **Follow zoom**：使用 **Fit**，或可見範圍達整份追蹤資料的 92% 以上時，視為 **Full Trace**；放大後則使用目前的 **Viewport**，並跟隨平移與縮放。可從選單固定使用 **Full Trace** 或 **Viewport**；放置至少兩個游標後，也可選擇 **Cursor C1–Cn**。若游標少於兩個，**Cursor C1–Cn** 會停用。
+6. 使用 **Show events**檢查相關 **Timeline** 視窗。**Filter Timeline**是持續的工作篩選；Inspector 篩選只作用於對話框內。
+
+**Analysis Scope** 預設使用 **Follow zoom**：使用 **Fit**，或可見範圍達整份追蹤資料的 92% 以上時，視為 **Full Trace**；放大後則使用目前的 **Viewport**，並跟隨平移與縮放。可從選單固定使用 **Full Trace** 或 **Viewport**；放置至少兩個游標後，也可選擇 **Cursor C1–Cn**。若游標少於兩個，**Cursor C1–Cn** 會停用。
 
 總覽列顯示分析範圍、負載平衡狀態、遷移次數與速率、最受影響的工作、最熱路徑，以及主要關注點（**None / Burst / Ping-pong / Short dwell / Handoff suspect**）。請使用 **Show Top 5 / 10 / 25 / All paths**，不要用百分比截斷。核心路徑表格列出 **Rate、Count、Ping、Dwell、Handoff、Net、Share**（游標停在標題上可看到完整名稱）。點選欄位標題可一併排序路徑列表與熱圖；再點一次可反向排序。**Investigate with AI** 會將這些結構化內容送到 `migrations` 範本；除非另外選擇檢視器動作，否則不會篩選 **Timeline** 或移動游標。
 
@@ -1245,7 +1290,7 @@ STATISTICS_zh-TW.md#statistics-<section-id>
 |---|---|
 | **OVERVIEW** | `cores`、`health`、`task_health` |
 | **TRIAGE** | `anomalies`、`worst`、`patterns` |
-| **TIMING** | `response`、`exec`、`dispatch`、`block`、`crit_path`、`period`、`jitter`、`inter`、`activation`、`ready_gap` |
+| **TIMING** | `response`、`exec`、`dispatch`、`irq_latency`、`block`、`crit_path`、`period`、`jitter`、`inter`、`activation`、`ready_gap` |
 | **SCHED** | `task_core`、`core_time`、`migrations`、`core_pairs`、`affinity`、`preempt_matrix`、`preemption`、`priority`、`concurrency`、`switch_reason`、`sched_load` |
 | **SYNC** | `mutex_block`、`wait_owner`、`sync`、`queue`、`sync_level` |
 | **DETAIL** | `core_breakdown`、`idle`、`switch_overhead`、`tasks`、`distrib`、`intervals`、`tags`、`lifecycle`、`deadline` |

@@ -77,11 +77,17 @@ const STI_COLORS = {
   'trigger':      '#C08030',
 }
 
-// Auto-assigned colours for unknown STI notes (cycle through this list).
+// Auto-assigned colours for unknown STI notes and channels. Same 16 entries
+// and order as desktop timeline_util._STI_PALETTE (crc32 % 16 must match).
 const STI_PALETTE = [
-  '#FF6B6B', '#FFD93D', '#6BCB77', '#4D96FF',
-  '#C77DFF', '#48CAE4', '#F77F00', '#B5E48C',
+  '#FF6B6B', '#6BCB77', '#4D96FF', '#FFD93D',
+  '#C77DFF', '#FF9A3C', '#00C9A7', '#F72585',
+  '#48CAE4', '#E9C46A', '#A8DADC', '#E76F51',
+  '#B7E4C7', '#CDB4DB', '#FFAFCC', '#BDE0FE',
 ]
+
+// IDLE grey shades, indexed by task id (else IDLE name suffix), as desktop.
+const IDLE_GREYS = [180, 160, 140, 120, 100, 80]
 
 // ---- CRC32 -----------------------------------------------------------------
 // Used to deterministically assign palette indices to task names.
@@ -299,12 +305,12 @@ export function taskSortKey(raw) {
  * Special tasks (IDLE*, TICK) use fixed colours; others use CRC32 → palette.
  */
 export function taskColor(mergeKey, repr) {
-  const { name } = parseTaskName(repr || mergeKey)
+  const { taskId, name } = parseTaskName(repr || mergeKey)
   if (name === 'TICK') return SPECIAL_COLORS['TICK']
   if (isIdleTaskName(name)) {
-    // Shade IDLE tasks slightly differently by index.
-    const idx = idleTaskIndex(name)
-    const v = Math.max(80, 130 - idx * 15)
+    // Desktop _task_color: task id first, then the IDLE suffix, then 0.
+    const idx = taskId != null ? taskId : idleTaskIndex(name)
+    const v = IDLE_GREYS[idx % IDLE_GREYS.length]
     return `rgb(${v},${v},${v})`
   }
   const palette = _colorblindActive ? _activeColorblindPalette() : PALETTE

@@ -214,7 +214,7 @@ export const WORKSPACE_PRESETS = {
   ],
   // Timing / latency path (response, execution, ready, period).
   'preset-latency': [
-    'response', 'exec', 'dispatch', 'block',
+    'response', 'exec', 'dispatch', 'irq_latency', 'block',
     'period', 'jitter', 'activation', 'ready_gap', 'crit_path',
   ],
   // Multicore / migration focus.
@@ -388,6 +388,7 @@ export const STATS_SECTION_HELP = Object.freeze({
   block: 'Off-CPU gap from one slice end to the next activation. Click the task for the plot; click min, max, p95, or p99 to jump to that gap.',
   response: 'Heuristic ready→completion from the previous slice end to this slice end (first slice = exec duration). Not an explicit BTF release/completion pair. Click the task to open the Response plot; click Min / Max / p50 / p90 / p95 / p99 / p99.9 to jump to that event.',
   dispatch: 'Ready time from STI resume / create; dispatch = next switch-in. Sync-object wakes are not attributed (no woken-task id in BTF).',
+  irq_latency: 'Timer deadline-to-handler latency from interrupt_latency STI samples, grouped by servicing core and IRQ. Duration comes from the note ticks and Hz, not from the later trace-write marker. Click a row to open the histogram; click a plot point to jump to that sample marker.',
   inter: 'Time between successive activations of the same task. Click the task for the plot; click min, max, p95, or p99 to jump to that gap.',
   period: 'Expected period is the median inter-arrival. Missed = gap > 1.5× expected; extra = gap < 0.5× expected; burst = gap < 0.25× expected. Spark is inter-arrival over time. Click a time to jump; click the task to open the Inter-arrival plot.',
   jitter: 'Max−min spread and CV for execution, blocking, inter-arrival, heuristic response, STI dispatch latency, and wake-to-run (response wait stand-in). Click a column to open the matching plot.',

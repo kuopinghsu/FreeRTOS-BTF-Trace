@@ -6,9 +6,10 @@ import { matchingTagChannels, tagChannelLabel, tagStatsRows } from './tagAnalysi
 import { taskDisplayName, taskMergeKey, taskReprGet } from './colors.js'
 import { resolveStatsSectionId, statsSectionTitle } from './statsPins.js'
 import { migrationsInRange } from './migrationAnalysis.js'
-import { preemptionChainRows } from './statsAnalysis.js'
+import { collectPreemptionEvents } from './statsAnalysis.js'
 import { activationLatencyRows, readyGapRows } from './timingLatency.js'
 import { switchReasonRows } from './schedulingLoad.js'
+import { formatInterruptLatencyRejected, interruptLatencyRejectedCount, interruptLatencyRows, interruptLatencySummary } from './irqLatency.js'
 import { harvestUxEvents } from './uxExplore.js'
 import { computeFindHits } from './findAnalysis.js'
 import {
@@ -64,7 +65,7 @@ import {
   recordExperimentOutcome,
   regressionLocalize,
   scoreInvestigationTool,
-  setExperimentOutcomes,
+  loadExperimentOutcomes,
   experimentOutcomes,
   suggestScope,
 } from './aiPlanner.js'
@@ -356,6 +357,7 @@ export const AI_RAW_METRIC_FINDINGS = 'findings'
 export const AI_RAW_METRIC_ACTIVATION = 'activation'
 export const AI_RAW_METRIC_READY_GAP = 'ready_gap'
 export const AI_RAW_METRIC_SWITCH_REASON = 'switch_reason'
+export const AI_RAW_METRIC_IRQ_LATENCY = 'interrupt_latency'
 export const AI_RAW_METRIC_NAMES = [
   AI_RAW_METRIC_PRIORITY,
   AI_RAW_METRIC_EXECUTION,
@@ -366,6 +368,7 @@ export const AI_RAW_METRIC_NAMES = [
   AI_RAW_METRIC_ACTIVATION,
   AI_RAW_METRIC_READY_GAP,
   AI_RAW_METRIC_SWITCH_REASON,
+  AI_RAW_METRIC_IRQ_LATENCY,
 ]
 const RAW_METRIC_ALIASES = {
   priority_inheritance: AI_RAW_METRIC_PRIORITY,
@@ -385,7 +388,6 @@ const RAW_METRIC_ALIASES = {
   blocking: AI_RAW_METRIC_BLOCKING,
   block: AI_RAW_METRIC_BLOCKING,
   wait: AI_RAW_METRIC_BLOCKING,
-  latency: AI_RAW_METRIC_BLOCKING,
   sync: AI_RAW_METRIC_SYNC,
   mutex: AI_RAW_METRIC_SYNC,
   semaphore: AI_RAW_METRIC_SYNC,
@@ -407,6 +409,12 @@ const RAW_METRIC_ALIASES = {
   switchreason: AI_RAW_METRIC_SWITCH_REASON,
   preempted: AI_RAW_METRIC_SWITCH_REASON,
   voluntary: AI_RAW_METRIC_SWITCH_REASON,
+  interrupt_latency: AI_RAW_METRIC_IRQ_LATENCY,
+  irq_latency: AI_RAW_METRIC_IRQ_LATENCY,
+  irq: AI_RAW_METRIC_IRQ_LATENCY,
+  interrupt: AI_RAW_METRIC_IRQ_LATENCY,
+  isr_latency: AI_RAW_METRIC_IRQ_LATENCY,
+  timer_latency: AI_RAW_METRIC_IRQ_LATENCY,
 }
 const MAX_RAW_METRIC_ROWS = 40
 export const MAX_SEARCH_HITS = 40
@@ -633,7 +641,7 @@ export function aiViewerTools() {
           'Open the Statistics panel and scroll to one section so the '
           + 'engineer sees the numbers behind a claim. Does not change '
           + 'scope or cursors. Common ids: health, cores, exec, block, '
-          + 'inter, response, dispatch, priority, sync, queue, '
+          + 'inter, response, dispatch, irq_latency, priority, sync, queue, '
           + 'preemption, migrations, switch_reason, sched_load, '
           + 'activation, ready_gap, idle, sync_level, wcet, tags, '
           + 'intervals, deadline, tasks; a page title also works.',
@@ -687,14 +695,17 @@ export function aiViewerTools() {
           + 'sync, findings, activation (release latency vs the ideal '
           + 'periodic grid), ready_gap (time ready but not running — '
           + 'starvation), switch_reason (voluntary vs forced off-CPU '
-          + 'switch counts).',
+          + 'switch counts), interrupt_latency (deadline-to-handler '
+          + 'samples by core and IRQ; task may be *). '
+          + 'Use blocking for off-CPU wait. Do not pass latency; '
+          + 'that name is ambiguous.',
         parameters: {
           type: 'object',
           properties: {
             task: {
               type: 'string',
               description:
-                'Task display name (e.g. Low[266]), merge key, or numeric task id.',
+                'Task display name (e.g. Low[266]), merge key, or numeric task id. Use * for interrupt_latency.',
             },
             metric: {
               type: 'string',
@@ -702,7 +713,7 @@ export function aiViewerTools() {
               description: 'Which series to return.',
             },
           },
-          required: ['task', 'metric'],
+          required: ['metric'],
         },
       },
     },
@@ -2422,8 +2433,7 @@ export function validateToolCall(name, args) {
     return { args: { time: t, note }, error: '' }
   }
   if (name === AI_TOOL_QUERY_RAW_METRIC) {
-    const task = String(a.task || '').trim()
-    if (!task) return { args: null, error: 'task must be a non-empty string' }
+    let task = String(a.task || '').trim()
     const metric = normalizeRawMetric(a.metric)
     if (!metric) {
       return {
@@ -2431,6 +2441,8 @@ export function validateToolCall(name, args) {
         error: `metric must be one of: ${AI_RAW_METRIC_NAMES.join(', ')}`,
       }
     }
+    if (!task && metric === AI_RAW_METRIC_IRQ_LATENCY) task = '*'
+    if (!task) return { args: null, error: 'task must be a non-empty string' }
     return { args: { task, metric }, error: '' }
   }
   if (name === AI_TOOL_EXPORT_REPORT) {
@@ -2918,10 +2930,17 @@ export function validateToolCall(name, args) {
     if (a.values != null && !Array.isArray(a.values)) {
       return { args: null, error: 'values must be an array' }
     }
+    const metric = String(a.metric || '').trim()
+    if (metric && !normalizeDistributionMetric(metric, String(a.task || ''))) {
+      return {
+        args: null,
+        error: 'analyze_distribution does not support interrupt latency; use query_raw_metric with interrupt_latency, or blocking for off-CPU wait',
+      }
+    }
     return {
       args: {
         values: [...(a.values || [])],
-        metric: String(a.metric || '').trim(),
+        metric,
         task: String(a.task || '').trim(),
       },
       error: '',
@@ -2967,6 +2986,34 @@ export function validateToolCall(name, args) {
     }
   }
   return { args: null, error: `unknown tool ${JSON.stringify(name)}` }
+}
+
+// Fixed labels — same text as desktop ai_tools.summarise_tool_call.
+const TOOL_FIXED_LABELS = {
+  analyze_distribution: 'Analyze distribution',
+  analyze_periodicity: 'Analyze periodicity',
+  analyze_temporal_causality: 'Analyze temporal causality',
+  assess_evidence_sufficiency: 'Assess evidence sufficiency',
+  build_causal_chain: 'Build causal chain',
+  build_task_dependency_graph: 'Build task dependency graph',
+  challenge_conclusion: 'Challenge conclusion',
+  close_investigation: 'Close investigation',
+  cluster_findings: 'Cluster findings',
+  cluster_incidents: 'Cluster incidents',
+  decompose_response_time: 'Decompose response time',
+  detect_contradictions: 'Detect contradictions',
+  find_similar_investigations: 'Find similar investigations',
+  generate_experiment_plan: 'Generate experiment plan',
+  generate_fingerprint: 'Generate trace fingerprint',
+  investigation_memory: 'Investigation memory',
+  plan_investigation: 'Plan investigation',
+  rank_root_causes: 'Rank root causes',
+  record_experiment_outcome: 'Record experiment outcome',
+  regression_localize: 'Localize regression',
+  score_investigation: 'Score investigation',
+  suggest_scope: 'Suggest investigation scope',
+  summarize_investigation_context: 'Summarize investigation context',
+  verify_claim: 'Verify claim',
 }
 
 export function summariseToolCall(name, args) {
@@ -3133,6 +3180,7 @@ export function summariseToolCall(name, args) {
     const st = String(a.status || '').trim() || 'status'
     return `Hypothesis ${hid} → ${st}`
   }
+  if (Object.prototype.hasOwnProperty.call(TOOL_FIXED_LABELS, name)) return TOOL_FIXED_LABELS[name]
   return String(name || '').replace(/_/g, ' ')
 }
 
@@ -3446,7 +3494,12 @@ function htmlEscape(text) {
 
 
 const TASK_FINDING_RE = /\b([A-Za-z][A-Za-z0-9_.-]*\[\d+\])/
-const SEVERITY_RE = /\[?\s*(CRITICAL|WARNING|WARN|ERROR|INFO|HIGH|MEDIUM|LOW)\s*\]?/i
+// "1. [WARNING] id=blocking Title": how the findings text starts a finding.
+const FINDING_TITLE_RE = /^\d+\. \[([A-Za-z]+)\](?: id=\S+)? ?(.*)/
+const REPORT_SEVERITY = {
+  CRITICAL: 'High', ERROR: 'High', HIGH: 'High',
+  WARNING: 'Medium', WARN: 'Medium', MEDIUM: 'Medium',
+}
 
 export function filterEntriesForAiReport(entries = []) {
   const out = []
@@ -3526,35 +3579,33 @@ function statusLabelForReport(key) {
   })[String(key || '')] || 'Suspected'
 }
 
+/** The findings in the findings text, most severe first. A finding is its
+ * numbered title and the indented lines under it. Headings are not findings,
+ * and the evidence lines only hold raw times. */
 function rankedFindingsFromText(findings) {
   const rows = []
+  let inFinding = false
   for (const line of String(findings || '').split('\n')) {
-    const raw = line.trim()
-    if (!raw) continue
-    let sev = 'Info'
-    const m = SEVERITY_RE.exec(raw)
+    const m = FINDING_TITLE_RE.exec(line)
     if (m) {
-      const token = m[1].toUpperCase()
-      sev = ({
-        CRITICAL: 'High', ERROR: 'High', HIGH: 'High',
-        WARNING: 'Medium', WARN: 'Medium', MEDIUM: 'Medium',
-        INFO: 'Info', LOW: 'Info',
-      })[token] || 'Info'
+      inFinding = true
+      rows.push({
+        severity: REPORT_SEVERITY[m[1].toUpperCase()] || 'Info',
+        finding: m[2].trim(),
+        task: '—',
+        scope: 'Current scope',
+        confidence: 'Suspected',
+      })
+    } else if (!/^\s/.test(line)) {
+      inFinding = false
+    } else if (inFinding) {
+      const text = line.trim()
+      if (text && !text.startsWith('evidence:')) rows[rows.length - 1].finding += ` — ${text}`
     }
-    const taskM = TASK_FINDING_RE.exec(raw)
-    const task = taskM ? taskM[1] : '—'
-    let title = raw.replace(SEVERITY_RE, '')
-    title = title.replace(/^\d+[.)]\s*/, '').replace(/^[\s–—:-]+|[\s–—:-]+$/g, '')
-    rows.push({
-      severity: sev,
-      finding: (title || raw).slice(0, 160),
-      task,
-      scope: 'Current scope',
-      confidence: 'Suspected',
-    })
-    if (rows.length >= 12) break
   }
-  return rows
+  for (const row of rows) row.task = TASK_FINDING_RE.exec(row.finding)?.[1] || '—'
+  const order = ['High', 'Medium', 'Info']
+  return rows.sort((a, b) => order.indexOf(a.severity) - order.indexOf(b.severity))
 }
 
 function htmlTable(headers, rows) {
@@ -3585,9 +3636,10 @@ export function buildAiReportHtml({
   const guiD = { ...(gui || {}) }
   const payload = evidencePayload && typeof evidencePayload === 'object' ? evidencePayload : {}
   const [lo, hi] = cursorBoundsFromGui(guiD)
+  let ranked = rankedFindingsFromText(findings)
   const statusKey = Object.keys(payload).length
     ? conclusionStatusFromPayload(payload)
-    : (String(findings || '').trim() ? 'suspected' : 'insufficient')
+    : (ranked.length ? 'suspected' : 'insufficient')
   const statusLabel = statusLabelForReport(statusKey)
   const completeness = analysisComplete ? 'Complete' : 'Analysis incomplete'
   const overall = ['suspected', 'insufficient'].includes(statusKey) ? 'Warning'
@@ -3615,12 +3667,7 @@ export function buildAiReportHtml({
       + 'Export again after the investigation finishes for a consistent snapshot.</p>',
     )
   }
-  if (conclusion) execLines.push(`<p>${htmlEscape(conclusion)}</p>`)
-  else {
-    const first = String(findings || '').split('\n').map(s => s.trim()).find(Boolean) || ''
-    if (first) execLines.push(`<p>${htmlEscape(first.slice(0, 320))}</p>`)
-    else execLines.push('<p>No consolidated finding yet.</p>')
-  }
+  execLines.push(`<p>${htmlEscape(conclusion || ranked[0]?.finding || 'No consolidated finding yet.')}</p>`)
 
   const covRows = []
   const checks = (payload.checks || []).filter(c => c && typeof c === 'object')
@@ -3651,7 +3698,6 @@ export function buildAiReportHtml({
     ? htmlTable(['Category', 'Result', 'Strongest evidence'], covRows)
     : '<p>No coverage checklist recorded for this session.</p>'
 
-  let ranked = rankedFindingsFromText(findings)
   if (!ranked.length && conclusion) {
     ranked = [{
       severity: 'Medium', finding: conclusion.slice(0, 160), task: '—',
@@ -3862,7 +3908,6 @@ const DIST_METRIC_ALIASES = {
   blocking: 'blocking',
   block: 'blocking',
   wait: 'blocking',
-  latency: 'blocking',
   response: 'blocking',
   priority_inheritance: 'priority_inheritance',
   priority: 'priority_inheritance',
@@ -3873,15 +3918,36 @@ const DIST_METRIC_ALIASES = {
   period: 'tick',
 }
 
+const DIST_UNSUPPORTED_METRICS = new Set([
+  'latency',
+  'interrupt_latency',
+  'irq_latency',
+  'irq',
+  'interrupt',
+  'isr_latency',
+  'timer_latency',
+])
+
 export function normalizeDistributionMetric(metric, task = '') {
-  const raw = String(metric || '').trim().toLowerCase()
+  const raw = String(metric || '').trim().toLowerCase().replace(/[-\s]/g, '_')
   if (!raw || raw === 'auto') return String(task || '').trim() ? 'execution' : 'tick'
+  if (DIST_UNSUPPORTED_METRICS.has(raw)) return ''
   return DIST_METRIC_ALIASES[raw] || (String(task || '').trim() ? 'execution' : 'tick')
 }
 
 export function distributionTraceContext(trace, task = '', metric = '', lo = null, hi = null) {
   const kind = normalizeDistributionMetric(metric, task)
   const values = []
+  if (!kind) {
+    return {
+      values,
+      metric: '',
+      source: 'btf',
+      truncated: false,
+      task: String(task || '').trim(),
+      error: 'analyze_distribution does not support interrupt latency; use query_raw_metric with interrupt_latency, or blocking for off-CPU wait',
+    }
+  }
   if (kind === 'tick') {
     const times = [...(trace?.tickStiTimes || trace?.tick_sti_times || [])]
     let prev = null
@@ -4049,6 +4115,40 @@ export function searchTimelineHits(trace, query, mode = 'contains', annotations 
   }
 }
 
+// Snake_case AI payload, key-for-key with desktop parser.interrupt_latency_rows /
+// interrupt_latency_summary, so the model sees the same shape on both apps.
+function irqLatencyRowPayload(row) {
+  return {
+    core: row.core,
+    irq: row.irq,
+    count: row.count,
+    min_ns: row.minNs,
+    avg_ns: row.avgNs,
+    p50_ns: row.p50Ns,
+    p95_ns: row.p95Ns,
+    p99_ns: row.p99Ns,
+    max_ns: row.maxNs,
+    jitter_ns: row.jitterNs,
+    worst_time: row.worstTime,
+    hz: row.hz,
+  }
+}
+
+function irqLatencySummaryPayload(summary) {
+  if (!summary) return null
+  return {
+    groups: summary.groups,
+    samples: summary.samples,
+    worst_core: summary.worstCore,
+    worst_irq: summary.worstIrq,
+    worst_max_ns: summary.worstMaxNs,
+    worst_p99_ns: summary.worstP99Ns,
+    worst_jitter_ns: summary.worstJitterNs,
+    worst_time: summary.worstTime,
+    min_ns: summary.minNs,
+  }
+}
+
 export function queryRawMetric(trace, task, metric, {
   lo = null, hi = null, findingsText = '',
 } = {}) {
@@ -4058,6 +4158,40 @@ export function queryRawMetric(trace, task, metric, {
     return {
       ok: false,
       message: `metric must be one of: ${AI_RAW_METRIC_NAMES.join(', ')}`,
+    }
+  }
+  if (metricId === AI_RAW_METRIC_IRQ_LATENCY) {
+    const rows = interruptLatencyRows(trace, lo, hi)
+    const summary = interruptLatencySummary(rows)
+    const rejected = interruptLatencyRejectedCount(trace, lo, hi)
+    const rejectedNote = formatInterruptLatencyRejected(rejected)
+    const scope = lo != null && hi != null ? { lo, hi } : null
+    const data = {
+      metric: metricId,
+      scope,
+      aggregate: true,
+      count: summary ? summary.samples : 0,
+      rejected,
+      groups: rows.slice(0, MAX_RAW_METRIC_ROWS).map(irqLatencyRowPayload),
+      summary: irqLatencySummaryPayload(summary),
+      truncated: rows.length > MAX_RAW_METRIC_ROWS,
+      note: 'Durations are nanoseconds from STI note ticks/Hz. Marker time is the later trace write, not interrupt entry. Max is an observed maximum, not a guaranteed bound.'
+        + (rejectedNote ? ` ${rejectedNote}` : ''),
+    }
+    if (!summary) {
+      return {
+        ok: true,
+        message: rejectedNote
+          ? `no interrupt_latency samples in scope. ${rejectedNote}`
+          : 'no interrupt_latency samples in scope',
+        data,
+      }
+    }
+    return {
+      ok: true,
+      message: `${summary.samples} interrupt latency sample(s); worst ${summary.worstCore} IRQ ${summary.worstIrq}`
+        + (rejectedNote ? `. ${rejectedNote}` : ''),
+      data,
     }
   }
   const resolved = resolveTaskKey(String(task || '').trim(), taskCandidatesFromTrace(trace))
@@ -4364,8 +4498,8 @@ export function generateFingerprintTool(findings = []) {
   return plannerPayload(generateFingerprint(findings))
 }
 
-export function findSimilarInvestigationsTool(findings = [], { history = [], limit = 5 } = {}) {
-  return plannerPayload(findSimilarInvestigations(findings, { history, limit }))
+export function findSimilarInvestigationsTool(findings = [], { limit = 5 } = {}) {
+  return plannerPayload(findSimilarInvestigations(findings, { limit }))
 }
 
 export function regressionLocalizeTool(candidate = {}, baseline = {}, {
@@ -4433,13 +4567,17 @@ export function dependencyTraceContext(trace, lo = null, hi = null) {
       })
     }
   }
-  const { rows } = preemptionChainRows(trace, lo, hi)
-  const preemptions = (rows || []).map((r) => ({
-    preemptor: r.preemptor,
-    victim: r.victim,
-    count: r.count,
-    weight: r.totalNs || 0,
-  }))
+  // Every pair: the graph keeps the largest once it knows the task asked about.
+  const pairs = new Map()
+  for (const ev of collectPreemptionEvents(trace, lo, hi)) {
+    const victim = taskDisplayName(taskReprGet(trace, ev.mk) || ev.mk)
+    const id = `${ev.preemptor}\n${victim}`
+    const pair = pairs.get(id) || { preemptor: ev.preemptor, victim, count: 0, weight: 0 }
+    pair.count++
+    pair.weight += ev.durationNs
+    pairs.set(id, pair)
+  }
+  const preemptions = [...pairs.values()].sort((a, b) => b.weight - a.weight)
   const migrations = []
   for (const m of migrationsInRange(trace, lo, hi)) {
     const mk = m.mergeKey || m.merge_key
@@ -4551,7 +4689,7 @@ export function summarizeInvestigationContextTool(findings = [], {
   }))
 }
 
-export { setExperimentOutcomes, experimentOutcomes, setInvestigationMemory, investigationMemoryStore }
+export { loadExperimentOutcomes, experimentOutcomes, setInvestigationMemory, investigationMemoryStore }
 
 function eventsFromMetricPayload(payload, metric, task) {
   const data = payload && typeof payload === 'object' ? payload.data : null

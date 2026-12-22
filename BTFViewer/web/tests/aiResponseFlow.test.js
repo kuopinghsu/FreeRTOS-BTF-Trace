@@ -2,11 +2,14 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
 import {
+  appliedGuiTools,
+  lastAnswerBatchIds,
   formatElapsedSeconds,
   formatAnalysisStatus,
   toolUsageFromChatTools,
   formatToolUsageSummaryLine,
   planQueryBlocks,
+  takeBack,
 } from '../src/utils/aiResponseFlow.js'
 
 const EN = {}
@@ -43,6 +46,47 @@ describe('aiResponseFlow', () => {
       'Tool usage · 4 calls / 2 tools · 1 failed')
     // grouped counts sum back to the total
     assert.equal(s.groups.reduce((n, g) => n + g.count, 0), s.total)
+  })
+
+  it('knows what Undo can take back', () => {
+    const msgs = [
+      { role: 'user', content: 'one' },
+      { role: 'assistant', tools: [{ name: 'set_cursors', status: 'applied' }], batchId: 'b1' },
+      { role: 'assistant', content: 'First.' },
+      { role: 'user', content: 'two' },
+      {
+        role: 'assistant',
+        tools: [
+          { name: 'zoom_to_range', status: 'applied' },
+          { name: 'highlight_task', status: 'failed' },
+          { name: 'query_raw_metric', status: 'applied' },
+        ],
+        batchId: 'b2',
+      },
+      { role: 'assistant', tools: [{ name: 'reset_view', status: 'undone' }], batchId: 'b3' },
+      { role: 'assistant', content: 'Second.' },
+    ]
+    assert.deepEqual(lastAnswerBatchIds(msgs), ['b2', 'b3'])
+    assert.deepEqual(lastAnswerBatchIds(msgs.slice(0, 4)), [])
+    assert.deepEqual(lastAnswerBatchIds([]), [])
+    assert.deepEqual(appliedGuiTools(msgs, ['b2', 'b3']).map(t => t.name), ['zoom_to_range'])
+    assert.deepEqual(appliedGuiTools(msgs, []), [])
+  })
+
+  it('takes back what an answer did, but not what the user changed since', () => {
+    const check = (now, steps, want) => assert.deepEqual(takeBack(now, steps), want)
+    // Nothing changed since, by the answer or by the user.
+    check([8, 9], [[[1, 2], [8, 9]]], [1, 2])
+    check([3], [[[1], [1]]], [3])
+    // Added, moved and deleted since.
+    check([8, 9, 5], [[[1, 2], [8, 9]]], [1, 2, 5])
+    check([8, 7], [[[1, 2], [8, 9]]], [1, 2, 7])
+    check([1, 8], [[[1, 2], [1, 2, 8]]], [1])
+    // Between two batches, too.
+    check([8, 5, 9, 6], [[[1], [8]], [[8, 5], [8, 5, 9]]], [1, 5, 6])
+    // Marks: one with another note is the user's.
+    const mark = (id, label) => ({ id, ns: id + 4, label })
+    check([mark(1, 'ai'), mark(2, 'mine')], [[[], [mark(1, 'ai'), mark(2, 'ai')]]], [mark(2, 'mine')])
   })
 
   it('collapses a completed query into one block, hiding narration', () => {

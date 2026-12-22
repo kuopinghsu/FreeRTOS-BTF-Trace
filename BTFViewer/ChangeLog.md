@@ -10,10 +10,88 @@ section.
 
 ## Unreleased
 
+- Desktop: fixed **Export… → Perfetto → Current timeline viewport only**, which failed with an error instead of saving a file.
+- Desktop: anonymized Statistics reports and workspaces no longer show real task names in shortened chart labels, interval labels, or rows for tasks that never ran. Check any anonymized report you shared earlier.
+- Web: anonymized Statistics reports and workspaces no longer show real task names in charts, KPI cards, findings, or Notebook text. Tasks that never ran are now aliased too, in the report, the embedded trace, and Perfetto files. Check any anonymized file you shared earlier.
+- Command line: `report --anonymize --save-workspace` now replaces task names in the whole workspace. The embedded trace, findings, health, and Notebook used to keep the real names.
+- Desktop and command line: Notebook text in an anonymized report no longer shows a task name written without its ID.
+- Desktop: opening a guided demo now starts it when its trace is already open. The tour's Notebook step fills the Notebook from the findings, and the demo bar is readable in the light theme.
+- Desktop: when the demo narration plays through an external player, pausing it now works on macOS, and stopping or skipping no longer leaves the voice running.
+- Desktop: the first jump to timeline evidence shows its Back/Forward bar, and going back to it keeps the bar.
+- AI, desktop and web: findings kept with **Save current finding…** are now recognised when you investigate them again. They used to be stored but never shown, and the AI panel said "No historical match". The entry that fits best is named, and one shared word such as "core" no longer counts as a match. Saved entries stay out of anonymized workspaces.
+- **Timeline incident markers** (Settings ▸ Display), desktop and web: they now mark the incidents Statistics ▸ Timeline Anomalies lists, and the longest slice or off-CPU gap of the task a finding names first. They used to mark the first 120 events of the trace. On the desktop they also appear as soon as a trace is open and follow the cursor range and task deadlines.
+- Analysis Findings ▸ **Show on timeline**, desktop and web: it now goes to the slice or off-CPU gap the finding quotes. It used to read durations and counts in the text ("Max 30.741 ms", "132 slice…") as times and jump to the end or start of the trace. A finding about the whole range, such as load balance, now says it has no evidence to show instead of jumping to an unrelated event. The desktop status message shows the time in the right unit.
+- Statistics ▸ **Timeline Anomalies** and **Trace Compare**, desktop and web: task deadlines now work on traces recorded in microseconds. They were compared as if the trace were in nanoseconds, so a 20 ms deadline only counted as missed after 20 seconds. Bursts of preemptions, wakeups and ISRs are now found within 1 ms instead of 1 s, and a migration burst says "within 1 ms" instead of "within 1 µs". Missed deadlines show their times with units.
+- Task deadlines, desktop and web: a plain name such as `Runner=50000` now counts everywhere. Trace Compare, Timeline Anomalies, and the timeline markers used to need the ID, as in `Runner[1]=50000`, and otherwise reported no misses. When both are set, the line with the ID now wins in Statistics ▸ Deadlines too.
+- Desktop: Statistics tables now open in the same order as the reports and the web viewer, with the worst or largest first where they are ranked. They used to open sorted by the first column, Z to A.
+- Web: AI tools now read the whole trace when fewer than two cursors are placed, and only the range between the cursors otherwise. Before, empty cursor slots counted as time 0, so with no cursors the tools for dependencies, distributions, and periodicity saw nothing of the trace.
+- AI, desktop and web: the dependency graph now knows every preemption. For a rarely preempted task it could show unrelated tasks instead, because the desktop kept only the 40 largest preemption pairs of the trace and the web the first 2,000. The connections of the task asked about now come first, before heavier ones between its neighbours.
+- Web: Trace Compare ▸ Sync now lists Lock-bounce migrations, like the desktop.
+- Desktop: Trace Compare tables now open in ranked order, like the web and the reports, not by their first column from Z to A. The Core Migrations sort menu now also orders the rows it shows.
+- Web: Trace Compare ▸ Preemption now ranks tasks by the higher count of the two traces, so its short list no longer leaves out the most preempted ones, and it counts every preemption in large traces. The HTML report and the comparison given to the AI are corrected too.
+- Web: with several traces open, Statistics ▸ Execution Time Per Slice, Off-CPU Gap, and Inter-Arrival Time no longer show another trace's numbers, nor does Top Tasks by CPU in a cursor range. Top Tasks is now also right in a cursor range while those three sections are collapsed. HTML reports were not affected.
+- Web: Statistics ▸ Execution Time Per Slice now opens with the task that used the most CPU first, as on the desktop, not the one with the most runs.
+- Statistics ▸ Core Migrations, desktop and web: **Ping** now counts every quick move to another core and straight back, as the Migration & Corridor Inspector does. It only counted loops through three cores, so a task bouncing between two cores showed 0. The Ping numbers in the "Excessive core migration" finding, reports, and Trace Compare change with it, so do not compare them with reports saved by earlier versions.
+- Desktop: the **Ping** and **STI±** column tips in Statistics ▸ Core Migrations now give the time windows really used. On traces recorded in microseconds those are 1 ms and ±500 µs, not 1 µs and ±500 ns.
+- Web: **Esc** now closes the Migration & Corridor Inspector while its task filter has the focus.
+- Web: **Esc** in the Investigation Notebook now closes an open menu, list, or confirmation first, and the Notebook on the next press. It used to close both at once.
+- AI, desktop and web: recording an experiment result after a restart now adds it to the saved ones. The first result recorded used to replace the whole history.
+- Desktop: changing AI settings no longer deletes the recorded experiments and the AI's investigation memory. **Reset to Defaults** still clears them.
+- AI HTML reports, desktop and web: the Appendix now holds the whole chat. It used to end after the first message, with the rest of the chat below it.
+- AI HTML reports, desktop and web: "Ranked findings" keeps task names and words such as "Low[266]" or "slow" as they are, and takes the severity only from the finding's own label. It used to cut "low", "high", and similar words out of the text, and to rate a line by a task name such as "High[268]".
+- AI HTML reports, desktop and web: "Ranked findings" now has one row for each finding, most severe first, with all of its text. It used to list the heading of the findings text as findings too, split each finding over several rows, and stop after 12 rows. The executive summary now names the most severe finding instead of that heading.
+- AI, desktop and web: the search for similar past investigations no longer lists each saved experiment twice.
+- Web: **Reset to Defaults** now also clears the recorded experiments and the AI's investigation memory, like the desktop.
+- Desktop: fixed a rare crash while a trace was loading, mostly when BTFViewer was started with a trace.
+- Desktop: the Trace Health window no longer draws a line above every text, and its severity dots are round.
+- AI, desktop and web: **Undo** in an answer's Tool Usage card now takes back everything the answer did to the viewer, in the trace it worked on, and keeps the cursors and marks you added since. On the desktop it was never shown. On the web it took back the last step only, and your own last change instead when that step did nothing to the viewer. After you stop an answer, **Undo last actions** does the same.
 - Fixed Eclipse panel theme updates, automatic docking when returning to a trace that loaded in the background, and SVG exports that omitted the docked CPU Load chart.
 
 - The BTFViewer perspective in Eclipse docks Analysis (including Statistics and AI) with Outline and Task List on the right, and CPU Load with Console and Properties at the bottom. Both views follow the active trace editor and can float independently. **Reset Perspective** restores the default layout. Available in Eclipse plug-in 0.1.2.
 - Histograms and other Statistics plot dialogs open over the timeline in Eclipse, including when the Analysis view is floating.
+- Desktop: jumps, range zooms and the overview map now use the middle of the time area. They used the whole canvas including the task names, so the first cursor of a zoomed range could sit behind the names, and the map stopped 80 px before the start of the trace.
+- Desktop: **Jump to Trace End** now reaches the end when you come from far away. While zoomed in, it could stop in the middle of the trace.
+- Desktop: the vertical timeline now ends above the CPU Load graph. The graph used to cover the last part of the trace.
+- Desktop: after a restart, a zoomed trace opens at the place where you left it, not at its start.
+- Desktop: the status bar no longer cuts cursor times in the middle. In a narrow window the longer texts end in "…", then the cursors show only their names. Messages stay readable with cursors placed.
+- Desktop: the frequency between two cursors (status bar and Marks) is now right on traces recorded in microseconds. It was 1000 times too high.
+- Desktop: **Import Marks** now uses the time unit stored in the file. It was ignored, so marks from a trace with another unit landed at the wrong time.
+- Desktop: in Statistics ▸ Task × Core, a clicked percentage stays selected, so its buttons work. The selection used to be lost at once.
+- Statistics ▸ Mutex Blocking and Waiter × Owner, Timeline Anomalies, and Trace Compare, desktop and web: the 1 ms limit for a mutex handoff now holds in every time unit. On traces recorded in microseconds it was 1 second, so unrelated uses of a mutex counted as waits.
+- AI answers and reports, desktop and web: names with underscores, such as `Sensor_Task_A`, are no longer shown in italics with the underscores missing.
+- Investigation Notebook, desktop and web: with several traces open, the Notebook now shows the trace in front. On the desktop, an open Notebook stayed on the first trace and its next edit replaced the Notebook of the other one. An AI answer or proposal that is still on its way is no longer added to another trace.
+- Desktop: a region added with **Add region to investigation** while the Notebook is open is no longer lost at the next edit there.
+- Desktop: a Statistics report now contains the Notebook of the trace in front. After switching tabs it could contain the other trace's.
+- **Import Session**, desktop and web: the message now says when the session belongs to another trace. The hint was replaced at once by "Session imported".
+- Desktop: the icons in the timeline's right-click menu are now visible in the light theme.
+- AI diagrams, desktop and web: more of what models write is now drawn, such as quoted names like `A["SM[46]"]`, chains like `A --> B --> C`, decision nodes, dotted and thick arrows, and arrows without spaces. These used to be drawn wrong or not at all.
+- AI answers, desktop and web: a sentence that starts with "Graph" or "Flowchart" is no longer taken for a diagram.
+- Desktop: a diagram wider than the AI chat is now made smaller in proportion. It used to be squeezed sideways, and clicks on its nodes missed.
+- Desktop: the links below an enlarged diagram are now readable in the dark theme.
+- Desktop: in the light theme, the Tool Usage card in the AI chat can now be opened and closed. It was always open.
+- Desktop: in the AI chat, your prompt now stands on the right, the line between messages is no longer bright, and the title of an outer fold is no longer smaller than the ones inside it.
+- **1:1 zoom level** in Settings ▸ Layout, desktop and web: the value now means nanoseconds per pixel in every trace. Traces recorded in microseconds took it as microseconds. On the desktop, opening a trace also threw the value away.
+- Desktop: with a large UI font or in a small window, the pages of the Settings window now scroll. They used to cut off their text.
+- Desktop: closing a tab in the background no longer switches to another tab.
+- Command line `verify`: time limits such as `gap_max_us` now hold for traces in every time unit. On traces recorded in microseconds the values were 1000 times too small, so a limit could pass that should fail. A limit may now also use another unit than the metric, such as `gap_max_ns` with `maximum_us`.
+- Command line `verify`: `--list-metrics` now works on its own. It used to ask for a trace and a rule file. A limit that is not a number is now reported with its rule instead of a program error.
+- Command line `analyze --ai`: the answer now comes in the language set in Settings, and the setting that turns off certificate checks for a private AI server is used.
+- Command line `report --format json`: `dwell` in `migrations_top` is now the task's average dwell time. It used to be the list of its cores.
+- Command line `snapshot`: the picture now has the size asked for with `--width` and `--height`. A timeline was smaller by its frame and scroll bars, and a wide plot was cut to 800 pixels. `--lo` and `--hi` now also set the scope shown in the inspector picture, `--drill-row` opens the chosen path in its table, and a light timeline has a light background between its rows.
+- Command line `snapshot`, and **Save as SVG…**: a file that cannot be written is now reported. The command used to say it was saved. A negative size is an error too.
+- Command line `slice`: a damaged `.gz`, `.bz2` or `.zip` trace now gives a message instead of a program error.
+- Command line `ai-test`: running only some cases again now keeps the other cases of a live model's results, a fail limit of 0 is no longer read as 70, an unknown name in the list of context modes is an error instead of Balanced, and a failed request to a model makes the command fail.
+- Command line: the examples in `analyze -h` and `ai-test -h` no longer name the command twice, and `compare -h` no longer shows "CPU%%".
+- **Snapshot editor**, desktop and web: pinch with two fingers, or turn the wheel with **Ctrl** (**⌘** or Ctrl on a Mac), to zoom in and out. What is under the pointer stays there, also at the edges of the picture and when the wheel is turned beside it.
+- Desktop: **Ctrl**+wheel now zooms the timeline on a Mac too, like ⌘+wheel.
+- Desktop: the drop-down lists of the Migration & Corridor Inspector and Analysis Findings now have an arrow.
+- Desktop: Migration & Corridor Inspector: the arrows that open a path are now visible in the light theme on a Mac in dark mode. With a large UI font the **Path info** page scrolls and its buttons wrap, "All paths" is no longer cut, and there is room around the scope label.
+- Desktop: icons and the colours in the Legend are now sharp on high-resolution screens, and the arrows of the Statistics sections have their full size there.
+- Desktop: the status bar now counts what is visible in the time area only, without the part behind the task names.
+- Desktop: the heights you gave the Statistics tables are kept after a restart.
+- Desktop: with a large UI font, the summary lines in Statistics and the prompt line of the AI page now wrap. Their end used to be cut off.
+- Desktop: the buttons of the AI page are now readable in the light theme, its input field has a whole rounded frame, and the labels in the Notebook banner no longer run into each other.
+- Web: fixed a drawing error in the timeline when its rows changed while it was being drawn.
 
 ## v1.0.2
 

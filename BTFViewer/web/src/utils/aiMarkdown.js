@@ -69,21 +69,34 @@ export function aiRoleLabel(role, responseLanguage = DEFAULT_AI_RESPONSE_LANGUAG
 const JUMP_RE = /jump:([0-9]+(?:\.[0-9]+)?)/g
 const RANGE_RE = /range:([0-9]+(?:\.[0-9]+)?)\/([0-9]+(?:\.[0-9]+)?)/g
 const INLINE_CODE_RE = /`([^`\n]+)`/g
-const BOLD_RE = /(\*\*|__)(.+?)\1/g
+const BOLD_RE = /\*\*(.+?)\*\*|__(.+?)__(?![A-Za-z0-9_])/g
+const ITALIC_RE = /\*(?!\*)(.*?(?!\*).)\*(?!\*)|_(?!_)(.*?(?!_).)_(?![A-Za-z0-9_])/g
 const LINK_RE = /\[([^\]]+)\]\(([^)]+)\)/g
 
-function renderInlineEmphasis(text) {
-  const pattern = /[^*]\*(?!\*)(.*?(?!\*).)\*(?!\*)|[^_]_(?!_)(.*?(?!_).)_(?!_)/g
-  const input = ' ' + text
+/**
+ * Wrap marked text in `tag`. `notAfter` names the characters that must not come
+ * before an opening `*` or `_` (written out because older Safari has no lookbehind).
+ */
+function wrapMarked(text, pattern, tag, notAfter) {
   let result = ''
-  let end = 1
-  for (let match; (match = pattern.exec(input));) {
-    result += input.slice(end, match.index + 1) + '<em>' + (match[1] ?? match[2]) + '</em>'
+  let end = 0
+  pattern.lastIndex = 0
+  for (let match; (match = pattern.exec(text));) {
+    const before = text[match.index - 1]
+    if (before !== undefined && notAfter[match[0][0]]?.test(before)) {
+      pattern.lastIndex = match.index + 1
+      continue
+    }
+    result += `${text.slice(end, match.index)}<${tag}>${match[1] ?? match[2]}</${tag}>`
     end = pattern.lastIndex
-    // The closing marker can also be the prefix for the next match.
-    pattern.lastIndex = end - 1
   }
-  return result + input.slice(end)
+  return result + text.slice(end)
+}
+
+/** An underscore inside a word (Sensor_Task_A) is part of the name, not a mark. */
+function renderInlineEmphasis(text) {
+  const bold = wrapMarked(text, BOLD_RE, 'strong', { _: /[A-Za-z0-9_]/ })
+  return wrapMarked(bold, ITALIC_RE, 'em', { '*': /\*/, _: /[A-Za-z0-9_]/ })
 }
 
 function escapeHtml(s) {
@@ -178,7 +191,6 @@ function inlineToHtml(text) {
     }
     buf.push(escapeHtml(seg.slice(seglast)))
     let chunk = buf.join('')
-    chunk = chunk.replace(BOLD_RE, '<strong>$2</strong>')
     chunk = renderInlineEmphasis(chunk)
     chunk = chunk.replace(RANGE_RE, (_, lo, hi) => stash(
       `<a href="${btfRangeHref(lo, hi)}" class="ai-jump">range:${lo}/${hi}</a>`,
@@ -360,6 +372,9 @@ function sanitizeHtmlTableBlock(block, dark = true) {
 }
 
 /** @param {string} text @param {{ inlineSvg?: boolean, zoomable?: boolean, dark?: boolean }} [opts] */
+// The first line of a diagram; prose may begin with "Graph …" as well.
+const BARE_MERMAID_RE = /^(?:(?:graph|flowchart)\s+(?:TB|TD|BT|RL|LR)\b|sequencediagram$)/i
+
 export function markdownToSafeHtml(text, { inlineSvg = true, zoomable = true, dark = true, foldDepth = 0 } = {}) {
   const raw = String(text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim()
   if (!raw) return ''
@@ -398,7 +413,7 @@ export function markdownToSafeHtml(text, { inlineSvg = true, zoomable = true, da
     }
 
     // Models often omit ```mermaid; bare graph/flowchart/sequenceDiagram.
-    if (/^(graph|flowchart|sequencediagram)\b/i.test(stripped)) {
+    if (BARE_MERMAID_RE.test(stripped)) {
       flushPara()
       const codeLines = []
       while (i < lines.length) {

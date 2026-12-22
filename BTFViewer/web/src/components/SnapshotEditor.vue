@@ -146,7 +146,7 @@
         <!-- Zoom / pan -->
         <div
           class="se-zoom"
-          title="Zoom — Ctrl+scroll to zoom, Space-drag to pan"
+          title="Zoom — Ctrl+wheel or pinch to zoom, Space-drag to pan"
         >
           <button
             class="se-tbtn icon-btn"
@@ -290,6 +290,11 @@
         class="se-body"
         :class="{ 'se-panning': spaceDown }"
         @wheel="onWheel"
+        @touchstart="onTouch"
+        @touchmove="onTouch"
+        @touchend="onTouch"
+        @gesturestart="onGesture"
+        @gesturechange="onGesture"
       >
         <!-- Applied-crop chip -->
         <div
@@ -692,6 +697,7 @@ import {
   ICON_SAVE,
   ICON_PALETTE,
 } from '../utils/snapshotEditorIcons.js'
+import { wheelZoomFactor } from '../utils/zoomPresets.js'
 
 const props = defineProps({
   imageUrl: { type: String, required: true },
@@ -767,7 +773,7 @@ const SHORTCUTS = [
   ['Delete', 'Delete selection'],
   ['Arrows', 'Nudge selection (Shift = ×10)'],
   ['[ / ]', 'Send back / bring forward'],
-  ['Ctrl+scroll', 'Zoom to cursor'],
+  ['Ctrl+wheel / pinch', 'Zoom to cursor'],
   ['Space + drag', 'Pan'],
   ['Esc', 'Deselect, back to Select'],
   ['?', 'This panel'],
@@ -1027,24 +1033,48 @@ function resetPan() {
   if (bodyEl.value) { bodyEl.value.scrollLeft = 0; bodyEl.value.scrollTop = 0 }
 }
 
-// Ctrl/Cmd + wheel — zoom toward the cursor, keeping that point anchored.
+// Zoom; what is at (x, y) of the window stays there.
+function zoomAt(x, y, factor) {
+  const [body, canvas] = [bodyEl.value, canvasEl.value]
+  if (!body || !canvas) return
+  const r  = canvas.getBoundingClientRect()
+  const fx = (x - r.left) / r.width
+  const fy = (y - r.top)  / r.height
+  zoomBy(factor)
+  nextTick(() => {
+    const now = canvas.getBoundingClientRect()
+    body.scrollLeft += now.left + fx * now.width  - x
+    body.scrollTop  += now.top  + fy * now.height - y
+  })
+}
+
+// Ctrl/Cmd + wheel. Browsers also send a pinch on a touch pad this way, as
+// many small steps.
 function onWheel(e) {
   if (!(e.ctrlKey || e.metaKey)) return
   e.preventDefault()
-  const body = bodyEl.value
-  if (!body) return
-  const r  = body.getBoundingClientRect()
-  const cx = e.clientX - r.left
-  const cy = e.clientY - r.top
-  const px = body.scrollLeft + cx
-  const py = body.scrollTop  + cy
-  const before = dScale.value
-  zoomBy(e.deltaY < 0 ? 1.15 : 1 / 1.15)
-  nextTick(() => {
-    const ratio = dScale.value / before
-    body.scrollLeft = px * ratio - cx
-    body.scrollTop  = py * ratio - cy
-  })
+  zoomAt(e.clientX, e.clientY, wheelZoomFactor(e))
+}
+
+// Two fingers on a touch screen, and Safari's pinch on a touch pad.
+let _touching = false
+let _pinch    = 1
+function onTouch(e) {
+  _touching = e.touches.length === 2
+  if (!_touching) return
+  e.preventDefault()
+  const [a, b] = e.touches
+  const spread = Math.max(1, Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY))
+  if (e.type === 'touchmove') {
+    zoomAt((a.clientX + b.clientX) / 2, (a.clientY + b.clientY) / 2, spread / _pinch)
+  }
+  _pinch = spread
+}
+function onGesture(e) {
+  e.preventDefault()
+  if (_touching) return // on a touch screen both arrive
+  if (e.type === 'gesturechange') zoomAt(e.clientX, e.clientY, e.scale / _pinch)
+  _pinch = e.scale
 }
 
 function startPan(e) {

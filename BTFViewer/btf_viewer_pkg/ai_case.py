@@ -252,8 +252,8 @@ _FINDING_ITEM_RE = re.compile(r"(?m)^(\d+)\. \[([A-Z]+)\]")
 _SEV_CONTEXT_RANK = {"error": 0, "critical": 0, "warning": 1, "info": 2}
 
 
-def normalize_ai_context_mode(value: Any) -> str:
-    """Settings → AI context mode (default Balanced)."""
+def _known_ai_context_mode(value: Any) -> str:
+    """The context mode of this name; empty when there is none."""
     raw = str(value or "").strip().lower().replace("-", " ").replace("_", " ")
     if raw in ("compact", "reduced", "reduce", "low"):
         return AI_CONTEXT_MODE_COMPACT
@@ -261,7 +261,12 @@ def normalize_ai_context_mode(value: Any) -> str:
         return AI_CONTEXT_MODE_BALANCED
     if raw in ("full", "full evidence", "fullevidence", "complete", "max"):
         return AI_CONTEXT_MODE_FULL
-    return DEFAULT_AI_CONTEXT_MODE
+    return ""
+
+
+def normalize_ai_context_mode(value: Any) -> str:
+    """Settings → AI context mode (default Balanced)."""
+    return _known_ai_context_mode(value) or DEFAULT_AI_CONTEXT_MODE
 
 
 def ai_context_mode_label(mode: Any) -> str:
@@ -787,7 +792,8 @@ def compact_tool_result_payload(
         )
         compacted["message"] = f"{msg} {extra}".strip() if msg else extra
     if parsed_json:
-        return json.dumps(compacted, default=str)
+        # Same bytes as web JSON.stringify(compacted).
+        return json.dumps(compacted, default=str, ensure_ascii=False, separators=(",", ":"))
     return compacted
 
 
@@ -2350,7 +2356,10 @@ def validate_ai_response(
                 # enumerate every timestamp — only flag when out of scope.
                 if not c.get("ok"):
                     unverified += 1
-                    flags.append(f"jump:{c['value']} outside cursor window")
+                    _v = c["value"]
+                    if isinstance(_v, float) and _v.is_integer():
+                        _v = int(_v)  # JS text: 99999999, not 99999999.0
+                    flags.append(f"jump:{_v} outside cursor window")
         elif c.get("kind") == "task" and not c.get("ok"):
             unverified += 1
             flags.append(f"unknown task {c.get('value')}")
@@ -2943,6 +2952,46 @@ def format_privacy_chip(priv: Optional[dict] = None) -> str:
     }.get(level, level.replace("_", " ").title())
 
 
+# "View request context" under each assistant reply: what one request sent.
+# Keep in lockstep with web/src/utils/aiCase.js formatRequestContextText.
+REQUEST_CONTEXT_LINK_LABEL = "View request context"
+REQUEST_CONTEXT_MISSING_NOTE = "No request context recorded for this reply."
+
+
+def format_request_context_text(ctx: Any) -> str:
+    """Plain-text body of the request-context box (snake_case or camelCase keys)."""
+    if not isinstance(ctx, dict):
+        return ""
+
+    def pick(snake: str, camel: str = "") -> Any:
+        v = ctx.get(snake)
+        if v is None and camel:
+            v = ctx.get(camel)
+        return v
+
+    filters = pick("filters")
+    filters_text = (
+        " · ".join(str(f) for f in filters)
+        if isinstance(filters, (list, tuple)) and filters else "None"
+    )
+    count = pick("finding_count", "findingCount")
+    lines = [
+        f"Mode: {pick('mode') or '—'}",
+        f"Language: {pick('language') or '—'}",
+        f"Scope: {pick('scope') or '—'}",
+        f"Filters: {filters_text}",
+        f"Findings: {'—' if count is None else count}",
+        f"Trace unit: {pick('trace_time_unit', 'traceTimeUnit') or '—'}",
+        f"Privacy: {pick('privacy') or '—'}",
+        f"Endpoint: {pick('endpoint') or '—'}",
+        f"Template: {pick('template') or '—'}",
+    ]
+    summary = pick("summary")
+    if summary:
+        lines.append(f"Investigation summary:\n{summary}")
+    return "\n".join(lines)
+
+
 def investigation_template_prompt(template: Optional[dict] = None) -> str:
     tpl = template if isinstance(template, dict) else {}
     label = str(tpl.get("label") or "Investigation")
@@ -3058,7 +3107,9 @@ def anonymize_text(
     names = [str(n).strip() for n in (task_names or []) if str(n).strip()]
     if not names:
         names = extract_task_names_from_text(src)
-    names = sorted(set(names), key=len, reverse=True)
+    # Dedupe in first-seen order, then a stable longest-first sort — same as
+    # web [...new Set(names)].sort(...); set() order depended on the hash seed.
+    names = sorted(dict.fromkeys(names), key=len, reverse=True)
     out = src
     for name in names:
         alias, mp = anonymize_task_name(name, mp)
@@ -3517,6 +3568,29 @@ def builtin_historical_catalog() -> List[Dict[str, Any]]:
     ]
 
 
+def _best_saved_knowledge(
+    items: Sequence[dict], task: str, blob: str,
+) -> Optional[Dict[str, Any]]:
+    """The saved entry that fits a finding best.
+
+    Its label, or all of its words, must be in the finding, or it must be about
+    the same task; the first counts more. A single shared word such as "core" is
+    in most findings. Of two equal entries the one saved last wins.
+    """
+    best: Optional[Dict[str, Any]] = None
+    best_rank = (False, False)
+    for item in items:
+        issue = str(item.get("issue") or "").lower()
+        words = [str(k).lower() for k in (item.get("keywords") or []) if k]
+        rank = (
+            bool(issue and issue in blob) or bool(words and all(w in blob for w in words)),
+            bool(item.get("task")) and str(item["task"]).lower() == task.lower(),
+        )
+        if any(rank) and rank >= best_rank:
+            best, best_rank = item, rank
+    return best
+
+
 def historical_knowledge_for_finding(
     finding: Optional[dict] = None,
     *,
@@ -3529,32 +3603,30 @@ def historical_knowledge_for_finding(
     task = str(finding.get("task") or "")
     cur = current if isinstance(current, dict) else {}
     blob = f"{finding.get('title') or ''} {finding.get('text') or ''} {task}".lower()
-    for item in parse_user_historical_knowledge(list(user_catalog or [])):
-        item_task = str(item.get("task") or "").strip()
-        keys = [str(k).lower() for k in (item.get("keywords") or []) if k]
-        if (item_task and item_task.lower() == task.lower()) or (
-            keys and any(k in blob for k in keys)
-        ) or (item.get("issue") and str(item.get("issue")).lower() in blob):
-            issue = str(item.get("issue") or "")
-            fix = str(item.get("fix") or "")
-            build = str(item.get("build") or "")
-            typical = item.get("metrics") if isinstance(item.get("metrics"), dict) else {}
-            flags = rate_flags_from_metrics(cur, typical)
-            return {
-                "ok": True,
-                "task": task or item_task,
-                "previous_issue": issue,
-                "known_fix": fix,
-                "last_occurrence": build,
-                "flags": flags,
-                "typical": typical,
-                "current": _metrics_from_mapping(cur),
-                "resembles_previous": True,
-                "source": "user",
-                "message": f"This resembles the {issue} issue"
-                + (f" seen in {build}" if build else "")
-                + (f" — known fix: {fix}" if fix else ""),
-            }
+    saved = _best_saved_knowledge(
+        parse_user_historical_knowledge(list(user_catalog or [])), task, blob)
+    if saved:
+        issue = str(saved.get("issue") or "")
+        fix = str(saved.get("fix") or "")
+        build = str(saved.get("build") or "")
+        if build == "typical":  # the built-in catalog's, saved along with its fix
+            build = ""
+        typical = saved.get("metrics") if isinstance(saved.get("metrics"), dict) else {}
+        return {
+            "ok": True,
+            "task": task or str(saved.get("task") or ""),
+            "previous_issue": issue,
+            "known_fix": fix,
+            "last_occurrence": build,
+            "flags": rate_flags_from_metrics(cur, typical),
+            "typical": typical,
+            "current": _metrics_from_mapping(cur),
+            "resembles_previous": True,
+            "source": "user",
+            "message": f"This resembles the {issue} issue"
+            + (f" seen in {build}" if build else "")
+            + (f" — known fix: {fix}" if fix else ""),
+        }
     hit = match_historical_knowledge(task, current=cur, history=history)
     if hit.get("previous_issue") or hit.get("flags"):
         return hit
@@ -3576,6 +3648,43 @@ def historical_knowledge_for_finding(
                 + (f" — known fix: {fix}" if fix else ""),
             }
     return hit
+
+
+def _is_saved_knowledge(hk: Any) -> bool:
+    return isinstance(hk, dict) and hk.get("source") == "user"
+
+
+def saved_knowledge_for_result(
+    result: Optional[dict] = None,
+    prev: Optional[dict] = None,
+    user_catalog: Optional[Sequence[dict]] = None,
+) -> Optional[Dict[str, Any]]:
+    """The user's saved entry for the finding a tool result investigates.
+
+    Results that name no finding keep the entry the evidence so far
+    (*prev*, the Evidence payload) already shows.
+    """
+    res = result if isinstance(result, dict) else {}
+    data = res.get("data") if isinstance(res.get("data"), dict) else {}
+    finding = data.get("finding") or res.get("finding")
+    if isinstance(finding, dict) and finding:
+        hit = historical_knowledge_for_finding(
+            finding, current=finding, user_catalog=user_catalog)
+    else:
+        hit = (prev or {}).get("historical_knowledge")
+    return hit if _is_saved_knowledge(hit) else None
+
+
+def without_saved_knowledge(payload: Optional[dict] = None) -> Optional[Dict[str, Any]]:
+    """An Evidence payload for an anonymized file.
+
+    A saved label can name tasks of another trace, which this trace's aliases
+    do not cover.
+    """
+    if not isinstance(payload, dict) or not _is_saved_knowledge(
+            payload.get("historical_knowledge")):
+        return payload
+    return {k: v for k, v in payload.items() if k != "historical_knowledge"}
 
 
 def build_investigation_case(
@@ -4381,13 +4490,11 @@ def load_benchmark_suite_xml(path: Any) -> Dict[str, Any]:
     dataset_el = _xml_child(root, "dataset")
     output_el = _xml_child(root, "output")
     fail_el = _xml_child(root, "fail-under", "fail_under")
-    fail_under = 0
-    fail_raw = _xml_text(fail_el)
-    if fail_raw:
-        try:
-            fail_under = int(fail_raw)
-        except ValueError:
-            fail_under = 0
+    fail_under: Optional[int] = None
+    try:
+        fail_under = int(_xml_text(fail_el))
+    except ValueError:
+        pass
     defaults = _parse_benchmark_endpoint_xml(_xml_child(root, "endpoint", "defaults"))
     models_el = _xml_child(root, "models")
     model_nodes = list((models_el if models_el is not None else root).findall("model"))
@@ -4658,13 +4765,14 @@ def parse_benchmark_context_modes(raw: str = "") -> List[str]:
     if text in ("default", "full", "full evidence"):
         return [AI_CONTEXT_MODE_FULL]
     out: List[str] = []
-    seen = set()
     for part in re.split(r"[\s,]+", text):
-        key = normalize_ai_context_mode(part)
-        if key not in seen:
-            seen.add(key)
+        key = _known_ai_context_mode(part)
+        if part and not key:
+            raise ValueError(
+                f"unknown context mode: {part} (use {', '.join(AI_CONTEXT_MODES)}, or all)")
+        if key and key not in out:
             out.append(key)
-    return out or [DEFAULT_AI_CONTEXT_MODE]
+    return out or list(AI_CONTEXT_MODES)
 
 
 def run_live_benchmark(
@@ -5125,9 +5233,16 @@ def _parse_benchmark_live_blocks(
                 for r in rows:
                     r["elapsed_s"] = mean_lat
             if prompt_tok is not None:
-                rows[0]["prompt_tokens"] = prompt_tok
-                rows[0]["completion_tokens"] = completion_tok
-                rows[0]["total_tokens"] = total_tok
+                # Each row an equal share, as with the latency: a case that is
+                # run again takes its share with it.
+                for key, total in (
+                    ("prompt_tokens", prompt_tok),
+                    ("completion_tokens", completion_tok),
+                    ("total_tokens", total_tok),
+                ):
+                    share, rest = divmod(total, len(rows))
+                    for k, r in enumerate(rows):
+                        r[key] = share + (k < rest)
             if error_msg:
                 for r in rows:
                     if r.get("error"):
@@ -5191,6 +5306,13 @@ def parse_benchmark_markdown(text: str) -> Dict[str, Any]:
     return result
 
 
+def _merge_benchmark_rows(old: Sequence[dict], new: Sequence[dict]) -> List[dict]:
+    """The rows of a report with the cases that ran again put in their place."""
+    by_id = {r["id"]: r for r in old}
+    by_id.update((r["id"], r) for r in new)
+    return list(by_id.values())
+
+
 def merge_benchmark_report(
     existing_text: str,
     *,
@@ -5212,15 +5334,8 @@ def merge_benchmark_report(
     merged_offline = offline
     prior_offline = prior.get("offline")
     if prior_offline:
-        old_rows = list(prior_offline.get("rows") or [])
-        new_rows = list((offline or {}).get("rows") or [])
-        by_id = {r["id"]: r for r in old_rows}
-        order = [r["id"] for r in old_rows]
-        for r in new_rows:
-            if r["id"] not in by_id:
-                order.append(r["id"])
-            by_id[r["id"]] = r
-        merged_rows = [by_id[cid] for cid in order]
+        merged_rows = _merge_benchmark_rows(
+            prior_offline.get("rows") or [], (offline or {}).get("rows") or [])
         run_id = (offline or {}).get("run_id") or prior_offline.get("run_id") or ""
         merged_offline = {**(offline or {}), "run_id": run_id, "rows": merged_rows}
     merged_live = live
@@ -5234,6 +5349,12 @@ def merge_benchmark_report(
             key = (b.get("model"), b.get("context_mode"))
             if key not in by_key:
                 order_keys.append(key)
+            else:
+                rows = _merge_benchmark_rows(
+                    by_key[key].get("rows") or [], b.get("rows") or [])
+                failed = [r for r in rows if not r.get("pass")]
+                b = {**b, "rows": rows, "failed": failed,
+                     "ok": not failed and not b.get("error")}
             by_key[key] = b
         merged_blocks = [by_key[k] for k in order_keys]
         modes: List[str] = []

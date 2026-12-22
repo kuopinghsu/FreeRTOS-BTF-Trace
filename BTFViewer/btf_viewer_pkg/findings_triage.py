@@ -32,6 +32,10 @@ SORT_LABELS = {
 
 
 def finding_category(finding: Dict[str, Any]) -> str:
+    # Interrupt latency text says "deadline-to-handler" and "jitter"; route by id
+    # so it is not mistaken for a task deadline or period finding.
+    if finding.get("id") == "irq_latency":
+        return "general"
     blob = f"{finding.get('title') or ''} {finding.get('text') or ''}".lower()
     if "migrat" in blob or "thrash" in blob or "bounce" in blob:
         return "migration"

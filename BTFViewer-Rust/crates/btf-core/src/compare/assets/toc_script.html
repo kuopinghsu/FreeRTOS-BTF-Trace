@@ -1,0 +1,30 @@
+<script>
+(function () {
+  function openTarget(id) {
+    var el = document.getElementById(id);
+    if (el && el.tagName === 'DETAILS') el.open = true;
+    if (el && el.closest) {
+      var host = el.closest('details.report-card');
+      if (host) host.open = true;
+    }
+  }
+  function setAllOpen(open) {
+    document.querySelectorAll(
+      'details.report-card, details.report-appendix'
+    ).forEach(function (el) {
+      el.open = open;
+    });
+  }
+  document.querySelectorAll('.report-toc a[href^="#"]').forEach(function (a) {
+    a.addEventListener('click', function () { openTarget(a.getAttribute('href').slice(1)); });
+  });
+  document.querySelectorAll('[data-toc="expand"]').forEach(function (btn) {
+    btn.addEventListener('click', function () { setAllOpen(true); });
+  });
+  document.querySelectorAll('[data-toc="collapse"]').forEach(function (btn) {
+    btn.addEventListener('click', function () { setAllOpen(false); });
+  });
+  window.addEventListener('hashchange', function () { openTarget(location.hash.slice(1)); });
+  if (location.hash) openTarget(location.hash.slice(1));
+})();
+</script>

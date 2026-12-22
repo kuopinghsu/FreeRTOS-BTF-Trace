@@ -12,6 +12,7 @@ class TabViewportModel:
     zoom_tpp: float = -1.0
     cursors: List[int] = field(default_factory=list)
     filters: Dict[str, object] = field(default_factory=dict)
+    start: Optional[float] = None   # time at the left edge; unused in fit mode
 
 @dataclass
 class PlotSessionState:

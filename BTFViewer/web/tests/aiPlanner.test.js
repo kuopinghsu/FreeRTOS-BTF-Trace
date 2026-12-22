@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { describe, it } from 'node:test'
 import {
   assessEvidenceSufficiency,
@@ -13,6 +14,8 @@ import {
   regressionLocalize,
   scoreHypotheses,
   scoreInvestigationMetrics,
+  experimentOutcomes,
+  loadExperimentOutcomes,
   setExperimentOutcomes,
   suggestScope,
 } from '../src/utils/aiPlanner.js'
@@ -36,6 +39,23 @@ const findings = [
 ]
 
 describe('aiPlanner Phase 1–3', () => {
+  it('loads the saved outcomes before recording a new one', () => {
+    setExperimentOutcomes([])
+    loadExperimentOutcomes('[{"id":"E1","change":"pin"},"junk",{"id":"E2"}]')
+    assert.equal(recordExperimentOutcome({ change: 'raise', findings }).outcome.id, 'E3')
+    assert.deepEqual(experimentOutcomes().map(r => r.id), ['E1', 'E2', 'E3'])
+    // JSON that is not a list says nothing about the saved outcomes.
+    loadExperimentOutcomes('{}')
+    assert.equal(experimentOutcomes().length, 3)
+    for (const nothing of ['', null, '[oops']) {
+      setExperimentOutcomes([{ id: 'E1' }])
+      loadExperimentOutcomes(nothing)
+      assert.deepEqual(experimentOutcomes(), [])
+    }
+    const app = readFileSync(new URL('../src/App.vue', import.meta.url), 'utf8')
+    assert.match(app, /AI_TOOL_RECORD_EXPERIMENT_OUTCOME\) \{\s+loadSavedExperimentOutcomes\(\)\s+const payload = recordExperimentOutcomeTool/)
+  })
+
   it('plans, scopes, and scores hypotheses', () => {
     setExperimentOutcomes([])
     const plan = planInvestigation(findings, { question: 'Why did CS[22] miss?' })
@@ -74,7 +94,7 @@ describe('aiPlanner Phase 1–3', () => {
     })
     assert.equal(rec.outcome.quality, 'GOOD')
     const sim = findSimilarInvestigations(findings)
-    assert.ok(sim.matches.length)
+    assert.deepEqual(sim.matches.map(m => m.id), ['E1'])
     const chain = buildCausalChain(findings)
     assert.ok(chain.edges.length)
     assert.match(chain.disclaimer, /causation/i)

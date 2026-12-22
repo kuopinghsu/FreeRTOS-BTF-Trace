@@ -638,6 +638,64 @@ class InvestigationCaseTests(unittest.TestCase):
             "choices": [{"message": {"content": "PONG"}}],
         }))
 
+    def test_saved_knowledge_names_the_entry_that_fits_best(self) -> None:
+        from btf_viewer_pkg.ai_case import (
+            historical_knowledge_for_finding,
+            new_user_historical_entry,
+        )
+
+        cpu = {"title": "Highest CPU consumers", "task": "Med[151]"}
+        delay = {"title": "Off-CPU / scheduling-delay candidates", "task": "Med[151]"}
+        balance = {"title": "Core Utilization balance",
+                   "text": "One core is busier; see Excessive use."}
+        moves = {"title": "Excessive core migration", "task": "CS[10]"}
+        saved = [new_user_historical_entry(f) for f in (cpu, delay, moves, balance)]
+
+        def match(finding, entries):
+            return historical_knowledge_for_finding(
+                finding, current=finding, user_catalog=entries)
+
+        for finding in (cpu, delay, moves, balance):
+            for entries in (saved, saved[::-1]):
+                self.assertEqual(
+                    match(finding, entries)["previous_issue"], finding["title"])
+        # Another finding of the same task still resembles it …
+        self.assertEqual(match(cpu, [saved[1]])["source"], "user")
+        # … but one shared word ("core") does not.
+        self.assertNotEqual(match(balance, [saved[2]]).get("source"), "user")
+        # Of two entries that fit equally well, the one saved last wins.
+        again = [dict(saved[0], fix="old"), dict(saved[0], fix="new")]
+        self.assertEqual(match(cpu, again)["known_fix"], "new")
+        # "typical" is the built-in catalog's build, not one of the user's.
+        self.assertNotIn(
+            "seen in", match(cpu, [dict(saved[0], build="typical")])["message"])
+        self.assertIn("seen in v1.2", match(cpu, [dict(saved[0], build="v1.2")])["message"])
+
+    def test_saved_knowledge_follows_the_investigated_finding(self) -> None:
+        from btf_viewer_pkg.ai_case import (
+            new_user_historical_entry,
+            saved_knowledge_for_result,
+            without_saved_knowledge,
+        )
+
+        finding = {"title": "Highest CPU consumers", "task": "Med[151]"}
+        saved = [new_user_historical_entry(finding)]
+        hit = saved_knowledge_for_result(
+            {"ok": True, "data": {"finding": finding}}, {}, saved)
+        self.assertEqual(hit["previous_issue"], "Highest CPU consumers")
+        evidence = {"conclusion": "x", "historical_knowledge": hit}
+        # A later step that names no finding keeps it; another finding drops it.
+        self.assertEqual(
+            saved_knowledge_for_result({"ok": True, "data": {}}, evidence, saved), hit)
+        self.assertIsNone(saved_knowledge_for_result(
+            {"ok": True, "data": {"finding": {"title": "Late ISR"}}}, evidence, saved))
+        catalog = {"historical_knowledge": {"source": "catalog"}}
+        self.assertIsNone(saved_knowledge_for_result({"ok": True}, catalog, saved))
+        # Anonymized files leave the saved entry out, and nothing else.
+        self.assertEqual(without_saved_knowledge(evidence), {"conclusion": "x"})
+        self.assertIs(without_saved_knowledge(catalog), catalog)
+        self.assertIsNone(without_saved_knowledge(None))
+
     def test_investigation_template_prompt_lists_tools(self) -> None:
         from btf_viewer_pkg.ai_case import investigation_template_prompt
 
@@ -931,6 +989,9 @@ class InvestigationCaseTests(unittest.TestCase):
             ["compact", "balanced", "full"],
         )
         self.assertEqual(parse_benchmark_context_modes("compact"), ["compact"])
+        self.assertEqual(parse_benchmark_context_modes("compact,"), ["compact"])
+        with self.assertRaisesRegex(ValueError, "unknown context mode: nope"):
+            parse_benchmark_context_modes("compact,nope")
         self.assertEqual(
             parse_benchmark_context_modes("compact,balanced"),
             ["compact", "balanced"],
@@ -1187,6 +1248,57 @@ class InvestigationCaseTests(unittest.TestCase):
             self.assertIn(f"| {one_id} |", replaced_text)
             other_id = next(cid for cid in all_ids if cid != one_id)
             self.assertNotIn(f"| {other_id} |", replaced_text)
+
+    def test_merge_of_one_live_case_keeps_the_others(self) -> None:
+        root = BTF_ROOT / "tests" / "ai"
+
+        def complete(latency, tokens):
+            return lambda _q, _f, _model, case, context_mode="full": {
+                "content": case.get("response") or "", "elapsed_s": latency,
+                "usage": {"prompt_tokens": tokens, "completion_tokens": 10,
+                          "total_tokens": tokens + 10}}
+
+        first = run_live_benchmark(root, ["m"], complete=complete(1.0, 101), fail_under=50)
+        ids = [r["id"] for r in first["models"][0]["rows"]]
+        again = run_live_benchmark(
+            root, ["m"], complete=complete(9.0, 501), fail_under=50, case_ids=ids[1])
+        _, live = merge_benchmark_report(
+            format_benchmark_markdown(live=first), live=again)
+        rows = live["models"][0]["rows"]
+        self.assertEqual([r["id"] for r in rows], ids)
+        self.assertEqual([r["elapsed_s"] for r in rows[:3]], [1.0, 9.0, 1.0])
+        self.assertEqual([r["prompt_tokens"] for r in rows[:3]], [101, 501, 101])
+        self.assertEqual(live["models"][0]["run_id"], again["run_id"])
+
+    def _live_rc(self, root: str, floor: str, answer: dict, **options) -> int:
+        """`ai-test --config` with one local model that gives this answer."""
+        from argparse import Namespace
+        from unittest import mock
+        from btf_viewer_pkg import ai_assistant
+        from btf_viewer_pkg.cli import _cli_ai_test_run
+        config = Path(root) / "suite.xml"
+        config.write_text(
+            f"<ai-benchmark>{floor}<endpoint><base-url>http://127.0.0.1:9/v1"
+            "</base-url></endpoint><model id='m'/></ai-benchmark>", encoding="utf-8")
+        options = {"dataset": str(BTF_ROOT / "tests" / "ai"), **options}
+        with mock.patch.object(ai_assistant, "live_benchmark_chat", return_value=answer):
+            return _cli_ai_test_run(Namespace(config=str(config), **options))
+
+    def test_live_floor_of_zero_forgives_low_scores_but_not_errors(self) -> None:
+        low, failed = {"content": "I do not know."}, {"content": "", "error": "HTTP 500"}
+        zero = "<fail-under>0</fail-under>"
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self._live_rc(tmp, "", low), 1)
+            self.assertEqual(self._live_rc(tmp, zero, low), 0)
+            self.assertEqual(self._live_rc(tmp, zero, low, fail_under=70), 1)
+            self.assertEqual(self._live_rc(tmp, zero, failed), 1)
+            self.assertEqual(self._live_rc(tmp, "", failed, fail_under=0), 1)
+            self.assertEqual(self._live_rc(tmp, zero, low, context_mode="nope"), 1)
+            report = Path(tmp) / "r.md"
+            report.write_bytes(b"# \xff\n")
+            self.assertEqual(self._live_rc(tmp, zero, low, output=str(report)), 1)
+            self.assertEqual(report.read_bytes(), b"# \xff\n")
 
     def test_run_live_benchmark_only_cases_scores_subset(self) -> None:
         root = BTF_ROOT / "tests" / "ai"

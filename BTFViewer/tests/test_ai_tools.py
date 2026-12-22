@@ -53,6 +53,7 @@ from btf_viewer_pkg.ai_tools import (  # noqa: E402
     looks_like_nextstep_pseudo_tool,
     merge_tool_calls,
     needs_gemini_thought_signatures,
+    normalize_distribution_metric,
     normalize_raw_metric,
     normalize_tool_chat_messages,
     parse_ai_auto_apply,
@@ -250,6 +251,15 @@ class AiToolsTests(unittest.TestCase):
         self.assertEqual(normalize_raw_metric("ready-gap"), "ready_gap")
         self.assertEqual(normalize_raw_metric("switch reason"), "switch_reason")
         self.assertEqual(normalize_raw_metric("voluntary"), "switch_reason")
+        self.assertEqual(normalize_raw_metric("interrupt_latency"), "interrupt_latency")
+        self.assertEqual(normalize_raw_metric("irq latency"), "interrupt_latency")
+        self.assertEqual(normalize_raw_metric("latency"), "")
+        self.assertEqual(normalize_raw_metric("blocking"), "blocking")
+        self.assertEqual(normalize_distribution_metric("latency"), "")
+        self.assertEqual(normalize_distribution_metric("blocking"), "blocking")
+        _, err = validate_tool_call(
+            "analyze_distribution", {"metric": "latency", "task": "Low[266]"})
+        self.assertIn("interrupt latency", err)
 
     def test_validate_clear_search_reset_compare(self) -> None:
         args, err = validate_tool_call(AI_TOOL_CLEAR_MARKS, {})
@@ -848,6 +858,58 @@ class AiToolsTests(unittest.TestCase):
 
         # Unknown task still errors the same way as the other metrics.
         self.assertFalse(query_raw_metric(trace, "NoSuch", "ready_gap")["ok"])
+
+    def test_ranked_findings_has_one_row_per_finding(self) -> None:
+        text = (
+            "Analysis Findings (full trace)\n"
+            "\n"
+            "Heuristic summary of load balance and high load.\n"
+            "\n"
+            "1. [INFO] id=top_cpu Highest CPU consumers\n"
+            "   High CPU share: Med[151] (13.8%).\n"
+            "\n"
+            "2. [WARNING] id=pi Priority inversion suspected\n"
+            "   Low[150] is slow; High[268] waits.\n"
+            "   evidence: boost jump:1234\n"
+            "\n"
+            "3. [ERROR] Deadline miss\n"
+            "\n"
+            "Dismissed:\n"
+            "  - Tick jitter (id=tick): known\n")
+        report = dict(meta={}, gui={}, annotations=[], conversation_html="")
+        html = build_ai_report_html(findings=text, **report)
+        table = html.split("Ranked findings</h2>", 1)[1].split("</table>", 1)[0]
+        self.assertEqual(
+            re.findall(r"<tr><td>(.*?)</td><td>(.*?)</td><td>(.*?)</td>", table), [
+                ("High", "Deadline miss", "—"),
+                ("Medium", "Priority inversion suspected — Low[150] is slow; High[268] waits.", "Low[150]"),
+                ("Info", "Highest CPU consumers — High CPU share: Med[151] (13.8%).", "Med[151]"),
+            ])
+        # The executive summary names the worst finding, not the heading.
+        summary = html.split("Executive summary</h2>", 1)[1].split("</details>", 1)[0]
+        self.assertIn("<p>Deadline miss</p>", summary)
+
+        nothing = "Analysis Findings\n\nHeuristic summary.\n\nNo findings under the current rules\n"
+        html = build_ai_report_html(findings=nothing, **report)
+        self.assertIn("<p>No ranked findings.</p>", html)
+        self.assertIn("<p>No consolidated finding yet.</p>", html)
+        self.assertIn(">Insufficient data</span>", html)
+
+    def test_report_appendix_holds_the_whole_chat(self) -> None:
+        from btf_viewer_pkg.ai_assistant import format_ai_conversation_html_body
+        chat = format_ai_conversation_html_body([
+            {"role": "user", "text": "first question"},
+            {"role": "assistant", "text": "first answer"},
+            {"role": "user", "text": "last question"},
+        ])
+        html = build_ai_report_html(
+            meta={}, gui={}, findings="", annotations=[], conversation_html=chat)
+        appendix = html.split("<h2>Appendix</h2></summary>", 1)[1]
+        self.assertIn(chat, appendix)
+        before_note = appendix.split('<p class="export-note">', 1)[0]
+        self.assertEqual(
+            before_note.count("<details"), before_note.count("</details>"))
+        self.assertIn("last question", before_note)
 
     def test_build_ai_report_csv_and_html(self) -> None:
         csv_text = build_ai_report_csv(

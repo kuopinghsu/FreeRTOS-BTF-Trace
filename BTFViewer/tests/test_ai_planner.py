@@ -17,6 +17,8 @@ from btf_viewer_pkg.ai_planner import (  # noqa: E402
     find_similar_investigations,
     generate_experiment_plan,
     generate_fingerprint,
+    experiment_outcomes,
+    load_experiment_outcomes,
     plan_investigation,
     record_experiment_outcome,
     regression_localize,
@@ -53,6 +55,20 @@ class PlannerTests(unittest.TestCase):
                 "severity": "error",
             },
         ]
+
+    def test_saved_outcomes_are_loaded_before_recording(self) -> None:
+        saved = '[{"id": "E1", "change": "pin"}, "junk", {"id": "E2"}]'
+        load_experiment_outcomes(saved)
+        rec = record_experiment_outcome(change="raise", findings=self.findings)
+        self.assertEqual(rec["outcome"]["id"], "E3")
+        self.assertEqual([r["id"] for r in experiment_outcomes()], ["E1", "E2", "E3"])
+        # JSON that is not a list says nothing about the saved outcomes.
+        load_experiment_outcomes("{}")
+        self.assertEqual(len(experiment_outcomes()), 3)
+        for nothing in ("", None, "[oops"):
+            set_experiment_outcomes([{"id": "E1"}])
+            load_experiment_outcomes(nothing)
+            self.assertEqual(experiment_outcomes(), [])
 
     def test_plan_and_scope(self) -> None:
         plan = plan_investigation(self.findings, question="Why did CS[22] miss?")
@@ -92,7 +108,7 @@ class PlannerTests(unittest.TestCase):
         )
         self.assertEqual(rec["outcome"]["quality"], "GOOD")
         sim = find_similar_investigations(self.findings)
-        self.assertTrue(sim["matches"])
+        self.assertEqual([m["id"] for m in sim["matches"]], ["E1"])
         chain = build_causal_chain(self.findings)
         self.assertTrue(chain["edges"])
         self.assertIn("causation", chain["disclaimer"])

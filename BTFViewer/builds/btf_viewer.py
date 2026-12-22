@@ -105,6 +105,7 @@ import configparser
 import csv
 import datetime
 import functools
+import gc
 import hashlib
 import hmac
 import html
@@ -124,6 +125,8 @@ import shutil
 import subprocess
 import tempfile
 import traceback
+import weakref
+import signal
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -704,7 +707,7 @@ WORKSPACE_PRESETS = {
     ),
     # Timing / latency path (response, execution, ready, period).
     "preset-latency": (
-        "response", "exec", "dispatch", "block",
+        "response", "exec", "dispatch", "irq_latency", "block",
         "period", "jitter", "activation", "ready_gap", "crit_path",
     ),
     # Multicore / migration focus.
@@ -1020,6 +1023,7 @@ STATS_PINNABLE_SECTIONS: Tuple[str, ...] = (
     "response",
     "exec",
     "dispatch",
+    "irq_latency",
     "block",
     "crit_path",
     "period",
@@ -1069,6 +1073,7 @@ STATS_SECTION_TITLES: Dict[str, str] = {
     "response": "Response Time",
     "exec": "Execution Time Per Slice",
     "dispatch": "Dispatch / Scheduling Latency",
+    "irq_latency": "Interrupt Latency",
     "block": "Off-CPU Gap",
     "crit_path": "Critical Path",
     "period": "Period / Jitter",
@@ -1196,6 +1201,7 @@ STATS_SECTION_CATEGORY: Dict[str, str] = {
     "response": "TIMING",
     "exec": "TIMING",
     "dispatch": "TIMING",
+    "irq_latency": "TIMING",
     "block": "TIMING",
     "crit_path": "TIMING",
     "period": "TIMING",
@@ -1345,6 +1351,7 @@ FINDING_SECTION_MAP: dict = {
     "sync_issues": "sync",
     "migration_burst_anomaly": "migrations",
     "wcet_anomaly": "exec",
+    "irq_latency": "irq_latency",
 }
 
 # One-line (or short paragraph) help shown under every Statistics section
@@ -1480,6 +1487,12 @@ STATS_SECTION_HELP: dict[str, str] = {
     "dispatch": (
         "Ready time from STI resume / create; dispatch = next switch-in. "
         "Sync-object wakes are not attributed (no woken-task id in BTF)."
+    ),
+    "irq_latency": (
+        "Timer deadline-to-handler latency from interrupt_latency STI samples, "
+        "grouped by servicing core and IRQ. Duration comes from the note ticks "
+        "and Hz, not from the later trace-write marker. Click a row to open "
+        "the histogram; click a plot point to jump to that sample marker."
     ),
     "inter": (
         "Time between successive activations of the same task. Click the "
@@ -1673,6 +1686,7 @@ def default_section_table_heights() -> Dict[str, int]:
         "sync_issues": STATS_TABLE_MIG_DEFAULT_H,
         "health": STATS_TABLE_DEFAULT_H,
         "dispatch": STATS_TABLE_DEFAULT_H,
+        "irq_latency": STATS_TABLE_DEFAULT_H,
         "switch_overhead": STATS_TABLE_DEFAULT_H,
         "concurrency": STATS_TABLE_DEFAULT_H,
         "switch_reason": STATS_TABLE_DEFAULT_H,
@@ -2024,8 +2038,7 @@ def _svg_icon(path_data: str, color: str = "#9E9E9E", size: int = 16) -> "QIcon"
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" '
         f'viewBox="0 0 16 16"><path fill="{color}" fill-rule="evenodd" d="{path_data}"/></svg>'
     )
-    pm, _ = rasterize_svg_pixmap(svg, dest_w=size, dest_h=size)
-    return QIcon(pm)
+    return QIcon(_screen_svg_pixmap(svg, size))
 
 def _svg_icon_checked(path_data: str, off: str = "#b0b0cc", on: str = "#e3f2fd",
                       size: int = 16) -> "QIcon":
@@ -2047,8 +2060,7 @@ def _svg_icon_markup(inner: str, size: int = 16) -> "QIcon":
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" '
         f'viewBox="0 0 16 16">{inner}</svg>'
     )
-    pm, _ = rasterize_svg_pixmap(svg, dest_w=size, dest_h=size)
-    return QIcon(pm)
+    return QIcon(_screen_svg_pixmap(svg, size))
 
 
 def _screen_raster_ratio() -> float:
@@ -2061,6 +2073,17 @@ def _screen_raster_ratio() -> float:
         r = 1.0
     # Bitmap headroom even on 1x displays; cap so 3x screens don't over-allocate.
     return max(2.0, min(3.0, r if r > 0 else 1.0))
+
+
+def _screen_svg_pixmap(svg: str, size: int) -> QPixmap:
+    """*svg* as a pixmap of *size* logical pixels, with all the pixels that a
+    HiDPI screen has for it."""
+    ratio = _screen_raster_ratio()
+    px = max(1, int(round(size * ratio)))
+    pm, _ = rasterize_svg_pixmap(svg, dest_w=px, dest_h=px)
+    if not pm.isNull():
+        pm.setDevicePixelRatio(ratio)
+    return pm
 
 
 def _rail_glyph_icon(
@@ -4703,6 +4726,37 @@ def html_toc_nav(entries, groups=None) -> str:
     )
 
 
+_REPORT_CARD_RE = re.compile(r'<section class="(report-card[^"]*)"([^>]*)>')
+_SECTION_TAG_RE = re.compile(r"<section\b[^>]*>|</section>")
+
+
+def _replace_report_cards(doc_html: str, wrap) -> str:
+    """Replace each report card with ``wrap(classes, attrs, inner_html)``.
+
+    A card can hold ``<section>`` elements of its own (every chat message in
+    an AI report is one), so it ends at its own closing tag, not the first.
+    """
+    out: list = []
+    pos = 0
+    while True:
+        card = _REPORT_CARD_RE.search(doc_html, pos)
+        if card is None:
+            break
+        depth, end = 1, None
+        for tag in _SECTION_TAG_RE.finditer(doc_html, card.end()):
+            depth += -1 if tag.group().startswith("</") else 1
+            if depth == 0:
+                end = tag
+                break
+        if end is None:
+            break
+        out.append(doc_html[pos:card.start()])
+        out.append(wrap(card.group(1), card.group(2), doc_html[card.end():end.start()]))
+        pos = end.end()
+    out.append(doc_html[pos:])
+    return "".join(out)
+
+
 def html_make_collapsible_sections(
     doc_html: str,
     default_expanded: tuple = (),
@@ -4718,9 +4772,8 @@ def html_make_collapsible_sections(
     used_ids: set = set()
     counter = 0
 
-    def _wrap(m: "re.Match") -> str:
+    def _wrap(classes: str, attrs: str, inner: str) -> str:
         nonlocal counter
-        classes, attrs, inner = m.group(1), m.group(2) or "", m.group(3)
         h2_m = re.search(r"<h2[^>]*>.*?</h2>", inner, re.S)
         if h2_m:
             title_html = h2_m.group(0)
@@ -4749,10 +4802,7 @@ def html_make_collapsible_sections(
             f"<summary>{title_html}</summary>{rest}</details>"
         )
 
-    new_doc = re.sub(
-        r'<section class="(report-card[^"]*)"([^>]*)>(.*?)</section>',
-        _wrap, doc_html, flags=re.S,
-    )
+    new_doc = _replace_report_cards(doc_html, _wrap)
     if not toc_entries:
         return "", new_doc
     return html_toc_nav(toc_entries, groups=toc_groups), new_doc
@@ -4794,7 +4844,8 @@ STATS_TOC_GROUPS = (
     )),
     ("Timing, Latency and Jitter", (
         "Investigate Anomalies", "Execution Time Per Slice",
-        "Off-CPU Gap", "Dispatch / Scheduling Latency", "Inter-Arrival Time",
+        "Off-CPU Gap", "Dispatch / Scheduling Latency", "Interrupt Latency",
+        "Inter-Arrival Time",
         "Fitted Periodic Deviation", "Ready-Gap (Starvation)",
         "Period / Jitter", "Response Time", "Unified Jitter",
     )),
@@ -5270,8 +5321,12 @@ def evidence_refs_from_findings(
     *,
     format_ns=None,
     limit: int = 12,
+    clip: bool = True,
 ) -> list:
-    """Build ``{label, time_text}`` refs from Analysis Findings for HTML export."""
+    """Build ``{label, time_text}`` refs from Analysis Findings for HTML export.
+
+    ``clip=False`` keeps long evidence text whole, so that a report being
+    anonymized never holds part of a task name (see also the chart builders)."""
     out: list = []
     for f in findings or []:
         if not isinstance(f, dict):
@@ -5301,7 +5356,7 @@ def evidence_refs_from_findings(
         if not time_text:
             et = str(f.get("evidence_text") or "").strip()
             if et:
-                time_text = et[:160]
+                time_text = et[:160] if clip else et
         if not time_text:
             continue
         out.append({"label": label, "time_text": time_text})
@@ -5811,6 +5866,7 @@ def html_matrix_heatmap(
     tooltip_sep: str = "→",
     max_value_override: Optional[float] = None,
     extra_col: Optional[tuple] = None,
+    clip: bool = True,
 ) -> str:
     """CSS-grid heat matrix with fixed heat-0..heat-5 classes (not inline
     SVG rgb() fills - see _heat_bin). A cell value of ``None`` renders as a
@@ -5820,7 +5876,8 @@ def html_matrix_heatmap(
     ``extra_col``, if given, is ``(label, values, unit)``: one additional
     trailing column rendered as a plain (non heat-colored) value per row —
     e.g. a derived per-sample "Spread" figure that shouldn't be confused
-    with the matrix's own heat-scaled readings."""
+    with the matrix's own heat-scaled readings. ``clip=False`` keeps row
+    labels whole, for a report whose task names are replaced afterwards."""
     rows = list(row_labels or [])
     cols = list(col_labels or [])
     if not rows or not cols:
@@ -5864,7 +5921,7 @@ def html_matrix_heatmap(
     for i, row in enumerate(rows):
         row_s = str(row)
         parts.append(
-            f'<div class="heat-grid-rowlabel" title="{_esc(row_s)}">{_esc(row_s[:16])}</div>'
+            f'<div class="heat-grid-rowlabel" title="{_esc(row_s)}">{_esc(row_s[:16] if clip else row_s)}</div>'
         )
         line = cells[i] if i < len(cells) else []
         for j, col in enumerate(cols):
@@ -5925,7 +5982,10 @@ def html_percentile_bars(
     *,
     title: str = "Response P50–P99",
     width: int = 640,
+    clip: bool = True,
 ) -> str:
+    """Response interval bars. ``clip=False`` keeps task labels whole, for a
+    report whose task names are replaced afterwards."""
     items = [r for r in (rows or []) if isinstance(r, dict)][:12]
     if not items:
         return ""
@@ -5949,7 +6009,8 @@ def html_percentile_bars(
     ]
     for i, r in enumerate(items):
         y = header + i * row_h
-        lab = _esc(str(r.get("task") or "")[:16])
+        task = str(r.get("task") or "")
+        lab = _esc(task[:16] if clip else task)
         p50 = float(r.get("p50_ns") or 0)
         p95 = float(r.get("p95_ns") or 0)
         p99 = float(r.get("p99_ns") or 0)
@@ -5969,11 +6030,13 @@ def html_percentile_bars(
     return "".join(parts)
 
 
-def html_health_bars(rows: Sequence[dict], *, width: int = 640) -> str:
+def html_health_bars(rows: Sequence[dict], *, width: int = 640,
+                     clip: bool = True) -> str:
     """Task Health score bars. The score is a 0-100 magnitude, so it uses the
     shared quantitative bar component (``--data-bar``) like every other bar in
     the report; the per-metric deductions stay in the trailing text and the
-    table below."""
+    table below. ``clip=False`` keeps task labels whole, for a report whose
+    task names are replaced afterwards."""
     items = [r for r in (rows or []) if isinstance(r, dict)]
     items = sorted(items, key=lambda r: int(r.get("score") or 0))[:16]
     if not items:
@@ -5987,7 +6050,7 @@ def html_health_bars(rows: Sequence[dict], *, width: int = 640) -> str:
         task = str(r.get("task") or "")
         parts.append(
             f'<div class="pct-bar" title="{_esc(task)}: score {score}/100 · {_esc(reason)}">'
-            f'<span class="lab">{_esc(task[:18])}</span>'
+            f'<span class="lab">{_esc(task[:18] if clip else task)}</span>'
             f'<div class="track"><div class="fill" style="width:{score}%"></div></div>'
             f'<span>{score} · {_esc(reason)}</span></div>'
         )
@@ -6773,7 +6836,9 @@ def _open_btf_text(filepath: str, *, max_expanded=None, cancel_check=None):
     with _open_btf_binary(filepath) as raw:
         if max_expanded is not None:
             raw = io.BufferedReader(_BoundedTraceBytes(raw, max_expanded, cancel_check))
-        with io.TextIOWrapper(raw, encoding="utf-8", errors="replace") as text:
+        # utf-8-sig drops a leading BOM (web TextDecoder does the same), so a
+        # BOM-prefixed first header line such as #timeScale is not lost.
+        with io.TextIOWrapper(raw, encoding="utf-8-sig", errors="replace") as text:
             yield text
 
 
@@ -6791,7 +6856,21 @@ _SYNC_OBJECT_NOTE_RE = re.compile(
     re.IGNORECASE,
 )
 _SYNC_OBJECT_TARGETS = frozenset({"mutex", "sem", "queue"})
+# The kernel's own give right after create is not a hold sample. Per kind:
+# - mutex: xQueueCreateMutex always gives right after create, and a task can't
+#   give a mutex it doesn't hold, so the first give before any take is the
+#   kernel's however late tracing records it (23-37 us on the RV64 demo);
+# - semaphore: only the legacy vSemaphoreCreateBinary gives at create, so only a
+#   give within 1 us of create counts, whatever the trace's time unit.
+# Web syncObjectAnalysis.js mirrors this.
 _POST_CREATE_GIVE_MAX_NS = 1000
+_SYNC_NS_PER_UNIT = {"ns": 1, "us": 1_000, "ms": 1_000_000, "s": 1_000_000_000}
+
+
+def _post_create_give_window(time_scale: Optional[str]) -> float:
+    """Semaphore post-create window: 1 µs in trace-native units (an unknown unit counts as ns)."""
+    return _POST_CREATE_GIVE_MAX_NS / _SYNC_NS_PER_UNIT.get(time_scale or "ns", 1)
+
 _INTERVAL_START_CHANNELS = frozenset({"interval_start"})
 _INTERVAL_STOP_CHANNELS  = frozenset({"interval_stop"})
 _INTERVAL_COLORS = (
@@ -7227,6 +7306,245 @@ def _sample_variability(sorted_samples: "List") -> "Tuple[float, float, float, f
     return jitter, sigma, p50, p99
 
 
+_IRQ_LATENCY_NOTE_RE = re.compile(r"irq:(\d+) ticks:(\d+) hz:(\d+)", re.ASCII)
+_IRQ_LATENCY_CORE_RE = re.compile(r"Core_(\d+)$", re.ASCII)
+_IRQ_LATENCY_U32_MAX = (1 << 32) - 1
+
+
+def _round_half_up(value: float, places: int) -> str:
+    """Fixed-point text rounded half-up on the exact binary value, matching JS
+    ``Number.prototype.toFixed`` (Python's format rounds half-to-even)."""
+    from decimal import Decimal, ROUND_HALF_UP
+    if not math.isfinite(value):
+        return f"{value:.{places}f}"
+    quantum = Decimal(1).scaleb(-places)
+    # Keeps "-0.00" for tiny negatives, as JS toFixed() does.
+    return str(Decimal(value).quantize(quantum, rounding=ROUND_HALF_UP))
+
+
+def format_interrupt_latency_ns(ns: float) -> str:
+    """Human units for a deadline-to-handler latency stored in nanoseconds.
+
+    Parity with web ``formatInterruptLatencyNs``.
+    """
+    value = float(ns)
+    if not math.isfinite(value):
+        return "—"
+    if value < 1000.0:
+        return f"{math.floor(value + 0.5):.0f} ns"
+    if value < 1_000_000.0:
+        return f"{_round_half_up(value / 1000.0, 2)} us"
+    return f"{_round_half_up(value / 1_000_000.0, 3)} ms"
+
+
+def interrupt_latency_round1(value: float) -> float:
+    """One-decimal rounding identical to web ``Math.round(x * 10) / 10``."""
+    return math.floor(float(value) * 10.0 + 0.5) / 10.0
+
+
+def _interrupt_latency_events(trace: "BtfTrace"):
+    by_target = getattr(trace, "sti_events_by_target", None) or {}
+    events = by_target.get("interrupt_latency")
+    if events is None:
+        events = [
+            ev for ev in (getattr(trace, "sti_events", None) or [])
+            if getattr(ev, "target", "") == "interrupt_latency"
+        ]
+    return events
+
+
+def _interrupt_latency_in_scope(time: int, lo: Optional[int], hi: Optional[int]) -> bool:
+    if lo is not None and time < lo:
+        return False
+    if hi is not None and time > hi:
+        return False
+    return True
+
+
+def _parse_interrupt_latency_sample(ev) -> Optional[dict]:
+    event = str(getattr(ev, "event", "") or "").strip()
+    if event and event != "trigger":
+        return None
+    core = str(getattr(ev, "core", "") or "")
+    core_match = _IRQ_LATENCY_CORE_RE.fullmatch(core)
+    if core_match is None:
+        return None
+    core_id = int(core_match.group(1))
+    if not (0 <= core_id <= 127):
+        return None
+    match = _IRQ_LATENCY_NOTE_RE.fullmatch(str(getattr(ev, "note", "") or "").strip())
+    if match is None:
+        return None
+    irq = int(match.group(1))
+    ticks = int(match.group(2))
+    hz = int(match.group(3))
+    if not (irq <= _IRQ_LATENCY_U32_MAX and ticks <= _IRQ_LATENCY_U32_MAX
+            and 0 < hz <= _IRQ_LATENCY_U32_MAX):
+        return None
+    return {
+        "time": int(getattr(ev, "time", 0) or 0),
+        "core": core,
+        "irq": irq,
+        "ticks": ticks,
+        "hz": hz,
+        "ns": ticks * 1_000_000_000.0 / float(hz),
+    }
+
+
+def format_interrupt_latency_rejected(rejected: int) -> str:
+    """Warning text for malformed ``interrupt_latency`` STI notes."""
+    count = int(rejected or 0)
+    if count <= 0:
+        return ""
+    noun = "row" if count == 1 else "rows"
+    return f"Warning: {count} malformed interrupt latency {noun} excluded."
+
+
+def interrupt_latency_rejected_count(
+    trace: "BtfTrace",
+    lo: Optional[int] = None,
+    hi: Optional[int] = None,
+) -> int:
+    """Count in-scope ``interrupt_latency`` STI events with unusable notes."""
+    rejected = 0
+    for ev in _interrupt_latency_events(trace):
+        time = int(getattr(ev, "time", 0) or 0)
+        if not _interrupt_latency_in_scope(time, lo, hi):
+            continue
+        if _parse_interrupt_latency_sample(ev) is None:
+            rejected += 1
+    return rejected
+
+
+def interrupt_latency_rows(
+    trace: "BtfTrace",
+    lo: Optional[int] = None,
+    hi: Optional[int] = None,
+) -> List[dict]:
+    """Summarize ``interrupt_latency`` STI samples by servicing core and IRQ.
+
+    Each sample's duration comes from the note (``ticks`` / ``hz``), not from
+    the STI marker time. The marker is the later trace-write time. Scope
+    filtering uses that marker time because the request instant is not stored.
+    Zero-duration samples are kept. Malformed notes are skipped.
+    """
+    groups: Dict[Tuple[str, int], List[dict]] = {}
+    for ev in _interrupt_latency_events(trace):
+        sample = _parse_interrupt_latency_sample(ev)
+        if sample is None:
+            continue
+        if not _interrupt_latency_in_scope(sample["time"], lo, hi):
+            continue
+        core = sample["core"]
+        groups.setdefault((core, sample["irq"]), []).append({
+            "time": sample["time"],
+            "ns": sample["ns"],
+            "ticks": sample["ticks"],
+            "hz": sample["hz"],
+        })
+    rows: List[dict] = []
+    for (core, irq), samples in sorted(
+            groups.items(),
+            key=lambda item: (
+                int(_IRQ_LATENCY_CORE_RE.search(item[0][0]).group(1))
+                if _IRQ_LATENCY_CORE_RE.search(item[0][0]) else 10**9,
+                item[0][0],
+                item[0][1],
+            )):
+        values = sorted(sample["ns"] for sample in samples)
+        n = len(values)
+        worst = max(samples, key=lambda sample: (sample["ns"], sample["time"]))
+        rows.append({
+            "core": core,
+            "irq": irq,
+            "count": n,
+            "min_ns": values[0],
+            "avg_ns": sum(values) / n,
+            "p50_ns": values[_nearest_rank_index(n, 0.50)],
+            "p95_ns": values[_nearest_rank_index(n, 0.95)],
+            "p99_ns": values[_nearest_rank_index(n, 0.99)],
+            "max_ns": values[-1],
+            "jitter_ns": values[-1] - values[0],
+            "worst_time": int(worst["time"]),
+            "hz": int(samples[0]["hz"]),
+        })
+    return rows
+
+
+def interrupt_latency_summary(rows: List[dict]) -> Optional[dict]:
+    """Worst-core summary for findings and AI, or None when there are no samples."""
+    if not rows:
+        return None
+    worst = max(rows, key=lambda row: (row["max_ns"], row["p99_ns"], row["count"]))
+    return {
+        "groups": len(rows),
+        "samples": sum(int(row["count"]) for row in rows),
+        "worst_core": worst["core"],
+        "worst_irq": worst["irq"],
+        "worst_max_ns": worst["max_ns"],
+        "worst_p99_ns": worst["p99_ns"],
+        "worst_jitter_ns": worst["jitter_ns"],
+        "worst_time": worst["worst_time"],
+        "min_ns": min(row["min_ns"] for row in rows),
+    }
+
+
+def irq_latency_plot_key(core: str, irq: int) -> str:
+    """Stable plot key for one servicing core and IRQ."""
+    return f"{core}|{int(irq)}"
+
+
+def parse_irq_latency_plot_key(key: str) -> Optional[Tuple[str, int]]:
+    """Return ``(core, irq)`` from ``irq_latency_plot_key``, or None."""
+    text = str(key or "")
+    if "|" not in text:
+        return None
+    core, irq_text = text.rsplit("|", 1)
+    try:
+        irq = int(irq_text)
+    except ValueError:
+        return None
+    if not core:
+        return None
+    return core, irq
+
+
+def interrupt_latency_plot_points(
+    trace: "BtfTrace",
+    core: str,
+    irq: int,
+    lo: Optional[int] = None,
+    hi: Optional[int] = None,
+) -> List[tuple]:
+    """``(marker_time, latency_in_trace_units, marker_time)`` for one core/IRQ.
+
+    The y value is converted from nanoseconds into the trace time scale so the
+    shared histogram axis matches the other timing plots. The marker time is
+    the later trace write, not the interrupt entry.
+    """
+    _from_ns = globals().get("_from_ns")
+
+    scale = str(getattr(trace, "time_scale", "ns") or "ns")
+    points: List[tuple] = []
+    for ev in _interrupt_latency_events(trace):
+        sample = _parse_interrupt_latency_sample(ev)
+        if sample is None:
+            continue
+        if not _interrupt_latency_in_scope(sample["time"], lo, hi):
+            continue
+        if sample["core"] != str(core):
+            continue
+        if sample["irq"] != int(irq):
+            continue
+        points.append((
+            sample["time"],
+            _from_ns(sample["ns"], scale),
+            sample["time"],
+        ))
+    points.sort(key=lambda point: point[0])
+    return points
+
+
 def _nominal_resolution(trace: "BtfTrace") -> int:
     """Effective timestamp grid of the trace, in the trace's native time unit
     (review item B11).
@@ -7302,20 +7620,25 @@ def _interval_stats_rows(
     trace: "BtfTrace",
     lo: Optional[int] = None,
     hi: Optional[int] = None,
+    *,
+    owner_ids: bool = False,
 ) -> List[tuple]:
     """Per-interval-id stats, variability shape (review item B10):
     ``(id, label, count, min, avg, max, jitter, sigma, p50, p95, p99)`` as
     formatted strings.
 
     ``label`` is ``Interval <id>``, suffixed with the owning task
-    (``Interval 5 · PS[228]``) when every instance in scope names the same one.
+    (``Interval 5 · PS``) when every instance in scope names the same one.
+    ``owner_ids`` writes that task as ``PS[228]``, the form an anonymized
+    report can replace.
     """
     scale = trace.time_scale
     _tid_to_name: Dict[str, str] = {}
     for _raw in getattr(trace, "task_repr", {}).values():
         _c, _tid, _name = _parse_task_name(str(_raw))
         if _tid is not None:
-            _tid_to_name.setdefault(str(_tid), _name)
+            _tid_to_name.setdefault(
+                str(_tid), _task_display_name(str(_raw)) if owner_ids else _name)
     rows = []
     for iid in trace.interval_ids:
         _insts = [
@@ -7772,6 +8095,31 @@ def _tag_stats_rows(
 
 _LIFECYCLE_NOTE_RE = re.compile(r"^(create|delete|suspend|resume)\b", re.IGNORECASE)
 
+def _unscheduled_task_reprs(trace: "BtfTrace") -> List[str]:
+    """Raw names of the tasks that never ran in the trace.
+
+    ``task_repr`` only lists tasks seen in a context switch. A task that was
+    just created, or is only named by an STI ``task`` note, still shows up in
+    the lifecycle table and the raw trace, so anonymizing needs its name too.
+    """
+    seen = getattr(trace, "task_repr", None) or {}
+    out: Dict[str, str] = {}
+    for mk, raw in (getattr(trace, "task_create_repr", None) or {}).items():
+        if mk not in seen:
+            out[mk] = raw
+    for ev in getattr(trace, "sti_events", None) or ():
+        if ev.target != "task":
+            continue
+        note = (ev.note or "").strip()
+        m = _LIFECYCLE_NOTE_RE.match(note)
+        label = note[m.end():].strip() if m else ""
+        if not label or label.startswith("/"):
+            continue
+        mk = _task_merge_key(label)
+        if mk not in seen:
+            out.setdefault(mk, label)
+    return list(out.values())
+
 def _task_lifecycle_rows(
     trace: "BtfTrace",
     lo: Optional[int] = None,
@@ -8125,6 +8473,19 @@ def _task_core_affinity_rows(
     return rows
 
 
+def _deadline_limit_ns(deadlines: Dict[str, int], mk: str, name: str) -> int:
+    """The deadline (ns) set for the task shown as *name*, 0 without one.
+
+    ``Name[id]=…`` is for one task; ``Name=…`` for every task of that name
+    without a line of its own.
+    """
+    for key in (mk, name, _parse_task_name(name)[2]):
+        limit_ns = int(deadlines.get(key) or 0)
+        if limit_ns > 0:
+            return limit_ns
+    return 0
+
+
 def _deadline_violations(
     trace: "BtfTrace",
     cpu_budget_pct: float,
@@ -8152,13 +8513,8 @@ def _deadline_violations(
         if _is_idle_task_name(tname) or tname == "TICK":
             continue
         disp = _task_display_name(raw_repr)
-        # Match deadline by merge key, task name, or display name
-        limit_ns: Optional[int] = None
-        for key in (mk, tname, disp):
-            if key in task_deadlines_ns:
-                limit_ns = task_deadlines_ns[key]
-                break
-        if limit_ns is not None and limit_ns > 0:
+        limit_ns = _deadline_limit_ns(task_deadlines_ns, mk, disp)
+        if limit_ns > 0:
             # Settings store true nanoseconds; segment times are trace-native.
             limit_tu = _from_ns(limit_ns, scale)
             for seg in segs:
@@ -8358,7 +8714,8 @@ def _build_priority_data(
     episodes_by_mk: Dict[str, List[PriorityEpisode]] = {}
 
     for mk, base_pri in task_base_priority.items():
-        changes = sorted(changes_by_mk.get(mk, []))
+        # Time only: same-time changes keep file order (web parity).
+        changes = sorted(changes_by_mk.get(mk, []), key=lambda c: c[0])
         if not changes:
             continue
         effective = base_pri
@@ -8690,8 +9047,10 @@ def _build_sync_object_data(
     time_max: int,
     core_seg_starts: Optional[Dict[str, list]] = None,
     mk_cache: Optional[Dict[str, str]] = None,
+    time_scale: Optional[str] = "ns",
 ) -> Tuple[Dict[str, dict], List[dict], bool]:
     objects: Dict[str, dict] = {}
+    post_create_max = _post_create_give_window(time_scale)
     global_issues: List[dict] = []
 
     events = []
@@ -8721,13 +9080,21 @@ def _build_sync_object_data(
             "waiters": set(),
             "max_nest": 0,
             "generation": 1,
-            # Gives within _POST_CREATE_GIVE_MAX_NS of create (kernel init), not paired.
+            # Kernel init gives after create (see _POST_CREATE_GIVE_MAX_NS), not paired.
             "post_create_gives": 0,
         }
 
+    # id() of each mutex whose kernel post-create give has not been seen yet.
+    mutex_init_pending: set = set()
+
     def _is_post_create_kernel_give(obj: dict, time_ns: int) -> bool:
+        if obj["kind"] == "mutex":
+            if id(obj) in mutex_init_pending:
+                mutex_init_pending.discard(id(obj))
+                return True
+            return False
         create_ns = obj.get("create_ns")
-        return create_ns is not None and time_ns - create_ns <= _POST_CREATE_GIVE_MAX_NS
+        return create_ns is not None and time_ns - create_ns <= post_create_max
 
     def _record_hold(obj: dict, take: dict, give: dict, take_first: bool,
                      cross_task: bool = False) -> None:
@@ -8794,11 +9161,14 @@ def _build_sync_object_data(
                 objects[prev["key"]] = prev
                 obj["generation"] = gen + 1
             objects[key] = obj
+            if obj["kind"] == "mutex":
+                mutex_init_pending.add(id(obj))
         else:
             if key not in objects:
                 objects[key] = _empty_obj(ev.target, ptr)
             obj = objects[key]
             if action in ("take", "recv"):
+                mutex_init_pending.discard(id(obj))
                 rec = {"time_ns": ev.time, "task_mk": task_mk, "task_label": task_label,
                        "core": ev.core or ""}
                 if obj["kind"] == "sem" and obj["open_gives"]:
@@ -8860,6 +9230,7 @@ def _build_sync_object_data(
                 else:
                     obj["open_gives"].append(give_rec)
             elif action == "delete":
+                mutex_init_pending.discard(id(obj))
                 obj["delete_ns"] = ev.time
                 if obj["open_takes"]:
                     obj["issues"].append({
@@ -9269,6 +9640,10 @@ def _format_plot_point_note(
     if kind == "switch_overhead":
         core = mk or "core"
         return f"{core}: switch overhead {fmt(y_ns)} at {fmt(x_ns)}"
+    if kind == "irq_latency":
+        parsed = parse_irq_latency_plot_key(mk or "")
+        label = f"{parsed[0]} IRQ {parsed[1]}" if parsed else (mk or "interrupt")
+        return f"{label}: interrupt latency {fmt(y_ns)} at marker {fmt(x_ns)}"
     if kind == "concurrency":
         n = mk if mk is not None else "?"
         return f"{n} active cores: dwell {fmt(y_ns)} starting {fmt(x_ns)}"
@@ -10539,15 +10914,13 @@ def _build_migration_index(
 
 def _count_ping_pong(migs: List[MigrationEvent],
                      window: int = _MIGRATION_PING_PONG_WINDOW) -> int:
-    """Count A→B→A core hops within *window* trace time units."""
-    if len(migs) < 3:
-        return 0
+    """Count A→B→A bounces: a migration undone by the next one within *window*
+    trace time units (the Corridor Inspector counts the same way)."""
     count = 0
-    for i in range(2, len(migs)):
-        a, b, c = migs[i - 2], migs[i - 1], migs[i]
-        if (b.ns - a.ns > window) or (c.ns - b.ns > window):
+    for a, b in zip(migs, migs[1:]):
+        if b.ns - a.ns > window:
             continue
-        if a.to_core == b.from_core and b.to_core == c.from_core and a.from_core == c.to_core:
+        if a.to_core == b.from_core and a.from_core == b.to_core:
             count += 1
     return count
 
@@ -15173,7 +15546,12 @@ def _parse_btf(filepath: str,
                             meta[key] = value
                 continue
 
-            parts = line.split(",", 8)
+            parts = line.split(",")
+            # Re-join excess fields into the note slot so commas within notes
+            # are preserved, matching the web parser.
+            if len(parts) > 8:
+                parts[7] = ",".join(parts[7:])
+                del parts[8:]
             if len(parts) < 7:
                 continue
 
@@ -15206,7 +15584,7 @@ def _parse_btf(filepath: str,
                 if _note == "task_create":
                     if _tgt_raw not in _task_create_raw:
                         _task_create_raw[_tgt_raw] = t
-                if _note.startswith("create"):
+                if _note[:6].lower() == "create":  # web accepts Create too
                     _create_pri = _parse_create_priority(_note)
                     if _create_pri is not None:
                         _task_create_raw.setdefault(_tgt_raw, t)
@@ -15456,7 +15834,7 @@ def _parse_btf(filepath: str,
     )
     _sync_objects, _sync_issues, _has_sync = _build_sync_object_data(
         sti_events, _core_segs, _mk_repr, time_max, _core_seg_starts,
-        mk_cache=_mk_cache)
+        mk_cache=_mk_cache, time_scale=time_scale)
 
     # ------------------------------------------------------------------
     # Phase 4 : 1M-event performance pre-processing
@@ -16133,7 +16511,9 @@ def _sti_color(note: str) -> QColor:
 
 # Multipliers to convert a value in the trace's native time unit to nanoseconds.
 # Unknown units fall back to 1 (treated as ns).
-_NS_MULTIPLIERS: dict[str, int] = {"ns": 1, "us": 1_000, "ms": 1_000_000}
+_NS_MULTIPLIERS: dict[str, int] = {
+    "ns": 1, "us": 1_000, "ms": 1_000_000, "s": 1_000_000_000,
+}
 
 # Fixed preset zoom levels expressed as percentage of fit-to-window.
 # 100% = entire trace visible (Fit); smaller % = more zoomed in.
@@ -16153,6 +16533,10 @@ def _to_ns(value: float, time_scale: str) -> float:
     """Convert *value* from the trace's native *time_scale* unit to nanoseconds."""
     return value * _NS_MULTIPLIERS.get(time_scale, 1)
 
+def _cursor_delta_frequency(delta: float, time_scale: str) -> str:
+    """Frequency of a cursor distance given in trace units (web cursorDeltaFrequency)."""
+    return f"{1e9 / _to_ns(delta, time_scale):.1f} Hz" if delta > 0 else "\u221e Hz"
+
 def _from_ns(ns: float, time_scale: str) -> float:
     """Convert nanoseconds to the trace's native *time_scale* unit."""
     mult = _NS_MULTIPLIERS.get(time_scale, 1) or 1
@@ -16165,12 +16549,13 @@ def _format_time(value: float, time_scale: str = "ns", decimals: int = 3) -> str
     *decimals* controls the number of decimal places (default 3).
     Pass ``decimals=1`` for a compact 'xx.x' display.
     """
+    # Half-up on the exact value, like web toFixed().
+    _round_half_up = globals().get("_round_half_up")
     ns = _to_ns(value, time_scale)
-    fmt = f"{{:.{decimals}f}}"
     for threshold, divisor, label in _TIME_TIERS:
         if ns >= threshold:
-            return f"{fmt.format(ns / divisor)} {label}"
-    return f"{fmt.format(ns)} ns"  # unreachable; satisfies type checkers
+            return f"{_round_half_up(ns / divisor, decimals)} {label}"
+    return f"{_round_half_up(ns, decimals)} ns"  # unreachable; satisfies type checkers
 
 
 def _format_time_trim(value: float, time_scale: str = "ns") -> str:
@@ -16190,45 +16575,10 @@ def _format_time_trim(value: float, time_scale: str = "ns") -> str:
 
 
 def _format_time_web(value: float, time_scale: str = "ns", decimals: int = 3) -> str:
-    """1:1 port of the web app's ``formatTime`` (``web/src/utils/timeFormat.js``).
-
-    Used only by the Marks / Cursor panels so their rows render byte-for-byte
-    like the web ``CursorPanel`` / ``MarksPanel`` / cursor-range block.  It
-    differs from :func:`_format_time` in the two ways the web helper is spec'd
-    to behave:
-
-    * whole values in the trace's base unit print with no decimals
-      (``2 µs`` — not ``2.000 µs``);
-    * a value smaller than one base unit is NOT down-shifted when
-      *time_scale* is not ``ns`` (``0.5`` in a ``us`` trace → ``0.500 µs``,
-      not ``500.000 ns``).
-
-    Scaling *up* from the base unit to µs / ms / s is unchanged from
-    :func:`_format_time` — keep the two in step if either side moves.
-    """
-    def _base(v: float, unit: str) -> str:
-        return f"{int(v)} {unit}" if float(v).is_integer() else f"{v:.{decimals}f} {unit}"
-
-    t = value
-    if time_scale == "ns":
-        if t >= 1e9:
-            return f"{t / 1e9:.{decimals}f} s"
-        if t >= 1e6:
-            return f"{t / 1e6:.{decimals}f} ms"
-        if t >= 1e3:
-            return f"{t / 1e3:.{decimals}f} µs"
-        return _base(t, "ns")
-    if time_scale == "us":
-        if t >= 1e6:
-            return f"{t / 1e6:.{decimals}f} s"
-        if t >= 1e3:
-            return f"{t / 1e3:.{decimals}f} ms"
-        return _base(t, "µs")
-    if time_scale == "ms":
-        if t >= 1e3:
-            return f"{t / 1e3:.{decimals}f} s"
-        return _base(t, "ms")
-    return _base(t, time_scale)
+    """Web ``formatTime`` (``web/src/utils/timeFormat.js``) — now identical to
+    :func:`_format_time` on both apps (always padded, e.g. ``480.000 µs``).
+    Kept as a name so the Marks / Cursor panel call sites read as web parity."""
+    return _format_time(value, time_scale, decimals=decimals)
 
 _TIME_LABEL_TO_NS: Dict[str, float] = {
     "ns": 1.0,
@@ -16711,6 +17061,22 @@ def _svg_safe_app_style():
             app.setStyle(restored)
 
 
+def _svg_file(path: str, size: QSize, title: str) -> QSvgGenerator:
+    """An SVG file to paint on; raises OSError when it cannot be written.
+
+    ``QSvgGenerator`` only prints a warning then, and paints into nothing.
+    """
+    with open(path, "ab"):
+        pass
+    gen = QSvgGenerator()
+    gen.setFileName(path)
+    gen.setSize(size)
+    gen.setViewBox(QRectF(0, 0, size.width(), size.height()))
+    gen.setTitle(title)
+    gen.setDescription("Generated by BTFViewer")
+    return gen
+
+
 def _force_fusion_style(app: Optional[QApplication] = None) -> None:
     """Force Fusion for a short-lived headless QApplication (CLI snapshot)."""
     app = app or QApplication.instance()
@@ -16787,7 +17153,9 @@ class TimelineScene(QGraphicsScene):
         self._trace: Optional[BtfTrace] = None
         # -- Zoom / orientation ------------------------------------------
         self._horizontal = True
-        self._timescale_per_px_default: float = _TIMESCALE_PER_PX_DEFAULT  # max zoom-in limit (ns/px)
+        # Max zoom-in limit: the setting (ns/px), and in units of the trace.
+        self._timescale_per_px_default_ns: float = _TIMESCALE_PER_PX_DEFAULT
+        self._timescale_per_px_default: float = _TIMESCALE_PER_PX_DEFAULT
         self._timescale_per_px     = self._timescale_per_px_default
         self._timescale_per_px_fit = float('inf')   # zoom-out limit: ns/px at fit-to-view
         # -- View state --------------------------------------------------
@@ -16979,13 +17347,11 @@ class TimelineScene(QGraphicsScene):
         avail = max(viewport_width - self._label_width, 100)
         self._timescale_per_px = time_span / avail
         self._timescale_per_px_fit = self._timescale_per_px   # record fit-to-view limit
-        # Scale the max-zoom-in limit to the trace's native time unit.
-        # _TIMESCALE_PER_PX_DEFAULT is 2 ns/px; dividing by the ns-per-trace-unit
-        # multiplier yields the equivalent limit in trace units (e.g. 0.002 us/px
-        # for a us-scale trace), ensuring zoom-in works correctly regardless of
-        # the time scale used by the BTF file.
-        _ns_mult = _NS_MULTIPLIERS.get(trace.time_scale, 1)
-        self._timescale_per_px_default = _TIMESCALE_PER_PX_DEFAULT / _ns_mult
+        # Scale the max-zoom-in limit to the trace's native time unit: 2 ns/px
+        # is 0.002 us/px in a us-scale trace.
+        self._timescale_per_px_default = (
+            self._timescale_per_px_default_ns
+            / _NS_MULTIPLIERS.get(trace.time_scale, 1))
         # Do NOT set _skip_orth_culling here: the viewport bounds are valid
         # (window is visible) and orth culling keeps the initial build to
         # O(visible_rows) instead of O(all_rows), preventing a UI freeze
@@ -17406,11 +17772,11 @@ class TimelineScene(QGraphicsScene):
             self.task_filter_changed.emit()
 
     def set_timescale_per_px_default(self, v: float) -> None:
-        """Change the maximum zoom-in limit (in trace-native time-units/px) and rebuild if needed."""
-        # Accept any positive value; do not apply a unit-dependent hard range here
-        # because the value is already in trace-native units (ns, us, or ms) and
-        # a limit of 0.5 makes no sense for us/ms traces (0.5 us/px = 500 ns/px).
-        self._timescale_per_px_default = max(1e-9, v)
+        """Change the maximum zoom-in limit (ns/px in every trace) and rebuild if needed."""
+        self._timescale_per_px_default_ns = max(1e-9, v)
+        mult = (_NS_MULTIPLIERS.get(self._trace.time_scale, 1)
+                if self._trace is not None else 1)
+        self._timescale_per_px_default = self._timescale_per_px_default_ns / mult
         if self._timescale_per_px < self._timescale_per_px_default:
             self._timescale_per_px = self._timescale_per_px_default
             self.rebuild()
@@ -21912,7 +22278,7 @@ def _in_ai_actions_bar(w: QWidget) -> bool:
     while p is not None:
         if p.objectName() in (
                 "aiActions", "aiToolbar", "aiTemplates", "aiHeader", "aiMoreMenu",
-                "aiComposer", "aiGuide", "aiGuideStepper",
+                "aiToolActions", "aiComposer", "aiGuide", "aiGuideStepper",
                 "aiIntentGroups", "aiIntentEmpty", "aiLogFrame",
                 "aiIntentChipRow", "aiIntentChip"):
             return True
@@ -22484,6 +22850,7 @@ class TimelineView(QGraphicsView):
     viewport_changed     = Signal()
     label_width_changed  = Signal(int)
     label_width_resizing = Signal(int)  # live drag; CPU load repaints without persisting
+    orientation_changed  = Signal()     # horizontal <-> vertical, before the re-layout
     cursors_changed      = Signal(list)
     mark_moved           = Signal(str, int, int)  # kind, id, new_ns - final drop
     mark_dragging        = Signal(str, int, int)  # kind, id, new_ns - live during drag
@@ -22729,6 +23096,25 @@ class TimelineView(QGraphicsView):
             return False
         return True
 
+    def time_area_center(self) -> QPoint:
+        """Viewport point in the middle of the time area (past the frozen labels)."""
+        c = self.viewport().rect().center()
+        half_lw = int(self._scene._label_width) // 2
+        return (QPoint(c.x() + half_lw, c.y()) if self._scene._horizontal
+                else QPoint(c.x(), c.y() + half_lw))
+
+    def centerOn(self, x: float, y: float) -> None:  # noqa: N802
+        """Bring a scene point to ``time_area_center()``.
+
+        Qt centres on the whole viewport, half a label column too far left, so
+        the start of a centred range would end up behind the frozen names.
+        """
+        half_lw = int(self._scene._label_width) // 2
+        if self._scene._horizontal:
+            super().centerOn(x - half_lw, y)
+        else:
+            super().centerOn(x, y - half_lw)
+
     def _timeline_offset_px(self, vp_pos: QPoint) -> float:
         """Pixels from the viewport origin to *vp_pos* along the time axis (past labels)."""
         lw = float(self._scene._label_width)
@@ -22755,7 +23141,7 @@ class TimelineView(QGraphicsView):
         trace = self._scene._trace
         ns = max(trace.time_min, min(trace.time_max, int(ns)))
         is_horiz = self._scene._horizontal
-        vp_center = self.viewport().rect().center()
+        vp_center = self.time_area_center()
         offset = ((vp_center.x() - vp_pos.x()) if is_horiz
                   else (vp_center.y() - vp_pos.y()))
         if self._should_use_virtual_scroll():
@@ -23400,8 +23786,12 @@ class TimelineView(QGraphicsView):
         edge_ns = max(1, int(page_ns * 0.02))
         max_left_ns = trace.time_max - page_ns
         left_ns = int(round(max(trace.time_min, min(trace.time_max, ns_lo))))
+        self._sync_native_scene_scrollbar()
+        end_loaded = (self._native_scroll_for_ns_lo(float(max_left_ns))
+                      <= self._native_time_axis_bar().maximum())
         if (ns_hi >= trace.time_max - edge_ns
-                and left_ns >= max_left_ns - edge_ns):
+                and left_ns >= max_left_ns - edge_ns
+                and end_loaded):
             self._pending_shift_ns_lo = None
             self._pending_shift_ns_hi = None
             self._window_shift_timer.stop()
@@ -23466,14 +23856,14 @@ class TimelineView(QGraphicsView):
         if self._should_use_virtual_scroll():
             if not self._virtual_time_scroll_active:
                 self._set_virtual_scroll_enabled(True)
-            vp_center = self.viewport().rect().center()
+            vp_center = self.time_area_center()
             half_off = self._timeline_offset_px(vp_center)
             ns_lo = float(ns) - half_off * self._scene._timescale_per_px
             self._apply_virt_time_scroll_px(self._virt_px_from_ns_lo(ns_lo))
             return
         new_coord = self._scene.ns_to_scene_coord(ns)
         if orth_scene is None:
-            vp_cur = self.mapToScene(self.viewport().rect().center())
+            vp_cur = self.mapToScene(self.time_area_center())
             orth_scene = vp_cur.y() if self._scene._horizontal else vp_cur.x()
         if self._scene._horizontal:
             self.centerOn(new_coord, orth_scene)
@@ -23602,8 +23992,7 @@ class TimelineView(QGraphicsView):
         self.cursors_changed.emit(self._scene.cursor_times())
 
     def add_cursor_at_view_center(self) -> None:
-        vp = self.viewport().rect()
-        scene_pt = self.mapToScene(vp.center())
+        scene_pt = self.mapToScene(self.time_area_center())
         coord = scene_pt.x() if self._scene._horizontal else scene_pt.y()
         ns = self._scene.scene_to_ns(coord)
         self._place_or_remove_cursor(ns)
@@ -23621,9 +24010,8 @@ class TimelineView(QGraphicsView):
             self.add_cursor_at_view_center()
 
     def view_center_ns(self) -> int:
-        """Return the timestamp currently at the viewport centre."""
-        vp = self.viewport().rect()
-        scene_pt = self.mapToScene(vp.center())
+        """Return the timestamp in the middle of the time area."""
+        scene_pt = self.mapToScene(self.time_area_center())
         coord = scene_pt.x() if self._scene._horizontal else scene_pt.y()
         return self._scene.scene_to_ns(coord)
 
@@ -23655,6 +24043,20 @@ class TimelineView(QGraphicsView):
         self._navigate_time_to_ns(ns)
         self.viewport().update()
 
+    def time_at_left_edge(self) -> float:
+        """Time at the left (vertical layout: upper) end of the time area."""
+        if self._virtual_time_scroll_active:
+            return float(self._ns_lo_from_virt_px(self._virt_time_scroll_px))
+        return float(self._visible_time_ns_range()[0])
+
+    def scroll_left_edge_to(self, ns: float) -> None:
+        """Put *ns* at the left end of the time area (keep zoom)."""
+        if self._scene._trace is None or not self._should_use_virtual_scroll():
+            return
+        if not self._virtual_time_scroll_active:
+            self._set_virtual_scroll_enabled(True)
+        self._apply_virt_time_scroll_px(self._virt_px_from_ns_lo(ns), force_window=True)
+
     def align_time_start(self) -> None:
         """Pin the trace start to the left of the time plot (keep zoom)."""
         if self._scene._trace is None:
@@ -23684,10 +24086,10 @@ class TimelineView(QGraphicsView):
             return
         if trace is None:
             self._scene.set_horizontal(horizontal)
+            self.orientation_changed.emit()
             return
 
-        vp = self.viewport().rect()
-        old_scene_pt = self.mapToScene(vp.center())
+        old_scene_pt = self.mapToScene(self.time_area_center())
         old_time_coord = old_scene_pt.x() if old_h else old_scene_pt.y()
         old_ns = self._scene.scene_to_ns(old_time_coord)
         old_orth = old_scene_pt.y() if old_h else old_scene_pt.x()
@@ -23697,6 +24099,7 @@ class TimelineView(QGraphicsView):
 
         self._scene._horizontal = horizontal
         self._scene._skip_orth_culling = True
+        self.orientation_changed.emit()
 
         if self._fit_mode:
             self._scene._skip_orth_culling = True
@@ -23772,9 +24175,9 @@ class TimelineView(QGraphicsView):
         self._zoom_accum *= 1.0 / _ZOOM_STEP_IN_SPAN
         if center_ns is not None:
             self._zoom_anchor_ns = int(center_ns)
-            self._zoom_anchor_pos = self.viewport().rect().center()
+            self._zoom_anchor_pos = self.time_area_center()
         elif self._zoom_anchor_pos is None:
-            self._zoom_anchor_pos = self.viewport().rect().center()
+            self._zoom_anchor_pos = self.time_area_center()
         self._zoom_timer.start()
 
     def zoom_out(self, center_ns: Optional[int] = None) -> None:
@@ -23785,9 +24188,9 @@ class TimelineView(QGraphicsView):
         self._zoom_accum *= 1.0 / _ZOOM_STEP_OUT_SPAN
         if center_ns is not None:
             self._zoom_anchor_ns = int(center_ns)
-            self._zoom_anchor_pos = self.viewport().rect().center()
+            self._zoom_anchor_pos = self.time_area_center()
         elif self._zoom_anchor_pos is None:
-            self._zoom_anchor_pos = self.viewport().rect().center()
+            self._zoom_anchor_pos = self.time_area_center()
         self._zoom_timer.start()
 
     def _cancel_pending_zoom(self) -> None:
@@ -23834,9 +24237,8 @@ class TimelineView(QGraphicsView):
         vp_px = max(vp.width() if is_horiz else vp.height(), 100)
         self._scene.zoom_to_range(ns_lo, ns_hi, vp_px)
         ns_lo_scene = self._scene.ns_to_scene_coord(ns_lo)
-        label_w = self._scene._label_width
-        center_coord = ns_lo_scene - label_w + vp_px / 2
-        cur_scene = self.mapToScene(vp.center())
+        center_coord = ns_lo_scene + self._timeline_viewport_px() / 2
+        cur_scene = self.mapToScene(self.time_area_center())
         if is_horiz:
             self.centerOn(center_coord, cur_scene.y())
         else:
@@ -23887,7 +24289,7 @@ class TimelineView(QGraphicsView):
         # so centering on the trace midpoint almost never lands on a segment.
         # Instead, scroll to time_min so the first segments are immediately
         # visible - which is the same position the viewer starts at on launch.
-        vp_center = self.viewport().rect().center()
+        vp_center = self.time_area_center()
         scene_pt  = self.mapToScene(vp_center)
         if was_fit_mode:
             center_ns = trace.time_min
@@ -24062,7 +24464,7 @@ class TimelineView(QGraphicsView):
         if not core_names:
             return None
 
-        vp_center = self.mapToScene(self.viewport().rect().center())
+        vp_center = self.mapToScene(self.time_area_center())
         center_orth = vp_center.y() if sc._horizontal else vp_center.x()
 
         stride = (sc._row_height + sc._row_gap) if sc._horizontal else max(
@@ -24187,7 +24589,7 @@ class TimelineView(QGraphicsView):
 
         time_coord = sc.ns_to_scene_coord(target_ns)
         time_end_coord = sc.ns_to_scene_coord(target_seg_end)
-        vp_center_scene = self.mapToScene(self.viewport().rect().center())
+        vp_center_scene = self.mapToScene(self.time_area_center())
         visible_rect = self.mapToScene(self.viewport().rect()).boundingRect()
 
         orth_span = sc.task_orth_scene_span(target_task, target_core)
@@ -24221,7 +24623,7 @@ class TimelineView(QGraphicsView):
 
         if not time_in_view or orth_out_of_view:
             if self._should_use_virtual_scroll() and not orth_out_of_view:
-                vp_center_pt = self.viewport().rect().center()
+                vp_center_pt = self.time_area_center()
                 vp_scene = self.mapToScene(vp_center_pt)
                 orth_keep = vp_scene.y() if sc._horizontal else vp_scene.x()
                 self._reposition_time_at_viewport(
@@ -24376,8 +24778,7 @@ class TimelineView(QGraphicsView):
     def _zoom_to_segment(self, seg) -> None:
         """Zoom the viewport to fit *seg* with a small margin."""
         # Save current zoom state so a second double-click can restore it.
-        vp     = self.viewport().rect()
-        vp_cur = self.mapToScene(vp.center())
+        vp_cur = self.mapToScene(self.time_area_center())
         if self._scene._horizontal:
             save_ns   = self._scene.scene_to_ns(vp_cur.x())
             save_orth = vp_cur.y()
@@ -24933,14 +25334,13 @@ class TimelineView(QGraphicsView):
             self.setDragMode(QGraphicsView.ScrollHandDrag)
             if abs(end_ns - start_ns) > 0:
                 ns_lo, ns_hi = min(start_ns, end_ns), max(start_ns, end_ns)
-                vw = max(self.viewport().width(), 100)
                 self._fit_mode = False
-                self._scene.zoom_to_range(ns_lo, ns_hi, vw)
+                self._scene.zoom_to_range(ns_lo, ns_hi, self._time_axis_viewport_px())
                 self.zoom_changed.emit(self._scene.timescale_per_px)
                 # Scroll so the selected range is centred
                 center_ns   = (ns_lo + ns_hi) // 2
                 new_coord   = self._scene.ns_to_scene_coord(center_ns)
-                vp_center   = self.viewport().rect().center()
+                vp_center   = self.time_area_center()
                 cur_scene   = self.mapToScene(vp_center)
                 if self._scene._horizontal:
                     self.centerOn(new_coord, cur_scene.y())
@@ -25083,8 +25483,9 @@ class TimelineView(QGraphicsView):
         coord = scene_pt.x() if self._scene._horizontal else scene_pt.y()
         ns = self._scene.scene_to_ns(coord)
 
-        # Shared icon color - timeline always uses a dark background
-        _icon_color = "#D4D4D4"
+        # Shared icon color: readable on the menu's background
+        _icon_color = ("#D4D4D4" if getattr(self._scene, "_is_dark_ui", True)
+                       else "#555555")
 
         _has_cursors = bool(self._scene.cursor_times())
         _has_bm = getattr(self, '_has_bookmarks', False)
@@ -25240,7 +25641,7 @@ class TimelineView(QGraphicsView):
         return ad.x() // 8, ad.y() // 8
 
     def wheelEvent(self, event: QWheelEvent) -> None:
-        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+        if _ctrl_like_held(event.modifiers()):
             angle  = event.angleDelta().y()
             factor = 1.15 if angle > 0 else 1 / 1.15
             # Accumulate factor; record anchor from the *first* event in the
@@ -25332,7 +25733,7 @@ class TimelineView(QGraphicsView):
                     return
         self._fit_mode = False   # any manual zoom leaves fit mode
         if vp_pos is None:
-            vp_pos = self.viewport().rect().center()
+            vp_pos = self.time_area_center()
         is_horiz = self._scene._horizontal
         # Convert anchor viewport position to ns coordinate
         scene_pt = self.mapToScene(vp_pos)
@@ -25347,7 +25748,7 @@ class TimelineView(QGraphicsView):
                 (center_coord - sc._label_width) * sc._timescale_per_px
             ) + sc._scene_origin_ns
         # Compute the viewport-center offset from the anchor
-        vp_center = self.viewport().rect().center()
+        vp_center = self.time_area_center()
 
         prev_timescale_per_px = self._scene.timescale_per_px
         trace = self._scene._trace
@@ -26563,6 +26964,42 @@ def _tools(entry: Any) -> List[Dict[str, Any]]:
     return []
 
 
+def last_answer_batch_ids(entries: Sequence[Any]) -> List[str]:
+    """The tool batches since the last question."""
+    ids: List[str] = []
+    for entry in reversed(entries):
+        if _role(entry) == "user":
+            break
+        batch_id = str(entry.get("batch_id") or "") if isinstance(entry, dict) else ""
+        if batch_id:
+            ids.insert(0, batch_id)
+    return ids
+
+
+def applied_gui_tools(entries: Sequence[Any], batch_ids: Sequence[str]) -> List[Dict[str, Any]]:
+    """What these batches did to the window and "Undo" can take back."""
+    return [
+        t for entry in entries
+        if isinstance(entry, dict) and entry.get("batch_id") in batch_ids
+        for t in _tools(entry)
+        if t.get("status") == "applied" and tool_mutates_gui(str(t.get("name") or ""))
+    ]
+
+
+def take_back(now: Sequence[Any], steps: Sequence[Tuple[Sequence[Any], Sequence[Any]]]) -> List[Any]:
+    """*now* (cursors or marks) without what an answer did to them. *steps*:
+    the same list before and after each of its batches. What the user changed
+    in between or later stays."""
+    now = list(now)
+    for before, after in reversed(steps):
+        if before != after:
+            now = (
+                [x for x in before if x in now or x not in after]
+                + [x for x in now if x not in before and x not in after]
+            )
+    return now
+
+
 def plan_query_blocks(
     entries: Sequence[Any],
 ) -> Tuple[Set[int], Dict[int, Dict[str, Any]]]:
@@ -26877,8 +27314,8 @@ _FINDING_ITEM_RE = re.compile(r"(?m)^(\d+)\. \[([A-Z]+)\]")
 _SEV_CONTEXT_RANK = {"error": 0, "critical": 0, "warning": 1, "info": 2}
 
 
-def normalize_ai_context_mode(value: Any) -> str:
-    """Settings → AI context mode (default Balanced)."""
+def _known_ai_context_mode(value: Any) -> str:
+    """The context mode of this name; empty when there is none."""
     raw = str(value or "").strip().lower().replace("-", " ").replace("_", " ")
     if raw in ("compact", "reduced", "reduce", "low"):
         return AI_CONTEXT_MODE_COMPACT
@@ -26886,7 +27323,12 @@ def normalize_ai_context_mode(value: Any) -> str:
         return AI_CONTEXT_MODE_BALANCED
     if raw in ("full", "full evidence", "fullevidence", "complete", "max"):
         return AI_CONTEXT_MODE_FULL
-    return DEFAULT_AI_CONTEXT_MODE
+    return ""
+
+
+def normalize_ai_context_mode(value: Any) -> str:
+    """Settings → AI context mode (default Balanced)."""
+    return _known_ai_context_mode(value) or DEFAULT_AI_CONTEXT_MODE
 
 
 def ai_context_mode_label(mode: Any) -> str:
@@ -27412,7 +27854,8 @@ def compact_tool_result_payload(
         )
         compacted["message"] = f"{msg} {extra}".strip() if msg else extra
     if parsed_json:
-        return json.dumps(compacted, default=str)
+        # Same bytes as web JSON.stringify(compacted).
+        return json.dumps(compacted, default=str, ensure_ascii=False, separators=(",", ":"))
     return compacted
 
 
@@ -28975,7 +29418,10 @@ def validate_ai_response(
                 # enumerate every timestamp — only flag when out of scope.
                 if not c.get("ok"):
                     unverified += 1
-                    flags.append(f"jump:{c['value']} outside cursor window")
+                    _v = c["value"]
+                    if isinstance(_v, float) and _v.is_integer():
+                        _v = int(_v)  # JS text: 99999999, not 99999999.0
+                    flags.append(f"jump:{_v} outside cursor window")
         elif c.get("kind") == "task" and not c.get("ok"):
             unverified += 1
             flags.append(f"unknown task {c.get('value')}")
@@ -29568,6 +30014,46 @@ def format_privacy_chip(priv: Optional[dict] = None) -> str:
     }.get(level, level.replace("_", " ").title())
 
 
+# "View request context" under each assistant reply: what one request sent.
+# Keep in lockstep with web/src/utils/aiCase.js formatRequestContextText.
+REQUEST_CONTEXT_LINK_LABEL = "View request context"
+REQUEST_CONTEXT_MISSING_NOTE = "No request context recorded for this reply."
+
+
+def format_request_context_text(ctx: Any) -> str:
+    """Plain-text body of the request-context box (snake_case or camelCase keys)."""
+    if not isinstance(ctx, dict):
+        return ""
+
+    def pick(snake: str, camel: str = "") -> Any:
+        v = ctx.get(snake)
+        if v is None and camel:
+            v = ctx.get(camel)
+        return v
+
+    filters = pick("filters")
+    filters_text = (
+        " · ".join(str(f) for f in filters)
+        if isinstance(filters, (list, tuple)) and filters else "None"
+    )
+    count = pick("finding_count", "findingCount")
+    lines = [
+        f"Mode: {pick('mode') or '—'}",
+        f"Language: {pick('language') or '—'}",
+        f"Scope: {pick('scope') or '—'}",
+        f"Filters: {filters_text}",
+        f"Findings: {'—' if count is None else count}",
+        f"Trace unit: {pick('trace_time_unit', 'traceTimeUnit') or '—'}",
+        f"Privacy: {pick('privacy') or '—'}",
+        f"Endpoint: {pick('endpoint') or '—'}",
+        f"Template: {pick('template') or '—'}",
+    ]
+    summary = pick("summary")
+    if summary:
+        lines.append(f"Investigation summary:\n{summary}")
+    return "\n".join(lines)
+
+
 def investigation_template_prompt(template: Optional[dict] = None) -> str:
     tpl = template if isinstance(template, dict) else {}
     label = str(tpl.get("label") or "Investigation")
@@ -29683,7 +30169,9 @@ def anonymize_text(
     names = [str(n).strip() for n in (task_names or []) if str(n).strip()]
     if not names:
         names = extract_task_names_from_text(src)
-    names = sorted(set(names), key=len, reverse=True)
+    # Dedupe in first-seen order, then a stable longest-first sort — same as
+    # web [...new Set(names)].sort(...); set() order depended on the hash seed.
+    names = sorted(dict.fromkeys(names), key=len, reverse=True)
     out = src
     for name in names:
         alias, mp = anonymize_task_name(name, mp)
@@ -30142,6 +30630,29 @@ def builtin_historical_catalog() -> List[Dict[str, Any]]:
     ]
 
 
+def _best_saved_knowledge(
+    items: Sequence[dict], task: str, blob: str,
+) -> Optional[Dict[str, Any]]:
+    """The saved entry that fits a finding best.
+
+    Its label, or all of its words, must be in the finding, or it must be about
+    the same task; the first counts more. A single shared word such as "core" is
+    in most findings. Of two equal entries the one saved last wins.
+    """
+    best: Optional[Dict[str, Any]] = None
+    best_rank = (False, False)
+    for item in items:
+        issue = str(item.get("issue") or "").lower()
+        words = [str(k).lower() for k in (item.get("keywords") or []) if k]
+        rank = (
+            bool(issue and issue in blob) or bool(words and all(w in blob for w in words)),
+            bool(item.get("task")) and str(item["task"]).lower() == task.lower(),
+        )
+        if any(rank) and rank >= best_rank:
+            best, best_rank = item, rank
+    return best
+
+
 def historical_knowledge_for_finding(
     finding: Optional[dict] = None,
     *,
@@ -30154,32 +30665,30 @@ def historical_knowledge_for_finding(
     task = str(finding.get("task") or "")
     cur = current if isinstance(current, dict) else {}
     blob = f"{finding.get('title') or ''} {finding.get('text') or ''} {task}".lower()
-    for item in parse_user_historical_knowledge(list(user_catalog or [])):
-        item_task = str(item.get("task") or "").strip()
-        keys = [str(k).lower() for k in (item.get("keywords") or []) if k]
-        if (item_task and item_task.lower() == task.lower()) or (
-            keys and any(k in blob for k in keys)
-        ) or (item.get("issue") and str(item.get("issue")).lower() in blob):
-            issue = str(item.get("issue") or "")
-            fix = str(item.get("fix") or "")
-            build = str(item.get("build") or "")
-            typical = item.get("metrics") if isinstance(item.get("metrics"), dict) else {}
-            flags = rate_flags_from_metrics(cur, typical)
-            return {
-                "ok": True,
-                "task": task or item_task,
-                "previous_issue": issue,
-                "known_fix": fix,
-                "last_occurrence": build,
-                "flags": flags,
-                "typical": typical,
-                "current": _metrics_from_mapping(cur),
-                "resembles_previous": True,
-                "source": "user",
-                "message": f"This resembles the {issue} issue"
-                + (f" seen in {build}" if build else "")
-                + (f" — known fix: {fix}" if fix else ""),
-            }
+    saved = _best_saved_knowledge(
+        parse_user_historical_knowledge(list(user_catalog or [])), task, blob)
+    if saved:
+        issue = str(saved.get("issue") or "")
+        fix = str(saved.get("fix") or "")
+        build = str(saved.get("build") or "")
+        if build == "typical":  # the built-in catalog's, saved along with its fix
+            build = ""
+        typical = saved.get("metrics") if isinstance(saved.get("metrics"), dict) else {}
+        return {
+            "ok": True,
+            "task": task or str(saved.get("task") or ""),
+            "previous_issue": issue,
+            "known_fix": fix,
+            "last_occurrence": build,
+            "flags": rate_flags_from_metrics(cur, typical),
+            "typical": typical,
+            "current": _metrics_from_mapping(cur),
+            "resembles_previous": True,
+            "source": "user",
+            "message": f"This resembles the {issue} issue"
+            + (f" seen in {build}" if build else "")
+            + (f" — known fix: {fix}" if fix else ""),
+        }
     hit = match_historical_knowledge(task, current=cur, history=history)
     if hit.get("previous_issue") or hit.get("flags"):
         return hit
@@ -30201,6 +30710,43 @@ def historical_knowledge_for_finding(
                 + (f" — known fix: {fix}" if fix else ""),
             }
     return hit
+
+
+def _is_saved_knowledge(hk: Any) -> bool:
+    return isinstance(hk, dict) and hk.get("source") == "user"
+
+
+def saved_knowledge_for_result(
+    result: Optional[dict] = None,
+    prev: Optional[dict] = None,
+    user_catalog: Optional[Sequence[dict]] = None,
+) -> Optional[Dict[str, Any]]:
+    """The user's saved entry for the finding a tool result investigates.
+
+    Results that name no finding keep the entry the evidence so far
+    (*prev*, the Evidence payload) already shows.
+    """
+    res = result if isinstance(result, dict) else {}
+    data = res.get("data") if isinstance(res.get("data"), dict) else {}
+    finding = data.get("finding") or res.get("finding")
+    if isinstance(finding, dict) and finding:
+        hit = historical_knowledge_for_finding(
+            finding, current=finding, user_catalog=user_catalog)
+    else:
+        hit = (prev or {}).get("historical_knowledge")
+    return hit if _is_saved_knowledge(hit) else None
+
+
+def without_saved_knowledge(payload: Optional[dict] = None) -> Optional[Dict[str, Any]]:
+    """An Evidence payload for an anonymized file.
+
+    A saved label can name tasks of another trace, which this trace's aliases
+    do not cover.
+    """
+    if not isinstance(payload, dict) or not _is_saved_knowledge(
+            payload.get("historical_knowledge")):
+        return payload
+    return {k: v for k, v in payload.items() if k != "historical_knowledge"}
 
 
 def build_investigation_case(
@@ -31006,13 +31552,11 @@ def load_benchmark_suite_xml(path: Any) -> Dict[str, Any]:
     dataset_el = _xml_child(root, "dataset")
     output_el = _xml_child(root, "output")
     fail_el = _xml_child(root, "fail-under", "fail_under")
-    fail_under = 0
-    fail_raw = _xml_text(fail_el)
-    if fail_raw:
-        try:
-            fail_under = int(fail_raw)
-        except ValueError:
-            fail_under = 0
+    fail_under: Optional[int] = None
+    try:
+        fail_under = int(_xml_text(fail_el))
+    except ValueError:
+        pass
     defaults = _parse_benchmark_endpoint_xml(_xml_child(root, "endpoint", "defaults"))
     models_el = _xml_child(root, "models")
     model_nodes = list((models_el if models_el is not None else root).findall("model"))
@@ -31283,13 +31827,14 @@ def parse_benchmark_context_modes(raw: str = "") -> List[str]:
     if text in ("default", "full", "full evidence"):
         return [AI_CONTEXT_MODE_FULL]
     out: List[str] = []
-    seen = set()
     for part in re.split(r"[\s,]+", text):
-        key = normalize_ai_context_mode(part)
-        if key not in seen:
-            seen.add(key)
+        key = _known_ai_context_mode(part)
+        if part and not key:
+            raise ValueError(
+                f"unknown context mode: {part} (use {', '.join(AI_CONTEXT_MODES)}, or all)")
+        if key and key not in out:
             out.append(key)
-    return out or [DEFAULT_AI_CONTEXT_MODE]
+    return out or list(AI_CONTEXT_MODES)
 
 
 def run_live_benchmark(
@@ -31750,9 +32295,16 @@ def _parse_benchmark_live_blocks(
                 for r in rows:
                     r["elapsed_s"] = mean_lat
             if prompt_tok is not None:
-                rows[0]["prompt_tokens"] = prompt_tok
-                rows[0]["completion_tokens"] = completion_tok
-                rows[0]["total_tokens"] = total_tok
+                # Each row an equal share, as with the latency: a case that is
+                # run again takes its share with it.
+                for key, total in (
+                    ("prompt_tokens", prompt_tok),
+                    ("completion_tokens", completion_tok),
+                    ("total_tokens", total_tok),
+                ):
+                    share, rest = divmod(total, len(rows))
+                    for k, r in enumerate(rows):
+                        r[key] = share + (k < rest)
             if error_msg:
                 for r in rows:
                     if r.get("error"):
@@ -31816,6 +32368,13 @@ def parse_benchmark_markdown(text: str) -> Dict[str, Any]:
     return result
 
 
+def _merge_benchmark_rows(old: Sequence[dict], new: Sequence[dict]) -> List[dict]:
+    """The rows of a report with the cases that ran again put in their place."""
+    by_id = {r["id"]: r for r in old}
+    by_id.update((r["id"], r) for r in new)
+    return list(by_id.values())
+
+
 def merge_benchmark_report(
     existing_text: str,
     *,
@@ -31837,15 +32396,8 @@ def merge_benchmark_report(
     merged_offline = offline
     prior_offline = prior.get("offline")
     if prior_offline:
-        old_rows = list(prior_offline.get("rows") or [])
-        new_rows = list((offline or {}).get("rows") or [])
-        by_id = {r["id"]: r for r in old_rows}
-        order = [r["id"] for r in old_rows]
-        for r in new_rows:
-            if r["id"] not in by_id:
-                order.append(r["id"])
-            by_id[r["id"]] = r
-        merged_rows = [by_id[cid] for cid in order]
+        merged_rows = _merge_benchmark_rows(
+            prior_offline.get("rows") or [], (offline or {}).get("rows") or [])
         run_id = (offline or {}).get("run_id") or prior_offline.get("run_id") or ""
         merged_offline = {**(offline or {}), "run_id": run_id, "rows": merged_rows}
     merged_live = live
@@ -31859,6 +32411,12 @@ def merge_benchmark_report(
             key = (b.get("model"), b.get("context_mode"))
             if key not in by_key:
                 order_keys.append(key)
+            else:
+                rows = _merge_benchmark_rows(
+                    by_key[key].get("rows") or [], b.get("rows") or [])
+                failed = [r for r in rows if not r.get("pass")]
+                b = {**b, "rows": rows, "failed": failed,
+                     "ok": not failed and not b.get("error")}
             by_key[key] = b
         merged_blocks = [by_key[k] for k in order_keys]
         modes: List[str] = []
@@ -32679,6 +33237,7 @@ def append_migration_burst_anomaly(
 _ANOMALY_ID_BOOST = frozenset({
     "wcet_anomaly", "migration_burst_anomaly", "thrashing", "blocking",
     "priority_inversion", "deadlines", "missed_ticks", "tick_health",
+    "irq_latency",
     "sync_bounce", "hot_pairs",
 })
 _SEV_RANK = {"error": 0, "warning": 1, "info": 2}
@@ -36885,8 +37444,10 @@ def analyze_multi_traces(
 
 # --- Heuristic what-if simulator / optimization experiments ---------------
 
+# "core 1" / "c1" / a bare number — never the id inside a task's Name[id]
+# ("pin CS[7] to core 1" → 1). Same pattern as web CORE_TOKEN_RE.
 _CORE_TOKEN_RE = re.compile(
-    r"(?:core[_\s-]*)?(\d+)\b|(?:c)(\d+)\b",
+    r"\bcore[_\s-]*(\d+)\b|\bc(\d+)\b|(?<![\[\w])(\d+)\b(?!\])",
     re.IGNORECASE,
 )
 
@@ -36924,15 +37485,16 @@ def parse_what_if_change(change: str, task: str = "") -> Dict[str, Any]:
         action["kind"] = "pin"
         m = _CORE_TOKEN_RE.search(blob)
         if m:
-            action["core"] = int(m.group(1) or m.group(2))
+            action["core"] = int(m.group(1) or m.group(2) or m.group(3))
         else:
             action["core"] = None  # choose later from slices
     elif "priorit" in blob:
         action["kind"] = "priority"
-        action["direction"] = "up" if any(
-            w in blob for w in ("raise", "increase", "higher", "boost", "up")
-        ) else ("down" if any(
-            w in blob for w in ("lower", "decrease", "reduce", "down")
+        # Whole-word up/down, as web (\bup\b) — "group" is not "up".
+        action["direction"] = "up" if re.search(
+            r"raise|increase|higher|boost|\bup\b", blob
+        ) else ("down" if re.search(
+            r"lower|decrease|reduce|\bdown\b", blob
         ) else "up")
     elif any(k in blob for k in ("mutex", "lock", "contention", "critical")):
         action["kind"] = "reduce_contention"
@@ -36944,6 +37506,8 @@ def parse_what_if_change(change: str, task: str = "") -> Dict[str, Any]:
     elif "migrat" in blob:
         action["kind"] = "reduce_migration"
         action["factor"] = 0.5
+    if not action["task"]:
+        action["task"] = _guess_task_name(text)  # web parseWhatIfChange
     return action
 
 
@@ -37676,6 +38240,23 @@ def set_experiment_outcomes(rows: Optional[Sequence[dict]] = None) -> None:
             _OUTCOMES.append(dict(row))
 
 
+def load_experiment_outcomes(raw: Any) -> None:
+    """Make the saved outcomes (JSON text) the current ones.
+
+    Call it before recording: the list is saved as a whole, so an outcome
+    added to a list that was never loaded would replace the saved history.
+    Empty or unreadable text counts as nothing saved.
+    """
+    rows: Any = []
+    if raw:
+        try:
+            rows = json.loads(raw)
+        except (TypeError, ValueError):
+            rows = []
+    if isinstance(rows, list):
+        set_experiment_outcomes(rows)
+
+
 def _blob(finding: dict) -> str:
     return f"{finding.get('title') or ''} {finding.get('text') or ''}".lower()
 
@@ -38133,15 +38714,13 @@ def _fp_tags(fp: dict) -> set:
 def find_similar_investigations(
     findings: Optional[Sequence[dict]] = None,
     *,
-    history: Optional[Sequence[dict]] = None,
     limit: int = 5,
 ) -> Dict[str, Any]:
+    """The recorded experiments whose findings look like the current ones."""
     current = generate_fingerprint(findings)
     tags = _fp_tags(current)
-    hist = [h for h in (history or []) if isinstance(h, dict)]
-    hist = hist + [h for h in _OUTCOMES if isinstance(h, dict)]
     scored: List[Dict[str, Any]] = []
-    for i, row in enumerate(hist):
+    for i, row in enumerate(_OUTCOMES):
         fp = row.get("fingerprint") if isinstance(row.get("fingerprint"), dict) else row
         other = _fp_tags(fp)
         if not tags and not other:
@@ -38466,6 +39045,25 @@ def set_investigation_memory(rows: Optional[Sequence[dict]] = None) -> None:
     for row in rows or []:
         if isinstance(row, dict):
             _MEMORY.append(dict(row))
+
+
+def _msg_num(value: Any, sig: int = 4) -> str:
+    """Number text for tool messages — same as web ``msgNum``: whole values in
+    full, otherwise ``sig`` significant digits (half-up on the exact value),
+    never in exponent form."""
+    from decimal import Decimal, ROUND_HALF_UP
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if not math.isfinite(v) or v.is_integer():
+        return str(int(v)) if math.isfinite(v) else str(v)
+    d = Decimal(v)
+    places = max(0, sig - 1 - d.adjusted())
+    text = format(d.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP), "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return "0" if text in ("-0", "") else text
 
 
 def _items(findings: Optional[Sequence[dict]]) -> List[dict]:
@@ -38833,11 +39431,16 @@ def _responsible_tasks(edges: Sequence[dict], want: str) -> List[str]:
 
 def _cap_graph_edges(
     edges: Sequence[dict],
+    want: str = "",
     *,
     max_nodes: int = _GRAPH_MAX_NODES,
     max_edges: int = _GRAPH_MAX_EDGES,
 ) -> List[dict]:
+    """The largest edges, those of the task asked about before all others."""
     ranked = list(edges)
+    if want:
+        ranked.sort(key=lambda e: not (
+            _matches_focus(e["from"], want) or _matches_focus(e["to"], want)))
     picked: List[dict] = []
     nodes: set = set()
     for e in ranked:
@@ -38904,7 +39507,7 @@ def build_task_dependency_graph(
         source = "findings"
     scoped = _filter_graph_neighborhood(raw, want)
     responsible = _responsible_tasks(scoped, want)
-    capped = _cap_graph_edges(scoped, max_nodes=max_nodes, max_edges=max_edges)
+    capped = _cap_graph_edges(scoped, want, max_nodes=max_nodes, max_edges=max_edges)
     nodes: Dict[str, str] = {}
     for e in capped:
         nodes.setdefault(e["from"], e.get("from_type") or _node_type(e["from"]))
@@ -38970,7 +39573,10 @@ def decompose_response_time(
     leader = parts[0]["bucket"] if parts else "unknown"
     tree = [f"Response time ~ {total:.3f} (relative units)"]
     for p in parts:
-        tree.append(f"  └─ +{p['pct']}% {p['bucket']}")
+        # JS number text: 73.0 → "73", 12.5 → "12.5" (web aiCausal parity).
+        pct = float(p['pct'])
+        pct_s = str(int(pct)) if pct.is_integer() else repr(pct)
+        tree.append(f"  └─ +{pct_s}% {p['bucket']}")
     return {
         "ok": True,
         "message": f"Dominant delay: {leader}" if parts else "No delay components",
@@ -39326,9 +39932,9 @@ def analyze_distribution(
     return {
         "ok": True,
         "message": (
-            f"n={n} p50={p50:.4g} p90={p90:.4g} p95={p95:.4g} "
-            f"p99={p99:.4g} p99.9={p999:.4g} cv={cv:.3g} "
-            f"outliers={outlier_rate:.3g}%"
+            f"n={n} p50={_msg_num(p50)} p90={_msg_num(p90)} p95={_msg_num(p95)} "
+            f"p99={_msg_num(p99)} p99.9={_msg_num(p999)} cv={_msg_num(cv, 3)} "
+            f"outliers={_msg_num(outlier_rate, 3)}%"
         ),
         "metric": str(metric or ""),
         "task": str(task or ""),
@@ -39525,9 +40131,9 @@ def analyze_periodicity(
     return {
         "ok": True,
         "message": (
-            f"Expected period: {exp:.4g}  Measured p50={p50:.4g} "
-            f"p99={p99:.4g} max={max_gap:.4g}  Jitter RMS={rms:.4g} "
-            f"peak-to-peak={p2p:.4g}  ({kind})"
+            f"Expected period: {_msg_num(exp)}  Measured p50={_msg_num(p50)} "
+            f"p99={_msg_num(p99)} max={_msg_num(max_gap)}  Jitter RMS={_msg_num(rms)} "
+            f"peak-to-peak={_msg_num(p2p)}  ({kind})"
         ),
         "n": len(ts),
         "source": str(source or "auto"),
@@ -39901,6 +40507,7 @@ AI_RAW_METRIC_FINDINGS = "findings"
 AI_RAW_METRIC_ACTIVATION = "activation"
 AI_RAW_METRIC_READY_GAP = "ready_gap"
 AI_RAW_METRIC_SWITCH_REASON = "switch_reason"
+AI_RAW_METRIC_IRQ_LATENCY = "interrupt_latency"
 AI_RAW_METRIC_NAMES: Tuple[str, ...] = (
     AI_RAW_METRIC_PRIORITY,
     AI_RAW_METRIC_EXECUTION,
@@ -39911,6 +40518,7 @@ AI_RAW_METRIC_NAMES: Tuple[str, ...] = (
     AI_RAW_METRIC_ACTIVATION,
     AI_RAW_METRIC_READY_GAP,
     AI_RAW_METRIC_SWITCH_REASON,
+    AI_RAW_METRIC_IRQ_LATENCY,
 )
 _RAW_METRIC_ALIASES = {
     "priority_inheritance": AI_RAW_METRIC_PRIORITY,
@@ -39930,7 +40538,6 @@ _RAW_METRIC_ALIASES = {
     "blocking": AI_RAW_METRIC_BLOCKING,
     "block": AI_RAW_METRIC_BLOCKING,
     "wait": AI_RAW_METRIC_BLOCKING,
-    "latency": AI_RAW_METRIC_BLOCKING,
     "sync": AI_RAW_METRIC_SYNC,
     "mutex": AI_RAW_METRIC_SYNC,
     "semaphore": AI_RAW_METRIC_SYNC,
@@ -39952,6 +40559,12 @@ _RAW_METRIC_ALIASES = {
     "switchreason": AI_RAW_METRIC_SWITCH_REASON,
     "preempted": AI_RAW_METRIC_SWITCH_REASON,
     "voluntary": AI_RAW_METRIC_SWITCH_REASON,
+    "interrupt_latency": AI_RAW_METRIC_IRQ_LATENCY,
+    "irq_latency": AI_RAW_METRIC_IRQ_LATENCY,
+    "irq": AI_RAW_METRIC_IRQ_LATENCY,
+    "interrupt": AI_RAW_METRIC_IRQ_LATENCY,
+    "isr_latency": AI_RAW_METRIC_IRQ_LATENCY,
+    "timer_latency": AI_RAW_METRIC_IRQ_LATENCY,
 }
 _MAX_RAW_METRIC_ROWS = 40
 _MAX_SEARCH_HITS = 40
@@ -40214,7 +40827,7 @@ def ai_viewer_tools() -> List[Dict[str, Any]]:
                     "Open the Statistics panel and scroll to one section so the "
                     "engineer sees the numbers behind a claim. Does not change "
                     "scope or cursors. Common ids: health, cores, exec, block, "
-                    "inter, response, dispatch, priority, sync, queue, "
+                    "inter, response, dispatch, irq_latency, priority, sync, queue, "
                     "preemption, migrations, switch_reason, sched_load, "
                     "activation, ready_gap, idle, sync_level, wcet, tags, "
                     "intervals, deadline, tasks; a page title also works."
@@ -40271,7 +40884,10 @@ def ai_viewer_tools() -> List[Dict[str, Any]]:
                     "sync, findings, activation (release latency vs the ideal "
                     "periodic grid), ready_gap (time ready but not running — "
                     "starvation), switch_reason (voluntary vs forced off-CPU "
-                    "switch counts)."
+                    "switch counts), interrupt_latency (deadline-to-handler "
+                    "samples by core and IRQ; task may be *). "
+                    "Use blocking for off-CPU wait. Do not pass latency; "
+                    "that name is ambiguous."
                 ),
                 "parameters": {
                     "type": "object",
@@ -40280,7 +40896,7 @@ def ai_viewer_tools() -> List[Dict[str, Any]]:
                             "type": "string",
                             "description": (
                                 "Task display name (e.g. Low[266]), merge key, "
-                                "or numeric task id."
+                                "or numeric task id. Use * for interrupt_latency."
                             ),
                         },
                         "metric": {
@@ -40289,7 +40905,7 @@ def ai_viewer_tools() -> List[Dict[str, Any]]:
                             "description": "Which series to return.",
                         },
                     },
-                    "required": ["task", "metric"],
+                    "required": ["metric"],
                 },
             },
         },
@@ -41978,6 +42594,83 @@ def _as_float_list(value: Any) -> List[float]:
     return out
 
 
+
+def _js_string(value: Any) -> str:
+    """JS ``String(x)`` for the JSON shapes a model sends."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float) and value.is_integer() and abs(value) < 1e21:
+        return str(int(value))
+    if isinstance(value, (list, tuple)):
+        return ",".join("" if v is None else _js_string(v) for v in value)
+    if isinstance(value, dict):
+        return "[object Object]"
+    return str(value)
+
+
+def _js_quote(value: Any) -> str:
+    """JS ``JSON.stringify(value)`` for a message string (web quoting)."""
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+def _js_number(value: Any) -> Optional[float]:
+    """JS ``Number(x)``; ``None`` where JS gives NaN (or ±Infinity)."""
+    if value is None:
+        return 0.0
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+    if isinstance(value, (int, float)):
+        n = float(value)
+    elif isinstance(value, (list, tuple)):
+        if not value:
+            return 0.0
+        if len(value) > 1:
+            return None
+        return _js_number(_js_string(value))
+    elif isinstance(value, str):
+        t = value.strip()
+        if not t:
+            return 0.0
+        if "_" in t or t.lower() in ("nan", "inf", "+inf", "-inf", "infinity",
+                                     "+infinity", "-infinity"):
+            return None
+        try:
+            n = float(int(t, 16)) if t.lower().startswith("0x") else float(t)
+        except ValueError:
+            return None
+    else:
+        return None
+    return n if math.isfinite(n) else None
+
+
+def _js_int_arg(value: Any, default: int) -> int:
+    """``Math.trunc(Number(value ?? default))`` — web ``validateToolCall``.
+    Raises ``ValueError`` where the web rejects the argument."""
+    n = _js_number(default if value is None else value)
+    if n is None:
+        raise ValueError("not a finite number")
+    return int(math.trunc(n))
+
+
+def _js_float_arg(value: Any) -> float:
+    """``Number(value)`` that must be finite — ``ValueError`` otherwise."""
+    n = _js_number(value)
+    if n is None:
+        raise ValueError("not a finite number")
+    return n
+
+
+def _js_parse_int_arg(value: Any, default: int) -> int:
+    """``value == null ? default : parseInt(value, 10)``; ``ValueError`` on NaN."""
+    if value is None:
+        return int(default)
+    m = re.match(r"\s*([+-]?\d+)", _js_string(value))
+    if not m:
+        raise ValueError("not an integer")
+    return int(m.group(1))
+
+
 def _as_scalar_float(value: Any) -> Optional[float]:
     """Coerce a tool arg to float, matching JS ``Number(x)`` for common LLM shapes.
 
@@ -42070,7 +42763,7 @@ def _fmt_trace_num(value: Any) -> str:
 
 def normalize_raw_metric(name: Any) -> str:
     """Map a metric alias onto one of ``AI_RAW_METRIC_NAMES`` (empty if unknown)."""
-    want = str(name or "").strip().lower().replace("-", "_").replace(" ", "_")
+    want = re.sub(r"[-\s]", "_", str(name or "").strip().lower())
     return _RAW_METRIC_ALIASES.get(want, "")
 
 
@@ -42278,13 +42971,15 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
         return {"time": t, "note": note}, ""
     if name == AI_TOOL_QUERY_RAW_METRIC:
         task = str(a.get("task") or "").strip()
-        if not task:
-            return None, "task must be a non-empty string"
         metric = normalize_raw_metric(a.get("metric"))
         if not metric:
             return None, (
                 "metric must be one of: " + ", ".join(AI_RAW_METRIC_NAMES)
             )
+        if not task and metric == AI_RAW_METRIC_IRQ_LATENCY:
+            task = "*"
+        if not task:
+            return None, "task must be a non-empty string"
         return {"task": task, "metric": metric}, ""
     if name == AI_TOOL_EXPORT_REPORT:
         fmt = str(a.get("format") or "html").strip().lower()
@@ -42333,9 +43028,8 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
             "tab_b": str(a.get("tab_b") if a.get("tab_b") is not None else "").strip(),
         }, ""
     if name == AI_TOOL_INVESTIGATE:
-        depth_raw = a.get("depth", 2)
         try:
-            depth = int(depth_raw)
+            depth = _js_int_arg(a.get("depth"), 2)
         except (TypeError, ValueError):
             return None, "depth must be an integer 1–5"
         depth = max(1, min(5, depth))
@@ -42344,9 +43038,8 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
             "depth": depth,
         }, ""
     if name == AI_TOOL_DETECT_ANOMALIES:
-        lim_raw = a.get("limit", 10)
         try:
-            limit = int(lim_raw)
+            limit = _js_int_arg(a.get("limit"), 10)
         except (TypeError, ValueError):
             return None, "limit must be an integer 1–40"
         return {"limit": max(1, min(40, limit))}, ""
@@ -42407,9 +43100,8 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
             out["tasks"] = [t for t in tasks if isinstance(t, dict)]
         return out, ""
     if name == AI_TOOL_OPTIMIZE:
-        lim_raw = a.get("limit", 5)
         try:
-            limit = int(lim_raw)
+            limit = _js_int_arg(a.get("limit"), 5)
         except (TypeError, ValueError):
             return None, "limit must be an integer 1–20"
         return {"limit": max(1, min(20, limit))}, ""
@@ -42468,9 +43160,8 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
             "task": task,
         }, ""
     if name == AI_TOOL_OPTIMIZE_EXPERIMENT:
-        lim_raw = a.get("limit", 5)
         try:
-            limit = int(lim_raw)
+            limit = _js_int_arg(a.get("limit"), 5)
         except (TypeError, ValueError):
             return None, "limit must be an integer 1–12"
         return {
@@ -42493,9 +43184,8 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
             out["snapshot"] = snapshot
         return out, ""
     if name == AI_TOOL_RECOMMEND_EXPERIMENTS:
-        lim_raw = a.get("limit", 5)
         try:
-            limit = int(lim_raw)
+            limit = _js_int_arg(a.get("limit"), 5)
         except (TypeError, ValueError):
             return None, "limit must be an integer 1–20"
         return {
@@ -42518,16 +43208,15 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
         }, ""
     if name == AI_TOOL_DETECT_PRIORITY_INVERSION:
         out: Dict[str, Any] = {"task": str(a.get("task") or "").strip(), "window": None}
-        if a.get("window") is not None and str(a.get("window")).strip() != "":
+        if a.get("window") is not None and _js_string(a.get("window")).strip() != "":
             try:
-                out["window"] = max(0.0, float(a.get("window")))
+                out["window"] = max(0.0, _js_float_arg(a.get("window")))
             except (TypeError, ValueError):
                 return None, "window must be a number"
         return out, ""
     if name == AI_TOOL_FIND_RELATED_FINDINGS:
-        lim_raw = a.get("limit", 10)
         try:
-            limit = int(lim_raw)
+            limit = _js_int_arg(a.get("limit"), 10)
         except (TypeError, ValueError):
             return None, "limit must be an integer 1–40"
         out = {
@@ -42537,9 +43226,9 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
             "window": None,
             "limit": max(1, min(40, limit)),
         }
-        if a.get("window") is not None and str(a.get("window")).strip() != "":
+        if a.get("window") is not None and _js_string(a.get("window")).strip() != "":
             try:
-                out["window"] = max(0.0, float(a.get("window")))
+                out["window"] = max(0.0, _js_float_arg(a.get("window")))
             except (TypeError, ValueError):
                 return None, "window must be a number"
         return out, ""
@@ -42612,9 +43301,8 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
     ):
         return {}, ""
     if name == AI_TOOL_FIND_SIMILAR_INVESTIGATIONS:
-        limit = a.get("limit", 5)
         try:
-            limit = int(limit)
+            limit = _js_parse_int_arg(a.get("limit"), 5)
         except (TypeError, ValueError):
             return None, "limit must be an integer"
         return {"limit": limit}, ""
@@ -42624,9 +43312,8 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
             "label_b": str(a.get("label_b") or "B").strip() or "B",
         }, ""
     if name == AI_TOOL_GENERATE_EXPERIMENT_PLAN:
-        limit = a.get("limit", 3)
         try:
-            limit = int(limit)
+            limit = _js_parse_int_arg(a.get("limit"), 3)
         except (TypeError, ValueError):
             limit = 3
         return {
@@ -42686,9 +43373,8 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
         }, ""
     if name == AI_TOOL_INVESTIGATION_MEMORY:
         rec = a.get("record") if isinstance(a.get("record"), dict) else None
-        limit = a.get("limit", 5)
         try:
-            limit = int(limit)
+            limit = _js_parse_int_arg(a.get("limit"), 5)
         except (TypeError, ValueError):
             return None, "limit must be an integer"
         return {
@@ -42712,9 +43398,16 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
         vals = a.get("values")
         if vals is not None and not isinstance(vals, (list, tuple)):
             return None, "values must be an array"
+        metric = str(a.get("metric") or "").strip()
+        if metric and not normalize_distribution_metric(metric, str(a.get("task") or "")):
+            return None, (
+                "analyze_distribution does not support interrupt latency; "
+                "use query_raw_metric with interrupt_latency, or blocking "
+                "for off-CPU wait"
+            )
         return {
             "values": list(vals or []),
-            "metric": str(a.get("metric") or "").strip(),
+            "metric": metric,
             "task": str(a.get("task") or "").strip(),
         }, ""
     if name == AI_TOOL_ANALYZE_PERIODICITY:
@@ -42727,7 +43420,7 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
         expected = a.get("expected")
         if expected not in (None, ""):
             try:
-                expected = float(expected)
+                expected = _js_float_arg(expected)
             except (TypeError, ValueError):
                 return None, "expected must be a number"
         else:
@@ -42750,7 +43443,7 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
             "conclusion": str(a.get("conclusion") or "").strip(),
             "tools_run": [str(t) for t in (tools or [])],
         }, ""
-    return None, f"unknown tool {name!r}"
+    return None, f"unknown tool {_js_quote(name)}"
 
 
 def summarise_tool_call(name: str, args: Optional[Dict[str, Any]]) -> str:
@@ -42813,7 +43506,7 @@ def summarise_tool_call(name: str, args: Optional[Dict[str, Any]]) -> str:
         q = str(a.get("query") or "").strip()
         mode = str(a.get("mode") or "contains").strip() or "contains"
         shown = q if len(q) <= 40 else q[:37] + "…"
-        return f"Search timeline [{mode}] {shown!r}"
+        return f"Search timeline [{mode}] {_js_quote(shown)}"
     if name == AI_TOOL_TRIGGER_COMPARE:
         a_tab = str(a.get("tab_a") or "0").strip() or "0"
         b_tab = str(a.get("tab_b") or "1").strip() or "1"
@@ -42893,7 +43586,7 @@ def summarise_tool_call(name: str, args: Optional[Dict[str, Any]]) -> str:
     if name == AI_TOOL_INTERPRET_QUERY:
         q = str(a.get("question") or "").strip()
         shown = q if len(q) <= 40 else q[:37] + "…"
-        return f"Interpret query {shown!r}" if shown else "Interpret query"
+        return f"Interpret query {_js_quote(shown)}" if shown else "Interpret query"
     if name == AI_TOOL_VALIDATE_EXPERIMENT:
         return "Validate experiment (expected vs actual)"
     if name == AI_TOOL_MANAGE_HYPOTHESES:
@@ -42958,8 +43651,9 @@ def tool_result_payload(ok: bool, message: str, **extra: Any) -> Dict[str, Any]:
 
 
 def format_tool_result_content(result: Dict[str, Any]) -> str:
-    """JSON string sent back to the model as ``role: tool`` content."""
-    return json.dumps(result, default=str)
+    """JSON string sent back to the model as ``role: tool`` content.
+    Compact raw UTF-8, byte-for-byte like web ``JSON.stringify(result)``."""
+    return json.dumps(result, default=str, ensure_ascii=False, separators=(",", ":"))
 
 
 def canonical_assistant_tool_message(
@@ -43327,10 +44021,12 @@ def _html_escape(text: Any) -> str:
 _TASK_FINDING_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_.-]*\[\d+\])")
 _CORE_FINDING_RE = re.compile(r"\b(?:Core[_\s-]?(\d+)|C(\d+))\b", re.IGNORECASE)
 _DUR_FINDING_RE = re.compile(r"\bdur(?:ation)?\s*=\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
-_SEVERITY_RE = re.compile(
-    r"\[?\s*(CRITICAL|WARNING|WARN|ERROR|INFO|HIGH|MEDIUM|LOW)\s*\]?",
-    re.IGNORECASE,
-)
+# "1. [WARNING] id=blocking Title": how the findings text starts a finding.
+_FINDING_TITLE_RE = re.compile(r"\d+\. \[([A-Za-z]+)\](?: id=\S+)? ?(.*)")
+_REPORT_SEVERITY = {
+    "CRITICAL": "High", "ERROR": "High", "HIGH": "High",
+    "WARNING": "Medium", "WARN": "Medium", "MEDIUM": "Medium",
+}
 
 
 def _fmt_evidence_delta(delta: float) -> str:
@@ -43439,33 +44135,35 @@ def _status_label_for_report(key: str) -> str:
 
 
 def _ranked_findings_from_text(findings: str) -> List[Dict[str, str]]:
+    """The findings in the findings text, most severe first.
+
+    A finding is its numbered title and the indented lines under it. Headings
+    are not findings, and the evidence lines only hold raw times.
+    """
     rows: List[Dict[str, str]] = []
+    in_finding = False
     for line in str(findings or "").splitlines():
-        raw = line.strip()
-        if not raw:
-            continue
-        sev = "Info"
-        m = _SEVERITY_RE.search(raw)
+        m = _FINDING_TITLE_RE.match(line)
         if m:
-            token = m.group(1).upper()
-            sev = {
-                "CRITICAL": "High", "ERROR": "High", "HIGH": "High",
-                "WARNING": "Medium", "WARN": "Medium", "MEDIUM": "Medium",
-                "INFO": "Info", "LOW": "Info",
-            }.get(token, "Info")
-        task_m = _TASK_FINDING_RE.search(raw)
-        task = task_m.group(1) if task_m else "—"
-        title = _SEVERITY_RE.sub("", raw)
-        title = re.sub(r"^\d+[\.)]\s*", "", title).strip(" -–—:")
-        rows.append({
-            "severity": sev,
-            "finding": title[:160] or raw[:160],
-            "task": task,
-            "scope": "Current scope",
-            "confidence": "Suspected",
-        })
-        if len(rows) >= 12:
-            break
+            in_finding = True
+            rows.append({
+                "severity": _REPORT_SEVERITY.get(m.group(1).upper(), "Info"),
+                "finding": m.group(2).strip(),
+                "task": "—",
+                "scope": "Current scope",
+                "confidence": "Suspected",
+            })
+        elif not line[:1].isspace():
+            in_finding = False
+        elif in_finding:
+            text = line.strip()
+            if text and not text.startswith("evidence:"):
+                rows[-1]["finding"] += f" — {text}"
+    for row in rows:
+        task_m = _TASK_FINDING_RE.search(row["finding"])
+        if task_m:
+            row["task"] = task_m.group(1)
+    rows.sort(key=lambda r: ("High", "Medium", "Info").index(r["severity"]))
     return rows
 
 
@@ -43514,9 +44212,10 @@ def build_ai_report_html(
     gui_d = dict(gui or {})
     payload = evidence_payload if isinstance(evidence_payload, dict) else {}
     lo, hi = _cursor_bounds_from_gui(gui_d)
+    ranked = _ranked_findings_from_text(findings)
 
     status_key = conclusion_status_from_payload(payload) if payload else (
-        "insufficient" if not str(findings or "").strip() else "suspected"
+        "suspected" if ranked else "insufficient"
     )
     status_label = _status_label_for_report(status_key)
     completeness = "Complete" if analysis_complete else "Analysis incomplete"
@@ -43552,13 +44251,8 @@ def build_ai_report_html(
         )
     if conclusion:
         exec_lines.append(f"<p>{_html_escape(conclusion)}</p>")
-    elif str(findings or "").strip():
-        first = next(
-            (ln.strip() for ln in str(findings).splitlines() if ln.strip()),
-            "",
-        )
-        if first:
-            exec_lines.append(f"<p>{_html_escape(first[:320])}</p>")
+    elif ranked:
+        exec_lines.append(f"<p>{_html_escape(ranked[0]['finding'])}</p>")
     else:
         exec_lines.append("<p>No consolidated finding yet.</p>")
 
@@ -43597,7 +44291,6 @@ def build_ai_report_html(
     )
 
     # --- Ranked findings ---
-    ranked = _ranked_findings_from_text(findings)
     if not ranked and conclusion:
         ranked = [{
             "severity": "Medium",
@@ -43883,7 +44576,7 @@ def search_timeline_hits(
             tag_channels.append(entry)
     return tool_result_payload(
         True,
-        f"{len(hits)} match(es) for {q!r} ({find_mode})",
+        f"{len(hits)} match(es) for {_js_quote(q)} ({find_mode})",
         data={
             "tag_channels": tag_channels,
             "times": shown,
@@ -43963,9 +44656,47 @@ def query_raw_metric(
     if not metric_id:
         return tool_result_payload(
             False, "metric must be one of: " + ", ".join(AI_RAW_METRIC_NAMES))
+    if metric_id == AI_RAW_METRIC_IRQ_LATENCY:
+        format_interrupt_latency_rejected = globals().get("format_interrupt_latency_rejected")
+        interrupt_latency_rejected_count = globals().get("interrupt_latency_rejected_count")
+        interrupt_latency_rows = globals().get("interrupt_latency_rows")
+        interrupt_latency_summary = globals().get("interrupt_latency_summary")
+        rows = interrupt_latency_rows(trace, lo, hi)
+        summary = interrupt_latency_summary(rows)
+        rejected = interrupt_latency_rejected_count(trace, lo, hi)
+        rejected_note = format_interrupt_latency_rejected(rejected)
+        scope = {"lo": lo, "hi": hi} if lo is not None and hi is not None else None
+        data = {
+            "metric": metric_id,
+            "scope": scope,
+            "aggregate": True,
+            "count": 0 if summary is None else int(summary["samples"]),
+            "rejected": rejected,
+            "groups": rows[:_MAX_RAW_METRIC_ROWS],
+            "summary": summary,
+            "truncated": len(rows) > _MAX_RAW_METRIC_ROWS,
+            "note": (
+                "Durations are nanoseconds from STI note ticks/Hz. "
+                "Marker time is the later trace write, not interrupt entry. "
+                "Max is an observed maximum, not a guaranteed bound."
+                + (f" {rejected_note}" if rejected_note else "")
+            ),
+        }
+        if summary is None:
+            message = "no interrupt_latency samples in scope"
+            if rejected_note:
+                message = f"{message}. {rejected_note}"
+            return tool_result_payload(True, message, data=data)
+        message = (
+            f"{summary['samples']} interrupt latency sample(s); worst "
+            f"{summary['worst_core']} IRQ {summary['worst_irq']}"
+        )
+        if rejected_note:
+            message = f"{message}. {rejected_note}"
+        return tool_result_payload(True, message, data=data)
     resolved = resolve_task_key(str(task or "").strip(), _task_candidates_from_trace(trace))
     if not resolved:
-        return tool_result_payload(False, f"Unknown task {task!r}")
+        return tool_result_payload(False, f"Unknown task {_js_quote(task)}")
     try:
         _task_merge_key = globals().get("_task_merge_key")
         mk = _task_merge_key(resolved)
@@ -44410,11 +45141,9 @@ def generate_fingerprint_tool(findings: Optional[Sequence[dict]] = None) -> Dict
 def find_similar_investigations_tool(
     findings: Optional[Sequence[dict]] = None,
     *,
-    history: Optional[Sequence[dict]] = None,
     limit: int = 5,
 ) -> Dict[str, Any]:
-    return _planner_payload(find_similar_investigations(
-        findings, history=history, limit=limit))
+    return _planner_payload(find_similar_investigations(findings, limit=limit))
 
 
 def regression_localize_tool(
@@ -44546,7 +45275,8 @@ def dependency_trace_context(
             )
             rec["count"] += 1
             rec["weight"] += int(duration or 0)
-        preemptions = sorted(agg.values(), key=lambda r: -r["weight"])[:40]
+        # Every pair: the graph keeps the largest once it knows the task asked about.
+        preemptions = sorted(agg.values(), key=lambda r: -r["weight"])
     except Exception:
         preemptions = []
 
@@ -44692,7 +45422,6 @@ _DIST_METRIC_ALIASES = {
     "blocking": "blocking",
     "block": "blocking",
     "wait": "blocking",
-    "latency": "blocking",
     "response": "blocking",
     "priority_inheritance": "priority_inheritance",
     "priority": "priority_inheritance",
@@ -44704,10 +45433,23 @@ _DIST_METRIC_ALIASES = {
 }
 
 
+_DIST_UNSUPPORTED_METRICS = {
+    "latency",
+    "interrupt_latency",
+    "irq_latency",
+    "irq",
+    "interrupt",
+    "isr_latency",
+    "timer_latency",
+}
+
+
 def normalize_distribution_metric(metric: str, task: str = "") -> str:
-    raw = str(metric or "").strip().lower()
+    raw = re.sub(r"[-\s]", "_", str(metric or "").strip().lower())
     if raw in ("", "auto"):
         return "execution" if str(task or "").strip() else "tick"
+    if raw in _DIST_UNSUPPORTED_METRICS:
+        return ""
     return _DIST_METRIC_ALIASES.get(
         raw, "execution" if str(task or "").strip() else "tick")
 
@@ -44723,6 +45465,19 @@ def distribution_trace_context(
     kind = normalize_distribution_metric(metric, task)
     values: List[float] = []
     resolved = ""
+    if not kind:
+        return {
+            "values": [],
+            "metric": "",
+            "source": "btf",
+            "truncated": False,
+            "task": str(task or "").strip(),
+            "error": (
+                "analyze_distribution does not support interrupt latency; "
+                "use query_raw_metric with interrupt_latency, or blocking "
+                "for off-CPU wait"
+            ),
+        }
     if kind == "tick":
         times = list(getattr(trace, "tick_sti_times", None) or getattr(
             trace, "tickStiTimes", None) or [])
@@ -45512,28 +46267,30 @@ def _svg_sans_family() -> str:
         return "Arial"
 
 _PARTICIPANT_RE = re.compile(
-    r"^participant\s+(\S+)(?:\s+as\s+(.+))?$", re.IGNORECASE
+    r"^(?:participant|actor)\s+(\S+)(?:\s+as\s+(.+))?$", re.IGNORECASE
 )
+# The sender is the shortest match, so the arrow of ``H-->>L`` keeps its dashes;
+# ``+`` / ``-`` before the receiver (activation marks) are not part of its name.
 _ARROW_RE = re.compile(
-    r"^(\S+)\s*(-->>|->>|->|--x|-x|-->)\s*(\S+)\s*:\s*(.*)$"
+    r"^(\S+?)\s*(-->>|->>|->|--x|-x|-->)\s*[+-]?([^\s+\->:]\S*)\s*:\s*(.*)$"
 )
 _NOTE_RE = re.compile(
     r"^Note\s+(?:over|left of|right of)\s+([^:]+):\s*(.*)$", re.IGNORECASE
 )
+# A flowchart line is ``node (link node)*``. A label may be quoted
+# (``A["SM[46]"]``) and a square one may hold a task id (``A[SM[46]]``).
 _NODE_RE = re.compile(
-    r"^([A-Za-z0-9_]+)\s*(?:"
-    r"\[([^\]]+)\]|\(([^\)]+)\)|\{\{([^}]+)\}\}|\{([^}]+)\})?\s*$"
+    r"([A-Za-z0-9_]+)\s*(?:"
+    r'\[("[^"]*"|(?:[^\[\]]|\[[^\[\]]*\])+|[^\]]+)\]'
+    r'|\(("[^"]*"|[^\)]+)\)'
+    r'|\{\{("[^"]*"|[^}]+)\}\}'
+    r'|\{("[^"]*"|[^}]+)\})?\s*'
 )
 # Supports A --> B, A -->|lab| B, and A -- lab --> B (models often emit the last).
-_EDGE_RE = re.compile(
-    r"^([A-Za-z0-9_]+)\s*(?:\[([^\]]+)\]|\(([^\)]+)\))?"
-    r"\s*(?:"
-    r"-->\|([^|]+)\|"
-    r"|--\s+(.+?)\s+-->"
-    r"|-->"
-    r")"
-    r"\s*([A-Za-z0-9_]+)\s*(?:\[([^\]]+)\]|\(([^\)]+)\))?\s*$"
+_LINK_RE = re.compile(
+    r"(?:(?:-->|-\.->|==>|---)(?:\s*\|([^|]+)\|)?|--\s+(.+?)\s+-->)\s*"
 )
+_BREAK_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
 _JUMP_RE = re.compile(r"jump:([0-9]+(?:\.[0-9]+)?)")
 # Graph node ids (F, E0, C3, H1, S0) — not timeline targets.
 _GRAPH_NODE_ID_RE = re.compile(r"^[A-Za-z]\d{0,3}$")
@@ -45617,6 +46374,39 @@ def _svg_arrowhead(x1: float, y1: float, x2: float, y2: float, color: str, size:
     )
 
 
+def _plain_label(text: Optional[str]) -> str:
+    """A label without its quotes and line-break tags."""
+    s = (text or "").strip()
+    if len(s) >= 2 and s[0] == s[-1] == '"':
+        s = s[1:-1]
+    return _BREAK_RE.sub(" ", s).strip()
+
+
+def _flow_line(line: str) -> Tuple[List[Tuple[str, str]], List[str]]:
+    """``(nodes, links)`` of one flowchart line: ``(id, label)`` pairs and the
+    label of the link after each of them. Two empty lists when it is neither."""
+    nodes: List[Tuple[str, str]] = []
+    links: List[str] = []
+    pos = 0
+    while True:
+        nm = _NODE_RE.match(line, pos)
+        if not nm:
+            return [], []
+        label = nm.group(2) or nm.group(3) or nm.group(4) or nm.group(5)
+        nodes.append((nm.group(1), _plain_label(label)))
+        pos = nm.end()
+        if pos >= len(line):
+            break
+        lm = _LINK_RE.match(line, pos)
+        if not lm:
+            return [], []
+        links.append(_plain_label(lm.group(1) or lm.group(2)))
+        pos = lm.end()
+    if not links and nodes[0] == ("end", ""):
+        return [], []  # closes a subgraph
+    return nodes, links
+
+
 def extract_mermaid_fences(text: str) -> List[str]:
     """Return mermaid code bodies from fenced blocks."""
     out: List[str] = []
@@ -45664,20 +46454,11 @@ def mermaid_link_targets(source: str) -> List[Tuple[str, str]]:
             continue
         pm = _PARTICIPANT_RE.match(s)
         if pm:
-            _add_hl(pm.group(2) or pm.group(1) or "")
+            _add_hl(_plain_label(pm.group(2)) or pm.group(1) or "")
             continue
-        em = _EDGE_RE.match(s)
-        if em:
-            # Prefer display labels; bare ids (F, C0) are not timeline targets.
-            _add_hl(em.group(2) or em.group(3) or "")
-            _add_hl(em.group(7) or em.group(8) or "")
-            continue
-        nm = _NODE_RE.match(s)
-        if nm:
-            _add_hl(
-                nm.group(2) or nm.group(3) or nm.group(4)
-                or nm.group(5) or ""
-            )
+        # Prefer display labels; bare ids (F, C0) are not timeline targets.
+        for _nid, label in _flow_line(s)[0]:
+            _add_hl(label)
     return found
 
 
@@ -45805,20 +46586,19 @@ def mermaid_block_html(
     if as_img:
         png = _svg_to_png_bytes(svg, fill=mermaid_palette(is_dark)["bg"])
         if png:
-            raw, iw, ih = png
+            raw, iw, _ih = png
             b64 = base64.b64encode(raw).decode("ascii")
             fig = (
+                # No height: Qt then keeps the shape of a picture wider than
+                # the chat (its max-width narrows the width only).
                 f'<img class="ai-mermaid-img" alt="mermaid diagram" '
-                f'width="{iw}" height="{ih}" '
+                f'width="{iw}" '
                 f'src="data:image/png;base64,{b64}">'
             )
         else:
             b64 = base64.b64encode(svg.encode("utf-8")).decode("ascii")
             wm = re.search(r'\bwidth="(\d+(?:\.\d+)?)"', svg)
-            hm = re.search(r'\bheight="(\d+(?:\.\d+)?)"', svg)
-            size_attr = ""
-            if wm and hm:
-                size_attr = f' width="{wm.group(1)}" height="{hm.group(1)}"'
+            size_attr = f' width="{wm.group(1)}"' if wm else ""
             fig = (
                 f'<img class="ai-mermaid-img" alt="mermaid diagram"{size_attr} '
                 f'src="data:image/svg+xml;base64,{b64}">'
@@ -45882,19 +46662,21 @@ def _parse_sequence(source: str) -> Tuple[List[Tuple[str, str]], Dict[str, int],
             continue
         pm = _PARTICIPANT_RE.match(line)
         if pm:
-            _ensure(pm.group(1), pm.group(2))
+            _ensure(pm.group(1), _plain_label(pm.group(2)))
             continue
         am = _ARROW_RE.match(line)
         if am:
             _ensure(am.group(1))
             _ensure(am.group(3))
-            rows.append(("arrow", am.group(1), am.group(3), am.group(2), am.group(4).strip()))
+            rows.append(("arrow", am.group(1), am.group(3), am.group(2), _plain_label(am.group(4))))
             continue
         nm = _NOTE_RE.match(line)
         if nm:
             who = nm.group(1).split(",")[0].strip()
+            if not who:
+                continue
             _ensure(who)
-            rows.append(("note", who, nm.group(2).strip()))
+            rows.append(("note", who, _plain_label(nm.group(2))))
     return participants, index, rows
 
 
@@ -46026,22 +46808,11 @@ def _parse_flowchart(
             continue
         if line.startswith("%%") or line.lower().startswith("style "):
             continue
-        em = _EDGE_RE.match(line)
-        if em:
-            _add_node(em.group(1), em.group(2) or em.group(3))
-            _add_node(em.group(6), em.group(7) or em.group(8))
-            edges.append((
-                em.group(1),
-                em.group(6),
-                (em.group(4) or em.group(5) or "").strip(),
-            ))
-            continue
-        nm = _NODE_RE.match(line)
-        if nm:
-            _add_node(
-                nm.group(1),
-                nm.group(2) or nm.group(3) or nm.group(4) or nm.group(5),
-            )
+        found, links = _flow_line(line)
+        for nid, label in found:
+            _add_node(nid, label)
+        for i, label in enumerate(links):
+            edges.append((found[i][0], found[i + 1][0], label))
     return nodes, order, edges
 
 
@@ -46246,6 +47017,9 @@ class OllamaCancelled(Exception):
 
 
 AI_MCP_LOG_FILENAME = "ai_mcp_messages.log"
+# Separator between the visible question and the Notebook digest that is
+# sent to the model only (same text as web AiAssistantPanel NB_SEP).
+_NB_CONTEXT_SEP = "\n\n---\nInvestigation context (this is exactly what is shared):\n\n"
 _MCP_LOG_LOCK = threading.Lock()
 _MCP_LOG_ENABLED = False
 
@@ -46346,8 +47120,10 @@ class _MermaidZoomDialog(QDialog):
             links.setOpenExternalLinks(False)
             links.setOpenLinks(False)
             links.setMaximumHeight(80)
+            link_fg = "#5b9bd5" if self._is_dark else "#0066CC"
             links.setHtml(
-                f"<html><body style=\"background:{pal['bg']};color:{pal['node_text']};\">"
+                f"<html><head><style>a{{color:{link_fg};}}</style></head>"
+                f"<body style=\"background:{pal['bg']};color:{pal['node_text']};\">"
                 f"{links_html}</body></html>"
             )
             if on_link:
@@ -48072,9 +48848,13 @@ def format_jump_time_token(value: Any) -> str:
         v = float(value)
     except (TypeError, ValueError):
         return str(value)
+    if not math.isfinite(v):
+        return str(value)
     if v.is_integer():
         return str(int(v))
-    return f"{v:g}"
+    # Shortest round-trip repr (1205000.5), like JS String(); ":g" gave
+    # "1.205e+06", which extract_jump_times cannot parse back.
+    return repr(v)
 
 
 def placed_cursor_times(cursors: Optional[Sequence[Any]] = None) -> List[float]:
@@ -48282,14 +49062,14 @@ def build_ai_user_message(
         reply_language=reply_language,
     )
     if meta:
-        parts.append("- Runtime metadata: " + json.dumps(meta, separators=(",", ":"), default=str))
+        parts.append("- Runtime metadata: " + json.dumps(meta, separators=(",", ":"), default=str, ensure_ascii=False))
     parts.append("")
     parts.append("### Analysis Findings")
     parts.append((findings_text or "No findings for the current scope.").rstrip())
     parts.append("")
     if metrics:
         parts.append("### Extracted Relevant Metrics")
-        parts.append(json.dumps(metrics, indent=2, default=str))
+        parts.append(json.dumps(metrics, indent=2, default=str, ensure_ascii=False))
         parts.append("")
     parts.append("### User Question")
     parts.append(query.strip())
@@ -48303,8 +49083,12 @@ def build_ai_user_message(
 _JUMP_RE = re.compile(r"jump:([0-9]+(?:\.[0-9]+)?)")
 _RANGE_RE = re.compile(r"range:([0-9]+(?:\.[0-9]+)?)/([0-9]+(?:\.[0-9]+)?)")
 _MD_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
-_MD_BOLD_RE = re.compile(r"(\*\*|__)(.+?)\1")
-_MD_ITALIC_RE = re.compile(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)|(?<!_)_(?!_)(.+?)(?<!_)_(?!_)")
+# An underscore inside a word (Sensor_Task_A) is part of the name, not a mark.
+_MD_BOLD_RE = re.compile(
+    r"\*\*(.+?)\*\*|(?<![A-Za-z0-9_])__(.+?)__(?![A-Za-z0-9_])")
+_MD_ITALIC_RE = re.compile(
+    r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)"
+    r"|(?<![A-Za-z0-9_])_(?!_)(.+?)(?<!_)_(?![A-Za-z0-9_])")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 
 
@@ -48401,7 +49185,8 @@ def _md_inline_to_html_escaped(text: str) -> str:
             seglast = lm.end()
         buf.append(html.escape(seg[seglast:]))
         chunk = "".join(buf)
-        chunk = _MD_BOLD_RE.sub(lambda m: f"<strong>{m.group(2)}</strong>", chunk)
+        chunk = _MD_BOLD_RE.sub(
+            lambda m: f"<strong>{m.group(1) or m.group(2)}</strong>", chunk)
 
         def _ital(m: re.Match) -> str:
             body = m.group(1) if m.group(1) is not None else m.group(2)
@@ -48688,14 +49473,12 @@ def _ai_fold_toggle_html(
     level = 2 if depth >= 2 else 1
     if level <= 1:
         color = "#c5d0dc" if is_dark else "#333333"
-        size = "12px"
     else:
         color = "#a8b4c4" if is_dark else "#555555"
-        size = "11px"
     return (
         f'<p style="margin:2px 0;">'
         f'<a class="ai-fold-toggle ai-fold-toggle-l{level}" href="{_btf_fold_href(action, fold_id)}" '
-        f'style="color:{color};text-decoration:none;font-weight:600;font-size:{size};">'
+        f'style="color:{color};text-decoration:none;font-weight:600;">'
         f"{mark} {title_html}</a></p>"
     )
 
@@ -48737,6 +49520,11 @@ def parse_btf_fold_href(href: str) -> Tuple[str, str]:
     if not m:
         return "", ""
     return m.group(1).lower(), urllib.parse.unquote(m.group(2) or "")
+
+
+# The first line of a diagram; prose may begin with "Graph …" as well.
+_BARE_MERMAID_RE = re.compile(
+    r"^(?:(?:graph|flowchart)\s+(?:TB|TD|BT|RL|LR)\b|sequencediagram$)", re.I)
 
 
 def markdown_to_safe_html(
@@ -48801,7 +49589,7 @@ def markdown_to_safe_html(
             continue
 
         # Models often omit ```mermaid; bare graph/flowchart/sequenceDiagram.
-        if re.match(r"^(graph|flowchart|sequencediagram)\b", stripped, re.I):
+        if _BARE_MERMAID_RE.match(stripped):
             _flush_para(para)
             code_lines = []
             while i < n:
@@ -49077,7 +49865,7 @@ def _ai_log_style(is_dark: bool = True) -> str:
         fam = str(_get_sans_font_family() or "Arial").replace("'", "")
     except Exception:
         fam = "Arial"
-    # Font sizes use CSS keyword scales (xx-small … large), NOT px. QTextBrowser
+    # Font sizes use CSS keyword scales (small … large), NOT px. QTextBrowser
     # resolves keywords against the widget's current base font, so Ctrl+Wheel
     # zoom and the Settings UI-font size scale the whole reply — inline `code`
     # (task-name / phrase highlights), headings and fold labels included. An
@@ -49095,11 +49883,12 @@ def _ai_log_style(is_dark: bool = True) -> str:
         "p code,li code{background:rgba(127,127,127,0.18);padding:1px 4px;border-radius:3px;}"
         f"blockquote{{margin:6px 0;padding:4px 10px;border-left:3px solid {link};"
         f"color:{quote};}}"
-        f"hr{{border:none;border-top:1px solid {hr};margin:8px 0;}}"
+        # Qt draws the line in the background color, whatever the border says.
+        f"hr{{border:none;border-top:1px solid {hr};background-color:{hr};margin:8px 0;}}"
         f"a{{color:{link};}}"
         "a.ai-fold-toggle{text-decoration:none;font-weight:600;}"
-        "a.ai-fold-toggle-l1{font-size:small;}"
-        "a.ai-fold-toggle-l2{font-size:x-small;}"
+        "a.ai-fold-toggle-l1{font-size:medium;}"
+        "a.ai-fold-toggle-l2{font-size:small;}"
         "table.ai-md-table{margin:8px 0;table-layout:fixed;}"
         "table.ai-turn{table-layout:fixed;}"
         "table.ai-ev-fold-box{table-layout:fixed;}"
@@ -49108,7 +49897,8 @@ def _ai_log_style(is_dark: bool = True) -> str:
         f".ai-role-user{{color:{user};}}"
         f".ai-role-assistant{{color:{asst};}}"
         f".ai-tool-card{{color:{tool};}}"
-        "img.ai-mermaid-img{max-width:100%;height:auto;border-radius:4px;}"
+        # Qt takes the percentage of the page, not of the box around it.
+        "img.ai-mermaid-img{max-width:90%;height:auto;border-radius:4px;}"
         "a.ai-mermaid-zoom,.ai-mermaid-zoom{cursor:zoom-in;text-decoration:none;}"
         ".ai-evidence-score{font-family:Menlo,Consolas,Monaco,'Courier New',monospace;}"
     )
@@ -49204,15 +49994,46 @@ def _tool_params_text(args: Any) -> str:
     )
 
 
+def _tool_card_box(body: str, *, light: bool, page: bool, pad: int = 8) -> str:
+    """The yellow card around tool calls. *page*: for an exported page."""
+    if page:
+        return (
+            '<div class="ai-tool-card" style="margin-top:8px;padding:8px 10px;'
+            'border-left:3px solid #c9a227;background:#fff8e8;color:#6b5508;">'
+            f"{body}</div>"
+        )
+    return (
+        '<table width="100%" cellspacing="0" cellpadding="0">'
+        f'<tr><td bgcolor="{"#fff8e8" if light else "#2a2418"}" class="ai-tool-card" '
+        f'style="border-left:3px solid #c9a227;padding:{pad}px 10px;">'
+        f"{body}</td></tr></table>"
+    )
+
+
+def _tool_fold_html(summary: str, fold_id: str, rows: str, *, opened: Set[str], light: bool, page: bool) -> str:
+    """A fold of a tool card: ``<details>`` in a page; Qt has none, so the
+    chat gets a title that opens it."""
+    if page:
+        return (
+            f'<details class="ai-tool-fold"><summary>{html.escape(summary)}'
+            f"</summary>{rows}</details>"
+        )
+    is_open = fold_id in opened
+    head = _ai_fold_toggle_html(
+        html.escape(summary), fold_id, expanded=is_open, is_dark=not light)
+    return head + rows if is_open else head
+
+
 def _tool_usage_summary_fold_html(
     tools: Sequence[Dict[str, Any]],
     labels: Dict[str, str],
     *,
     is_dark: bool = True,
     open_folds: Optional[Set[str]] = None,
+    undo_batch: str = "",
 ) -> str:
     """Collapsed "Tool usage · X calls / Y tools" fold — one per query.
-    Expands to ``name ×N`` + a short brief.
+    Expands to ``name ×N`` + a short brief. ``undo_batch`` adds "Undo" below.
     Lockstep with the ``queryMeta`` tool-usage block in AiAssistantPanel.vue."""
     summary = format_tool_usage_summary_line(tools, labels)
     groups = tool_usage_from_chat_tools(tools)["groups"]
@@ -49233,33 +50054,14 @@ def _tool_usage_summary_fold_html(
         if brief:
             rows.append(
                 f'<p style="margin:1px 0 4px 0;color:{st_color};'
-                f'font-size:x-small;">{html.escape(brief)}</p>'
+                f'font-size:small;">{html.escape(brief)}</p>'
             )
     body_rows = "".join(rows)
-    if not is_dark:
-        fold = (
-            f'<details class="ai-tool-fold"><summary>{html.escape(summary)}'
-            f"</summary>{body_rows}</details>"
-        )
-    elif fold_id in opened:
-        fold = _ai_fold_toggle_html(
-            html.escape(summary), fold_id, expanded=True, is_dark=is_dark
-        ) + body_rows
-    else:
-        fold = _ai_fold_toggle_html(
-            html.escape(summary), fold_id, expanded=False, is_dark=is_dark)
-    if not is_dark:
-        return (
-            '<div class="ai-tool-card" style="margin-top:6px;padding:6px 10px;'
-            'border-left:3px solid #c9a227;background:#fff8e8;color:#6b5508;">'
-            f"{fold}</div>"
-        )
-    return (
-        '<table width="100%" cellspacing="0" cellpadding="0">'
-        '<tr><td bgcolor="#2a2418" class="ai-tool-card" '
-        'style="border-left:3px solid #c9a227;padding:6px 10px;">'
-        f"{fold}</td></tr></table>"
-    )
+    fold = _tool_fold_html(
+        summary, fold_id, body_rows, opened=opened, light=not is_dark, page=False)
+    if undo_batch:
+        fold += f'<p><a href="btfaction:undo/{html.escape(undo_batch)}">Undo</a></p>'
+    return _tool_card_box(fold, light=not is_dark, page=False, pad=6)
 
 
 def _tool_cards_html(
@@ -49267,8 +50069,10 @@ def _tool_cards_html(
     batch_id: str,
     *,
     light: bool = False,
+    page: bool = False,
     open_folds: Optional[Set[str]] = None,
 ) -> str:
+    """The tools of one turn. *page*: for an exported page, not the chat."""
     if not tools:
         return ""
     rows: List[str] = []
@@ -49278,6 +50082,8 @@ def _tool_cards_html(
             status = str(t.get("status") or status)
             break
     st_color = "#6b7280" if light else "#8b98a8"
+    # Qt does not know "x-small" and would leave the text at full size.
+    small = "x-small" if page else "small"
     tool_list = [t for t in tools if isinstance(t, dict)]
     for t in tool_list:
         name = str(t.get("name") or "")
@@ -49292,14 +50098,14 @@ def _tool_cards_html(
         if params:
             rows.append(
                 f"<p style=\"margin:2px 0 4px 1.4em;color:{st_color};"
-                f"font-size:x-small;\">{html.escape(params)}</p>"
+                f"font-size:{small};\">{html.escape(params)}</p>"
             )
         if st_raw == "failed":
             detail = str(t.get("result") or t.get("error") or "").strip()
             if detail:
                 rows.append(
                     f"<p style=\"margin:2px 0 6px 1.2em;color:{st_color};"
-                    f"font-size:x-small;\">{html.escape(detail)}</p>"
+                    f"font-size:{small};\">{html.escape(detail)}</p>"
                 )
 
     # One batch-level action (Apply the whole batch once — not per tool),
@@ -49339,85 +50145,26 @@ def _tool_cards_html(
             if failed and detail:
                 fail_parts.append(
                     f'<p style="margin:2px 0 6px 1.2em;color:{st_color};'
-                    f'font-size:x-small;">{html.escape(detail)}</p>'
+                    f'font-size:{small};">{html.escape(detail)}</p>'
                 )
         name_rows = "".join(name_parts)
         # Failure reasons stay visible even when the fold is collapsed.
         fail_rows = "".join(fail_parts)
-        if light:
-            fold = (
-                f'<details class="ai-tool-fold">'
-                f"<summary>{html.escape(summary)}</summary>{name_rows}</details>"
-            )
-        elif fold_id in opened:
-            fold = _ai_fold_toggle_html(
-                html.escape(summary), fold_id, expanded=True, is_dark=not light
-            ) + name_rows
-        else:
-            fold = _ai_fold_toggle_html(
-                html.escape(summary), fold_id, expanded=False, is_dark=not light)
-        body = fold + fail_rows + actions
-        if light:
-            return (
-                '<div class="ai-tool-card" style="margin-top:8px;padding:8px 10px;'
-                'border-left:3px solid #c9a227;background:#fff8e8;color:#6b5508;">'
-                f"{body}</div>"
-            )
-        return (
-            '<table width="100%" cellspacing="0" cellpadding="0">'
-            '<tr><td bgcolor="#2a2418" class="ai-tool-card" '
-            'style="border-left:3px solid #c9a227;padding:8px 10px;">'
-            f"{body}</td></tr></table>"
-        )
+        fold = _tool_fold_html(
+            summary, fold_id, name_rows, opened=opened, light=light, page=page)
+        return _tool_card_box(fold + fail_rows + actions, light=light, page=page)
 
     # Pending batch still awaiting Apply/Skip: 2+ tools collapse into a fold
     # that is closed by default; a lone tool renders inline.
     if len(tool_list) < 2:
-        body = "".join(rows) + actions
-        if light:
-            return (
-                '<div class="ai-tool-card" style="margin-top:8px;padding:8px 10px;'
-                'border-left:3px solid #c9a227;background:#fff8e8;color:#6b5508;">'
-                f"{body}</div>"
-            )
-        return (
-            '<table width="100%" cellspacing="0" cellpadding="0">'
-            '<tr><td bgcolor="#2a2418" class="ai-tool-card" '
-            'style="border-left:3px solid #c9a227;padding:8px 10px;">'
-            f"{body}</td></tr></table>"
-        )
+        return _tool_card_box("".join(rows) + actions, light=light, page=page)
 
     summary = _tool_batch_summary(tools, batch_id)
     fold_id = _ev_fold_id(summary, batch_id or summary)
     opened = open_folds if isinstance(open_folds, set) else set()
-    if light:
-        fold = (
-            f'<details class="ai-tool-fold">'
-            f"<summary>{html.escape(summary)}</summary>"
-            f"{''.join(rows)}</details>"
-        )
-    elif fold_id in opened:
-        fold = (
-            _ai_fold_toggle_html(
-                html.escape(summary), fold_id, expanded=True, is_dark=not light)
-            + "".join(rows)
-        )
-    else:
-        fold = _ai_fold_toggle_html(
-            html.escape(summary), fold_id, expanded=False, is_dark=not light)
-    body = fold + actions
-    if light:
-        return (
-            '<div class="ai-tool-card" style="margin-top:8px;padding:8px 10px;'
-            'border-left:3px solid #c9a227;background:#fff8e8;color:#6b5508;">'
-            f"{body}</div>"
-        )
-    return (
-        '<table width="100%" cellspacing="0" cellpadding="0">'
-        '<tr><td bgcolor="#2a2418" class="ai-tool-card" '
-        'style="border-left:3px solid #c9a227;padding:8px 10px;">'
-        f"{body}</td></tr></table>"
-    )
+    fold = _tool_fold_html(
+        summary, fold_id, "".join(rows), opened=opened, light=light, page=page)
+    return _tool_card_box(fold + actions, light=light, page=page)
 
 
 # Visible role labels (panel + Save As). Keep in sync with aiMarkdown.js.
@@ -49490,8 +50237,13 @@ def _format_ai_log_html(
     embed_ev_toggle: bool = False,
     analysis_line: str = "",
     tool_usage_tools: Optional[Sequence[Dict[str, Any]]] = None,
+    undo_batch: str = "",
+    request_context_href: str = "",
 ) -> str:
     """One conversation turn as a self-contained table (Qt will not merge these).
+
+    ``request_context_href`` adds the "View request context" link under an
+    assistant reply (web ``.ai-view-context``).
 
     ``embed_ev_toggle`` is False for the live chat log: Expand/Collapse is a
     viewport-fixed QToolButton so wide Expand-all tables cannot push it aside.
@@ -49570,7 +50322,7 @@ def _format_ai_log_html(
         usage_html = _tool_usage_summary_fold_html(
             tool_usage_tools or [],
             evidence_panel_labels(response_language),
-            is_dark=is_dark, open_folds=open_folds,
+            is_dark=is_dark, open_folds=open_folds, undo_batch=undo_batch,
         )
         if usage_html:
             rows += (
@@ -49582,10 +50334,13 @@ def _format_ai_log_html(
     # cards look like the last line of the assistant answer.
     if body and is_user:
         # "Your prompt" hugs the right; "AI Assistant" stays left (web parity).
+        # Qt ignores the width of a table inside a table, so an empty column
+        # takes the rest.
         rows += (
-            '<tr><td style="padding:0;"><table align="right" width="82%" '
+            '<tr><td style="padding:0;"><table width="100%" '
             'cellspacing="0" cellpadding="0" style="table-layout:fixed;"><tr>'
-            f'<td class="ai-bubble" bgcolor="{bg}" '
+            '<td width="18%"></td>'
+            f'<td class="ai-bubble" width="82%" bgcolor="{bg}" '
             f'style="border:1px solid {bar};padding:8px 10px;color:{fg};">'
             f"{body}</td></tr></table></td></tr>"
         )
@@ -49599,6 +50354,12 @@ def _format_ai_log_html(
         rows += (
             f'<tr><td class="ai-tool-cards" style="padding:8px 0 0 0;">'
             f"{cards}</td></tr>"
+        )
+    if request_context_href and role == "assistant":
+        rows += (
+            f'<tr><td class="ai-view-context" style="padding:4px 0 0 0;'
+            f'font-size:small;"><a href="{html.escape(request_context_href)}">'
+            f"{html.escape(REQUEST_CONTEXT_LINK_LABEL)}</a></td></tr>"
         )
     return (
         f'<table class="ai-turn" width="100%" cellspacing="0" cellpadding="0" '
@@ -49615,8 +50376,10 @@ def _ai_log_document_html(
     is_dark: bool = True,
     open_folds: Optional[Set[str]] = None,
     closed_folds: Optional[Set[str]] = None,
+    undo_batch: str = "",
 ) -> str:
-    """Full conversation document for QTextBrowser.setHtml (avoids append merge)."""
+    """Full conversation document for QTextBrowser.setHtml (avoids append merge).
+    ``undo_batch``: a batch of the answer that "Undo" takes back."""
     if not entries:
         return ""
     # Once a query completes, collapse its turns to user -> "Analysis
@@ -49630,6 +50393,11 @@ def _ai_log_document_html(
             continue
         if parts:
             parts.append('<hr class="ai-turn-sep">')
+        ctx_href = (
+            request_context_href(idx)
+            if isinstance(entry, dict) and isinstance(entry.get("request_context"), dict)
+            else ""
+        )
         m = meta.get(idx)
         if m:
             parts.append(_format_ai_log_html(
@@ -49643,6 +50411,8 @@ def _ai_log_document_html(
                 closed_folds=closed_folds,
                 analysis_line=format_analysis_status(m["elapsed_s"], labels),
                 tool_usage_tools=m["tools"],
+                undo_batch=undo_batch if undo_batch in m["batch_ids"] else "",
+                request_context_href=ctx_href,
             ))
             continue
         # No per-round tool cards in the chat — only the consolidated
@@ -49656,8 +50426,23 @@ def _ai_log_document_html(
             is_dark=is_dark,
             open_folds=open_folds,
             closed_folds=closed_folds,
+            request_context_href=ctx_href,
         ))
     return f"<html><body>{''.join(parts)}</body></html>"
+
+
+_REQUEST_CONTEXT_HREF_RE = re.compile(r"btfctx:(?://)?view[/:](\d+)", re.IGNORECASE)
+
+
+def request_context_href(entry_index: int) -> str:
+    """Chat-log link that opens the request context of entry ``entry_index``."""
+    return f"btfctx:view/{int(entry_index)}"
+
+
+def parse_request_context_href(href: str) -> Optional[int]:
+    """Entry index from a ``btfctx:view/N`` link, or None."""
+    m = _REQUEST_CONTEXT_HREF_RE.search(str(href or ""))
+    return int(m.group(1)) if m else None
 
 
 def _ai_file_stamp() -> str:
@@ -49784,7 +50569,7 @@ def format_ai_conversation_html_body(
         cls = "user" if role == "user" else (
             "evidence" if role == "evidence" else "assistant")
         body = _ai_message_body_html(role, text, as_img=False, is_dark=False) if (text or "").strip() else ""
-        cards = _tool_cards_html(ai_entry_tools(entry), "", light=True)
+        cards = _tool_cards_html(ai_entry_tools(entry), "", light=True, page=True)
         label = ai_role_label(role, response_language)
         if role == "evidence":
             has_evidence = True
@@ -50919,8 +51704,14 @@ class _FlowLayout(QLayout):
 class _FlowChips(QWidget):
     """Chip row with height-for-width so wraps are not clipped in the AI dock."""
 
-    def __init__(self, parent: Optional[QWidget] = None, spacing: int = 4) -> None:
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        spacing: int = 4,
+        min_height: Optional[int] = None,
+    ) -> None:
         super().__init__(parent)
+        self._min_height = min_height
         self._flow = _FlowLayout(self, spacing=spacing)
         self.setSizePolicy(
             QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
@@ -50938,7 +51729,8 @@ class _FlowChips(QWidget):
     def minimumSizeHint(self) -> QSize:  # noqa: N802
         # Widest chip only — do not pin dock width to current wrap width.
         m = self._flow.minimumSize()
-        return QSize(max(64, m.width()), max(_AI_CHIP_MIN_HEIGHT, m.height()))
+        low = _AI_CHIP_MIN_HEIGHT if self._min_height is None else self._min_height
+        return QSize(max(64, m.width()), max(low, m.height()))
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -51254,20 +52046,24 @@ def _ai_log_frame_style(is_dark: bool = True) -> str:
         f"  border: 1px solid {c['border']};"
         "  border-radius: 9px;"
         "}"
+        # What is inside lets the frame's color through, so that it does not
+        # cover the rounded corners.
         "QScrollArea#aiIntentScroll {"
-        f"  background-color: {c['panel']};"
+        "  background: transparent;"
         "  border: none;"
         "}"
+        "QStackedWidget#aiLogStack,"
+        "QScrollArea#aiIntentScroll > QWidget,"
         "QScrollArea#aiIntentScroll > QWidget > QWidget {"
-        f"  background-color: {c['panel']};"
+        "  background: transparent;"
         "}"
         "QTextBrowser#aiLog {"
-        f"  background-color: {c['panel']};"
+        "  background: transparent;"
         f"  color: {c['text']};"
         "  border: none;"
         "}"
         "QWidget#aiIntentEmpty {"
-        f"  background-color: {c['panel']};"
+        "  background: transparent;"
         "}"
     )
 
@@ -51329,6 +52125,7 @@ def create_ai_assistant_panel(
     on_highlight: Optional[Callable[[str], None]] = None,
     on_open_stats: Optional[Callable[[str], None]] = None,
     on_execute_tools: Optional[Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]]] = None,
+    on_keep_undo: Optional[Callable[[bool], None]] = None,
     on_undo_tools: Optional[Callable[[], None]] = None,
     on_gui_state: Optional[Callable[[], Dict[str, Any]]] = None,
     get_loaded_tabs: Optional[Callable[[], List[Dict[str, Any]]]] = None,
@@ -51341,6 +52138,9 @@ def create_ai_assistant_panel(
     *get_loaded_tabs*: ``[{"index": int, "name": str}, ...]`` for Trace Compare.
     *build_compare_context*: ``(idx_a, idx_b) ->`` context dict like *get_context*
     with Trace Compare CSV in ``findings_text``.
+    *on_keep_undo*: called before a batch that changes the window, with whether
+    it belongs to the same answer as the last one; *on_undo_tools* puts the
+    window back as it was before that answer.
     """
 
     class _AiLanguageDialog(QDialog):
@@ -51496,6 +52296,9 @@ def create_ai_assistant_panel(
             self._tool_round = 0
             self._last_analysis_findings: List[Dict[str, Any]] = []
             self._pending_batches: Dict[str, Dict[str, Any]] = {}
+            # The batches "Undo" takes back: those of the last answer that did
+            # something to the window.
+            self._undo_batches: List[str] = []
             self._batch_seq = 0
             self._cost_meter: Dict[str, Any] = empty_cost_meter()
             self._cost_started = 0.0
@@ -51680,6 +52483,7 @@ def create_ai_assistant_panel(
             self._intent_context.setStyleSheet(
                 f"QLabel {{ color:#8a96a8; font-size:{_ui_px(11)}; padding:2px 0; }}")
             self._intent_prompt = QLabel(empty_state_message("no_ai"))
+            self._intent_prompt.setWordWrap(True)
             self._intent_prompt.setStyleSheet(
                 f"QLabel {{ color:#dbe2ea; font-size:{_ui_px(12)}; font-weight:600; padding:2px 0; }}")
             # Intent chip groups live inside the empty log (Web `.ai-log > .ai-empty`).
@@ -51734,6 +52538,7 @@ def create_ai_assistant_panel(
             self._log.horizontalScrollBar().valueChanged.connect(
                 lambda _v: self._sync_evidence_expand_btn())
             self._log_stack = QStackedWidget()
+            self._log_stack.setObjectName("aiLogStack")
             self._log_stack.setSizePolicy(
                 QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
             intent_scroll = QScrollArea()
@@ -51864,7 +52669,14 @@ def create_ai_assistant_panel(
             _nbc_clear.setCursor(Qt.CursorShape.PointingHandCursor)
             _nbc_clear.setToolTip("Stop sending Notebook context with new questions")
             _nbc_clear.clicked.connect(self.clear_notebook_collab)
-            _nbc_row.addWidget(self._nb_collab_lbl, 1)
+            # Real labels: a rich-text QLabel ignores the border, padding and
+            # margin of a <span>, so chips written as HTML ran into each other.
+            self._nb_collab_chips = _FlowChips(spacing=4, min_height=0)
+            _nbc_text = QVBoxLayout()
+            _nbc_text.setSpacing(4)
+            _nbc_text.addWidget(self._nb_collab_lbl)
+            _nbc_text.addWidget(self._nb_collab_chips)
+            _nbc_row.addLayout(_nbc_text, 1)
             _nbc_row.addWidget(_nbc_clear, 0, Qt.AlignmentFlag.AlignTop)
             _nbc_col.addLayout(_nbc_row)
             self._nb_collab_toggle = QToolButton()
@@ -52023,6 +52835,7 @@ def create_ai_assistant_panel(
             self._refresh_intent_landing()
 
             self._tool_bar = QWidget()
+            self._tool_bar.setObjectName("aiToolActions")
             tool_row = QHBoxLayout(self._tool_bar)
             tool_row.setContentsMargins(0, 0, 0, 0)
             tool_row.setSpacing(6)
@@ -52462,12 +53275,15 @@ def create_ai_assistant_panel(
             return True
 
         def _mermaid_img_local_pos(self, view_pos) -> Optional[Tuple[float, float]]:
+            """*view_pos* in the units of the diagram under it (drawn smaller
+            when it is wider than the chat)."""
             log = self._log
             cur = log.cursorForPosition(view_pos)
             block = cur.block()
             br = log.document().documentLayout().blockBoundingRect(block)
             it = block.begin()
             img_rect = None
+            scale = 1.0
             while not it.atEnd():
                 frag = it.fragment()
                 fmt = frag.charFormat()
@@ -52476,17 +53292,18 @@ def create_ai_assistant_panel(
                     tl = block.layout()
                     imgf = fmt.toImageFormat()
                     w = float(imgf.width() or 0)
-                    h = float(imgf.height() or 0)
-                    if w > 0 and h > 0 and tl is not None:
+                    if w > 0 and tl is not None:
                         for li in range(tl.lineCount()):
                             line = tl.lineAt(li)
                             if line.textStart() <= rel < line.textStart() + max(line.textLength(), 1):
                                 x1 = _qtextline_cursor_x(line, rel)
+                                shown = _qtextline_cursor_x(line, rel + 1) - x1
+                                scale = min(shown / w, 1.0) if shown > 0 else 1.0
                                 img_rect = QRectF(
                                     br.x() + line.x() + x1,
                                     br.y() + line.y(),
-                                    w,
-                                    h,
+                                    w * scale,
+                                    line.height(),
                                 )
                                 break
                     if img_rect is not None:
@@ -52499,16 +53316,17 @@ def create_ai_assistant_panel(
             if not img_rect.contains(doc_x, doc_y):
                 if img_rect.contains(float(view_pos.x()), float(view_pos.y())):
                     return (
-                        float(view_pos.x()) - img_rect.x(),
-                        float(view_pos.y()) - img_rect.y(),
+                        (float(view_pos.x()) - img_rect.x()) / scale,
+                        (float(view_pos.y()) - img_rect.y()) / scale,
                     )
                 return None
-            return doc_x - img_rect.x(), doc_y - img_rect.y()
+            return (doc_x - img_rect.x()) / scale, (doc_y - img_rect.y()) / scale
 
         def _active_ai_settings(self) -> Dict[str, str]:
             return resolve_ai_settings(self._settings_dict())
 
-        def _refresh_auth_chip(self) -> None:
+        def _auth_and_privacy_state(self) -> Tuple[Dict[str, str], str, Dict[str, Any], Dict[str, Any]]:
+            """(active settings, auth-chip text, auth status, privacy state)."""
             active = self._active_ai_settings()
             _id, label, _b, _m = ai_preset_info(active["preset"])
             st = ai_auth_status(
@@ -52518,7 +53336,6 @@ def create_ai_assistant_panel(
                 preset_id=active["preset"],
                 api_key_env=active.get("api_key_env", ""),
             )
-            self._auth_chip.setText(f"{label} · {st['label']}")
             cfg = self._settings_dict()
             priv = classify_trace_privacy(
                 endpoint_is_local=is_local_ai_host(active.get("base_url", "")),
@@ -52527,6 +53344,11 @@ def create_ai_assistant_panel(
                 sensitive=str(cfg.get("trace_sensitive", "")).lower()
                 in ("1", "true", "yes", "on"),
             )
+            return active, f"{label} · {st['label']}", st, priv
+
+        def _refresh_auth_chip(self) -> None:
+            active, auth_text, st, priv = self._auth_and_privacy_state()
+            self._auth_chip.setText(auth_text)
             self._privacy_chip.setText(format_privacy_chip(priv))
             self._privacy_chip.setToolTip(qt_wrap_tooltip(str(priv.get("note") or "")))
             needs = bool(st["needs_auth"]) or bool(getattr(self, "_auth_forced", False))
@@ -52762,6 +53584,11 @@ def create_ai_assistant_panel(
                 if m:
                     self._on_tool_action(m.group(1).lower(), urllib.parse.unquote(m.group(2)))
                 return
+            if scheme == "btfctx":
+                idx = parse_request_context_href(url.toString())
+                if idx is not None:
+                    self._show_request_context(idx)
+                return
             if scheme == "btfhyp":
                 action, hyp_id = parse_btf_hyp_href(url.toString())
                 if action:
@@ -52822,6 +53649,21 @@ def create_ai_assistant_panel(
                 return
             on_jump(value)
 
+        def _request_context_extra(self) -> Dict[str, Any]:
+            ctx = getattr(self, "_last_request_context", None)
+            return {"request_context": dict(ctx)} if isinstance(ctx, dict) else {}
+
+        def _show_request_context(self, entry_index: int) -> None:
+            """Web ``showRequestContext``: what the request behind this reply sent."""
+            entries = list(getattr(self, "_entries", None) or [])
+            entry = entries[entry_index] if 0 <= entry_index < len(entries) else None
+            ctx = entry.get("request_context") if isinstance(entry, dict) else None
+            if not isinstance(ctx, dict):
+                self._set_status(REQUEST_CONTEXT_MISSING_NOTE)
+                return
+            QMessageBox.information(
+                self, REQUEST_CONTEXT_LINK_LABEL, format_request_context_text(ctx))
+
         def _open_mermaid_zoom(self, source: str) -> None:
             dlg = _MermaidZoomDialog(
                 source, self, on_link=self._on_jump_link,
@@ -52835,27 +53677,27 @@ def create_ai_assistant_panel(
                     return str(bid)
             return ""
 
-        def _applied_batch_id(self) -> str:
-            for bid, batch in reversed(list(self._pending_batches.items())):
-                tools = batch.get("tools") or []
-                if any(str(t.get("status") or "") == "applied" for t in tools if isinstance(t, dict)):
-                    return str(bid)
-            return ""
+        def _undoable_batch_id(self) -> str:
+            batches = self._undo_batches
+            return batches[0] if applied_gui_tools(self._entries, batches) else ""
 
         def _refresh_tool_bar(self) -> None:
             bar = getattr(self, "_tool_bar", None)
             if bar is None:
                 return
             pending = self._pending_batch_id()
-            applied = self._applied_batch_id()
             has_cards = any(ai_entry_tools(e) for e in self._entries)
-            # In-log Apply/Skip/Undo cards are the primary chrome; keep this
-            # bar only as a fallback when a batch exists without a card.
-            show = bool(pending or applied) and not has_cards
-            self._apply_tools_btn.setVisible(bool(pending))
-            self._skip_tools_btn.setVisible(bool(pending))
-            self._undo_tools_btn.setVisible(bool(applied) and not pending)
-            bar.setVisible(show)
+            # "Undo" is in the answer's Tool Usage card; an answer that was
+            # stopped has no card, so it is offered here.
+            undo = self._undoable_batch_id()
+            _hidden, meta = plan_query_blocks(self._entries)
+            in_card = any(undo in m["batch_ids"] for m in meta.values())
+            show_undo = bool(undo) and not in_card and not self._busy
+            show_pending = bool(pending) and not has_cards
+            self._apply_tools_btn.setVisible(show_pending)
+            self._skip_tools_btn.setVisible(show_pending)
+            self._undo_tools_btn.setVisible(show_undo)
+            bar.setVisible(show_pending or show_undo)
 
         def _apply_pending_tools(self) -> None:
             bid = self._pending_batch_id()
@@ -52868,9 +53710,15 @@ def create_ai_assistant_panel(
                 self._on_tool_action("skip", bid)
 
         def _undo_last_tools(self) -> None:
-            bid = self._applied_batch_id()
+            bid = self._undoable_batch_id()
             if bid:
                 self._on_tool_action("undo", bid)
+
+        def drop_undo(self) -> None:
+            """The trace of the last actions was closed: nothing to undo."""
+            if self._undo_batches:
+                self._undo_batches = []
+                self._refresh_log(stick_bottom=False)
 
         def _reply_language(self) -> str:
             return str(self._settings_dict().get(
@@ -53047,6 +53895,7 @@ def create_ai_assistant_panel(
                 is_dark=bool(getattr(self, "_is_dark", True)),
                 open_folds=folds,
                 closed_folds=closed,
+                undo_batch=self._undoable_batch_id(),
             ))
             self._constrain_log_text_width()
             rid = int(getattr(self, "_log_scroll_restore_id", 0) or 0) + 1
@@ -53085,8 +53934,10 @@ def create_ai_assistant_panel(
             self._entries.clear()
             self._open_ev_folds = set()
             self._closed_ev_folds = set()
+            self._last_request_context = None
             self._chat_messages = []
             self._pending_batches.clear()
+            self._undo_batches = []
             self._tool_round = 0
             self._last_analysis_findings = []
             self._log.clear()
@@ -53225,6 +54076,7 @@ def create_ai_assistant_panel(
             by_id = {tid: (lab, prompt) for tid, lab, prompt in AI_TEMPLATE_QUESTIONS}
             for group_label, ids in AI_TEMPLATE_INTENT_GROUPS:
                 title = QLabel(group_label)
+                title.setObjectName("aiIntentTitle")
                 title.setStyleSheet(
                     f"QLabel {{ color:{c['muted']}; font-size:{_ui_px(11)}; "
                     f"padding:0 0 4px; }}")  # web `.ai-intent-group-label`
@@ -53369,8 +54221,17 @@ def create_ai_assistant_panel(
                     f"padding:8px 0 0; }}")
             groups = getattr(self, "_intent_groups", None)
             if groups is not None:
-                groups.setStyleSheet(_ai_intent_chip_style(dark))
-                # Style via host only; re-pin fixed chip sizes after QSS polish.
+                chip_ss = _ai_intent_chip_style(dark)
+                groups.setStyleSheet(chip_ss)
+                # The titles and rows were styled for the theme they were
+                # built in; the buttons get theirs from the rows. Re-pin the
+                # fixed chip sizes after QSS polish.
+                for title in groups.findChildren(QLabel, "aiIntentTitle"):
+                    title.setStyleSheet(
+                        f"QLabel {{ color:{c['muted']}; font-size:{_ui_px(11)}; "
+                        f"padding:0 0 4px; }}")
+                for row in groups.findChildren(QWidget, "aiIntentChipRow"):
+                    row.setStyleSheet(chip_ss)
                 for btn in groups.findChildren(QPushButton):
                     if btn.objectName() != "aiIntentChip":
                         continue
@@ -53731,6 +54592,7 @@ def create_ai_assistant_panel(
             if know_act is not None:
                 know_act.setEnabled(not busy)
             self.refresh_template_availability()
+            self._refresh_tool_bar()
             try:
                 self.busy_changed.emit(bool(busy))
             except RuntimeError:
@@ -53915,6 +54777,16 @@ def create_ai_assistant_panel(
                 return
             self._use_template("", prompt)
 
+        def ask_notebook(self, prompt: str, context_text: str = "") -> None:
+            """Web ``askNotebook``: ask ``prompt`` with the Notebook digest
+            folded into the *sent* message only — never the input box or the
+            user bubble — and redacted together with the query."""
+            prompt = str(prompt or "").strip()
+            if not prompt or self._busy:
+                return
+            self._pending_nb_context = str(context_text or "")
+            self.ask(prompt)
+
         # ---- §9/§10 Investigation Notebook collaboration --------------------
         def set_notebook_collab(
             self, header: Optional[Dict[str, Any]], *, digest: str = "",
@@ -53932,8 +54804,8 @@ def create_ai_assistant_panel(
             title = html.escape(str(h.get("investigation_title") or "Untitled"))
             chips = [str(h.get("status_label") or "")]
             if h.get("trace"):
-                chips.append(html.escape(str(h["trace"])))
-            chips.append(f"Scope: {html.escape(str(h.get('scope') or ''))}")
+                chips.append(str(h["trace"]))
+            chips.append(f"Scope: {h.get('scope') or ''}")
             ev = f"{int(h.get('evidence_count') or 0)} evidence"
             if h.get("selected_count"):
                 ev += f" · {int(h['selected_count'])} selected"
@@ -53949,26 +54821,41 @@ def create_ai_assistant_panel(
             _c = _ai_chrome_colors(self._is_dark)
             dim = _c["muted"]
             text_c = _c["text"]
-            chip_html = "".join(
-                f"<span style='border:1px solid {dim};border-radius:9px;"
-                f"padding:0 8px;color:{dim};margin-right:4px;'>" + html.escape(c)
-                + "</span>"
-                for c in chips if c)
+            _clear_layout(self._nb_collab_chips.layout())
+            for text in chips:
+                if text:
+                    self._add_nb_collab_chip(text, dim, dim)
             if h.get("stale_warning"):
-                chip_html += (
-                    "<span style='border:1px solid #c9a227;border-radius:9px;"
-                    "padding:0 8px;color:#e0a030;font-weight:600;'>&#9888; "
-                    + html.escape(str(h["stale_warning"])) + "</span>")
+                self._add_nb_collab_chip(
+                    f"\u26a0 {h['stale_warning']}", "#c9a227", "#e0a030", bold=True)
             self._nb_collab_lbl.setText(
                 f"<div style='font-size:{_ui_px(10)};letter-spacing:.05em;color:{dim};"
                 "text-transform:uppercase;'>Collaborating on</div>"
-                f"<div style='font-weight:650;font-size:{_ui_px(12)};margin:1px 0 4px;"
-                f"color:{text_c};'>{title}</div>"
-                f"<div>{chip_html}</div>")
+                f"<div style='font-weight:650;font-size:{_ui_px(12)};margin:1px 0 0;"
+                f"color:{text_c};'>{title}</div>")
             self._nb_collab_toggle.setVisible(bool(self._nb_collab_digest))
             self._nb_collab_digest_lbl.setVisible(False)
             self._nb_collab_toggle.setText("▸ What the AI receives")
             self._nb_collab_banner.show()
+
+        def _add_nb_collab_chip(
+            self, text: str, border: str, color: str, *, bold: bool = False,
+        ) -> None:
+            chip = QLabel()
+            chip.setObjectName("aiNbChip")
+            chip.setTextFormat(Qt.TextFormat.PlainText)
+            chip.setStyleSheet(
+                f"QLabel#aiNbChip{{border:1px solid {border};border-radius:9px;"
+                f"padding:1px 6px;color:{color};font-size:{_ui_px(11)};"
+                f"font-weight:{600 if bold else 400};}}")
+            chip.ensurePolished()
+            # A long file name must not widen the dock.
+            shown = chip.fontMetrics().elidedText(
+                text, Qt.TextElideMode.ElideMiddle, 240)
+            chip.setText(shown)
+            if shown != text:
+                chip.setToolTip(qt_wrap_tooltip(text))
+            self._nb_collab_chips.layout().addWidget(chip)
 
         def _toggle_notebook_collab_digest(self) -> None:
             show = not self._nb_collab_digest_lbl.isVisible()
@@ -54353,7 +55240,7 @@ def create_ai_assistant_panel(
                         name = str(h.get("hypothesis") or hid)
                         break
                 prompt = (
-                    f"Test hypothesis {name!r} (id={hid}). "
+                    f"Test hypothesis {json.dumps(name, ensure_ascii=False)} (id={hid}). "
                     "Preferred tools: investigate; correlate_events or "
                     "query_raw_metric for missing links; find_critical_path; "
                     "verify_claim; challenge_conclusion. Continue only if "
@@ -54536,9 +55423,19 @@ def create_ai_assistant_panel(
             self._log.setExtraSelections([sel])
             QTimer.singleShot(1400, lambda: self._log.setExtraSelections([]))
 
-        def _investigation_session_blob(self) -> str:
+        def _investigation_session_blob(self, *, saved_knowledge: bool = True) -> str:
+            payload = self._evidence_payload
+            entries = self._entries
+            if not saved_knowledge:
+                payload = without_saved_knowledge(payload)
+                if payload is not self._evidence_payload:
+                    text = format_evidence_panel_markdown(payload, self._reply_language())
+                    entries = [
+                        ("evidence", text) if ai_entry_role(e) == "evidence" else e
+                        for e in entries
+                    ]
             msgs = []
-            for e in self._entries:
+            for e in entries:
                 if isinstance(e, dict):
                     msg: Dict[str, Any] = {
                         "role": str(e.get("role") or ""),
@@ -54553,7 +55450,7 @@ def create_ai_assistant_panel(
                 elif isinstance(e, (list, tuple)) and len(e) >= 2:
                     msgs.append({"role": str(e[0] or ""), "content": str(e[1] or "")})
             return dump_investigation_session(
-                payload=self._evidence_payload,
+                payload=payload,
                 plan=self._investigation_plan,
                 messages=msgs,
             )
@@ -54589,6 +55486,7 @@ def create_ai_assistant_panel(
             if msgs and (replace or not self._entries):
                 if replace:
                     self._entries.clear()
+                    self._undo_batches = []
                 for m in msgs:
                     role = str(m.get("role") or "")
                     text = str(m.get("content") or "")
@@ -54624,11 +55522,12 @@ def create_ai_assistant_panel(
             self._apply_investigation_session(
                 parse_investigation_session(cfg.get("investigation_session")))
 
-        def workspace_ai_case(self) -> Optional[Dict[str, Any]]:
+        def workspace_ai_case(self, *, anonymize: bool = False) -> Optional[Dict[str, Any]]:
             """The AI investigation session as a JSON-serialisable dict for a
-            ``.btfw`` workspace, or None when there is no chat yet."""
+            ``.btfw`` workspace, or None when there is no chat yet.
+            ``anonymize`` leaves out what came from saved knowledge."""
             try:
-                blob = self._investigation_session_blob()
+                blob = self._investigation_session_blob(saved_knowledge=not anonymize)
                 parsed = parse_investigation_session(blob)
                 if not investigation_session_has_chat(parsed.get("messages") or []):
                     return None
@@ -54849,6 +55748,10 @@ def create_ai_assistant_panel(
                     current=finding,
                     user_catalog=self._user_historical_knowledge(),
                 )
+            saved = saved_knowledge_for_result(
+                res, prev, self._user_historical_knowledge())
+            if saved:
+                payload["historical_knowledge"] = saved
             payload = refresh_evidence_panel_next_steps(
                 payload,
                 loaded_tab_count=len(self._loaded_tabs() or []),
@@ -55116,7 +56019,7 @@ def create_ai_assistant_panel(
                     body = self._finalize_assistant_text(source)
                 except Exception:
                     body = source
-                self._append("assistant", body)
+                self._append("assistant", body, **self._request_context_extra())
             self._finish_investigation_plan()
             self._attach_response_validation(source)
             self._pin_evidence_log_entry()
@@ -55189,6 +56092,7 @@ def create_ai_assistant_panel(
                     self._maybe_linkify_assistant_text(text) if text else text,
                     tools=tools_norm,
                     batch_id=batch_id,
+                    **self._request_context_extra(),
                 )
                 if auto:
                     self._cleanup_worker()
@@ -55209,17 +56113,13 @@ def create_ai_assistant_panel(
                 self._apply_tool_batch(batch_id, skipped=False)
             elif action == "skip":
                 self._apply_tool_batch(batch_id, skipped=True)
-            elif action == "undo":
+            elif action == "undo" and batch_id in self._undo_batches:
                 if on_undo_tools:
                     on_undo_tools()
-                batch = self._pending_batches.get(batch_id)
-                if batch:
-                    for t in batch.get("tools") or []:
-                        t["status"] = "undone"
-                    idx = int(batch.get("entry_index", -1))
-                    if 0 <= idx < len(self._entries) and isinstance(self._entries[idx], dict):
-                        self._entries[idx]["tools"] = batch["tools"]
-                    self._refresh_log()
+                for t in applied_gui_tools(self._entries, self._undo_batches):
+                    t["status"] = "undone"
+                self._undo_batches = []
+                self._refresh_log(stick_bottom=False)
                 self._set_status("Reverted last AI GUI actions.")
 
         def _apply_tool_batch(self, batch_id: str, *, skipped: bool) -> None:
@@ -55235,6 +56135,15 @@ def create_ai_assistant_panel(
             elif on_execute_tools or any(is_export_tool(str(t.get("name") or "")) for t in tools):
                 host_tools = [t for t in tools if not is_export_tool(str(t.get("name") or ""))]
                 host_results: List[Dict[str, Any]] = []
+                if on_execute_tools and any(
+                    not t.get("error") and tool_mutates_gui(str(t.get("name") or ""))
+                    for t in host_tools
+                ):
+                    answer = last_answer_batch_ids(self._entries)
+                    same = any(b in answer for b in self._undo_batches)
+                    self._undo_batches = [*(self._undo_batches if same else []), batch_id]
+                    if on_keep_undo:
+                        on_keep_undo(same)
                 if host_tools and on_execute_tools:
                     try:
                         host_results = list(on_execute_tools(host_tools) or [])
@@ -55433,9 +56342,12 @@ def create_ai_assistant_panel(
 
             ctx = normalize_ai_context(ctx)
             active = resolve_ai_settings(cfg)
+            # §9 — fold the Notebook digest in before cloud privacy (web parity).
+            nb_context = str(getattr(self, "_pending_nb_context", "") or "")
+            full_query = f"{query}{_NB_CONTEXT_SEP}{nb_context}" if nb_context else query
             privacy = apply_cloud_privacy(
                 ctx.get("findings_text", ""),
-                query,
+                full_query,
                 endpoint_is_local=is_local_ai_host(active.get("base_url", "")),
                 redact_task_names=str(cfg.get("redact_task_names", "")).lower()
                 in ("1", "true", "yes", "on"),
@@ -55443,17 +56355,43 @@ def create_ai_assistant_panel(
                 in ("1", "true", "yes", "on"),
             )
             if privacy.get("blocked"):
+                self._pending_nb_context = ""
                 self._set_status(str(privacy.get("note") or "Cloud AI disabled."))
                 return
             ctx["findings_text"] = privacy.get("findings_text") or ctx.get("findings_text", "")
-            query = str(privacy.get("query") or query)
+            self._pending_nb_context = ""
+            sent_query = str(privacy.get("query") or full_query)
+            if nb_context:
+                cut = sent_query.find(_NB_CONTEXT_SEP)
+                shown = sent_query[:cut] if cut >= 0 else query
+            else:
+                shown = sent_query
+            query = sent_query
             self._last_failed_query = query
-            self._append("user", query)
+            self._append("user", shown)
             self._tool_round = 0
             self._last_analysis_findings = [
                 f for f in (ctx.get("findings") or []) if isinstance(f, dict)
             ]
             mode = self._context_mode()
+            inv_summary = investigation_context_summary(
+                getattr(self, "_evidence_payload", None))
+            _active, auth_text, _st, priv_state = self._auth_and_privacy_state()
+            findings_list = ctx.get("findings")
+            self._last_request_context = {
+                "mode": ai_context_mode_label(mode),
+                "language": str(cfg.get(
+                    "response_language", DEFAULT_AI_RESPONSE_LANGUAGE) or "English"),
+                "scope": str(ctx.get("scope") or "Full Trace"),
+                "filters": [str(f) for f in (ctx.get("filters") or []) if f],
+                "finding_count": (
+                    len(findings_list) if isinstance(findings_list, list) else 0),
+                "trace_time_unit": str(ctx.get("trace_time_unit") or ""),
+                "privacy": format_privacy_chip(priv_state),
+                "endpoint": auth_text,
+                "template": str(getattr(self, "_active_template_id", "") or ""),
+                "summary": inv_summary or "",
+            }
             prior = list(self._chat_messages)
             self._chat_messages = _build_chat_messages(
                 query,
@@ -55469,8 +56407,7 @@ def create_ai_assistant_panel(
                 ),
                 history=prior,
                 context_mode=mode,
-                investigation_summary=investigation_context_summary(
-                    getattr(self, "_evidence_payload", None)),
+                investigation_summary=inv_summary,
                 trace_time_unit=str(ctx.get("trace_time_unit") or ""),
             )
             self._set_busy(True)
@@ -55939,13 +56876,35 @@ def collect_worst_events(events: Sequence[dict], limit: int = 12) -> List[dict]:
     return ranked
 
 
+def _deadline_misses(
+    responses: Optional[Sequence[dict]], deadlines: Optional[dict], time_scale: str,
+) -> Iterator[Tuple[dict, float]]:
+    """The *responses* over their task's deadline, each with that limit.
+
+    Settings store deadlines in nanoseconds; durations and the limits given
+    here are in trace units.
+    """
+    limits: Dict[str, float] = {}
+    for ev in (responses or []) if deadlines else []:
+        mk = str(ev.get("mk") or "")
+        if mk not in limits:
+            limits[mk] = _from_ns(
+                _deadline_limit_ns(deadlines, mk, str(ev.get("task") or "")), time_scale)
+        if limits[mk] and int(ev.get("duration") or 0) > limits[mk]:
+            yield ev, limits[mk]
+
+
 def detect_timeline_anomalies(
     events: Sequence[dict],
     limit: int = 12,
     mutex_waits: Optional[Sequence[dict]] = None,
     deadlines: Optional[dict] = None,
+    time_scale: str = "ns",
 ) -> List[dict]:
-    """Flag long tails (mean+3σ or ≥ p99) and migration bursts."""
+    """Flag long tails (mean+3σ or ≥ p99), bursts and missed *deadlines* (ns).
+
+    *time_scale* is the unit of the event times (``trace.time_scale``).
+    """
     lim = max(1, min(40, int(limit or 12)))
     rows = [e for e in (events or []) if isinstance(e, dict)]
     flagged: List[dict] = []
@@ -55997,15 +56956,15 @@ def detect_timeline_anomalies(
         if float(best.get("duration") or 0) > 0:
             _add(best, f"longest {KIND_LABEL.get(kind, kind)} in scope")
 
-    bursts = _migration_bursts(rows)
+    bursts = _migration_bursts(rows, time_scale=time_scale)
     for ev in bursts:
         _add(ev, ev.get("reason") or "migration burst")
-    for ev in _kind_bursts(rows, "block", BURST_WINDOW_NS, 4, "preemption burst"):
+    for ev in _kind_bursts(rows, "block", BURST_WINDOW_NS, 4, "preemption burst", time_scale):
         _add(ev, ev.get("reason") or "preemption burst")
-    for ev in _kind_bursts(rows, "inter", BURST_WINDOW_NS, 4, "wakeup burst"):
+    for ev in _kind_bursts(rows, "inter", BURST_WINDOW_NS, 4, "wakeup burst", time_scale):
         _add(ev, ev.get("reason") or "wakeup burst")
     isr_rows = [e for e in rows if e.get("kind") == "exec" and _is_isr_name(e.get("task"))]
-    for ev in _kind_bursts(isr_rows, "exec", BURST_WINDOW_NS, 3, "ISR burst"):
+    for ev in _kind_bursts(isr_rows, "exec", BURST_WINDOW_NS, 3, "ISR burst", time_scale):
         item = dict(ev)
         item["kind"] = "isr"
         _add(item, ev.get("reason") or "ISR burst")
@@ -56054,20 +57013,11 @@ def detect_timeline_anomalies(
             item["task"] = best_w.get("waiter") or best_w.get("task")
             item["mk"] = best_w.get("waiter_mk") or best_w.get("mk")
             _add(item, f"mutex wait spike on {best_w.get('object') or 'mutex'}")
-    dl_map = {
-        str(k): int(v) for k, v in (deadlines or {}).items()
-        if int(v or 0) > 0
-    }
-    if dl_map:
-        for ev in resp_events:
-            mk = str(ev.get("mk") or "")
-            lim_ns = dl_map.get(mk) or dl_map.get(str(ev.get("task") or ""))
-            dur = int(ev.get("duration") or 0)
-            if not lim_ns or dur <= lim_ns:
-                continue
-            item = dict(ev)
-            item["kind"] = "deadline"
-            _add(item, f"deadline miss ({dur} > {lim_ns})")
+    for ev, limit_tu in _deadline_misses(resp_events, deadlines, time_scale):
+        item = dict(ev)
+        item["kind"] = "deadline"
+        _add(item, f"deadline miss ({_format_time(int(ev['duration']), time_scale)} > "
+                   f"{_format_time(limit_tu, time_scale)})")
     for ev in core_busy_anomalies(rows):
         _add(ev, ev.get("reason") or "CPU utilization spike")
     for ev in idle_gap_anomalies(rows):
@@ -56261,6 +57211,49 @@ def merge_incident_overlay_times(
         if len(out) >= lim:
             break
     return out
+
+
+def finding_task(finding: dict) -> str:
+    """The task a finding is about, or else the one it names first."""
+    named = _TASK_RE.search(f"{finding.get('title') or ''} {finding.get('text') or ''}")
+    return str(finding.get("task") or "").strip() or (named.group(1) if named else "")
+
+
+def finding_worst_event(finding: dict, events: Optional[Sequence[dict]]) -> Optional[dict]:
+    """The longest slice or off-CPU gap of the task a finding names first.
+
+    None for findings about anything else: a share or rate over the whole scope
+    has no single moment.
+    """
+    kind = FINDING_SECTION_MAP.get(str(finding.get("id") or ""))
+    if kind not in ("exec", "block"):
+        return None
+    task = finding_task(finding)
+    pool = [
+        e for e in events or []
+        if isinstance(e, dict) and e.get("kind") == kind and _event_matches_task(e, task)
+    ]
+    return max(pool, key=lambda e: float(e.get("duration") or 0), default=None)
+
+
+def incident_overlay_times(
+    findings: Optional[Sequence[dict]],
+    events: Optional[Sequence[dict]],
+    mutex_waits: Optional[Sequence[dict]] = None,
+    deadlines: Optional[dict] = None,
+    time_scale: str = "ns",
+) -> List[float]:
+    """Times the timeline marks: the findings', then the Timeline Anomalies table's."""
+    times = finding_overlay_times(findings)
+    for finding in findings or []:
+        if isinstance(finding, dict) and not finding_overlay_times([finding]):
+            worst = finding_worst_event(finding, events)
+            if worst is not None:
+                times.append(float(worst["jump_ns"]))
+    return merge_incident_overlay_times(
+        detect_timeline_anomalies(events or [], mutex_waits=mutex_waits, deadlines=deadlines,
+                                  time_scale=time_scale),
+        times)
 
 
 def task_inspector_line(
@@ -57812,7 +58805,10 @@ def _event_matches_task(ev: dict, task: str) -> bool:
     ) or t in str(ev.get("task") or "").lower()
 
 
-def _migration_bursts(events: Sequence[dict], window_ns: int = 1000) -> List[dict]:
+def _migration_bursts(
+    events: Sequence[dict], window_ns: int = BURST_WINDOW_NS, time_scale: str = "ns",
+) -> List[dict]:
+    window = _from_ns(window_ns, time_scale)
     by_mk: Dict[str, List[dict]] = {}
     for ev in events:
         if ev.get("kind") != "migration":
@@ -57828,7 +58824,7 @@ def _migration_bursts(events: Sequence[dict], window_ns: int = 1000) -> List[dic
             j = i
             while j + 1 < len(group) and (
                     float(group[j + 1].get("start") or 0)
-                    - float(group[i].get("start") or 0) <= window_ns):
+                    - float(group[i].get("start") or 0) <= window):
                 j += 1
             count = j - i + 1
             if count >= 3:
@@ -58048,13 +59044,17 @@ def harvest_mutex_holds(
 
 def pair_mutex_waits(
     holds: Sequence[dict], slack_ns: int = MUTEX_HANDOFF_SLACK_NS,
+    time_scale: str = "ns",
 ) -> List[dict]:
-    """Heuristic: the next distinct acquirer of a mutex waited out the prior hold."""
+    """Heuristic: the next distinct acquirer of a mutex waited out the prior hold.
+
+    *slack_ns* is real time; the holds are in *time_scale* units.
+    """
     by_obj: Dict[str, List[dict]] = {}
     for h in holds or []:
         if isinstance(h, dict):
             by_obj.setdefault(str(h.get("object") or ""), []).append(h)
-    slack = max(0, int(slack_ns or 0))
+    slack = _from_ns(max(0, int(slack_ns or 0)), time_scale)
     waits: List[dict] = []
     for obj, group in by_obj.items():
         group = sorted(group, key=lambda x: int(x.get("start") or 0))
@@ -58305,7 +59305,9 @@ def _kind_bursts(
     window_ns: int,
     min_count: int,
     label: str,
+    time_scale: str = "ns",
 ) -> List[dict]:
+    window = _from_ns(window_ns, time_scale)
     group = sorted(
         [e for e in events or [] if isinstance(e, dict) and e.get("kind") == kind],
         key=lambda e: float(e.get("start") or 0),
@@ -58318,7 +59320,7 @@ def _kind_bursts(
         j = i
         while j + 1 < len(group) and (
                 float(group[j + 1].get("start") or 0)
-                - float(group[i].get("start") or 0) <= window_ns):
+                - float(group[i].get("start") or 0) <= window):
             j += 1
         count = j - i + 1
         if count >= min_count:
@@ -59208,8 +60210,10 @@ def compare_analysis_tables(
     """
     evs_a = harvest_ux_events(trace_a, lo_a, hi_a)
     evs_b = harvest_ux_events(trace_b, lo_b, hi_b)
-    waits_a = pair_mutex_waits(harvest_mutex_holds(trace_a, lo_a, hi_a))
-    waits_b = pair_mutex_waits(harvest_mutex_holds(trace_b, lo_b, hi_b))
+    waits_a = pair_mutex_waits(
+        harvest_mutex_holds(trace_a, lo_a, hi_a), time_scale=trace_a.time_scale)
+    waits_b = pair_mutex_waits(
+        harvest_mutex_holds(trace_b, lo_b, hi_b), time_scale=trace_b.time_scale)
     ra = analyze_response_times(evs_a).get("rows") or []
     rb = analyze_response_times(evs_b).get("rows") or []
     by_a = {str(r.get("task") or r.get("mk")): r for r in ra}
@@ -59247,22 +60251,19 @@ def compare_analysis_tables(
             "name": name, "total_a": ta, "total_b": tb, "delta_ns": ta - tb,
         })
     mutex_rows.sort(key=lambda r: -abs(int(r.get("delta_ns") or 0)))
-    dl_map = {
-        str(k): int(v) for k, v in (deadlines or {}).items() if int(v or 0) > 0
-    }
-    misses_a = misses_b = 0
-    if dl_map:
-        for ev in analyze_response_times(evs_a).get("events") or []:
-            lim = dl_map.get(str(ev.get("mk") or "")) or dl_map.get(str(ev.get("task") or ""))
-            if lim and int(ev.get("duration") or 0) > lim:
-                misses_a += 1
-        for ev in analyze_response_times(evs_b).get("events") or []:
-            lim = dl_map.get(str(ev.get("mk") or "")) or dl_map.get(str(ev.get("task") or ""))
-            if lim and int(ev.get("duration") or 0) > lim:
-                misses_b += 1
+    scale_a = getattr(trace_a, "time_scale", None) or "ns"
+    scale_b = getattr(trace_b, "time_scale", None) or "ns"
+
+    def _misses(evs: Sequence[dict], scale: str) -> int:
+        if not deadlines:
+            return 0
+        responses = analyze_response_times(evs).get("events")
+        return sum(1 for _ in _deadline_misses(responses, deadlines, scale))
+
+    misses_a, misses_b = _misses(evs_a, scale_a), _misses(evs_b, scale_b)
     shared = recurring_patterns_across(
-        detect_timeline_anomalies(evs_a, 12, waits_a, dl_map),
-        detect_timeline_anomalies(evs_b, 12, waits_b, dl_map),
+        detect_timeline_anomalies(evs_a, 12, waits_a, deadlines, scale_a),
+        detect_timeline_anomalies(evs_b, 12, waits_b, deadlines, scale_b),
     )
     unlimited = row_limit is None
     n = 15
@@ -59348,49 +60349,14 @@ EVIDENCE_GLYPH = "\u2197"  # ↗
 # Tooltip for Evidence-affordance cells (Statistics / Findings / Compare).
 EVIDENCE_TOOLTIP = "Jump to Evidence (does not change Scope or Filters)"
 
-_TIME_TOKEN_RE = re.compile(
-    r"(?:jump:)?(\d+(?:\.\d+)?)\s*(ns|us|µs|μs|ms|s)?",
-    re.IGNORECASE,
-)
-
-_UNIT_NS = {
-    "": 1.0,
-    "ns": 1.0,
-    "us": 1_000.0,
-    "µs": 1_000.0,
-    "μs": 1_000.0,
-    "ms": 1_000_000.0,
-    "s": 1_000_000_000.0,
-}
-
 
 def parse_evidence_timestamps(*texts: str) -> List[int]:
-    """Extract candidate timestamps (ns) from free-form Evidence strings."""
-    out: List[int] = []
-    seen = set()
-    for text in texts:
-        blob = str(text or "")
-        for m in _TIME_TOKEN_RE.finditer(blob):
-            try:
-                value = float(m.group(1))
-            except (TypeError, ValueError):
-                continue
-            unit = (m.group(2) or "").lower()
-            # Bare integers in evidence_text are often counts, not times —
-            # only accept unitless values when tagged with jump: or clearly large.
-            raw = m.group(0)
-            if not unit and "jump:" not in raw.lower():
-                if value < 1_000_000:  # smaller than 1 ms as bare ns is ambiguous
-                    continue
-                scale = 1.0
-            else:
-                scale = _UNIT_NS.get(unit, 1.0)
-            ns = int(value * scale)
-            if ns in seen or ns < 0:
-                continue
-            seen.add(ns)
-            out.append(ns)
-    return out
+    """Timestamps written as ``jump:N`` (trace units) in Evidence strings.
+
+    Every other number is a duration ("Max 30.741 ms"), a count or a share.
+    """
+    return list(dict.fromkeys(
+        int(float(t)) for text in texts for t in _JUMP_RE.findall(str(text or ""))))
 
 
 def resolve_finding_evidence(
@@ -59434,6 +60400,7 @@ def resolve_finding_evidence(
         )
     )
 
+    worst = finding_worst_event(finding, events)
     scope = best_finding_scope(finding, events, time_min, time_max)
     task = str((scope or {}).get("task") or finding.get("task") or "").strip()
     mk = str((scope or {}).get("mk") or "").strip()
@@ -59447,7 +60414,13 @@ def resolve_finding_evidence(
         note = "Evidence timestamp from finding"
         if multi:
             note = "Representative (latest) Evidence among multiple samples"
-    elif scope is not None:
+    elif worst is not None:
+        ns = int(worst["jump_ns"])
+        task = str(worst.get("task") or "")
+        mk = str(worst.get("mk") or "")
+        what = "slice" if worst["kind"] == "exec" else "off-CPU gap"
+        note = f"Longest {what} of {task}"
+    elif scope is not None and finding_task(finding):
         # Fall back to mid-point of recommended episode — still no Scope change.
         lo = int(scope.get("lo") or 0)
         hi = int(scope.get("hi") or lo)
@@ -59949,7 +60922,7 @@ def format_percentile(value: Optional[float], scale: str, kind: str = "") -> str
         v = float(value)
     except (TypeError, ValueError):
         return "—"
-    if not v and v != 0:
+    if not math.isfinite(v):
         return "—"
     return _num_format_time_trim(v, scale)
 
@@ -59961,6 +60934,8 @@ def format_ratio_pct(ratio: Optional[float]) -> str:
         v = float(ratio)
     except (TypeError, ValueError):
         return "—"
+    if not math.isfinite(v):
+        return "—"
     return f"{v * 100:.1f}%"
 
 
@@ -59970,6 +60945,8 @@ def format_cpu_pct(pct: Optional[float]) -> str:
     try:
         v = float(pct)
     except (TypeError, ValueError):
+        return "—"
+    if not math.isfinite(v):
         return "—"
     if v >= 99.95:
         return "100%"
@@ -60247,13 +61224,19 @@ def empty_evidence_history() -> Dict[str, Any]:
     return {"entries": [], "index": -1}
 
 
+def _evidence_history_index(history: Dict[str, Any]) -> int:
+    """Current position; -1 when there is none (0 is the first entry)."""
+    idx = history.get("index")
+    return -1 if idx is None else int(idx)
+
+
 def push_evidence_entry(
     history: Optional[Dict[str, Any]],
     entry: Dict[str, Any],
 ) -> Dict[str, Any]:
     out = dict(history or empty_evidence_history())
     entries = list(out.get("entries") or [])
-    idx = int(out.get("index") or -1)
+    idx = _evidence_history_index(out)
     if idx >= 0 and idx < len(entries) - 1:
         entries = entries[: idx + 1]
     entries.append(dict(entry))
@@ -60265,7 +61248,7 @@ def push_evidence_entry(
 def evidence_nav_state(history: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     out = dict(history or empty_evidence_history())
     entries = list(out.get("entries") or [])
-    idx = int(out.get("index") or -1)
+    idx = _evidence_history_index(out)
     return {
         "can_back": idx > 0,
         "can_forward": 0 <= idx < len(entries) - 1,
@@ -60280,7 +61263,7 @@ def step_evidence_history(
 ) -> Dict[str, Any]:
     out = dict(history or empty_evidence_history())
     entries = list(out.get("entries") or [])
-    idx = int(out.get("index") or -1)
+    idx = _evidence_history_index(out)
     step = -1 if int(direction) < 0 else 1
     nxt = max(-1, min(len(entries) - 1, idx + step))
     out["index"] = nxt
@@ -60449,6 +61432,10 @@ SORT_LABELS = {
 
 
 def finding_category(finding: Dict[str, Any]) -> str:
+    # Interrupt latency text says "deadline-to-handler" and "jitter"; route by id
+    # so it is not mistaken for a task deadline or period finding.
+    if finding.get("id") == "irq_latency":
+        return "general"
     blob = f"{finding.get('title') or ''} {finding.get('text') or ''}".lower()
     if "migrat" in blob or "thrash" in blob or "bounce" in blob:
         return "migration"
@@ -61000,6 +61987,9 @@ RULE_CATALOG: Dict[str, RuleSpec] = {
         _spec("tick_health", "warning", "health", "period_instability",
               "TICK interval CV and large gaps vs the nominal period",
               "Trace Health (TICK)"),
+        _spec("irq_latency", "warning", "latency", "latency_outlier",
+              "observed interrupt deadline-to-handler p99/max vs a heuristic tail",
+              "Interrupt Latency"),
         _spec("missed_ticks", "warning", "health", "long_gap",
               "large TICK gaps vs the nominal period",
               "Trace Health (TICK)"),
@@ -63051,12 +64041,13 @@ def extract_notebook_proposal(text: Optional[str]) -> Optional[Dict[str, Any]]:
 NB_PROPOSAL_REPLY_TOKENS = 4096
 
 NB_PROPOSAL_TRUNCATED_HINT = (
-    "The AI's reply was cut off before the Notebook proposal finished. The "
-    "model likely hit its output limit or stopped early -- try a larger / "
-    "stronger model, shrink the request (narrower Scope, fewer findings, clear "
-    "a long chat), and for a local server make sure its context window is large "
-    "(Ollama: `OLLAMA_CONTEXT_LENGTH` / `num_ctx` >= 8192, and restart it). "
-    "Then run this action again."
+    # Same characters as web NB_PROPOSAL_TRUNCATED_HINT (’ — ≥).
+    "The AI’s reply was cut off before the Notebook proposal finished. The "
+    "model likely hit its output limit or stopped early — try a larger / "
+    "stronger model, shrink the request (narrower Scope, fewer findings, "
+    "clear a long chat), and for a local server make sure its context window "
+    "is large (Ollama: `OLLAMA_CONTEXT_LENGTH` / `num_ctx` ≥ 8192, and "
+    "restart it). Then run this action again."
 )
 
 
@@ -63781,12 +64772,14 @@ def _compact_summary(summary: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 # --------------------------------------------------------------------------
 def estimate_tokens(package: Dict[str, Any]) -> int:
     """Rough token estimate for the serialised package (~4 chars/token)."""
-    text = json.dumps(package, ensure_ascii=False, sort_keys=True)
+    # Compact separators, like web JSON.stringify(sortKeys(pkg)).
+    text = json.dumps(package, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return max(1, (len(text) + 3) // 4)
 
 
 def evidence_package_size(package: Dict[str, Any]) -> Dict[str, int]:
-    text = json.dumps(package, ensure_ascii=False, sort_keys=True)
+    # Compact separators, like web JSON.stringify(sortKeys(pkg)).
+    text = json.dumps(package, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return {
         "bytes": len(text.encode("utf-8")),
         "chars": len(text),
@@ -63898,11 +64891,41 @@ def build_evidence_pack_zip(
 ANON_PREFIX = "Task-"
 
 
-def build_task_alias_map(names: Iterable[str]) -> Dict[str, str]:
-    """``{real_name: "Task-N"}`` for the unique, sorted, non-empty *names*."""
-    uniq = sorted({str(n).strip() for n in (names or [])
-                   if n is not None and str(n).strip()})
-    return {n: f"{ANON_PREFIX}{i}" for i, n in enumerate(uniq, 1)}
+def build_task_alias_map(names: Iterable[str],
+                         unscheduled: Iterable[str] = ()) -> Dict[str, str]:
+    """``{real_name: "Task-N"}`` for the unique, sorted, non-empty *names*.
+
+    *unscheduled* names (tasks that never ran) are numbered after them, so they
+    do not shift the aliases of the tasks on the timeline.
+    """
+    def _clean(items) -> set:
+        return {str(n).strip() for n in (items or [])
+                if n is not None and str(n).strip()}
+
+    uniq = _clean(names)
+    ordered = sorted(uniq) + sorted(_clean(unscheduled) - uniq)
+    return {n: f"{ANON_PREFIX}{i}" for i, n in enumerate(ordered, 1)}
+
+
+def trace_task_alias_map(trace: Any) -> Dict[str, str]:
+    """The alias map of a loaded trace, without IDLE / TICK.
+
+    Keyed on the **bare** task name (``Runner``, not ``Runner[1]``) — that is
+    the token that actually appears in the raw BTF text (``[0/0001]Runner``,
+    ``Runner[1]``, ``Runner(1)`` all contain it as a whole token), so an
+    embedded or sliced trace really gets rewritten.
+    """
+    def _bare_names(reprs) -> set:
+        names = set()
+        for raw in reprs:
+            nm = str(_parse_task_name(str(raw))[2] or "").strip()
+            if nm and not _is_idle_task_name(nm) and nm != "TICK":
+                names.add(nm)
+        return names
+
+    return build_task_alias_map(
+        _bare_names(getattr(trace, "task_repr", {}).values()),
+        _bare_names(_unscheduled_task_reprs(trace)))
 
 
 def _alias_regex(names: Iterable[str]):
@@ -63989,7 +65012,9 @@ def now_iso(when: Optional[datetime.datetime] = None) -> str:
     dt = when or datetime.datetime.now(datetime.timezone.utc)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=datetime.timezone.utc)
-    return dt.astimezone(datetime.timezone.utc).isoformat(timespec="seconds")
+    # "Z" suffix, as web nowIso() writes.
+    return (dt.astimezone(datetime.timezone.utc).isoformat(timespec="seconds")
+            .replace("+00:00", "Z"))
 
 
 def _dumps(obj: Any) -> bytes:
@@ -64469,7 +65494,9 @@ def workspace_trace_status(
                     "reason": "trace hash matches"}
         return {"embedded": embedded, "referenced": ref, "matches": False,
                 "reason": "trace content changed since the workspace was saved"}
-    if current_size is not None and int(current_size) != int(trace.get("size") or -1):
+    stored_size = trace.get("size")
+    stored_size = -1 if stored_size is None else int(stored_size)
+    if current_size is not None and int(current_size) != stored_size:
         return {"embedded": embedded, "referenced": ref, "matches": False,
                 "reason": "trace size changed since the workspace was saved"}
     return {"embedded": embedded, "referenced": ref, "matches": None,
@@ -64568,6 +65595,8 @@ def symptom_card(card_id: str) -> Optional[Dict[str, Any]]:
 def recommend_symptom_from_finding(finding: Optional[Dict[str, Any]]) -> Optional[str]:
     if not isinstance(finding, dict):
         return None
+    if finding.get("id") == "irq_latency":
+        return "unknown"
     blob = f"{finding.get('title') or ''} {finding.get('text') or ''}".lower()
     if any(k in blob for k in ("deadline", "budget", "miss")):
         return "deadline"
@@ -64749,7 +65778,14 @@ class _LoadProgressBridge(QObject):
 # ---------------------------------------------------------------------------
 
 class _ParseThread(QThread):
-    """Parses a BTF file in a background thread, emitting progress updates."""
+    """Parses a BTF file in a background thread, emitting progress updates.
+
+    Python's garbage collector stays off while it runs. PySide lets other
+    threads run while it is halfway through replacing an object that a widget
+    holds (``setStyle`` in the start-up theme pass, for one); a collection on
+    this thread then reads the freed reference and crashes the app. The
+    collector goes back on in the main thread, never in this one.
+    """
     done     = Signal(object)   # BtfTrace
     errored  = Signal(str)
     cancelled = Signal()
@@ -64758,6 +65794,31 @@ class _ParseThread(QThread):
     def __init__(self, path: str, parent: Optional[QObject] = None):
         super().__init__(parent)
         self._path = path
+        self._holds_gc = False
+
+    # Main thread only: parsers that keep the collector off, and whether it
+    # was on before the first of them.
+    _gc_holders = 0
+    _gc_was_on = False
+
+    def start(self, *args) -> None:
+        if not self._holds_gc:
+            self._holds_gc = True
+            if _ParseThread._gc_holders == 0:
+                _ParseThread._gc_was_on = gc.isenabled()
+                gc.disable()
+            _ParseThread._gc_holders += 1
+            self.finished.connect(self.release_gc)
+        super().start(*args)
+
+    def release_gc(self) -> None:
+        """Let the garbage collector run again (main thread, parser finished)."""
+        if not self._holds_gc or self.isRunning():
+            return
+        self._holds_gc = False
+        _ParseThread._gc_holders -= 1
+        if _ParseThread._gc_holders == 0 and _ParseThread._gc_was_on:
+            gc.enable()
 
     def run(self):
         try:
@@ -64806,6 +65867,12 @@ class _CursorButton(QPushButton):
             f"QPushButton:pressed {{ background: {pressed}; }}"
         )
 
+    def set_color(self, color: str) -> None:
+        """The colour goes with the cursor's number, which can move to another pill."""
+        if color != self._color:
+            self._color = color
+            self.update_style(self._is_dark)
+
     def update_style(self, is_dark: bool,
                      ui_font_size: int | None = None) -> None:
         self._is_dark = is_dark
@@ -64846,6 +65913,12 @@ class _CursorDeleteButton(QPushButton):
             f"QPushButton:pressed {{ background: {pressed}; }}"
         )
 
+    def set_color(self, color: str) -> None:
+        """The colour goes with the cursor's number, which can move to another pill."""
+        if color != self._color:
+            self._color = color
+            self.update_style(self._is_dark)
+
     def update_style(self, is_dark: bool,
                      ui_font_size: int | None = None) -> None:
         self._is_dark = is_dark
@@ -64854,6 +65927,46 @@ class _CursorDeleteButton(QPushButton):
         self.setStyleSheet(self._make_style(self._color, is_dark=is_dark,
                                             ui_font_size=self._ui_font_size))
 
+class _ElidedLabel(QLabel):
+    """A status bar text that ends in "…" when it gets less room than it wants."""
+
+    LEAST_W = 120   # cut to this before the cursor times are
+
+    def __init__(self, text: str = "", parent: Optional[QWidget] = None) -> None:
+        super().__init__(text, parent)
+        self._cap: Optional[int] = None
+
+    def set_width_cap(self, cap: Optional[int]) -> None:
+        if cap != self._cap:
+            self._cap = cap
+            self.updateGeometry()
+
+    def sizeHint(self) -> QSize:
+        hint = super().sizeHint()
+        return hint if self._cap is None else QSize(min(hint.width(), self._cap), hint.height())
+
+    def minimumSizeHint(self) -> QSize:
+        hint = self.sizeHint()
+        return QSize(min(hint.width(), self.LEAST_W), hint.height())
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        room = self.contentsRect()
+        shown = self.fontMetrics().elidedText(
+            self.text(), Qt.TextElideMode.ElideRight, room.width())
+        self.style().drawItemText(
+            painter, room, int(self.alignment()), self.palette(),
+            self.isEnabled(), shown, self.foregroundRole())
+
+
+def _capped_width(wants: Sequence[int], room: int) -> int:
+    """The one width the longest *wants* are cut to, so that all fit in *room*."""
+    left = sorted(wants)
+    while left and left[0] * len(left) <= room:
+        room -= left.pop(0)
+    return max(0, room // len(left)) if left else max(wants, default=0)
+
+
 class _CursorBarWidget(QWidget):
     """A row of per-cursor badge+delete pills in the status bar."""
     jump_requested          = Signal(int)   # ns - scroll timeline
@@ -64861,20 +65974,27 @@ class _CursorBarWidget(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._layout = QHBoxLayout(self)
-        self._layout.setContentsMargins(2, 0, 2, 0)
-        self._layout.setSpacing(4)
         # Each entry: (badge _CursorButton, del _CursorDeleteButton)
         self._pills: list = []
         self._delta_label: Optional[QLabel] = None
+        self._more_label: Optional[QLabel] = None
+        self._deltas: str = ""
+        self._times: List[str] = []   # "C1: 1.234 ms", in the order of _pills
         self._is_dark: bool = True
         self._ui_font_size: int = UI_FONT_SIZE
         self._time_decimals: int = 3
+        self._cap: Optional[int] = None
+
+    def set_width_cap(self, cap: Optional[int]) -> None:
+        """Give way to a status message: want no more than *cap* pixels."""
+        if cap != self._cap:
+            self._cap = cap
+            self.updateGeometry()
 
     def _delta_label_style(self) -> str:
         return (
             f"font-size:{_ui_font_stylesheet_size(self._ui_font_size)};"
-            f" font-family:\"{_get_fixed_font_family()}\"; padding:0 4px;"
+            f" font-family:\"{_get_fixed_font_family()}\"; padding:0;"
         )
 
     def update_theme(self, is_dark: bool,
@@ -64885,38 +66005,116 @@ class _CursorBarWidget(QWidget):
         for badge, del_btn in self._pills:
             badge.update_style(is_dark, self._ui_font_size)
             del_btn.update_style(is_dark, self._ui_font_size)
-        if self._delta_label is not None:
-            self._delta_label.setStyleSheet(self._delta_label_style())
+        for label in (self._delta_label, self._more_label):
+            if label is not None:
+                label.setStyleSheet(self._delta_label_style())
+        self._fit()
+
+    # ------------------------------------------------------------------
+    # Fitting: the status bar gives this widget less than it wants when the
+    # window is narrow.  The times stay readable as long as there is room (the
+    # distances are cut first), then only the names are left, then "…".
+    # ------------------------------------------------------------------
+
+    _DELETE_W = 18   # _CursorDeleteButton
+
+    def _text_w(self, text: str) -> int:
+        """Width of *text* in the fixed font of the pills."""
+        font = QFont(_get_fixed_font_family())
+        font.setPixelSize(max(1, int(self._ui_font_size)))
+        if self._pills:
+            self._pills[0][0].ensurePolished()
+            font = self._pills[0][0].font()
+        return QFontMetrics(font).horizontalAdvance(text)
+
+    def _badge_w(self, text: str) -> int:
+        return self._text_w(text) + 18   # padding 8 px, border 1 px
+
+    def _pills_w(self, texts: Sequence[str]) -> int:
+        return (sum(self._badge_w(t) + self._DELETE_W for t in texts)
+                + self._PILL_GAP * max(0, len(texts) - 1))
+
+    _PILL_GAP = 4
+    _DELTA_GAP = 14
+    _DELTA_MIN = 40
+
+    def sizeHint(self) -> QSize:
+        w = 0
+        if self._pills:
+            w = 4 + self._pills_w(self._times)
+            if self._deltas:
+                w += self._DELTA_GAP + self._text_w(self._deltas) + 1
+        if self._cap is not None:
+            w = min(w, max(self._cap, 0))
+        return QSize(w, super().sizeHint().height())
+
+    def times_width(self) -> int:
+        """What the pills need to show every time."""
+        return 4 + self._pills_w(self._times) if self._pills else 0
+
+    def minimumSizeHint(self) -> QSize:
+        hint = self.sizeHint()
+        return QSize(min(hint.width(), self.times_width()), hint.height())
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._fit()
+
+    def _fit(self) -> None:
+        """Lay the pills out in the width there is."""
+        if not self._pills:
+            return
+        right = self.width() - 2
+        h, top = 20, max(0, (self.height() - 20) // 2)
+        short = self._pills_w(self._times) > right - 2
+        names = [t.split(":", 1)[0] for t in self._times]
+        x, hidden = 2, []
+        for i, (badge, del_btn) in enumerate(self._pills):
+            text = names[i] if short else self._times[i]
+            w = self._badge_w(text)
+            more = (self._PILL_GAP + self._text_w("…")) if i < len(self._pills) - 1 else 0
+            fits = not hidden and (not short or x + w + self._DELETE_W + more <= right)
+            badge.setVisible(fits)
+            del_btn.setVisible(fits)
+            if not fits:
+                hidden.append(self._times[i])
+                continue
+            badge.setText(text)
+            badge.setToolTip(f"{self._times[i]} — click to jump to this cursor" if short
+                             else f"{names[i]}: click to jump to this cursor")
+            badge.setGeometry(x, top, w, h)
+            del_btn.setGeometry(x + w, top, self._DELETE_W, h)
+            x += w + self._DELETE_W + self._PILL_GAP
+        self._more_label.setVisible(bool(hidden))
+        if hidden:
+            self._more_label.setToolTip("\n".join(hidden))
+            self._more_label.setGeometry(x, 0, max(0, right - x), self.height())
+        x += self._DELTA_GAP - self._PILL_GAP
+        room = right - x
+        shown = bool(self._deltas) and not short and room >= self._DELTA_MIN
+        self._delta_label.setVisible(shown)
+        if shown:
+            self._delta_label.setText(self._delta_label.fontMetrics().elidedText(
+                self._deltas, Qt.TextElideMode.ElideRight, room))
+            self._delta_label.setToolTip(self._deltas.replace("   ", "\n"))
+            self._delta_label.setGeometry(x, 0, room, self.height())
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _clear_layout(self) -> None:
-        while self._layout.count():
-            item = self._layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+    def _clear(self) -> None:
+        for badge, del_btn in self._pills:
+            badge.hide()
+            del_btn.hide()
+            badge.deleteLater()
+            del_btn.deleteLater()
         self._pills.clear()
-        self._delta_label = None
-
-    def _make_pill(self, orig_idx: int, t: int, color: str) -> None:
-        """Create one badge+x pill and append to layout / _pills."""
-        badge = _CursorButton(f"C{orig_idx + 1}", color, is_dark=self._is_dark,
-                              ui_font_size=self._ui_font_size)
-        badge.setToolTip(f"C{orig_idx + 1}: click to jump to this cursor")
-        del_btn = _CursorDeleteButton(color, is_dark=self._is_dark,
-                                      ui_font_size=self._ui_font_size)
-        # Wire up signals (ns captured per pill)
-        ns_cap = t
-        badge.clicked.connect(
-            lambda checked=False, ns=ns_cap: self.jump_requested.emit(ns))
-        del_btn.clicked.connect(
-            lambda checked=False, ns=ns_cap: self.cursor_delete_requested.emit(ns))
-        self._layout.addWidget(badge)
-        self._layout.addWidget(del_btn)
-        self._layout.setSpacing(0)   # badge and x are flush; space injected via margin
-        self._pills.append((badge, del_btn))
+        self._times = []
+        self._deltas = ""
+        for label in (self._delta_label, self._more_label):
+            if label is not None:
+                label.hide()
 
     # ------------------------------------------------------------------
 
@@ -64924,72 +66122,47 @@ class _CursorBarWidget(QWidget):
         if time_decimals is not None:
             self._time_decimals = time_decimals
         if not times or trace is None:
-            if self._pills or self._delta_label is not None:
-                self._clear_layout()
+            if self._pills:
+                self._clear()
+                self.updateGeometry()
             return
 
         ts     = trace.time_scale
         colors = _cursor_colors(self._is_dark)
         sorted_pairs = sorted(enumerate(times), key=lambda x: x[1])
 
+        if self._delta_label is None:
+            self._delta_label = QLabel(self)
+            self._more_label = QLabel("…", self)
+            for label in (self._delta_label, self._more_label):
+                label.setStyleSheet(self._delta_label_style())
+
         if len(sorted_pairs) != len(self._pills):
-            # Cursor count changed - full rebuild.
-            self._clear_layout()
-            for i, (orig_idx, t) in enumerate(sorted_pairs):
+            self._clear()
+            for orig_idx, _t in sorted_pairs:
                 color = colors[orig_idx % len(colors)]
-                badge = _CursorButton(
-                    f"C{orig_idx + 1}: {_format_time(t, ts, decimals=self._time_decimals)}", color,
-                    is_dark=self._is_dark, ui_font_size=self._ui_font_size)
-                badge.setToolTip(f"C{orig_idx + 1}: click to jump to this cursor")
+                badge = _CursorButton("", color, is_dark=self._is_dark,
+                                      ui_font_size=self._ui_font_size, parent=self)
                 del_btn = _CursorDeleteButton(color, is_dark=self._is_dark,
-                                              ui_font_size=self._ui_font_size)
-                ns_cap = t
+                                              ui_font_size=self._ui_font_size, parent=self)
                 badge.clicked.connect(
-                    lambda checked=False, ns=ns_cap: self.jump_requested.emit(ns))
+                    lambda _=False, b=badge: self.jump_requested.emit(b.ns))
                 del_btn.clicked.connect(
-                    lambda checked=False, ns=ns_cap: self.cursor_delete_requested.emit(ns))
-                self._layout.addWidget(badge)
-                self._layout.addWidget(del_btn)
-                if i < len(sorted_pairs) - 1:
-                    spacer = QWidget()
-                    spacer.setFixedWidth(4)
-                    self._layout.addWidget(spacer)
+                    lambda _=False, b=del_btn: self.cursor_delete_requested.emit(b.ns))
                 self._pills.append((badge, del_btn))
-
-            if len(sorted_pairs) >= 2:
-                delta_parts = []
-                for i in range(1, len(sorted_pairs)):
-                    d = sorted_pairs[i][1] - sorted_pairs[i - 1][1]
-                    freq_str = f"{1e9 / d:.1f} Hz" if d > 0 else "\u221e Hz"
-                    delta_parts.append(f"\u0394{i}={_format_time(d, ts, decimals=self._time_decimals)} ({freq_str})")
-                dlbl = QLabel("   " + "   ".join(delta_parts))
-                dlbl.setStyleSheet(self._delta_label_style())
-                self._layout.addWidget(dlbl)
-                self._delta_label = dlbl
-        else:
-            # Same count - update text in-place (no widget churn).
-            for order, (orig_idx, t) in enumerate(sorted_pairs):
-                badge, del_btn = self._pills[order]
-                badge.setText(f"C{orig_idx + 1}: {_format_time(t, ts, decimals=self._time_decimals)}")
-                badge.setToolTip(f"C{orig_idx + 1}: click to jump to this cursor")
-                try:
-                    badge.clicked.disconnect()
-                    del_btn.clicked.disconnect()
-                except RuntimeError:
-                    pass
-                ns_cap = t
-                badge.clicked.connect(
-                    lambda checked=False, ns=ns_cap: self.jump_requested.emit(ns))
-                del_btn.clicked.connect(
-                    lambda checked=False, ns=ns_cap: self.cursor_delete_requested.emit(ns))
-
-            if self._delta_label is not None and len(sorted_pairs) >= 2:
-                delta_parts = []
-                for i in range(1, len(sorted_pairs)):
-                    d = sorted_pairs[i][1] - sorted_pairs[i - 1][1]
-                    freq_str = f"{1e9 / d:.1f} Hz" if d > 0 else "\u221e Hz"
-                    delta_parts.append(f"\u0394{i}={_format_time(d, ts, decimals=self._time_decimals)} ({freq_str})")
-                self._delta_label.setText("   " + "   ".join(delta_parts))
+        self._times = [
+            f"C{orig_idx + 1}: {_format_time(t, ts, decimals=self._time_decimals)}"
+            for orig_idx, t in sorted_pairs]
+        for (orig_idx, t), pill in zip(sorted_pairs, self._pills):
+            for button in pill:
+                button.ns = t
+                button.set_color(colors[orig_idx % len(colors)])
+        self._deltas = "   ".join(
+            f"\u0394{i}={_format_time(b - a, ts, decimals=self._time_decimals)}"
+            f" ({_cursor_delta_frequency(b - a, ts)})"
+            for i, ((_, a), (_, b)) in enumerate(zip(sorted_pairs, sorted_pairs[1:]), 1))
+        self.updateGeometry()
+        self._fit()
 
 # ---------------------------------------------------------------------------
 # Legend widget
@@ -65398,7 +66571,10 @@ class _LegendWidget(QWidget):
 
     @staticmethod
     def _swatch_icon(color: QColor, is_dark: bool) -> QIcon:
-        pix = QPixmap(14, 14)
+        ratio = _screen_raster_ratio()
+        side = max(1, int(round(14 * ratio)))
+        pix = QPixmap(side, side)
+        pix.setDevicePixelRatio(ratio)
         pix.fill(Qt.GlobalColor.transparent)
         p = QPainter(pix)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -65818,7 +66994,7 @@ class _ScatterWidget(QWidget):
         x0, x1 = min(xs), max(xs)
         y0, y1 = self._y_axis_bounds(ys)
         xspan = max(x1 - x0, 1)
-        yspan = max(y1 - y0, 1) if self._y_as_time else (self._chart_y(y1) - self._chart_y(y0))
+        yspan = (y1 - y0 if y1 > y0 else 1) if self._y_as_time else (self._chart_y(y1) - self._chart_y(y0))
         pw = w - ml - mr
         ph = h - mt - mb
         sx = [ml + int((x - x0) / xspan * pw) for x in xs]
@@ -65855,7 +67031,7 @@ class _ScatterWidget(QWidget):
         x0, x1 = min(xs), max(xs)
         y0, y1 = self._y_axis_bounds(ys)
         xspan = max(x1 - x0, 1)
-        yspan = max(y1 - y0, 1) if self._y_as_time else (self._chart_y(y1) - self._chart_y(y0))
+        yspan = (y1 - y0 if y1 > y0 else 1) if self._y_as_time else (self._chart_y(y1) - self._chart_y(y0))
 
         def sx(x): return ML + int((x - x0) / xspan * pw)
         def sy(y): return MT + ph - int((self._chart_y(y) - self._chart_y(y0)) / yspan * ph)
@@ -65889,7 +67065,7 @@ class _ScatterWidget(QWidget):
             val = self._chart_y_inverse(self._chart_y(y0) + (self._chart_y(y1) - self._chart_y(y0)) * fi / 4)
             gy  = MT + ph - int(fi / 4 * ph)
             if self._y_as_time:
-                lbl = _format_time(int(val), self._time_scale, decimals=1)
+                lbl = _format_time(_axis_time_value(val), self._time_scale, decimals=1)
             else:
                 lbl = _format_tag_value(val)
             p.drawText(QRect(0, gy - 8, ML - 4, 16), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, lbl)
@@ -66036,7 +67212,7 @@ class _ScatterWidget(QWidget):
         x0, x1 = min(xs), max(xs)
         y0, y1 = self._y_axis_bounds(ys)
         xspan = max(x1 - x0, 1)
-        yspan = max(y1 - y0, 1) if self._y_as_time else (self._chart_y(y1) - self._chart_y(y0))
+        yspan = (y1 - y0 if y1 > y0 else 1) if self._y_as_time else (self._chart_y(y1) - self._chart_y(y0))
 
         def sx(x): return ml + int((x - x0) / xspan * pw)
         def sy(y): return mt + ph - int((self._chart_y(y) - self._chart_y(y0)) / yspan * ph)
@@ -66359,13 +67535,20 @@ def _hist_build_caption(scale_mode: str, summary: dict, bin_spec: dict,
         parts.append("linear scale")
     if log_y:
         parts.append("log-scaled counts")
-    fmt = (lambda v: _format_time(int(v), time_scale, decimals=1)) if value_as_time else _format_tag_value
+    fmt = (lambda v: _format_time(_axis_time_value(v), time_scale, decimals=1)) if value_as_time else _format_tag_value
     parts.append(f"full range {fmt(summary['min'])}–{fmt(summary['max'])}")
     return " · ".join(parts)
 
+def _axis_time_value(val: float):
+    """Axis value in trace units: whole units, except sub-10-unit values keep
+    their fraction (e.g. interrupt latency in a us-scale trace) so ticks
+    do not all read 0."""
+    return val if abs(val) < 10 else int(val)
+
+
 def _hist_format_axis_value(val: float, time_scale: str, *, value_as_time: bool) -> str:
     if value_as_time:
-        return _format_time(int(val), time_scale, decimals=1)
+        return _format_time(_axis_time_value(val), time_scale, decimals=1)
     return _format_tag_value(val)
 
 def _hist_build_model(values: list, time_scale: str, scale_mode: str = "auto",
@@ -67009,6 +68192,10 @@ class _MetricsPlotDialog(QDialog):
             h = min(max(self.height(), 480), max_h)
             if w != self.width() or h != self.height():
                 self.resize(w, h)
+        self.share_plot_panes()
+
+    def share_plot_panes(self) -> None:
+        """Give the histogram 42 % of the height, at least 180 pixels."""
         spl = getattr(self, "_splitter", None)
         if spl is None:
             return
@@ -67047,13 +68234,7 @@ class _MetricsPlotDialog(QDialog):
         if not path:
             return
         try:
-            sz  = self._content.size()
-            gen = QSvgGenerator()
-            gen.setFileName(path)
-            gen.setSize(sz)
-            gen.setViewBox(QRectF(0, 0, sz.width(), sz.height()))
-            gen.setTitle(self._title)
-            gen.setDescription("Generated by BTFViewer")
+            gen = _svg_file(path, self._content.size(), self._title)
             with _svg_safe_app_style():
                 painter = QPainter(gen)
                 try:
@@ -67597,6 +68778,15 @@ class _StatsSortItem(QTableWidgetItem):
                 return a < b
             return str(a).lower() < str(b).lower()
         return super().__lt__(other)
+
+def _enable_stats_sorting(table: QTableWidget) -> None:
+    """Let header clicks sort *table*, which opens in the order it was filled.
+
+    Turning sorting on sorts at once by the column the header marks. That is
+    the first one, Z to A, unless it is told to mark none.
+    """
+    table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+    table.setSortingEnabled(True)
 
 class _StatsSectionGrip(QWidget):
     """Horizontal drag handle below a stats table to adjust its max height."""
@@ -68225,7 +69415,7 @@ class _TraceCompareDialog(QDialog):
             hdr = tbl.horizontalHeader()
             hdr.setSectionsClickable(True)
             hdr.setSortIndicatorShown(True)
-            tbl.setSortingEnabled(True)
+            _enable_stats_sorting(tbl)
             tbl.setWordWrap(False)
             if tbl is self._mig_table:
                 # Up to 16 columns — size to content and scroll horizontally.
@@ -68649,13 +69839,12 @@ class _TraceCompareDialog(QDialog):
             chart.set_rows(_paired_bar_items(tables.get('evidence', {}).get('_charts', {}).get(key, tables.get(key, [])), **options))
         for key, table in self._evidence_tables.items():
             rows = [[format_evidence_cell(key, v, i) for i, v in enumerate(row)] for row in tables.get('evidence', {}).get(key, [])]
-            table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
             self._fill_table(table, rows, fit_embedded=True)
             table.setSortingEnabled(False)
             for ri, raw in enumerate(tables.get('evidence', {}).get(key, [])):
                 for ci, value in enumerate(raw):
                     table.setItem(ri, ci, _StatsSortItem(rows[ri][ci], compare_cell_sort_key(value)))
-            table.setSortingEnabled(True)
+            _enable_stats_sorting(table)
         self._update_compare_strip(tables)
         if self._on_compare is not None:
             try:
@@ -70212,7 +71401,7 @@ def _apply_scope_banner(label: "QLabel", scoped: bool, badge: str, detail: str,
     label.setText(
         f'<span style="background:{badge_bg}; color:{badge_fg}; font-weight:700; '
         f'padding:2px 8px; border-radius:3px; letter-spacing:0.5px;">'
-        f'{badge.upper()}</span>&nbsp;&nbsp;'
+        f'&nbsp;{badge.upper()}&nbsp;</span>&nbsp;&nbsp;'
         f'<span style="color:{detail_fg};">{detail}</span>')
     margin = " margin-top: 2px;" if label.objectName() == "ciScopeBanner" else ""
     label.setStyleSheet(
@@ -70473,6 +71662,15 @@ class _CiComboBox(QComboBox):
         super().__init__(parent)
         self._popup_menu = None
 
+    def paintEvent(self, event):  # noqa: N802
+        """Qt draws no arrow in a ``::drop-down`` that has a style of its own."""
+        super().paintEvent(event)
+        text = QColor(_ci_chrome_colors(self)["text"] if self.isEnabled() else "#888888")
+        p = QPainter(self)
+        # The middle of the 16 px between the line and the border.
+        _paint_chevron(p, QPointF(self.width() - 9, self.height() / 2), "down", text)
+        p.end()
+
     def showPopup(self):  # noqa: N802
         self.hidePopup()
         menu = _ci_make_popup_menu(self)
@@ -70519,6 +71717,35 @@ class _CiComboBox(QComboBox):
 
     def _clear_popup_menu(self) -> None:
         self._popup_menu = None
+
+
+def _paint_chevron(p: QPainter, c: QPointF, way: str, color: QColor) -> None:
+    """A small arrow around *c* that points "down" or "right"."""
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(QPen(color, 1.5, Qt.PenStyle.SolidLine,
+                  Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    pts = ((-3.5, -1.75), (0.0, 1.75), (3.5, -1.75))
+    if way == "right":
+        pts = tuple((y, x) for x, y in pts)
+    p.drawPolyline(QPolygonF([QPointF(c.x() + x, c.y() + y) for x, y in pts]))
+    p.restore()
+
+
+class _CiTree(QTreeWidget):
+    """Draws its expand arrows itself: the native ones follow the look of the
+    system, so a light theme on a dark system had white ones on white."""
+
+    def drawBranches(self, painter, rect, index):  # noqa: N802
+        if not self.model().hasChildren(index):
+            return
+        c = _ci_chrome_colors(self)
+        selected = self.selectionModel().isSelected(index)
+        _paint_chevron(
+            painter,
+            QPointF(rect.right() + 1 - self.indentation() / 2, rect.center().y() + 0.5),
+            "down" if self.isExpanded(index) else "right",
+            QColor("#FFFFFF" if selected else c["dim"]))
 
 
 class _CiElideLabel(QLabel):
@@ -70596,8 +71823,8 @@ class _CorridorInspectorDialog(QDialog):
         self._sort_desc = True
         self._analysis_mode = "auto"
         self._scope_lo = self._scope_hi = None
-        self._scope_suffix = ""
-        self._scope_fit = False
+        # (lo, hi) of `show_range`, for an inspector without a timeline.
+        self._fixed_range: Optional[Tuple[int, int]] = None
         self._owner_tab_path: Optional[str] = None
         self._model: dict = {}
         self._selected = None
@@ -70675,6 +71902,7 @@ class _CorridorInspectorDialog(QDialog):
                    self._dir_combo, self._task_edit, self._bounce_btn):
             self._style_inspector_field(_w)
         self._pin_inspector_combo(self._scope_combo, 128)
+        self._pin_inspector_combo(self._top_combo, 108)
         self._pin_inspector_combo(self._dir_combo, 108)
         self._pin_inspector_bounce(self._bounce_btn)
         for _lbl in (scope_lbl, top_lbl, dir_lbl, task_lbl):
@@ -70803,7 +72031,7 @@ class _CorridorInspectorDialog(QDialog):
         fb.addStretch(1)
         lay.addWidget(self._filter_bar)
 
-        self._tree = QTreeWidget()
+        self._tree = _CiTree()
         self._tree.setObjectName("corridorInspectorTree")
         self._tree.setHeaderLabels([lab for _k, lab in _CORRIDOR_TREE_COLS])
         hdr_item = self._tree.headerItem()
@@ -70948,8 +72176,7 @@ class _CorridorInspectorDialog(QDialog):
             "Select a core path to inspect ping-pong, dwell, and handoff suspects.")
         self._card_empty.setWordWrap(True)
         self._card_empty.setStyleSheet(f"color:{_dim_css_color(self)};")
-        ev_btns = QHBoxLayout()
-        ev_btns.setContentsMargins(0, 4, 0, 0)
+        ev_btns = _FlowLayout(spacing=6)
         self._show_tl_btn = QPushButton("Focus this window")
         self._show_tl_btn.setToolTip(_CI_FOCUS_WINDOW_TIP)
         self._show_tl_btn.clicked.connect(self._on_show_events)
@@ -70960,7 +72187,6 @@ class _CorridorInspectorDialog(QDialog):
         ev_btns.addWidget(self._show_tl_btn)
         ev_btns.addWidget(self._inspect_ev_btn)
         ev_btns.addWidget(self._ask_ai_ev_btn)
-        ev_btns.addStretch(1)
         self._evidence_btns = QWidget()
         self._evidence_btns.setLayout(ev_btns)
         card_body = QWidget()
@@ -70990,6 +72216,14 @@ class _CorridorInspectorDialog(QDialog):
         info_lay.setSpacing(4)
         info_lay.addWidget(self._actions_wrap)
         info_lay.addWidget(self._card_panel, 1)
+        # With a large font or a small window, the page is taller than its pane.
+        self._info_scroll = QScrollArea()
+        self._info_scroll.setObjectName("ciInfoScroll")
+        self._info_scroll.setWidgetResizable(True)
+        self._info_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._info_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._info_scroll.setWidget(self._info_page)
 
         self._right_wrap = QWidget()
         self._right_wrap.setObjectName("ciRightPane")
@@ -71015,7 +72249,7 @@ class _CorridorInspectorDialog(QDialog):
         rv.addLayout(right_tabs)
         self._right_stack = QStackedWidget()
         self._right_stack.addWidget(self._chord)
-        self._right_stack.addWidget(self._info_page)
+        self._right_stack.addWidget(self._info_scroll)
         rv.addWidget(self._right_stack, 1)
         self._right_wrap.setMinimumWidth(_CI_SPLIT_PANE_MIN)
 
@@ -71263,7 +72497,7 @@ class _CorridorInspectorDialog(QDialog):
         if stack is None:
             return
         if self._right_pane == "info":
-            stack.setCurrentWidget(self._info_page)
+            stack.setCurrentWidget(self._info_scroll)
         else:
             stack.setCurrentWidget(self._chord)
 
@@ -71720,12 +72954,13 @@ class _CorridorInspectorDialog(QDialog):
                 gitem.setData(0, Qt.ItemDataRole.UserRole, _CiRef({"group": g["source"]}))
                 for col in range(1, len(_CORRIDOR_TREE_COLS)):
                     gitem.setTextAlignment(col, num_align)
+                # First: an item outside of the tree cannot be expanded.
+                self._tree.addTopLevelItem(gitem)
                 for c in g.get("corridors") or []:
                     child = self._make_corridor_item(c)
                     gitem.addChild(child)
                     if self._corridor_key(c) in self._expanded_corridors:
                         child.setExpanded(True)
-                self._tree.addTopLevelItem(gitem)
                 if g["source"] in self._expanded_groups:
                     gitem.setExpanded(True)
         else:
@@ -72103,6 +73338,8 @@ class _CorridorInspectorDialog(QDialog):
 
     def _visible_viewport_range(self):
         """Visible timeline window as (lo, hi, fit_mode)."""
+        if self._fixed_range is not None:
+            return (*self._fixed_range, False)
         wnd = self.parent()
         tab = getattr(wnd, "_active_tab", None) if wnd is not None else None
         view = getattr(tab, "view", None) if tab is not None else None
@@ -72116,6 +73353,11 @@ class _CorridorInspectorDialog(QDialog):
             except Exception:
                 pass
         return None, None, False
+
+    def show_range(self, lo: int, hi: int) -> None:
+        """Show ``lo … hi`` as if the timeline were zoomed there (snapshot)."""
+        self._fixed_range = (lo, hi)
+        self.refresh_scope()
 
     def _current_inspector_scope(self, mode: Optional[str] = None) -> dict:
         mode = mode or getattr(self, "_analysis_mode", "auto")
@@ -72171,8 +73413,6 @@ class _CorridorInspectorDialog(QDialog):
             self._refresh_scope_banner(scope)
             return
         self._scope_lo, self._scope_hi = lo, hi
-        self._scope_fit = False
-        self._scope_suffix = ""
         self._refresh_scope_banner(scope)
         self._rebuild()
 
@@ -72717,6 +73957,8 @@ def _build_workflow_analysis_findings(
     tick: dict,
     deadline_viols: Optional[dict] = None,
     time_scale: str = "ns",
+    irq_latency_rows: Optional[list] = None,
+    irq_latency_rejected: int = 0,
 ) -> List[dict]:
     """Return interpretive findings for the Statistics HTML report.
 
@@ -72958,6 +74200,68 @@ def _build_workflow_analysis_findings(
                 "See Trace Health (TICK) large-gap table.",
                 fid="missed_ticks",
             ))
+
+    # Interrupt latency (deadline-to-handler samples)
+    irq_summary = interrupt_latency_summary(list(irq_latency_rows or []))
+    irq_rejected = int(irq_latency_rejected or 0)
+    irq_rejected_note = format_interrupt_latency_rejected(irq_rejected)
+    if irq_summary:
+        worst_max = float(irq_summary["worst_max_ns"])
+        worst_p99 = float(irq_summary["worst_p99_ns"])
+        tail = worst_max >= 1_000_000.0 or worst_p99 >= 100_000.0
+        irq_text = (
+            f"{irq_summary['samples']} sample(s) across {irq_summary['groups']} "
+            f"core/IRQ group(s). Worst is {irq_summary['worst_core']} IRQ "
+            f"{irq_summary['worst_irq']}: p99="
+            f"{format_interrupt_latency_ns(worst_p99)}, max="
+            f"{format_interrupt_latency_ns(worst_max)}, jitter="
+            f"{format_interrupt_latency_ns(float(irq_summary['worst_jitter_ns']))}. "
+            "This is deadline-to-handler lateness, including interrupt masking. "
+            "The STI marker is the later trace-write time. See Interrupt Latency."
+        )
+        if irq_rejected_note:
+            irq_text = f"{irq_text} {irq_rejected_note}"
+        irq_limits = [
+            "Marker time is the trace-write time, not the interrupt entry.",
+            "A maximum is an observed maximum, not a guaranteed bound.",
+        ]
+        if irq_rejected_note:
+            irq_limits.append(irq_rejected_note)
+        findings.append(_finding(
+            "warning" if tail or irq_rejected else "info",
+            "Interrupt latency tail" if tail else "Interrupt latency samples",
+            irq_text,
+            fid="irq_latency",
+            inspect="Interrupt Latency",
+            confidence=(
+                "Medium — some interrupt_latency notes were excluded"
+                if irq_rejected else
+                "High — measured from interrupt_latency STI notes"
+            ),
+            comparison_basis=(
+                "observed p99/max vs 100 us / 1 ms heuristic; "
+                "not a guaranteed interrupt-latency bound"
+            ),
+            measured_values=[
+                {"name": "samples", "value": int(irq_summary["samples"]), "unit": ""},
+                {"name": "rejected", "value": irq_rejected, "unit": ""},
+                {"name": "p99", "value": interrupt_latency_round1(worst_p99), "unit": "ns"},
+                {"name": "max", "value": interrupt_latency_round1(worst_max), "unit": "ns",
+                 "sample_count": int(irq_summary["samples"])},
+            ],
+            limitations=irq_limits,
+        ))
+    elif irq_rejected_note:
+        findings.append(_finding(
+            "warning",
+            "Interrupt latency notes excluded",
+            f"{irq_rejected_note} No usable interrupt_latency samples remain. "
+            "See Interrupt Latency.",
+            fid="irq_latency",
+            inspect="Interrupt Latency",
+            confidence="Low — no parseable interrupt_latency notes",
+            limitations=[irq_rejected_note],
+        ))
 
     # Sync / mutex bounces
     bounce_objs = 0
@@ -74557,6 +75861,7 @@ class _StatsPanel(QWidget):
     section_collapsed_changed = Signal(dict)
     query_ai_requested = Signal(str, str)  # template_id, extra prompt text
     tag_representation_changed = Signal(str, str)  # channel, representation
+    rebuilt = Signal()  # new trace, scope or analysis settings
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -76318,6 +77623,16 @@ class _StatsPanel(QWidget):
                 return None
             title = f"{mk} — Kernel Switch Overhead{scope}"
             return title, pts, QColor(_core_color(mk))
+        if kind == "irq_latency":
+            parsed = parse_irq_latency_plot_key(mk)
+            if parsed is None:
+                return None
+            core, irq = parsed
+            pts = interrupt_latency_plot_points(trace, core, irq, lo, hi)
+            if not pts:
+                return None
+            title = f"{core} IRQ {irq} — Interrupt Latency{scope}"
+            return title, pts, QColor(_core_color(core))
         if kind == "concurrency":
             try:
                 n_active = int(mk)
@@ -76361,7 +77676,7 @@ class _StatsPanel(QWidget):
             return title, pts, color
         if kind == "mutex_wait":
             obj = self._plot_mutex_object or ""
-            waits = pair_mutex_waits(harvest_mutex_holds(trace, lo, hi))
+            waits = pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale)
             pts = _mutex_wait_plot_points(waits, mk, obj)
             if not pts:
                 return None
@@ -76637,8 +77952,8 @@ class _StatsPanel(QWidget):
         y_as_time = kind not in ("tag",)
         show_variability = kind in (
             "exec", "block", "inter", "response", "dispatch", "switch_overhead",
-            "activation", "ready_gap", "idle", "sync_hold", "mutex_wait",
-            "concurrency")
+            "irq_latency", "activation", "ready_gap", "idle", "sync_hold",
+            "mutex_wait", "concurrency")
         _on_click = self._on_plot_scatter_click
         if self._plot_dlg is not None:
             try:
@@ -76792,10 +78107,7 @@ class _StatsPanel(QWidget):
             dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
         except Exception:
             dpr = 1.0
-        px = max(1, int(round(10 * dpr)))
-        pm = _stats_chevron_icon(collapsed, self._is_dark).pixmap(px, px)
-        pm.setDevicePixelRatio(dpr)
-        return pm
+        return _stats_chevron_icon(collapsed, self._is_dark).pixmap(QSize(10, 10), dpr)
 
     def _update_section_header_icon(self, section_id: str) -> None:
         chev = self._section_chevrons.get(section_id)
@@ -77706,6 +79018,8 @@ class _StatsPanel(QWidget):
                        else ["Task", count_header, "Min", "Avg", "Max", "p95"])
         table = QTableWidget(len(rows), cols)
         if migrations:
+            # Both windows are in trace units, so their length depends on the trace.
+            scale = self._trace.time_scale
             _mig_header_tips = [
                 "Task display name",
                 "Migration count in the current statistics scope",
@@ -77713,8 +79027,10 @@ class _StatsPanel(QWidget):
                 "Average on-CPU slice duration before block, yield, or migration",
                 "Distinct cores used in scope",
                 "Core with the most active time in scope (share %)",
-                "Ping-pong migrations (A→B→A within 1 µs)",
-                "Migrations with an STI event within ±500 ns",
+                "Ping-pong migrations (A→B→A within "
+                f"{_format_time_trim(_MIGRATION_PING_PONG_WINDOW, scale)})",
+                "Migrations with an STI event within "
+                f"±{_format_time_trim(_MIGRATION_STI_WINDOW, scale)}",
                 "Average gap between leaving one core and running on the next (zero gaps excluded)",
                 "Average off-CPU gap across all of this task's slices, migrations included",
             ]
@@ -77970,7 +79286,7 @@ class _StatsPanel(QWidget):
 
         table.setWordWrap(False)
 
-        table.setSortingEnabled(True)
+        _enable_stats_sorting(table)
         if not migrations:
             for ci, h in enumerate(headers):
                 if h in ("p50", "p95", "p99"):
@@ -78041,7 +79357,7 @@ class _StatsPanel(QWidget):
         self._wire_stats_table_click_cursor(table)
         self._wire_stats_table_row_hover(table)
         table.resizeColumnsToContents()
-        table.setSortingEnabled(True)
+        _enable_stats_sorting(table)
         self._wrap_table_with_resizer(lay, table, section_id)
         return host
 
@@ -78188,7 +79504,7 @@ class _StatsPanel(QWidget):
         self._wire_stats_table_click_cursor(table)
         self._wire_stats_table_row_hover(table)
         table.resizeColumnsToContents()
-        table.setSortingEnabled(True)
+        _enable_stats_sorting(table)
         self._wrap_table_with_resizer(lay, table, section_id)
         return host
 
@@ -78270,7 +79586,7 @@ class _StatsPanel(QWidget):
         self._wire_stats_table_click_cursor(table)
         self._wire_stats_table_row_hover(table)
         table.resizeColumnsToContents()
-        table.setSortingEnabled(True)
+        _enable_stats_sorting(table)
         self._wrap_table_with_resizer(lay, table, "period")
         return host
 
@@ -78305,6 +79621,8 @@ class _StatsPanel(QWidget):
         def _set_selection(payload: dict) -> None:
             selected.clear()
             selected.update(payload or {})
+            # Showing a cell redraws the panel, so the choice outlives this table.
+            self._task_core_selection = (trace, dict(selected))
             mk = str(selected.get("mk") or "")
             task = str(selected.get("task") or mk)
             core = str(selected.get("core") or "")
@@ -78342,6 +79660,9 @@ class _StatsPanel(QWidget):
         btn_hl.clicked.connect(_on_highlight)
         btn_ft.clicked.connect(_on_filter)
         btn_mig.clicked.connect(_on_migrations)
+        kept_trace, kept = getattr(self, "_task_core_selection", (None, {}))
+        if kept_trace is trace and any(r.get("mk") == kept.get("mk") for r in rows):
+            _set_selection(kept)
 
         headers = ["Task"] + cores
         table = self._make_plain_stats_table(headers, ui_fs)
@@ -78405,7 +79726,7 @@ class _StatsPanel(QWidget):
         self._wire_stats_table_click_cursor(table)
         self._wire_stats_table_row_hover(table)
         table.resizeColumnsToContents()
-        table.setSortingEnabled(True)
+        _enable_stats_sorting(table)
         self._wrap_table_with_resizer(lay, table, "task_core")
         return host
 
@@ -78458,7 +79779,7 @@ class _StatsPanel(QWidget):
         self._wire_stats_table_click_cursor(table)
         self._wire_stats_table_row_hover(table)
         table.resizeColumnsToContents()
-        table.setSortingEnabled(True)
+        _enable_stats_sorting(table)
         self._wrap_table_with_resizer(lay, table, "wait_owner")
         return host
 
@@ -78519,7 +79840,7 @@ class _StatsPanel(QWidget):
         self._wire_stats_table_click_cursor(table)
         self._wire_stats_table_row_hover(table)
         table.resizeColumnsToContents()
-        table.setSortingEnabled(True)
+        _enable_stats_sorting(table)
         self._wrap_table_with_resizer(lay, table, "task_health")
         return host
 
@@ -78687,7 +80008,7 @@ class _StatsPanel(QWidget):
 
         table.setAlternatingRowColors(False)
         table.setWordWrap(False)
-        table.setSortingEnabled(True)
+        _enable_stats_sorting(table)
 
         table.setMouseTracking(True)
         table.viewport().setMouseTracking(True)
@@ -78777,27 +80098,67 @@ class _StatsPanel(QWidget):
             tick=tick,
             deadline_viols=dl_viols,
             time_scale=trace.time_scale,
+            irq_latency_rows=interrupt_latency_rows(trace, lo, hi),
+            irq_latency_rejected=interrupt_latency_rejected_count(trace, lo, hi),
         )
         findings = self._append_exec_anomaly_findings(findings, trace, lo, hi)
         return findings, scope_title
+
+    def incident_times(self) -> List[float]:
+        """Times of this scope's findings and anomalies, for the timeline markers."""
+        if self._trace is None:
+            return []
+        lo, hi = (self._stats_range() or (None, None))[:2]
+        findings, _scope = self.build_analysis_findings()
+        return incident_overlay_times(
+            findings,
+            self._ux_events(self._trace, lo, hi),
+            pair_mutex_waits(harvest_mutex_holds(self._trace, lo, hi), time_scale=self._trace.time_scale),
+            self._task_deadlines_ns,
+            self._trace.time_scale)
 
     def _on_export_anonymize_toggled(self, on: bool) -> None:
         """Footer 'Anonymize' check box → per-export task-name redaction."""
         self._export_anonymize = bool(on)
 
-    def _make_export_anonymizer(self):
-        """Return ``(fn, active)`` — ``fn`` maps task names to stable Task-N
-        aliases when ``report --anonymize`` is set, else identity."""
+    def _export_alias_map(self) -> dict:
+        """``{"Name[id]": "Task-N"}`` when anonymizing, else empty."""
         trace = self._trace
         if not getattr(self, "_export_anonymize", False) or trace is None:
-            return (lambda v: v), False
+            return {}
         names = set()
         for raw in getattr(trace, "task_repr", {}).values():
             nm = _task_display_name(str(raw))
             if nm and not _is_idle_task_name(nm) and nm != "TICK":
                 names.add(nm)
-        amap = {nm: f"Task-{i}" for i, nm in enumerate(sorted(names), 1)}
-        ordered = sorted(names, key=len, reverse=True)
+        unscheduled = set()
+        for raw in _unscheduled_task_reprs(trace):
+            nm = _task_display_name(str(raw))
+            if nm and not _is_idle_task_name(nm) and nm != "TICK":
+                unscheduled.add(nm)
+        # Tasks that never ran are numbered last (see build_task_alias_map).
+        numbered = sorted(names) + sorted(unscheduled - names)
+        return {nm: f"Task-{i}" for i, nm in enumerate(numbered, 1)}
+
+    def _make_notebook_anonymizer(self):
+        """``fn(value)`` for Notebook content, identity unless anonymizing.
+
+        People and the AI also write a task by its bare name, which the
+        ``Name[id]`` replacement would miss. It gets the alias of its (first)
+        ``Name[id]``.
+        """
+        amap = self._export_alias_map()
+        for nm, alias in list(amap.items()):
+            amap.setdefault(nm.rsplit("[", 1)[0], alias)
+        return lambda v: anonymize_json_strings(v, amap) if amap else v
+
+    def _make_export_anonymizer(self):
+        """Return ``(fn, active)`` — ``fn`` maps task names to stable Task-N
+        aliases when ``report --anonymize`` is set, else identity."""
+        if not getattr(self, "_export_anonymize", False) or self._trace is None:
+            return (lambda v: v), False
+        amap = self._export_alias_map()
+        ordered = sorted(amap, key=len, reverse=True)
 
         def _anon(v):
             if not isinstance(v, str) or not v:
@@ -78829,18 +80190,24 @@ class _StatsPanel(QWidget):
                 return name
         return "trace"
 
-    def build_statistics_html(self) -> str:
+    def build_statistics_html(self, *, full_labels: bool = False) -> str:
         """Return the full statistics HTML report as a string (no file write).
 
         Backs :meth:`write_statistics_html_report` and the ``.btfw`` workspace
-        export.
+        export. ``full_labels`` is for a caller that replaces task names in the
+        result: a shortened chart label would not match and would leak.
         """
-        return self.write_statistics_html_report(None, return_html=True)
+        return self.write_statistics_html_report(
+            None, return_html=True, full_labels=full_labels)
 
-    def write_statistics_html_report(self, path, return_html: bool = False):
+    def write_statistics_html_report(self, path, return_html: bool = False,
+                                     full_labels: bool = False):
         trace = self._trace
         if trace is None:
             raise ValueError("no trace loaded")
+        anonymize = bool(getattr(self, "_export_anonymize", False))
+        # Never shorten a name that is still to be replaced.
+        clip = not (anonymize or full_labels)
 
         rng = self._stats_range()
         lo = hi = None
@@ -78873,7 +80240,7 @@ class _StatsPanel(QWidget):
         block_rows = self._blocking_time_rows_export(trace, lo, hi)
         mig_rows = _migration_rows(trace, lo, hi)
         preempt_rows, _ = _preemption_chain_rows(trace, lo, hi)
-        interval_rows = _interval_stats_rows(trace, lo, hi)
+        interval_rows = _interval_stats_rows(trace, lo, hi, owner_ids=anonymize)
         tag_rows = _tag_stats_rows(trace, lo, hi)
         priority_rows = _priority_stats_rows(trace, lo, hi)
         priority_eps = _priority_episode_detail_rows(trace, lo, hi)
@@ -79038,7 +80405,7 @@ class _StatsPanel(QWidget):
             _pri_note = _priority_holder_note(trace, lo, hi)
             pri_note_html = (f'<p class="detail-note">{_esc(_pri_note)}</p>'
                              if _pri_note else "")
-            ep_note = ('<p class="detail-note">Showing first 200 boost episodes in scope.</p>'
+            ep_note = ('<p class="detail-note">Showing first 200 boost episodes in scope (by start time).</p>'
                        if len(priority_eps) >= 200 else "")
             priority_html = f"""
     <section class=\"report-card\"><h2>Priority Inheritance{_esc(scope_title)}</h2>
@@ -79355,6 +80722,35 @@ class _StatsPanel(QWidget):
             f'{_note_p(_dispatch_source_note(trace, _dispatch_latency_by_mk(trace, lo, hi)))}</section>'
         )
 
+        irq_rows_html = interrupt_latency_rows(trace, lo, hi)
+        irq_rejected_note = format_interrupt_latency_rejected(
+            interrupt_latency_rejected_count(trace, lo, hi))
+        irq_body = "".join(
+            f"<tr><td>{_esc(row['core'])}</td><td>{row['irq']}</td>"
+            f"<td>{row['count']}</td>"
+            f"<td>{_esc(format_interrupt_latency_ns(row['min_ns']))}</td>"
+            f"<td>{_esc(format_interrupt_latency_ns(row['avg_ns']))}</td>"
+            f"<td>{_esc(format_interrupt_latency_ns(row['p50_ns']))}</td>"
+            f"<td>{_esc(format_interrupt_latency_ns(row['p95_ns']))}</td>"
+            f"<td>{_esc(format_interrupt_latency_ns(row['p99_ns']))}</td>"
+            f"<td>{_esc(format_interrupt_latency_ns(row['max_ns']))}</td>"
+            f"<td>{_esc(format_interrupt_latency_ns(row['jitter_ns']))}</td></tr>"
+            for row in irq_rows_html
+        ) or (
+            '<tr><td colspan="10" class="empty">No interrupt_latency STI samples</td></tr>'
+        )
+        irq_latency_html = (
+            f'<section class="report-card"><h2>Interrupt Latency{_esc(scope_title)}</h2>'
+            '<p class="detail-note">Deadline-to-handler latency from STI notes. '
+            'The marker time is the later trace write, not interrupt entry.</p>'
+            + (f'<p class="detail-note">{_esc(irq_rejected_note)}</p>'
+               if irq_rejected_note else '')
+            + '<table><thead><tr><th>Core</th><th>IRQ</th><th>Count</th><th>Min</th>'
+            '<th>Avg</th><th>p50</th><th>p95</th><th>p99</th><th>Max</th>'
+            '<th>Jitter</th></tr></thead>'
+            f'<tbody>{irq_body}</tbody></table></section>'
+        )
+
         aff_rows_html = _task_core_affinity_rows(trace, lo, hi)
         aff_body = "".join(
             f"<tr><td>{_esc(label)}</td><td>{_esc(mhex)}</td><td>{_esc(obs)}</td>"
@@ -79385,7 +80781,7 @@ class _StatsPanel(QWidget):
         activation_html = (
             f'<section class="report-card"><h2>Fitted Periodic Deviation{_esc(scope_title)}</h2>'
             '<p class="detail-note">Error = distance from a fitted periodic grid '
-            '(phi + k&#183;T, T = p50 inter-arrival), anchored at the first '
+            '(&#966; + k&#183;T, T = p50 inter-arrival), anchored at the first '
             'activation in scope.</p>'
             '<table><thead><tr><th>Task</th><th>Activations</th><th>Min</th>'
             '<th>Avg</th><th>Max</th><th>Jitter</th><th>&#963;</th><th>p50</th>'
@@ -79459,6 +80855,7 @@ class _StatsPanel(QWidget):
             ) if _tc_cap > 0 else "",
             unit="%",
             max_value_override=_tc_cap,
+            clip=clip,
         )
         task_core_html = (
             f'<section class="report-card"><h2>Task × Core{_esc(scope_title)}</h2>'
@@ -79513,7 +80910,7 @@ class _StatsPanel(QWidget):
         task_health_html = (
             f'<section class="report-card"><h2>Task Health{_esc(scope_title)}</h2>'
             '<p class="detail-note">Heuristic score from measured statistics, not an AI probability.</p>'
-            f'{html_health_bars(_th_rows)}'
+            f'{html_health_bars(_th_rows, clip=clip)}'
             '<table><thead><tr><th>Task</th><th>Score</th><th>Exec</th><th>Block</th>'
             '<th>Period</th><th>Mig</th><th>Deadline</th><th>CPU</th></tr></thead>'
             f'<tbody>{_th_body}</tbody></table></section>'
@@ -79543,8 +80940,9 @@ class _StatsPanel(QWidget):
         )
         _an_rows = detect_timeline_anomalies(
             _ux_evs, 12,
-            pair_mutex_waits(harvest_mutex_holds(trace, lo, hi)),
+            pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale),
             self._task_deadlines_ns,
+            trace.time_scale,
         )
         _an_body = "".join(
             f"<tr><td>{_esc(_format_time_trim(int(r.get('start') or 0), trace.time_scale))}</td>"
@@ -79573,7 +80971,7 @@ class _StatsPanel(QWidget):
             '<th>Duration</th><th>Why</th></tr></thead>'
             f'<tbody>{_woe_body}</tbody></table>'
         )
-        _wo = waiter_owner_matrix(pair_mutex_waits(harvest_mutex_holds(trace, lo, hi)))
+        _wo = waiter_owner_matrix(pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale))
         _wo_tasks = _wo.get("tasks") or []
         _wo_cells = _wo.get("cells") or {}
         if _wo_tasks:
@@ -79626,7 +81024,7 @@ class _StatsPanel(QWidget):
             f'<section class="report-card"><h2>Response Time{_esc(scope_title)}</h2>'
             '<p class="detail-note">Heuristic ready→completion from adjacent slices, '
             'not an explicit BTF release/completion pair.</p>'
-            f'{html_percentile_bars(_rt_rows, title="Response P50–P99")}'
+            f'{html_percentile_bars(_rt_rows, title="Response P50–P99", clip=clip)}'
             f'{html_response_p99_chart(_rt_rows, format_p99=lambda ns: _format_time_trim(int(ns), trace.time_scale))}'
             '<table><thead><tr><th>Task</th><th>N</th><th>Min</th><th>Avg</th><th>Max</th>'
             '<th>p50</th><th>p90</th><th>p95</th><th>p99</th><th>p99.9</th>'
@@ -79717,7 +81115,7 @@ class _StatsPanel(QWidget):
             '<th>Max</th><th>Top preemptors</th></tr></thead>'
             f'<tbody>{_pm_body}</tbody></table></section>'
         )
-        _mb_rows = mutex_blocking_table(pair_mutex_waits(harvest_mutex_holds(trace, lo, hi)))
+        _mb_rows = mutex_blocking_table(pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale))
         _mb_body = "".join(
             f"<tr><td>{_esc(r.get('task') or '')}</td><td>{_esc(r.get('object') or '')}</td>"
             f"<td>{_esc(r.get('owner') or '')}</td><td>{r.get('count') or 0}</td>"
@@ -79747,6 +81145,8 @@ class _StatsPanel(QWidget):
             tick=tick,
             deadline_viols=_dl_viols if (self._cpu_budget_pct > 0 or self._task_deadlines_ns) else None,
             time_scale=trace.time_scale,
+            irq_latency_rows=interrupt_latency_rows(trace, lo, hi),
+            irq_latency_rejected=interrupt_latency_rejected_count(trace, lo, hi),
         )
         analysis_findings = self._append_exec_anomaly_findings(
             analysis_findings, trace, lo, hi)
@@ -79786,10 +81186,13 @@ class _StatsPanel(QWidget):
             _inv_findings = build_investigation_findings(
                 analysis_findings, total_span_ns=_inv_span)
             _cur_ident = trace_identity(trace, trace_name)
-            _broken = detect_broken_references(
+            # References are checked against the real names, then replaced.
+            _nb_anon = self._make_notebook_anonymizer()
+            _broken = _nb_anon(detect_broken_references(
                 _inv, trace=trace,
                 known_rule_ids=[c.get("rule_id") for c in _inv_findings],
-                current_identity=_cur_ident)
+                current_identity=_cur_ident))
+            _inv = _nb_anon(_inv)
             investigation_html = html_investigation_section(
                 _inv, format_ns=_health_fmt, broken_refs=_broken,
                 chains=conclusion_evidence_chains(_inv), scope_title=scope_title)
@@ -79909,6 +81312,7 @@ class _StatsPanel(QWidget):
         evidence_refs = evidence_refs_from_findings(
             analysis_findings,
             format_ns=lambda ns: _format_time_trim(int(ns), trace.time_scale),
+            clip=clip,
         )
         evidence_refs_html = html_evidence_refs_card(evidence_refs)
         meta_html = html_trace_metadata_card(
@@ -79964,6 +81368,7 @@ class _StatsPanel(QWidget):
     {_render_exec_table(exec_rows, _resolution_note(trace, _all_timing_samples(trace, 'exec', lo, hi), lo, hi))}
     {_render_stats_table(f'Off-CPU Gap{scope_title}', block_rows, _resolution_note(trace, _all_timing_samples(trace, 'block', lo, hi), lo, hi))}
     {dispatch_html}
+    {irq_latency_html}
     {_render_stats_table(f'Inter-Arrival Time{scope_title}', inter_rows)}
     {activation_html}
     {ready_gap_html}
@@ -80008,7 +81413,7 @@ class _StatsPanel(QWidget):
         # and catches fragments built by stats_html helpers that use their own
         # plain escaper. Alias keys always contain "[<id>]", so they never
         # collide with markup, CSS or the static interactive script.
-        if getattr(self, "_export_anonymize", False):
+        if anonymize:
             out = _anon(out)
 
         if return_html or path is None:
@@ -80082,7 +81487,9 @@ class _StatsPanel(QWidget):
         block_rows = self._blocking_time_rows_export(trace, lo, hi)
         mig_rows = _migration_rows(trace, lo, hi)
         preempt_rows_csv, _ = _preemption_chain_rows(trace, lo, hi)
-        interval_rows_csv = _interval_stats_rows(trace, lo, hi)
+        interval_rows_csv = _interval_stats_rows(
+            trace, lo, hi,
+            owner_ids=bool(getattr(self, "_export_anonymize", False)))
         priority_rows_csv = _priority_stats_rows(trace, lo, hi)
         sync_rows_csv = _sync_object_stats_rows(trace, lo, hi)
         sync_issues_csv = [
@@ -80467,8 +81874,9 @@ class _StatsPanel(QWidget):
             writer.writerow(["Time", "Kind", "Task", "Duration", "Why"])
             _an_csv = detect_timeline_anomalies(
                 _ux_evs_csv, 12,
-                pair_mutex_waits(harvest_mutex_holds(trace, lo, hi)),
+                pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale),
                 self._task_deadlines_ns,
+                trace.time_scale,
             )
             if _an_csv:
                 for r in _an_csv:
@@ -80608,6 +82016,29 @@ class _StatsPanel(QWidget):
                 ])
             if not _disp_any:
                 writer.writerow(["No data"] + [""] * 8)
+
+            writer.writerow([])
+            writer.writerow([f"Interrupt Latency{scope_suffix}"])
+            writer.writerow([
+                "Core", "IRQ", "Count", "Min (ns)", "Avg (ns)", "p50 (ns)",
+                "p95 (ns)", "p99 (ns)", "Max (ns)", "Jitter (ns)",
+            ])
+            _irq_rows = interrupt_latency_rows(trace, lo, hi)
+            _irq_rejected = format_interrupt_latency_rejected(
+                interrupt_latency_rejected_count(trace, lo, hi))
+            if _irq_rows:
+                for row in _irq_rows:
+                    writer.writerow([
+                        row["core"], row["irq"], row["count"],
+                        f"{row['min_ns']:.1f}", f"{row['avg_ns']:.1f}",
+                        f"{row['p50_ns']:.1f}", f"{row['p95_ns']:.1f}",
+                        f"{row['p99_ns']:.1f}", f"{row['max_ns']:.1f}",
+                        f"{row['jitter_ns']:.1f}",
+                    ])
+            else:
+                writer.writerow(["No data"] + [""] * 9)
+            if _irq_rejected:
+                writer.writerow([_irq_rejected])
 
             writer.writerow([])
             writer.writerow([f"Inter-Arrival Time{scope_suffix}"])
@@ -80827,7 +82258,7 @@ class _StatsPanel(QWidget):
                     writer.writerow(["No pairing issues in scope", "", "", "", "", ""])
 
             _wo_csv = waiter_owner_matrix(
-                pair_mutex_waits(harvest_mutex_holds(trace, lo, hi)))
+                pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale))
             _wo_tasks_csv = _wo_csv.get("tasks") or []
             _wo_cells_csv = _wo_csv.get("cells") or {}
             writer.writerow([])
@@ -80854,7 +82285,7 @@ class _StatsPanel(QWidget):
             writer.writerow([f"Mutex Blocking{scope_suffix}"])
             writer.writerow(["Task", "Object", "Owner", "Count", "Total", "Max"])
             _mb_csv = mutex_blocking_table(
-                pair_mutex_waits(harvest_mutex_holds(trace, lo, hi)))
+                pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale))
             if _mb_csv:
                 for r in _mb_csv:
                     writer.writerow([
@@ -81049,8 +82480,7 @@ class _StatsPanel(QWidget):
                 for r in _top_by(list(block_rows), 6)
             ],
             "migrations_top": [
-                {"task": _anon(r[1]), "migrations": r[2],
-                 "dwell": r[4] if len(r) > 4 else None}
+                {"task": _anon(r[1]), "migrations": r[2], "dwell": r[13]}
                 for r in mig_rows[:10]
             ],
             "sync_objects": [
@@ -81069,21 +82499,23 @@ class _StatsPanel(QWidget):
         }
         _inv = getattr(self, "_export_investigation", None)
         if isinstance(_inv, dict) and (_inv.get("bookmarks") or _inv.get("conclusion")):
-            _inv_norm = load_investigation(_inv)
+            _nb_anon = self._make_notebook_anonymizer()
+            _broken = _nb_anon(detect_broken_references(
+                load_investigation(_inv), trace=trace,
+                known_rule_ids=[
+                    f.get("rule_id") or f.get("id")
+                    for f in investigation_findings
+                ],
+                current_identity=trace_identity(
+                    trace, self._resolve_export_trace_name())))
+            _inv_norm = _nb_anon(load_investigation(_inv))
             for _b in _inv_norm.get("bookmarks") or []:
                 _b["title"] = _anon(_b.get("title") or "")
                 _b["note"] = _anon(_b.get("note") or "")
             _inv_norm["title"] = _anon(_inv_norm.get("title") or "")
             _inv_norm["conclusion"] = _anon(_inv_norm.get("conclusion") or "")
             _inv_norm["chains"] = conclusion_evidence_chains(_inv_norm)
-            _inv_norm["broken_references"] = detect_broken_references(
-                _inv_norm, trace=trace,
-                known_rule_ids=[
-                    f.get("rule_id") or f.get("id")
-                    for f in investigation_findings
-                ],
-                current_identity=trace_identity(
-                    trace, self._resolve_export_trace_name()))
+            _inv_norm["broken_references"] = _broken
             payload["investigation"] = _inv_norm
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2, sort_keys=True, default=str)
@@ -81187,9 +82619,8 @@ class _StatsPanel(QWidget):
         sum_lay.setSpacing(1)
 
         def _sum_line(text: str) -> QLabel:
-            w = self._lbl(text, color="#888888", ui_fs=_fs)
-            w.setWordWrap(False)
-            return w
+            # Wraps at larger fonts, or its end is cut off.
+            return self._lbl(text, color="#888888", ui_fs=_fs)
 
         sum_lay.addWidget(_sum_line(
             f"Span: {span_str}{scope} | Tasks: {task_count:,}"))
@@ -81282,7 +82713,7 @@ class _StatsPanel(QWidget):
                             item.setForeground(QBrush(QColor("#88AAFF")))
                             item.setToolTip(f"Click to show \u2018{core}\u2019 in Core View")
                         tbl.setItem(r, c, item)
-                tbl.setSortingEnabled(True)
+                _enable_stats_sorting(tbl)
 
                 def _on_core_breakdown_row(row: int, _col: int) -> None:
                     item = tbl.item(row, 0)
@@ -81344,7 +82775,7 @@ class _StatsPanel(QWidget):
                                 f"Click to open interval-duration plot for "
                                 f"{n_active} active core(s)")
                         tbl.setItem(r, c, item)
-                tbl.setSortingEnabled(True)
+                _enable_stats_sorting(tbl)
 
                 def _on_concurrency_row(row: int, _col: int) -> None:
                     item = tbl.item(row, 0)
@@ -81495,7 +82926,7 @@ class _StatsPanel(QWidget):
                             item.setToolTip(
                                 f"Click to open switch-overhead plot for {core}")
                         tbl.setItem(r, c, item)
-                tbl.setSortingEnabled(True)
+                _enable_stats_sorting(tbl)
 
                 def _on_switch_row(row: int, _col: int) -> None:
                     item = tbl.item(row, 0)
@@ -81669,7 +83100,7 @@ class _StatsPanel(QWidget):
                 table.setWordWrap(False)
                 table.resizeColumnsToContents()
                 table.setColumnWidth(3, min(table.columnWidth(3), 76))
-                table.setSortingEnabled(True)
+                _enable_stats_sorting(table)
                 self._wire_stats_table_row_hover(table)
                 host = QWidget()
                 hlay = QVBoxLayout(host)
@@ -81883,7 +83314,7 @@ class _StatsPanel(QWidget):
                         item.setData(
                             Qt.ItemDataRole.UserRole, (fc, tc, cnt, bnc, avg_gap))
                     tbl.setItem(r, c, item)
-            tbl.setSortingEnabled(True)
+            _enable_stats_sorting(tbl)
 
             def _on_pair_row(row: int, _col: int) -> None:
                 item = tbl.item(row, 0)
@@ -81912,9 +83343,9 @@ class _StatsPanel(QWidget):
         # -- Timeline anomalies / worst events ----------------------------
         def _populate_anomalies(blay: QVBoxLayout) -> None:
             evs = self._ux_events(trace, lo, hi)
-            waits = pair_mutex_waits(harvest_mutex_holds(trace, lo, hi))
+            waits = pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale)
             rows = detect_timeline_anomalies(
-                evs, 12, waits, self._task_deadlines_ns)
+                evs, 12, waits, self._task_deadlines_ns, trace.time_scale)
             inv_row = QHBoxLayout()
             inv_btn = QPushButton("Investigate…")
             inv_btn.setSizePolicy(
@@ -81999,8 +83430,9 @@ class _StatsPanel(QWidget):
             evs = self._ux_events(trace, lo, hi)
             rows = recurring_patterns(detect_timeline_anomalies(
                 evs, 12,
-                pair_mutex_waits(harvest_mutex_holds(trace, lo, hi)),
+                pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale),
                 self._task_deadlines_ns,
+                trace.time_scale,
             ), 2)
             scale = trace.time_scale
             blay.addWidget(self._build_click_rows_table(
@@ -82158,6 +83590,99 @@ class _StatsPanel(QWidget):
             f"Dispatch / Scheduling Latency{scope}",
             _fs,
             _populate_dispatch,
+        )
+
+        def _populate_irq_latency(blay: QVBoxLayout) -> None:
+            rows = interrupt_latency_rows(trace, lo, hi)
+            rejected_note = format_interrupt_latency_rejected(
+                interrupt_latency_rejected_count(trace, lo, hi))
+            if not rows:
+                blay.addWidget(self._lbl(
+                    stats_empty_label(
+                        "stats_needs_sti",
+                        message=(
+                            "No interrupt_latency STI samples in cursor range"
+                            if rng is not None else
+                            "No interrupt_latency STI samples in this trace"
+                        ),
+                    ),
+                    color="#888888", ui_fs=_fs))
+                if rejected_note:
+                    blay.addWidget(self._lbl(
+                        rejected_note, color="#D97706", ui_fs=_fs))
+                return
+            headers = [
+                "Core", "IRQ", "Count", "Min", "Avg", "p50", "p95", "p99",
+                "Max", "Jitter",
+            ]
+            tbl = QTableWidget(len(rows), len(headers))
+            tbl.setHorizontalHeaderLabels(headers)
+            tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+            tbl.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+            tbl.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            tbl.verticalHeader().setVisible(False)
+            tbl.setShowGrid(False)
+            tbl.setFrameShape(QFrame.NoFrame)
+            tbl.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+            tbl.horizontalHeader().setSectionsClickable(True)
+            tbl.horizontalHeader().setSortIndicatorShown(True)
+            for r, row in enumerate(rows):
+                values = [
+                    (row["core"], row["core"]),
+                    (str(row["irq"]), int(row["irq"])),
+                    (str(row["count"]), int(row["count"])),
+                    (format_interrupt_latency_ns(row["min_ns"]), float(row["min_ns"])),
+                    (format_interrupt_latency_ns(row["avg_ns"]), float(row["avg_ns"])),
+                    (format_interrupt_latency_ns(row["p50_ns"]), float(row["p50_ns"])),
+                    (format_interrupt_latency_ns(row["p95_ns"]), float(row["p95_ns"])),
+                    (format_interrupt_latency_ns(row["p99_ns"]), float(row["p99_ns"])),
+                    (format_interrupt_latency_ns(row["max_ns"]), float(row["max_ns"])),
+                    (format_interrupt_latency_ns(row["jitter_ns"]), float(row["jitter_ns"])),
+                ]
+                for c, (text, key) in enumerate(values):
+                    item = _StatsSortItem(text, key)
+                    item.setTextAlignment(
+                        (Qt.AlignmentFlag.AlignLeft if c == 0
+                         else Qt.AlignmentFlag.AlignRight)
+                        | Qt.AlignmentFlag.AlignVCenter)
+                    if c == 0:
+                        item.setData(
+                            Qt.ItemDataRole.UserRole,
+                            irq_latency_plot_key(row["core"], row["irq"]))
+                        item.setToolTip(
+                            f"Click to open the interrupt-latency histogram for "
+                            f"{row['core']} IRQ {row['irq']}. "
+                            "Click a plot point to jump to that sample marker.")
+                    tbl.setItem(r, c, item)
+            _enable_stats_sorting(tbl)
+            self._apply_stats_table_theme(tbl, _fs)
+
+            def _on_irq_row(row_idx: int, _col: int) -> None:
+                item = tbl.item(row_idx, 0)
+                if item is None:
+                    return
+                key = item.data(Qt.ItemDataRole.UserRole)
+                if key:
+                    self._open_plot(trace, str(key), "irq_latency")
+
+            tbl.cellClicked.connect(_on_irq_row)
+            self._wire_stats_table_click_cursor(tbl)
+            self._wire_stats_table_row_hover(tbl)
+            self._wrap_table_with_resizer(blay, tbl, "irq_latency")
+            blay.addWidget(self._lbl(
+                "Duration is ticks × 1e9 / Hz from the STI note. "
+                "Jitter is Max − Min. Scope uses the trace-write marker time. "
+                "Click a row to open the histogram.",
+                color="#888888", ui_fs=_fs))
+            if rejected_note:
+                blay.addWidget(self._lbl(
+                    rejected_note, color="#D97706", ui_fs=_fs))
+
+        self._add_collapsible_section(
+            "irq_latency",
+            f"Interrupt Latency{scope}",
+            _fs,
+            _populate_irq_latency,
         )
 
         # -- Inter-arrival time -------------------------------------------
@@ -82641,7 +84166,7 @@ class _StatsPanel(QWidget):
                 self._wire_stats_table_click_cursor(table)
                 self._wire_stats_table_row_hover(table)
                 table.resizeColumnsToContents()
-                table.setSortingEnabled(True)
+                _enable_stats_sorting(table)
                 self._wrap_table_with_resizer(blay, table, "preempt_matrix")
 
         self._add_collapsible_section(
@@ -82714,7 +84239,7 @@ class _StatsPanel(QWidget):
                             if ci == 7 and "L/M/H" in pattern:
                                 item.setForeground(QBrush(QColor("#E74C3C")))
                             table.setItem(ri, ci, item)
-                    table.setSortingEnabled(True)
+                    _enable_stats_sorting(table)
 
                     def _on_priority_row_clicked(row: int, col: int) -> None:
                         item = table.item(row, 0)
@@ -82822,7 +84347,7 @@ class _StatsPanel(QWidget):
                                 color = "#E74C3C" if status == "error" else "#F39C12"
                                 item.setForeground(QBrush(QColor(color)))
                             table.setItem(ri, ci, item)
-                    table.setSortingEnabled(True)
+                    _enable_stats_sorting(table)
 
                     def _on_sync_row(row: int, _col: int) -> None:
                         item = table.item(row, 0)
@@ -82923,7 +84448,7 @@ class _StatsPanel(QWidget):
                                     elif sev == "warning":
                                         item.setForeground(QBrush(QColor("#F39C12")))
                                 itable.setItem(ri, ci, item)
-                        itable.setSortingEnabled(True)
+                        _enable_stats_sorting(itable)
                         self._wrap_table_with_resizer(play, itable, "sync_issues")
                         self._add_stats_table_cap_note(play, _issues_cap_note, _fs)
                 blay.addWidget(host)
@@ -83007,7 +84532,7 @@ class _StatsPanel(QWidget):
                             color = "#E74C3C" if status == "error" else "#F39C12"
                             item.setForeground(QBrush(QColor(color)))
                         table.setItem(ri, ci, item)
-                table.setSortingEnabled(True)
+                _enable_stats_sorting(table)
 
                 def _on_queue_row(row: int, _col: int) -> None:
                     item = table.item(row, 0)
@@ -83084,7 +84609,7 @@ class _StatsPanel(QWidget):
 
         def _populate_wait_owner(blay: QVBoxLayout) -> None:
             holds = harvest_mutex_holds(trace, lo, hi)
-            waits = pair_mutex_waits(holds)
+            waits = pair_mutex_waits(holds, time_scale=trace.time_scale)
             matrix = waiter_owner_matrix(waits)
             blay.addWidget(self._build_wait_owner_table(
                 matrix, _fs, "No mutex handoffs in this scope", trace))
@@ -83097,7 +84622,7 @@ class _StatsPanel(QWidget):
         )
 
         def _populate_mutex_block(blay: QVBoxLayout) -> None:
-            waits = pair_mutex_waits(harvest_mutex_holds(trace, lo, hi))
+            waits = pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale)
             rows = mutex_blocking_table(waits)
             scale = trace.time_scale
             def _on_mutex_block_row(r):
@@ -83224,7 +84749,7 @@ class _StatsPanel(QWidget):
                                           align=Qt.AlignmentFlag.AlignRight))
                 table.setItem(r, 5, _cell(str(evt_count), align=Qt.AlignmentFlag.AlignRight))
                 table.setItem(r, 6, _cell(str(run_count), align=Qt.AlignmentFlag.AlignRight))
-            table.setSortingEnabled(True)
+            _enable_stats_sorting(table)
 
             def _on_lifecycle_row(row: int, _col: int) -> None:
                 item = table.item(row, 0)
@@ -83291,7 +84816,7 @@ class _StatsPanel(QWidget):
                         item.setToolTip(
                             f"Click to highlight \u2018{label}\u2019 in the timeline")
                     tbl.setItem(r, c, item)
-            tbl.setSortingEnabled(True)
+            _enable_stats_sorting(tbl)
             self._apply_stats_table_theme(tbl, _fs)
 
             def _on_affinity_row(row: int, _col: int) -> None:
@@ -83384,7 +84909,7 @@ class _StatsPanel(QWidget):
             self._wire_stats_table_click_cursor(table)
             self._wire_stats_table_row_hover(table)
             table.resizeColumnsToContents()
-            table.setSortingEnabled(True)
+            _enable_stats_sorting(table)
             self._wrap_table_with_resizer(blay, table, "core_time")
 
         self._add_collapsible_section(
@@ -83435,7 +84960,7 @@ class _StatsPanel(QWidget):
                                 f"{_format_time(start_ns, trace.time_scale)}")
                         tbl_sv.setItem(r_i, c_i, item)
                 tbl_sv.horizontalHeader().setStretchLastSection(True)
-                tbl_sv.setSortingEnabled(True)
+                _enable_stats_sorting(tbl_sv)
                 self._apply_stats_table_theme(tbl_sv, _fs)
 
                 def _on_deadline_slice_row(row: int, _col: int) -> None:
@@ -83483,7 +85008,7 @@ class _StatsPanel(QWidget):
                                 f"Click to highlight \u2018{lbl_v}\u2019 in the timeline")
                         tbl_cv.setItem(r_i, c_i, item)
                 tbl_cv.horizontalHeader().setStretchLastSection(True)
-                tbl_cv.setSortingEnabled(True)
+                _enable_stats_sorting(tbl_cv)
                 self._apply_stats_table_theme(tbl_cv, _fs)
 
                 def _on_cpu_budget_row(row: int, _col: int) -> None:
@@ -83595,7 +85120,7 @@ class _StatsPanel(QWidget):
                     combo = _tag_settings_button(trace, channel,
                         lambda command, ch=channel: self._set_tag_representation(trace, ch, command))
                     table.setCellWidget(row, 2, combo)
-                table.setSortingEnabled(True)
+                _enable_stats_sorting(table)
                 table.resizeColumnsToContents()
             blay.addWidget(host)
 
@@ -83621,6 +85146,7 @@ class _StatsPanel(QWidget):
         if self._preserve_scroll:
             y = int(self._saved_scroll_y or 0)
             QTimer.singleShot(0, lambda y=y: self._restore_scroll_y(y))
+        self.rebuilt.emit()
 
     def _add_stats_table_cap_note(self, blay: QVBoxLayout, note: Optional[str],
                                   ui_fs: str) -> None:
@@ -83708,7 +85234,8 @@ def _parse_time_input(text: str) -> Optional[int]:
     except ValueError:
         return None
     unit = unit.rstrip("s") if unit.endswith("s") and len(unit) > 1 else unit
-    multipliers = {"n": 1, "u": 1_000, "us": 1_000, "m": 1_000_000, "s": 1_000_000_000}
+    # "\u00b5" (µ) is micro too — "2 µs" was read as 2 ns. Web jumpTime.js mirrors this.
+    multipliers = {"n": 1, "u": 1_000, "\u00b5": 1_000, "m": 1_000_000, "s": 1_000_000_000}
     prefix = unit[0] if unit else "n"
     mult = multipliers.get(prefix, 1)
     return int(round(val * mult))
@@ -84615,7 +86142,6 @@ class _SettingsDialog(QDialog):
                  show_hover_highlight: bool,
                  show_incident_overlay: bool = False,
                  link_compare_viewports: bool = False,
-                 zoom_unit: str,
                  label_width: int, row_height: int, row_gap: int,
                  sti_row_h: int, sti_waveform_h: int, sti_line_style: str,
                  timescale_per_px_default: float,
@@ -84671,7 +86197,11 @@ class _SettingsDialog(QDialog):
 
         # Sidebar
         self._sidebar = QListWidget()
-        self._sidebar.setFixedWidth(140)
+        _nav_names = ("Appearance", "Display", "Layout", "AI")
+        # Padding, icon and text margins: 140 px unless the UI font is large.
+        _nav_fm = QFontMetrics(_dlg_font)
+        _nav_w = max(140, 64 + max(map(_nav_fm.horizontalAdvance, _nav_names)))
+        self._sidebar.setFixedWidth(_nav_w)
         self._sidebar.setFont(_dlg_font)   # explicit - CSS font-size is ignored by macOS native item delegate
         self._sidebar.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._sidebar.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -84684,11 +86214,11 @@ class _SettingsDialog(QDialog):
             "Layout": _IC_SET_LAYOUT,
             "AI": _IC_SET_AI,
         }
-        for _name in ("Appearance", "Display", "Layout", "AI"):
+        for _name in _nav_names:
             _item = QListWidgetItem(_name)
             _item.setIcon(_svg_icon(_nav_icons[_name], _nav_ic_col, 16))
             _item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-            _item.setSizeHint(QSize(140, _item_h))
+            _item.setSizeHint(QSize(_nav_w, _item_h))
             self._sidebar.addItem(_item)
         self._sidebar.setCurrentRow(0)
         body.addWidget(self._sidebar)
@@ -84704,6 +86234,14 @@ class _SettingsDialog(QDialog):
         # Content stack (pages added below)
         self._content_stack = QStackedWidget()
         body.addWidget(self._content_stack, 1)
+
+        def _add_page(page: QWidget) -> None:
+            """Add *page*; it scrolls when the dialog is too low for it."""
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.NoFrame)
+            scroll.setWidget(page)
+            self._content_stack.addWidget(scroll)
 
         def _inp(widget: QWidget) -> QWidget:
             widget.setFixedWidth(self._INPUT_W)
@@ -84791,7 +86329,7 @@ class _SettingsDialog(QDialog):
             "The web viewer uses CSS pixels.")
         f1.addRow("UI / menus:", _inp(self._ui_font_spin))
 
-        self._content_stack.addWidget(p1)
+        _add_page(p1)
 
         # -- Page 2: Display --------------------------------------------------
         p2 = QWidget()
@@ -84880,7 +86418,7 @@ class _SettingsDialog(QDialog):
 
         v2.addStretch()
 
-        self._content_stack.addWidget(p2)
+        _add_page(p2)
 
         # -- Page 3: Layout ---------------------------------------------------
         p3 = QWidget()
@@ -84942,12 +86480,11 @@ class _SettingsDialog(QDialog):
         self._timescale_per_px_spin.setRange(0.5, 200.0)
         self._timescale_per_px_spin.setSingleStep(0.5)
         self._timescale_per_px_spin.setDecimals(1)
-        _disp_zoom_unit = "µs" if zoom_unit == "us" else zoom_unit
-        self._timescale_per_px_spin.setSuffix(f" {_disp_zoom_unit}/px")
+        self._timescale_per_px_spin.setSuffix(" ns/px")
         self._timescale_per_px_spin.setValue(timescale_per_px_default)
         self._tip(
             self._timescale_per_px_spin,
-            f"Maximum zoom-in level (0.5\u2013200 {_disp_zoom_unit}/px).\n"
+            "Maximum zoom-in level (0.5\u2013200 ns/px).\n"
             "Also sets the target level of the 1:1 zoom button.")
         f3.addRow("1:1 zoom level:", _inp(self._timescale_per_px_spin))
 
@@ -84979,7 +86516,7 @@ class _SettingsDialog(QDialog):
             "Height of each CPU load row (16\u2013120 px) \u2014 independent of timeline row height")
         f3.addRow("Row height:", _inp(self._cpu_row_h_spin))
 
-        self._content_stack.addWidget(p3)
+        _add_page(p3)
 
         # -- Page 4: AI --------------------------------------------------------
         p4 = QWidget()
@@ -85319,8 +86856,10 @@ class _SettingsDialog(QDialog):
             btn_reset,
             "Restore built-in defaults, including Statistics pins, order, "
             "and expand/collapse. Also removes any AI presets added by "
-            "Import… and clears saved API keys. The Statistics panel "
-            "updates immediately; OK writes them to btf_viewer.rc.")
+            "Import… and clears saved API keys, the AI chat, and what the AI "
+            "saved (knowledge, templates, baseline, experiments, memory). "
+            "The Statistics panel updates immediately; OK writes them to "
+            "btf_viewer.rc.")
         btn_reset.clicked.connect(self._reset_to_defaults)
         footer.addWidget(btn_reset)
 
@@ -86346,15 +87885,6 @@ class _AnnotationCanvas(QWidget):
             ed._drawing = None
             self.update()
 
-    def wheelEvent(self, event) -> None:  # noqa: N802
-        ed = self._editor
-        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            factor = 1.15 if event.angleDelta().y() > 0 else (1.0 / 1.15)
-            ed._zoom_at(event.position().x(), event.position().y(), factor)
-            event.accept()
-            return
-        super().wheelEvent(event)
-
     def contextMenuEvent(self, event) -> None:  # noqa: N802
         # Right-click just selects the shape under the cursor — the floating
         # inspector is the only property surface (web parity).
@@ -86506,7 +88036,7 @@ class SnapshotEditorDialog(QDialog):
         ("Delete", "Delete selection / crop"),
         ("Arrows", "Nudge selection (Shift = x10)"),
         ("[ / ]", "Send back / bring forward"),
-        ("Ctrl+wheel", "Zoom to cursor"),
+        ("Ctrl+wheel / pinch", "Zoom to cursor"),
         ("Space + drag", "Pan"),
         ("Esc", "Deselect, back to Select"),
         ("?", "This panel"),
@@ -86803,6 +88333,9 @@ class SnapshotEditorDialog(QDialog):
         self._text_input.hide()
         self._text_input.returnPressed.connect(self._commit_text_edit)
         self._text_input.installEventFilter(self)
+        # Zoom gestures, on the picture and on the space around it.
+        self._canvas.installEventFilter(self)
+        self._scroll.viewport().installEventFilter(self)
 
         # Floating inspector + crop chip (children of the canvas).
         self._inspector = self._build_inspector()
@@ -87381,14 +88914,34 @@ class SnapshotEditorDialog(QDialog):
     def _zoom_actual(self) -> None:
         self._set_zoom(1.0 / self._fit_scale)
 
-    def _zoom_at(self, cx: float, cy: float, factor: float) -> None:
+    @staticmethod
+    def _gesture_zoom_factor(event) -> Optional[float]:
+        """How much a pinch or a wheel with Ctrl zooms; None for other events.
+
+        A notch of a wheel is 120, a touch pad sends many small steps.  Qt
+        calls the Ctrl key of a Mac "Meta", and Cmd "Control".
+        """
+        if event.type() == QEvent.Type.NativeGesture:
+            return max(0.1, _native_gesture_zoom_factor(event)) if _is_zoom_native_gesture(event) else None
+        if event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier):
+            return 1.15 ** (event.angleDelta().y() / 120)
+        return None
+
+    def _zoom_at(self, pos: QPointF, factor: float) -> None:
+        """Zoom; what is at *pos* of the canvas stays where it is."""
+        view = self._scroll.viewport()
+        at = self._canvas.mapTo(view, pos)
         before = self._scale
         self._set_zoom(self._zoom * factor)
-        ratio = self._scale / before
-        sb_h = self._scroll.horizontalScrollBar()
-        sb_v = self._scroll.verticalScrollBar()
-        sb_h.setValue(int((sb_h.value() + cx) * ratio - cx))
-        sb_v.setValue(int((sb_v.value() + cy) * ratio - cy))
+        if self._scale == before:
+            return
+        # Lay the canvas out now: the scroll bars get their new ranges.
+        self._mat_layout.activate()
+        QApplication.sendEvent(self._scroll, QEvent(QEvent.Type.LayoutRequest))
+        moved = self._canvas.mapTo(view, pos * (self._scale / before)) - at
+        for bar, by in ((self._scroll.horizontalScrollBar(), moved.x()),
+                        (self._scroll.verticalScrollBar(), moved.y())):
+            bar.setValue(bar.value() + round(by))
 
     # ==================================================================
     # History (undo / redo)
@@ -87636,6 +89189,13 @@ class SnapshotEditorDialog(QDialog):
                 return True
             if event.type() == QEvent.Type.FocusOut:
                 QTimer.singleShot(0, self._deferred_commit_text_edit)
+        elif event.type() in (QEvent.Type.Wheel, QEvent.Type.NativeGesture):
+            factor = self._gesture_zoom_factor(event)
+            if factor is not None:
+                self._zoom_at(self._canvas.mapFrom(self._scroll.viewport(), event.position())
+                              if obj is not self._canvas else event.position(), factor)
+                event.accept()
+                return True
         return super().eventFilter(obj, event)
 
     def _deferred_commit_text_edit(self) -> None:
@@ -88787,6 +90347,7 @@ class TabViewportModel:
     zoom_tpp: float = -1.0
     cursors: List[int] = field(default_factory=list)
     filters: Dict[str, object] = field(default_factory=dict)
+    start: Optional[float] = None   # time at the left edge; unused in fit mode
 
 @dataclass
 class PlotSessionState:
@@ -89162,8 +90723,11 @@ class AppSettingsViewModel(ViewModelBase):
         m.label_width = max(60, min(rc.get_int("view", "label_width", LABEL_WIDTH), 600))
         m.row_height = rc.get_int("view", "row_height", ROW_HEIGHT)
         m.row_gap = rc.get_int("view", "row_gap", ROW_GAP)
-        m.timescale_per_px_default = rc.get_float(
+        one_to_one = rc.get_float(
             "view", "timescale_per_px_default", _TIMESCALE_PER_PX_DEFAULT)
+        # ns/px.  Older versions saved it in the last trace's unit (0.002).
+        m.timescale_per_px_default = (
+            one_to_one if 0.5 <= one_to_one <= 200 else _TIMESCALE_PER_PX_DEFAULT)
         m.show_cpu_load = rc.get_bool("view", "show_cpu_load", True)
         m.cpu_load_row_h = rc.get_int("view", "cpu_load_row_h", CPU_LOAD_ROW_H)
         bottom = rc.get_int("view", "cpu_splitter_bottom_h", 0)
@@ -89545,6 +91109,7 @@ def capture_viewport(view: "TimelineView") -> TabViewportModel:
         zoom_tpp=-1.0 if fit else float(sc.timescale_per_px),
         cursors=list(sc.cursor_times()),
         filters=_snapshot_tab_filters(sc),
+        start=None if fit else view.time_at_left_edge(),
     )
 
 def apply_viewport(view: "TimelineView", vp: TabViewportModel) -> None:
@@ -89574,15 +91139,20 @@ def apply_viewport(view: "TimelineView", vp: TabViewportModel) -> None:
         sc.rebuild()
         sc.task_filter_changed.emit()
 
+    if vp.start is not None and not view._fit_mode:
+        view.scroll_left_edge_to(vp.start)
     view._refresh_nav_pan_window(force_show=view._navigator_eligible())
 
 def viewport_to_rc_payload(vp: TabViewportModel) -> Dict[str, Any]:
-    return {
+    payload = {
         "fit_mode": vp.fit_mode,
         "zoom": vp.zoom_tpp,
         "cursors": list(vp.cursors),
         "filters": dict(vp.filters),
     }
+    if vp.start is not None and not vp.fit_mode:
+        payload["start"] = vp.start
+    return payload
 
 def viewport_from_rc_payload(payload: Dict[str, Any]) -> TabViewportModel:
     fit_mode = bool(payload.get("fit_mode", True))
@@ -89593,6 +91163,9 @@ def viewport_from_rc_payload(payload: Dict[str, Any]) -> TabViewportModel:
             cursors.append(int(ns))
         except (ValueError, TypeError):
             pass
+    start = payload.get("start")
+    if isinstance(start, bool) or not isinstance(start, (int, float)) or not math.isfinite(start):
+        start = None
     raw_filters = payload.get("filters") or {}
     filters = _sanitize_tab_filters(raw_filters) or {}
     return TabViewportModel(
@@ -89600,6 +91173,7 @@ def viewport_from_rc_payload(payload: Dict[str, Any]) -> TabViewportModel:
         zoom_tpp=-1.0 if fit_mode else zoom,
         cursors=cursors,
         filters=filters,
+        start=None if fit_mode or start is None else float(start),
     )
 
 def viewport_to_json(vp: TabViewportModel) -> str:
@@ -90377,10 +91951,12 @@ def _check_core_overlap(
     rng = None
     if rng_lo is not None and rng_hi is not None:
         rng = {"start": int(rng_lo), "end": int(rng_hi)}
+    # Half-up on the exact value, like web toFixed().
+    _round_half_up = globals().get("_round_half_up")
     return _check(
         CHECK_CORE_INTERVAL_OVERLAP, severity,
         f"{overlaps:,} task slice(s) overlap in time on the same core "
-        f"({ratio * 100:.1f}% of slices on {len(cores)} core(s)). Two tasks "
+        f"({_round_half_up(ratio * 100, 1)}% of slices on {len(cores)} core(s)). Two tasks "
         "cannot run at once on one core, so the reconstructed schedule is "
         "inconsistent here.",
         affected_range=rng,
@@ -90533,7 +92109,7 @@ def _check_long_gap(
     return _check(
         CHECK_LONG_GAP, "info",
         f"No task was scheduled for {_fmt(format_ns, gap)} "
-        f"({gap / span * 100:.0f}% of the analysed span). This may be genuine "
+        f"({math.floor(gap / span * 100 + 0.5)}% of the analysed span). This may be genuine "
         "idle time or a gap in the capture; rates and utilization include it "
         "in the denominator.",
         affected_range={"start": int(gap_lo), "end": int(gap_hi)},
@@ -90624,6 +92200,22 @@ def _metric_availability(
             "create→first run only; no named resume events")
     else:
         add("Dispatch / Scheduling Latency", AVAILABILITY_AVAILABLE)
+    interrupt_latency_rejected_count = globals().get("interrupt_latency_rejected_count")
+    interrupt_latency_rows = globals().get("interrupt_latency_rows")
+
+    irq_rows = interrupt_latency_rows(trace, lo, hi)
+    irq_rejected = interrupt_latency_rejected_count(trace, lo, hi)
+    if not irq_rows and not irq_rejected:
+        add("Interrupt Latency", AVAILABILITY_UNAVAILABLE,
+            "no interrupt_latency STI samples")
+    elif not irq_rows:
+        add("Interrupt Latency", AVAILABILITY_UNAVAILABLE,
+            "interrupt_latency STI notes are malformed")
+    elif irq_rejected:
+        add("Interrupt Latency", AVAILABILITY_LIMITED,
+            f"{irq_rejected} malformed interrupt_latency note(s) excluded")
+    else:
+        add("Interrupt Latency", AVAILABILITY_AVAILABLE)
     if len(cores) < 2:
         add("Core Migrations", AVAILABILITY_UNAVAILABLE, "single core in scope")
     else:
@@ -90858,15 +92450,18 @@ def normalize_rule(rule: Any, index: int = 0) -> Dict[str, Any]:
         "severity": _clean_severity(rule.get("severity")),
         "label": str(rule.get("label") or "").strip(),
     }
-    # Threshold: min/max (native) or minimum_<unit>/maximum_<unit>, or expect*.
+    # Threshold: min/max (in the unit of the metric's name) or
+    # minimum_<unit>/maximum_<unit>, or expect*.
     lo = _first_present(rule, ("min", "minimum"))
     hi = _first_present(rule, ("max", "maximum"))
     unit = "ns"
     for u in ("ns", "us", "ms", "s"):
         if f"minimum_{u}" in rule:
             lo, unit = rule[f"minimum_{u}"], u
+            out["min_unit"] = u
         if f"maximum_{u}" in rule:
             hi, unit = rule[f"maximum_{u}"], u
+            out["max_unit"] = u
     expect = rule.get("expect")
     expect_one_of = rule.get("expect_one_of")
 
@@ -90878,10 +92473,14 @@ def normalize_rule(rule: Any, index: int = 0) -> Dict[str, Any]:
         raise ValueError(
             f"rule #{index + 1} ({metric}) has no threshold "
             "(min / max / minimum_us / maximum_us / expect / expect_one_of)")
-    if lo is not None:
-        out["min"] = float(lo)
-    if hi is not None:
-        out["max"] = float(hi)
+    for key, limit in (("min", lo), ("max", hi)):
+        if limit is None:
+            continue
+        try:
+            out[key] = float(limit)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"rule #{index + 1} ({metric}): {key} is not a number: {limit!r}") from None
     if lo is not None or hi is not None:
         out["threshold_unit"] = unit
     return out
@@ -91028,14 +92627,33 @@ def evaluate_rule(
         out["status"] = "error"
         out["message"] = reason or "metric could not be resolved"
         return out
-    lo = rule.get("min")
-    hi = rule.get("max")
+    lo = _threshold_in_metric_unit(rule, "min")
+    hi = _threshold_in_metric_unit(rule, "max")
     if lo is not None and value < lo:
         out["status"] = "fail"
         out["message"] = f"{_vr_num(value)} < min {_vr_num(lo)}"
     elif hi is not None and value > hi:
         out["status"] = "fail"
         out["message"] = f"{_vr_num(value)} > max {_vr_num(hi)}"
+    return out
+
+
+def _threshold_in_metric_unit(rule: Dict[str, Any], key: str) -> Optional[float]:
+    """A ``maximum_us`` limit in the unit the metric's own name says."""
+    limit = rule.get(key)
+    unit = rule.get(key + "_unit")
+    canon = _canonical_metric(rule["metric"])
+    if limit is None or unit is None or canon is None or canon[1][1] != "time_ns":
+        return limit
+    return limit * _TIME_UNIT_DIVISOR[unit] / _TIME_UNIT_DIVISOR[canon[2]]
+
+
+def snapshot_in_ns(snapshot: Dict[str, Any], time_scale: str) -> Dict[str, Any]:
+    """The summary of a trace with its times in ns, whatever unit the trace has."""
+    out = dict(snapshot)
+    for key, kind in _TRACE_METRICS.values():
+        if kind == "time_ns" and out.get(key) is not None:
+            out[key] = _to_ns(out[key], time_scale)
     return out
 
 
@@ -92476,6 +94094,8 @@ class DemoStatusBanner(QWidget):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setObjectName("demo_status_banner")
+        # A QWidget subclass paints its style-sheet background only with this.
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setVisible(False)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(10, 4, 10, 4)
@@ -92893,12 +94513,26 @@ class InAppDemoRunner:
             return
         try:
             proc.terminate()
+            # A paused player only acts on the request once it runs again.
+            self._signal_audio(proc, "SIGCONT")
             proc.wait(timeout=0.4)
         except Exception:
             try:
                 proc.kill()
             except Exception:
                 pass
+
+    @staticmethod
+    def _signal_audio(proc: Optional[subprocess.Popen], name: str) -> None:
+        """Send *name* to a player process. The numbers differ between Linux
+        and macOS, and Windows has neither SIGSTOP nor SIGCONT."""
+        sig = getattr(signal, name, None)
+        if sig is None or proc is None or proc.poll() is not None:
+            return
+        try:
+            proc.send_signal(sig)
+        except OSError:
+            pass
 
     def _pause_audio(self) -> None:
         player = self._audio_player
@@ -92908,14 +94542,7 @@ class InAppDemoRunner:
             except Exception:
                 pass
             return
-        proc = self._audio_proc
-        if proc is None or proc.poll() is not None:
-            return
-        if hasattr(os, "kill") and getattr(os, "WUNTRACED", None) is not None:
-            try:
-                os.kill(proc.pid, 19)  # SIGSTOP
-            except Exception:
-                pass
+        self._signal_audio(self._audio_proc, "SIGSTOP")
 
     def _resume_audio(self) -> None:
         player = self._audio_player
@@ -92925,13 +94552,7 @@ class InAppDemoRunner:
             except Exception:
                 pass
             return
-        proc = self._audio_proc
-        if proc is None or proc.poll() is not None:
-            return
-        try:
-            os.kill(proc.pid, 18)  # SIGCONT
-        except Exception:
-            pass
+        self._signal_audio(self._audio_proc, "SIGCONT")
 
     def _play_audio(self, path: Path, block: bool) -> None:
         self._stop_audio()
@@ -93431,6 +95052,28 @@ class InAppDemoRunner:
         finally:
             self._stop_audio()
             self.gui(self._overlay.hide_pointer)
+# ===========================================================================
+# CPU Load Graph
+# ===========================================================================
+
+# Web cpuLoadPaneMaxH(): the pane grows to at most this many expanded rows at
+# the *current* row height (UI scale aware), then scrolls inside.
+CPU_LOAD_MAX_VISIBLE_ROWS = 8
+
+
+def _cpu_load_pane_max_h(row_h: int) -> int:
+    """Max CPU-load pane height: title + 8 rows (+gaps) + frame — web parity."""
+    return 22 + CPU_LOAD_MAX_VISIBLE_ROWS * (int(row_h) + CPU_LOAD_ROW_GAP) + 6
+
+
+def _cpu_load_cap_for(widget) -> int:
+    fn = getattr(widget, "pane_max_height", None)
+    try:
+        return int(fn()) if callable(fn) else CPU_LOAD_PANE_MAX_H
+    except Exception:
+        return CPU_LOAD_PANE_MAX_H
+
+
 class _CpuLoadScrollArea(QScrollArea):
     """Scroll host for the CPU load graph — pane height comes from the splitter, not row count."""
 
@@ -93600,7 +95243,10 @@ class _CpuLoadGraph(QWidget):
     def preferred_pane_height(self) -> int:
         """Height for autofit / splitter sizing — not the inner widget geometry."""
         content = max(40, self._content_height())
-        return min(content + 6, CPU_LOAD_PANE_MAX_H)
+        return min(content + 6, self.pane_max_height())
+
+    def pane_max_height(self) -> int:
+        return _cpu_load_pane_max_h(self._row_h)
 
     def sizeHint(self) -> "QSize":
         # Viewport-sized — preferred_pane_height() is for autofit / splitter only.
@@ -94491,7 +96137,8 @@ class _CollapsibleCard(QWidget):
         hr.setContentsMargins(0, 0, 8, 0)
         hr.setSpacing(0)
         hr.addWidget(self._head, 1)
-        hr.addWidget(self._count, 0)
+        # Only as tall as its text (web pill), not as the whole header.
+        hr.addWidget(self._count, 0, Qt.AlignmentFlag.AlignVCenter)
         outer.addWidget(head_row)
 
         self._body_sep = QFrame()
@@ -94812,13 +96459,15 @@ class _MarkRowWidget(QWidget):
         lay.setContentsMargins(8, 2, 8, 2)   # web .mark-item padding: 2px 8px
         lay.setSpacing(4)                     # web .mark-item gap: 4px
 
-        # Web `.mark-kind`: 16px circle, black bold glyph.
+        # Web `.mark-kind`: 16px circle, black bold glyph.  The radius may not
+        # exceed half the size: Qt then draws square corners.
         badge = QLabel("A" if kind == "annotation" else "B")
         badge.setFixedSize(16, 16)
         badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         badge.setToolTip("Annotation" if kind == "annotation" else "Bookmark")
         badge.setStyleSheet(
-            f"background:{color}; color:#000; border-radius:9px; font-weight:700; font-size:8pt;")
+            f"background:{color}; color:#000; border-radius:{badge.height() // 2}px;"
+            " font-weight:700; font-size:8pt;")
         lay.addWidget(badge, 0)
 
         _mono = _get_fixed_font_family()
@@ -94967,7 +96616,7 @@ class _CursorListWidget(QWidget):
             self._rows.append(sep)
             for i in range(1, len(sorted_t)):
                 d = sorted_t[i] - sorted_t[i - 1]
-                freq = f"{1e9 / d:.1f} Hz" if d > 0 else "∞ Hz"
+                freq = _cursor_delta_frequency(d, ts)
                 row = QWidget()
                 rl = QHBoxLayout(row)
                 rl.setContentsMargins(0, 0, 0, 0)
@@ -95201,12 +96850,18 @@ class _CpuLoadStack(QWidget):
         hint = bar.sizeHint().width()
         return max(0, int(hint))
 
+    def _timeline_horizontal(self) -> bool:
+        view = getattr(self._timeline, "view", None)
+        return bool(getattr(getattr(view, "_scene", None), "_horizontal", True))
+
     def _reposition(self) -> None:
         w = max(self.width(), 0)
         h = max(self.height(), 0)
-        # Timeline always fills the stack — toggle must not change this geometry.
-        self._timeline.setGeometry(0, 0, w, h)
+        # The timeline fills the stack in the horizontal layout, so toggling the
+        # overlay does not move it.  In the vertical layout time runs down the
+        # screen; there it ends above the overlay, or the end stays hidden.
         if not self._cpu_visible or h <= 0 or w <= 0:
+            self._timeline.setGeometry(0, 0, w, h)
             self._handle.hide()
             self._cpu.hide()
             self._sync_nav_bottom_inset(0)
@@ -95214,10 +96869,13 @@ class _CpuLoadStack(QWidget):
         max_cpu = max(40, h - 100 - self._handle_h)
         cpu_h = max(
             _CpuLoadScrollArea._MIN_PANE_H,
-            min(int(self._cpu_h), CPU_LOAD_PANE_MAX_H, max_cpu),
+            min(int(self._cpu_h),
+                _cpu_load_cap_for(getattr(self._cpu, "widget", lambda: None)()),
+                max_cpu),
         )
         self._cpu_h = cpu_h
         y_handle = h - cpu_h - self._handle_h
+        self._timeline.setGeometry(0, 0, w, h if self._timeline_horizontal() else y_handle)
         # Keep the orth vertical scrollbar track clear of the overlay.
         overlay_w = max(0, w - self._orth_vbar_gutter_px())
         self._handle.setGeometry(0, y_handle, overlay_w, self._handle_h)
@@ -95310,6 +96968,7 @@ class _TraceTab:
         self.cpu_splitter = _CpuLoadStack(self._timeline_pane, self.cpu_load_scroll)
         self.cpu_splitter.setSizes([600, CPU_LOAD_ROW_H])
         self.cpu_splitter.splitterMoved.connect(win._on_cpu_splitter_moved)
+        self.view.orientation_changed.connect(self.cpu_splitter._reposition)
         handle = self.cpu_splitter.handle(1)
         if handle is not None:
             filt = _CpuSplitterHandleFilter(handle, win)
@@ -97680,9 +99339,11 @@ class _ExportDialog(QDialog):
     """
 
     def __init__(self, parent=None, *, has_range=False, format_ns=None,
-                 cursor_range=None):
+                 cursor_range=None, has_findings=True, has_investigation=True):
         super().__init__(parent)
         self.setWindowTitle("Export")
+        self._has_findings = bool(has_findings)
+        self._has_investigation = bool(has_investigation)
         self.setModal(True)
         self._fmt = format_ns or (lambda ns: str(int(ns)))
         self._choice = None
@@ -97754,8 +99415,14 @@ class _ExportDialog(QDialog):
             "Embed the trace file (portable — opens anywhere)")
         self._embed_cb.setChecked(True)
         ws_lay.addWidget(self._embed_cb)
+        # Same "— none in scope" / "— empty" notes as web ExportDialog.vue.
+        _notes = {
+            "Analysis findings": "" if self._has_findings else " — none in scope",
+            "Investigation notebook": "" if self._has_investigation else " — empty",
+        }
         summary = QLabel(
-            "\n".join(f"•  {line}" for line in _EXPORT_WORKSPACE_SUMMARY))
+            "\n".join(f"•  {line}{_notes.get(line, '')}"
+                      for line in _EXPORT_WORKSPACE_SUMMARY))
         summary.setObjectName("exp_hint")
         ws_lay.addWidget(summary)
         ws_lay.addStretch(1)
@@ -98194,8 +99861,11 @@ class _TraceHealthDetailDialog(QDialog):
             sev_color = {"warning": c["sem_warn"], "error": c["sem_err"]}
             for i, chk in enumerate(checks):
                 row = QWidget()
+                row.setObjectName("trace_health_row")
                 row_border = f"border-top:1px solid {c['sep']};" if i > 0 else ""
-                row.setStyleSheet(f"background:transparent; {row_border}")
+                # By name: without it every label in the row gets the line too.
+                row.setStyleSheet(
+                    f"QWidget#trace_health_row {{ background:transparent; {row_border} }}")
                 row_lay = QHBoxLayout(row)
                 row_lay.setContentsMargins(0, 10, 0, 10)
                 row_lay.setSpacing(10)
@@ -98203,7 +99873,8 @@ class _TraceHealthDetailDialog(QDialog):
                 dot.setPixmap(_status_dot_icon(
                     sev_color.get(str(chk.get("severity") or ""), c["sub_text"]), 8
                 ).pixmap(8, 8))
-                dot.setFixedSize(8, 8)
+                # 4 px above the dot, which would cut it in half at 8 px high.
+                dot.setFixedSize(8, 12)
                 dot.setContentsMargins(0, 4, 0, 0)
                 row_lay.addWidget(dot, 0, Qt.AlignmentFlag.AlignTop)
                 body = QVBoxLayout()
@@ -98303,6 +99974,9 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self.setWindowIcon(app_icon())
         self._vm = MainViewModel(self)
         self._tabs: List[_TraceTab] = []
+        # The window before the last AI answer that changed it, per tab, and
+        # the tab's cursors and marks before and after each batch.
+        self._ai_tool_undo: List[Tuple[_TraceTab, dict, List[Tuple[dict, dict]]]] = []
         self._previous_tab_index: int = -1
         self._tab_switch_guard: bool = False
         self._bound_scene = None
@@ -100011,12 +101685,14 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._update_trace_quality_banner()
         self._update_cursor_scope_banner()
         self._sync_ai_compare_template()
-        self._refresh_finding_overlays()
+        self._finding_overlay_timer.start()
+        self._notebook_follow_tab()
 
     def _close_trace_tab(self, index: int) -> None:
         if index < 0 or index >= len(self._tabs):
             return
-        if self._active_tab is self._tabs[index]:
+        in_front = self._active_tab is self._tabs[index]
+        if in_front:
             self._stash_active_tab_state()
             self._stats_panel.clear_plot_session()
         tab = self._tabs[index]
@@ -100037,6 +101713,10 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._tab_switch_guard = False
         self._tabs.pop(index)
         self._vm.remove_tab(index)
+        if any(u[0] is tab for u in self._ai_tool_undo):
+            self._ai_tool_undo = [u for u in self._ai_tool_undo if u[0] is not tab]
+            if not self._ai_tool_undo:
+                self._ai_panel.drop_undo()
         tab.cpu_splitter.deleteLater()
         if not self._tabs:
             self._central_stack.setCurrentIndex(0)
@@ -100047,6 +101727,10 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._previous_tab_index = -1
             self._update_status_for_active_tab()
             self._clear_panels_for_empty_session()
+            self._notebook_follow_tab()
+        elif not in_front:
+            # The tab being looked at stays; only its place in the row moves.
+            self._previous_tab_index = self._tab_widget.currentIndex()
         else:
             new_idx = min(index, len(self._tabs) - 1)
             # Guard the setCurrentIndex so the auto-selection that Qt already
@@ -100065,6 +101749,11 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
 
     def _add_trace_tab(self, path: str, trace: BtfTrace) -> _TraceTab:
         tab = _TraceTab(path, trace, self)
+        # Start with the table heights in use: those of the last session, or of
+        # the tab in front.
+        if getattr(self, "_stats_panel", None) is not None:
+            tab.vm.stats.section_table_heights.update(
+                self._stats_panel.section_table_heights())
         self._vm.add_tab(tab.vm)
         self._apply_view_settings(tab.view)
         c = self._theme_tokens(self._is_dark)
@@ -100084,6 +101773,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._tab_switch_guard = False
         self._previous_tab_index = idx
         self._sync_ai_compare_template()
+        self._notebook_follow_tab()
         return tab
 
     # ------------------------------------------------------------------
@@ -100420,7 +102110,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
 
         if not self._restoring_settings:
             self._apply_dock_visibility_from_prefs()
-        self._refresh_finding_overlays()
+        self._finding_overlay_timer.start()
 
     def _restore_settings(self) -> None:
         """Apply all values from btf_viewer.rc after the UI has been built."""
@@ -100445,12 +102135,9 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._apply_view_prefs_from_vm()
 
         if hasattr(self, "_stats_panel"):
-            _stats_heights: Dict[str, int] = {}
-            for _sid in ("migrations", "exec", "block", "inter"):
-                _default = (STATS_TABLE_MIG_DEFAULT_H if _sid == "migrations"
-                            else STATS_TABLE_DEFAULT_H)
-                _h = s.get_int("stats", f"table_height_{_sid}", _default)
-                _stats_heights[_sid] = _h
+            _stats_heights = {
+                _sid: s.get_int("stats", f"table_height_{_sid}", _default)
+                for _sid, _default in default_section_table_heights().items()}
             self._stats_panel.apply_section_table_heights(_stats_heights)
             self._stats_panel.set_section_pins(
                 s.get("stats", "pinned_sections", ""), emit=False)
@@ -100507,6 +102194,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         super().resizeEvent(event)
         self._sync_panel_seam_resizers()
         self._unify_tab_strip_heights()
+        if hasattr(self, "_zoom_visible_label"):
+            self._make_room_for_status_message(self.statusBar().currentMessage())
         if getattr(self, "_report_expanded", False):
             target = max(_RIGHT_DOCK_MIN_W, expanded_report_width(
                 self.width(), current=getattr(self, "_panel_pre_expand_width", 0)))
@@ -100728,6 +102417,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             thread.finished.connect(thread.deleteLater)
             self._orphaned_parse_threads.append(thread)
             return False
+        thread.release_gc()
         thread.deleteLater()
         return True
 
@@ -100990,6 +102680,9 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             _chip_accent = "#4a9eff" if is_dark else "#005A9E"
             base_font = _application_ui_font(_ui_font_size)
             app.setFont(base_font)
+            # A pill (web --app-r-pill): Qt draws square corners when the
+            # radius is more than half the height (the text and 1 px around).
+            _count_r = (QFontMetrics(base_font).height() + 2) // 2
             # macOS native QToolTip often ignores QSS font-size; setFont is required
             # for status-bar / toolbar tips to track Settings → UI font.
             QToolTip.setFont(base_font)
@@ -101262,7 +102955,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             QFrame#rp_card_body_sep {{ background-color:{c['sep']}; border:none;
                          min-height:1px; max-height:1px; }}
             QLabel#rp_card_count {{ color:{c['muted_text']};
-                         background:{c['mid']}; border-radius:9px;
+                         background:{c['mid']}; border-radius:{_count_r}px;
                          padding:1px 6px; font-size:{_ui_fs}; }}
             /* Right-panel icon rail + per-panel header — web App.vue
                .icon-rail / .rail-btn / .rp-page-header */
@@ -102283,6 +103976,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             on_highlight=self._ai_highlight_task,
             on_open_stats=self._ai_open_stats_section,
             on_execute_tools=self._ai_execute_tools,
+            on_keep_undo=self._ai_keep_undo,
             on_undo_tools=self._ai_undo_tools,
             on_gui_state=self._ai_gui_state_for_report,
             get_loaded_tabs=self._ai_list_loaded_tabs,
@@ -102491,6 +104185,12 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._stats_panel.tag_representation_changed.connect(
             lambda _channel, _representation: self._view._scene.rebuild())
         self._stats_panel.set_ai_enabled(self._ai_feature_enabled())
+        # Opening a trace rebuilds Statistics several times; mark it once.
+        self._finding_overlay_timer = QTimer(self)
+        self._finding_overlay_timer.setSingleShot(True)
+        self._finding_overlay_timer.setInterval(0)
+        self._finding_overlay_timer.timeout.connect(self._refresh_finding_overlays)
+        self._stats_panel.rebuilt.connect(self._finding_overlay_timer.start)
         self._stats_panel._scope_cb.toggled.connect(
             lambda _checked=False: (self._update_cursor_scope_banner(),
                                     self._refresh_trace_health()))
@@ -103234,9 +104934,9 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         sb.setAutoFillBackground(True)
 
         # --- LEFT: file info (stretches to fill available space) ---
-        self._status_file  = QLabel("No file loaded")
+        self._status_file  = _ElidedLabel("No file loaded")
         self._status_file.setContentsMargins(4, 0, 8, 0)
-        self._status_inspect = QLabel("No task selected")
+        self._status_inspect = _ElidedLabel("No task selected")
         self._status_inspect.setContentsMargins(4, 0, 8, 0)
         self._status_inspect.setToolTip("Selected task inspector")
 
@@ -103275,7 +104975,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._cursor_bar.cursor_delete_requested.connect(self._on_cursor_delete)
 
         # --- Cursor range stats (compact; shown only when >=2 cursors active) ---
-        self._status_range = QLabel("")
+        self._status_range = _ElidedLabel("")
         self._status_range.setContentsMargins(6, 0, 6, 0)
         self._status_range.setVisible(False)
 
@@ -103367,6 +105067,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         sb.addPermanentWidget(self._grid_toggle_cb)
         sb.addPermanentWidget(self._zoom_scale_label)
         sb.addPermanentWidget(self._zoom_visible_label)
+        sb.messageChanged.connect(self._make_room_for_status_message)
 
         # Show interaction hint as a timed splash once the window is fully shown.
         # Delay avoids the overlap with _status_file that occurs when showMessage()
@@ -103374,6 +105075,36 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         # Context-bound singleShot: cancelled if MainWindow is destroyed first
         # (offscreen unit tests tear down before 500 ms).
         QTimer.singleShot(500, self, self._show_interaction_status_hint)
+
+    def _make_room_for_status_message(self, text: str = "") -> None:
+        """Cut the cursors and the scope while a message needs their place.
+
+        Qt writes a message into what the permanent widgets leave free, which
+        is nothing at all with a few cursors placed.
+        """
+        bar, scope = self._cursor_bar, self._status_range
+        for widget in (bar, scope):
+            widget.set_width_cap(None)
+        sb = self.statusBar()
+        if not text or not sb.isVisible():
+            return
+        gap = 6 + 2   # QStatusBar: between items, and around them
+        others = [w for w in (
+            self._status_migrated_filter_btn, self._status_core_filter_btn,
+            self._status_filter_btn, self._status_find_btn, self._sti_toggle_cb,
+            self._grid_toggle_cb, self._zoom_scale_label, self._zoom_visible_label)
+            if w.isVisible()]
+        room = sb.width() - 24 - gap * (len(others) + 2) - sum(
+            max(w.minimumWidth(), w.sizeHint().width()) for w in others)
+        message = sb.fontMetrics().horizontalAdvance(text) + 12
+        cursors = bar.sizeHint().width()
+        range_w = scope.sizeHint().width() if scope.isVisible() else 0
+        # The times stay readable as long as the scope can give way.
+        times = min(cursors, room - message - min(range_w, scope.LEAST_W))
+        if times < bar.times_width():
+            times = _capped_width([message, cursors, range_w], room)
+        bar.set_width_cap(times)
+        scope.set_width_cap(max(0, room - message - min(times, cursors)))
 
     def _show_interaction_status_hint(self) -> None:
         """One-shot status splash; no-op if the window was already destroyed."""
@@ -103493,8 +105224,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
 
     def _refresh_zoom_ui_unit(self) -> None:
         self._rebuild_zoom_presets()
-        unit = self._current_time_unit()
-        _zoom_str = _format_timescale_per_px(self._timescale_per_px_default_val, unit).replace("/px", "/pixel")
+        _zoom_str = _format_timescale_per_px(self._timescale_per_px_default_val, "ns").replace("/px", "/pixel")
         self._act_zoom_1to1.setToolTip(f"Zoom to {_zoom_str}")
         if self._trace is None:
             self._zoom_scale_label.setText("—")
@@ -103608,7 +105338,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         avail = max(140, total - handle)
         bottom = max(
             _CpuLoadScrollArea._MIN_PANE_H,
-            min(bottom, CPU_LOAD_PANE_MAX_H, avail - 100),
+            min(bottom, _cpu_load_cap_for(getattr(tab, "cpu_load_graph", None)),
+                avail - 100),
         )
         top = avail - bottom
         cur = stack.sizes()
@@ -103993,7 +105724,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 "user_investigation_templates", "user_historical_knowledge",
                 "redact_task_names", "trace_sensitive", "extra_presets",
                 "split_bottom", "investigation_session", "context_mode",
-                "recent_templates", "template_usage", "baseline_profile"]
+                "recent_templates", "template_usage", "baseline_profile",
+                "experiment_outcomes", "investigation_memory"]
         pids = [pid for pid, _label, _base, _model in AI_PRESETS]
         for pid in extra_ids:
             if pid and pid not in pids:
@@ -104212,7 +105944,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             anim.finished.connect(_done)
         except RuntimeError:
             return
-        QTimer.singleShot(timeout_ms, _done)
+        # The loop is this wait's own: end it only if it still exists.
+        QTimer.singleShot(timeout_ms, loop, _done)
         loop.exec()
 
     def _ai_jump_time_unit(self, value: float) -> None:
@@ -104817,7 +106550,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 dlg.set_context(
                     findings=self._stats_panel.build_analysis_findings()[0],
                     cursor_range=self._notebook_cursor_range())
-                dlg._scaffold_from_findings()
+                dlg._add_from_findings_bulk()
                 scaffolded = True
             except (RuntimeError, AttributeError):
                 pass
@@ -105332,16 +107065,15 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         anim.start()
 
     def _ai_execute_tools(self, calls: list) -> list:
-        """Apply validated viewer tools; snapshot first so Undo can revert."""
+        """Apply validated viewer tools."""
         mutating = any(
             tool_mutates_gui(str(c.get("name") or ""))
             for c in (calls or []) if isinstance(c, dict)
         )
+        undo = next((u for u in self._ai_tool_undo if u[0] is self._active_tab), None)
+        before = self._ai_tab_marks(undo[0]) if mutating and undo else None
         if mutating:
-            self._ai_tool_undo = self._ai_capture_gui_snapshot()
             self._push_undo_snapshot()
-        else:
-            self._ai_tool_undo = None
         results = []
         for call in calls or []:
             if not isinstance(call, dict):
@@ -105364,6 +107096,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                     results.append(tool_result_payload(True, str(out)))
             except Exception as exc:
                 results.append(tool_result_payload(False, str(exc)))
+        if before is not None:
+            undo[2].append((before, self._ai_tab_marks(undo[0])))
         return results
 
     def _ai_dispatch_one(self, name: str, args: dict) -> str:
@@ -105855,21 +107589,11 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         if name == AI_TOOL_GENERATE_FINGERPRINT:
             return generate_fingerprint_tool(findings)
         if name == AI_TOOL_FIND_SIMILAR_INVESTIGATIONS:
-            set_experiment_outcomes = globals().get("set_experiment_outcomes")
-            raw = self._settings.get("ai", "experiment_outcomes", "")
-            hist = []
-            if raw:
-                try:
-                    hist = json.loads(raw)
-                except (TypeError, ValueError):
-                    hist = []
-            if isinstance(hist, list):
-                set_experiment_outcomes(hist)
-            payload = find_similar_investigations_tool(
-                findings, history=hist if isinstance(hist, list) else [],
-                limit=int(args.get("limit") or 5),
-            )
-            return payload
+            load_experiment_outcomes = globals().get("load_experiment_outcomes")
+            load_experiment_outcomes(
+                self._settings.get("ai", "experiment_outcomes", ""))
+            return find_similar_investigations_tool(
+                findings, limit=int(args.get("limit") or 5))
         if name == AI_TOOL_REGRESSION_LOCALIZE:
             norm = normalize_compare_payload(getattr(self, "_last_ai_compare", None))
             return regression_localize_tool(
@@ -105889,6 +107613,9 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             )
         if name == AI_TOOL_RECORD_EXPERIMENT_OUTCOME:
             experiment_outcomes = globals().get("experiment_outcomes")
+            load_experiment_outcomes = globals().get("load_experiment_outcomes")
+            load_experiment_outcomes(
+                self._settings.get("ai", "experiment_outcomes", ""))
             payload = record_experiment_outcome_tool(
                 change=str(args.get("change") or ""),
                 predicted=str(args.get("predicted") or ""),
@@ -106019,6 +107746,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             if not values:
                 ctx = distribution_trace_context(
                     self._trace, task, metric, lo, hi)
+                if ctx.get("error"):
+                    return tool_result_payload(False, str(ctx.get("error")))
                 harvested = list(ctx.get("values") or [])
                 if harvested:
                     values = harvested
@@ -106362,14 +108091,40 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self.statusBar().showMessage(
             f"Saved {kept} event(s) {lo}–{hi} → {os.path.basename(path)}", 4000)
 
+    def _ai_keep_undo(self, same_answer: bool) -> None:
+        """Before an AI answer changes the window: remember it for Undo, once
+        per answer and tab."""
+        if not same_answer:
+            self._ai_tool_undo = []
+        tab = self._active_tab
+        if tab is not None and all(u[0] is not tab for u in self._ai_tool_undo):
+            self._ai_tool_undo.append((tab, self._ai_capture_gui_snapshot(), []))
+
+    def _ai_tab_marks(self, tab: _TraceTab) -> dict:
+        """The cursors and marks of *tab*, as in ``_ai_capture_gui_snapshot``."""
+        return {
+            "cursors": list(tab.view._scene.cursor_times()),
+            "annotations": [(a.id, a.ns, a.note) for a in tab.annotations],
+            "bookmarks": [(b.id, b.ns, b.label) for b in tab.bookmarks],
+        }
+
     def _ai_undo_tools(self) -> None:
+        """Put the window back as it was before the last answer that changed it,
+        but keep the cursors and marks the user set since."""
         self._ai_stop_zoom_anim()
-        snap = getattr(self, "_ai_tool_undo", None)
-        if snap:
+        undo, self._ai_tool_undo = self._ai_tool_undo, []
+        for tab, snap, steps in reversed(undo):
+            self._tab_widget.setCurrentIndex(self._tabs.index(tab))
+            # Edit ▸ Undo brings back what was there until now.
+            self._push_undo_snapshot()
+            for key, now in self._ai_tab_marks(tab).items():
+                snap[key] = take_back(now, [(b[key], a[key]) for b, a in steps])
+            marks = snap["annotations"], snap["bookmarks"]
+            for kind in marks:
+                kind.sort(key=lambda m: m[1])
+            snap["mark_next_id"] = max(
+                snap["mark_next_id"], *(m[0] + 1 for kind in marks for m in kind), 1)
             self._ai_restore_gui_snapshot(snap)
-            self._ai_tool_undo = None
-        else:
-            self._cmd_undo()
 
     def _apply_finding_scope(self, finding: dict) -> None:
         """Place C1–C2 on the recommended window for a selected Analysis finding."""
@@ -106477,7 +108232,9 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         note = str(target.get("note") or "Evidence")
         multi = " (one of several)" if target.get("multi") else ""
         self.statusBar().showMessage(
-            f"Evidence{multi}: {note} @ {ns} ns — Scope/Filters unchanged",
+            f"Evidence{multi}: {note} @ "
+            f"{_format_time(ns, self._trace.time_scale, decimals=self._time_decimals_val)}"
+            " — Scope/Filters unchanged",
             6000)
         self._record_evidence_jump({
             "time": ns,
@@ -106638,18 +108395,10 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         if not getattr(self, "_show_incident_overlay", False):
             scene.set_finding_overlays([])
             return
-        findings = []
-        if panel is not None and hasattr(panel, "build_analysis_findings"):
-            findings, _scope = panel.build_analysis_findings()
-        finding_times = finding_overlay_times(findings)
-        lo = hi = None
-        if panel is not None and getattr(panel, "_scope_to_cursors", False):
-            times = list(getattr(panel, "_cursor_times", None) or [])
-            if len(times) >= 2:
-                lo, hi = min(times), max(times)
-        ux = harvest_ux_events(self._trace, lo, hi) if self._trace is not None else []
-        scene.set_finding_overlays(merge_incident_overlay_times(
-            ux, finding_times, include_anomalies=True, limit=120))
+        # Letting go of a dragged cursor rebuilds Statistics once more.
+        dragging = self._view._dragging_cursor_idx >= 0
+        if panel is not None and panel._trace is scene._trace and not dragging:
+            scene.set_finding_overlays(panel.incident_times())
 
     # -- Investigation notebook -----------------------------------------
     def _notebook_cursor_range(self):
@@ -106682,12 +108431,38 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._stats_panel._export_investigation = inv
         return tab._investigation
 
-    def _on_investigation_changed(self, inv: dict) -> None:
-        tab = self._active_tab
+    def _on_investigation_changed(self, inv: dict, tab=None) -> None:
+        """*tab* is the trace the notebook was opened for (default: in front)."""
+        tab = tab or self._active_tab
         if tab is not None:
             tab._investigation = inv
+        if self._stats_panel is not None and tab is self._active_tab:
+            self._stats_panel._export_investigation = inv
+
+    def _notebook_follow_tab(self) -> None:
+        """An open notebook shows the trace in front, like the web app."""
+        tab = self._active_tab
+        inv = getattr(tab, "_investigation", None)
         if self._stats_panel is not None:
             self._stats_panel._export_investigation = inv
+        dlg = getattr(self, "_notebook_dlg", None)
+        wanted = getattr(self, "_notebook_wanted", False)
+        geometry = None
+        if dlg is not None:
+            if dlg.owner_tab is tab:
+                return
+            geometry = dlg.geometry()
+            dlg.close()
+            # An answer still on its way belongs to the trace that was left.
+            panel = getattr(self, "_ai_panel", None)
+            if panel is not None and hasattr(panel, "set_notebook_collab"):
+                panel.set_notebook_collab(None)
+        # Comes back with the first trace that has a notebook.
+        self._notebook_wanted = wanted
+        if wanted and inv is not None:
+            self._open_investigation_notebook()
+            if geometry is not None and self._notebook_dlg is not None:
+                self._notebook_dlg.setGeometry(geometry)
 
     def _open_investigation_notebook(self) -> None:
         if self._trace is None:
@@ -106724,7 +108499,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             has_second_trace=_n_traces > 1,
             ai_panel=getattr(self, "_ai_panel", None),
             ui_font_size=getattr(self, "_ui_font_size_val", UI_FONT_SIZE),
-            on_change=self._on_investigation_changed,
+            on_change=lambda new, t=tab: self._on_investigation_changed(new, t),
             on_status=lambda msg: self.statusBar().showMessage(msg, 3000),
             on_ref_jump=self._notebook_jump_to_range,
             on_open_stats=self._ai_open_stats_section,
@@ -106733,10 +108508,13 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             on_restore_scope=self._notebook_restore_evidence_scope,
             on_undo_restore_scope=self._notebook_undo_scope_restore,
         )
+        dlg.owner_tab = tab
         self._notebook_dlg = dlg
+        self._notebook_wanted = True
 
         def _on_closed(*_a) -> None:
             if getattr(self, "_notebook_dlg", None) is dlg:
+                self._notebook_wanted = False
                 try:
                     tab._notebook_history = dlg.history()
                 except RuntimeError:
@@ -106815,12 +108593,13 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             panel.set_notebook_reply_sink(
                 lambda text, s=source_step: self._notebook_reply(s, text))
         # The visible question is just the focused action; the readable
-        # investigation digest is appended for the model (no JSON).
+        # investigation digest goes to the model only (web askNotebook).
         action_prompt = (context or {}).get("prompt") or "Help with this investigation."
-        prompt = (f"{action_prompt}\n\n---\nInvestigation context "
-                  f"(this is exactly what is shared):\n\n{digest}")
-        if hasattr(panel, "ask"):
-            QTimer.singleShot(0, lambda p=prompt: panel.ask(p))
+        if hasattr(panel, "ask_notebook"):
+            QTimer.singleShot(
+                0, lambda p=action_prompt, d=digest: panel.ask_notebook(p, d))
+        elif hasattr(panel, "ask"):
+            QTimer.singleShot(0, lambda p=action_prompt: panel.ask(p))
         # Return focus to the Notebook so the user can act on the reply.
         dlg = getattr(self, "_notebook_dlg", None)
         if dlg is not None:
@@ -106829,6 +108608,14 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 dlg.activateWindow()
             except RuntimeError:
                 pass
+
+    def _ai_redact_task_names_enabled(self) -> bool:
+        try:
+            cfg = self._ai_read_settings() or {}
+        except Exception:
+            return False
+        return str(cfg.get("redact_task_names", "false")).lower() in (
+            "1", "true", "yes", "on")
 
     def _notebook_reply(self, source_step: str, text: str) -> None:
         """§9 fix — show the plain-text collaborate reply inline on the
@@ -106904,6 +108691,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             investigation=getattr(tab, "_investigation", None),
             entities=[str(t) for t in list(getattr(self._trace, "tasks", []))[:40]],
             cores=[str(c) for c in getattr(self._trace, "core_names", [])],
+            # Settings → AI "redact task names" (web passes redactNames too).
+            redact_names=self._ai_redact_task_names_enabled(),
         )
         try:
             with open(path, "w", encoding="utf-8") as fh:
@@ -106930,11 +108719,20 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             title=finding.get("title") or finding.get("rule_id") or "Finding",
             note=finding.get("text") or finding.get("impact") or "",
             refs=refs)
+        self._notebook_apply(inv, "Added to investigation notebook")
+
+    def _notebook_apply(self, inv: dict, message: str) -> None:
+        """Take *inv* as the tab's investigation and show it in the notebook.
+
+        An open notebook gets it as well: it would otherwise go on with its own
+        copy and lose the addition at the next edit.
+        """
+        tab = self._active_tab
         tab._investigation = inv
         tab._notebook_history = push_notebook_state(
             tab._notebook_history or empty_notebook_history(), inv)
         self._on_investigation_changed(inv)
-        self.statusBar().showMessage("Added to investigation notebook", 3000)
+        self.statusBar().showMessage(message, 3000)
         dlg = getattr(self, "_notebook_dlg", None)
         if dlg is not None:
             try:
@@ -106942,6 +108740,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                     dlg._inv = load_investigation(inv)
                     dlg._history = tab._notebook_history
                     dlg._render()
+                    dlg.raise_()
                     return
             except RuntimeError:
                 self._notebook_dlg = None
@@ -106961,7 +108760,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             except RuntimeError:
                 self._analysis_findings_dlg = None
         findings, scope_title = self._stats_panel.build_analysis_findings()
-        self._refresh_finding_overlays()
+        self._finding_overlay_timer.start()
         lo = hi = None
         panel = self._stats_panel
         if getattr(panel, "_scope_to_cursors", False):
@@ -107024,7 +108823,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             if self._trace is None or self._stats_panel is None:
                 return None
             f2, st2 = self._stats_panel.build_analysis_findings()
-            self._refresh_finding_overlays()
+            self._finding_overlay_timer.start()
             return f2, st2, _build_findings_ctx()
 
         dlg = _AnalysisFindingsDialog(
@@ -107084,12 +108883,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         inv = add_bookmark(
             tab._investigation, type="observation", title=f"Region {label}",
             refs=[{"kind": "range", "range": {"start": int(lo), "end": int(hi)}}])
-        tab._investigation = inv
-        tab._notebook_history = push_notebook_state(
-            tab._notebook_history or empty_notebook_history(), inv)
-        self._on_investigation_changed(inv)
-        self.statusBar().showMessage("Region added to investigation notebook", 3000)
-        self._open_investigation_notebook()
+        self._notebook_apply(inv, "Region added to investigation notebook")
 
     def _on_ask_ai_event(self, event: dict) -> None:
         """Timeline context menu → Ask AI about this event."""
@@ -107105,8 +108899,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         """Remember timeline zoom/pan/cursors before heatmap drill-down."""
         view = tab.view
         sc = view._scene
-        vp = view.viewport().rect()
-        center = view.mapToScene(vp.center())
+        center = view.mapToScene(view.time_area_center())
         is_horiz = sc._horizontal
         center_ns = sc.scene_to_ns(center.x() if is_horiz else center.y())
         orth = center.y() if is_horiz else center.x()
@@ -107355,8 +109148,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             view._scene.add_cursor(int(bin_lo))
             view._scene.add_cursor(int(bin_hi))
             view.cursors_changed.emit(view._scene.cursor_times())
-            vp_px = max(view.viewport().width() - view._scene._label_width, 100)
-            view._scene.zoom_to_range(int(bin_lo), int(bin_hi), vp_px)
+            view._scene.zoom_to_range(int(bin_lo), int(bin_hi), view._time_axis_viewport_px())
             view.scroll_to_ns((int(bin_lo) + int(bin_hi)) // 2)
             view.zoom_changed.emit(view._scene.timescale_per_px)
         finally:
@@ -107557,8 +109349,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             view._scene.add_cursor(bin_lo)
             view._scene.add_cursor(bin_hi)
             view.cursors_changed.emit(view._scene.cursor_times())
-            vp_px = max(view.viewport().width() - view._scene._label_width, 100)
-            view._scene.zoom_to_range(bin_lo, bin_hi, vp_px)
+            view._scene.zoom_to_range(bin_lo, bin_hi, view._time_axis_viewport_px())
             view.scroll_to_ns((bin_lo + bin_hi) // 2)
             view.zoom_changed.emit(view._scene.timescale_per_px)
         finally:
@@ -108027,7 +109818,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             else:
                 self._view.centerOn(orth, time_coord)
         else:
-            cur = self._view.mapToScene(vp.center())
+            cur = self._view.mapToScene(self._view.time_area_center())
             if is_horiz:
                 self._view.centerOn(time_coord, cur.y())
             else:
@@ -108127,7 +109918,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             else:
                 self._view.centerOn(orth, time_coord)
         else:
-            cur = self._view.mapToScene(vp.center())
+            cur = self._view.mapToScene(self._view.time_area_center())
             if is_horiz:
                 self._view.centerOn(time_coord, cur.y())
             else:
@@ -108220,6 +110011,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._view._fit_mode = False
             sc.zoom_to_range(max(self._trace.time_min, a - margin),
                              min(self._trace.time_max, b + margin), vp_px)
+            self._view.scroll_to_ns((a + b) // 2)
         else:
             self._view.scroll_to_ns(mark_ns)
         ends = _plot_point_endpoints(payload)
@@ -108743,6 +110535,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             if self._session_restore_queue or self._session_restore_active_idx >= 0:
                 self._continue_session_restore()
             self._drain_pending_open_paths()
+            # A demo whose trace is already open has no load to wait for.
+            self._start_pending_demo()
             return
 
         if self._load_in_progress:
@@ -108877,7 +110671,6 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         tab = self._add_trace_tab(path, trace)
         _process_ui_events_safely()
         tab.view.load_trace(trace)
-        self._timescale_per_px_default_val = tab.view._scene._timescale_per_px_default
         self._refresh_zoom_ui_unit()
         self._load_trace_state(path)
         self._recompute_find_hits()
@@ -108965,12 +110758,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             include_cpu = (self._show_cpu_load and self._cpu_load_scroll.isVisible())
             cpu_h = self._cpu_load_graph.height() if include_cpu else 0
             total_h = h + cpu_h
-            gen = QSvgGenerator()
-            gen.setFileName(path)
-            gen.setSize(QSize(int(w), int(total_h)))
-            gen.setViewBox(QRectF(0, 0, w, total_h))
-            gen.setTitle("BTF Timeline")
-            gen.setDescription("Generated by BTFViewer")
+            gen = _svg_file(path, QSize(int(w), int(total_h)), "BTF Timeline")
             with _svg_safe_app_style():
                 painter = QPainter(gen)
                 try:
@@ -109003,11 +110791,22 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             return
         has_range = self._has_cursor_range()
         rng = self._notebook_cursor_range()
+        # Web: hasFindings = findings in scope; hasInvestigation = bookmarks or
+        # a conclusion in the active tab's notebook.
+        try:
+            has_findings = bool(self._stats_panel.build_analysis_findings()[0])
+        except Exception:
+            has_findings = True
+        inv = getattr(self._active_tab, "_investigation", None) or {}
+        has_investigation = bool(
+            (inv.get("bookmarks") if isinstance(inv, dict) else None)
+            or (str(inv.get("conclusion") or "").strip() if isinstance(inv, dict) else ""))
         dlg = _ExportDialog(
             self, has_range=has_range,
             format_ns=lambda ns: _format_time(
                 int(ns), self._trace.time_scale, decimals=self._time_decimals_val),
-            cursor_range=rng)
+            cursor_range=rng, has_findings=has_findings,
+            has_investigation=has_investigation)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         choice = dlg.result_choice() or {}
@@ -109023,20 +110822,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                                        anonymize=anon)
 
     def _export_task_alias_map(self) -> dict:
-        """``{bare_task_name: "Task-N"}`` for the Export dialog's Anonymize option.
-
-        Keyed on the **bare** task name (``Runner``, not ``Runner[1]``) — that is
-        the token that actually appears in the raw BTF text (``[0/0001]Runner``,
-        ``Runner[1]``, ``Runner(1)`` all contain it as a whole token), so the
-        embedded / sliced trace really gets rewritten.  Same scheme as the web
-        ``buildExportAnonymizer`` / ``exportTaskAliasMap``.
-        """
-        names = set()
-        for raw in getattr(self._trace, "task_repr", {}).values():
-            nm = str(_parse_task_name(str(raw))[2] or "").strip()
-            if nm and not _is_idle_task_name(nm) and nm != "TICK":
-                names.add(nm)
-        return build_task_alias_map(names)
+        """``{bare_task_name: "Task-N"}`` for the Export dialog's Anonymize option."""
+        return trace_task_alias_map(self._trace)
 
     def _workspace_view_state(self, tab) -> dict:
         """Portable ``state/view.json`` — shares the canonical Session
@@ -109106,7 +110893,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 findings = None
             report_html = None
             try:
-                report_html = self._stats_panel.build_statistics_html()
+                report_html = self._stats_panel.build_statistics_html(
+                    full_labels=bool(amap))
                 if amap and report_html:
                     # Post-process with the *same* bare-name map used for the
                     # trace / findings / health, so every Task-N in the .btfw
@@ -109125,7 +110913,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             try:
                 panel = getattr(self, "_ai_panel", None)
                 if panel is not None and hasattr(panel, "workspace_ai_case"):
-                    ai_case = _anon(panel.workspace_ai_case())
+                    ai_case = _anon(panel.workspace_ai_case(anonymize=bool(amap)))
             except Exception:
                 ai_case = None
             view_state = _anon(self._workspace_view_state(tab))
@@ -109169,7 +110957,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                     self, "Export Perfetto",
                     "Timeline is not ready; cannot read the current viewport.")
                 return
-            lo, hi = self._visible_time_ns_range(scene)
+            lo, hi = self._view._visible_time_ns_range()
             if hi <= lo:
                 QMessageBox.warning(
                     self, "Export Perfetto",
@@ -109284,7 +111072,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                     self._autofit_cpu_load_height()
         if vals.get("show_incident_overlay", getattr(self, "_show_incident_overlay", False)) != getattr(self, "_show_incident_overlay", False):
             self._vm.settings._model.show_incident_overlay = bool(vals["show_incident_overlay"])
-            self._refresh_finding_overlays()
+            self._finding_overlay_timer.start()
         if vals.get("link_compare_viewports", getattr(self, "_link_compare_viewports", False)) != getattr(self, "_link_compare_viewports", False):
             self._vm.settings._model.link_compare_viewports = bool(vals["link_compare_viewports"])
         if vals["show_hover_highlight"] != self._hover_highlight_val:
@@ -109499,7 +111287,6 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             is_dark=self._is_dark,
             show_hover_highlight=self._hover_highlight_val,
             colorblind_safe=self._colorblind_val,
-            zoom_unit=self._current_time_unit(),
             cpu_load_row_h=self._cpu_load_row_h_val,
             cpu_budget_pct=_snap["cpu_budget_pct"],
             task_deadlines_text=_snap["task_deadlines_text"],
@@ -109722,10 +111509,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         scale_str = _format_timescale_per_px(timescale_per_px, unit)
         self._zoom_scale_label.setText(scale_str)
         if self._trace is not None:
-            vp = self._view.viewport().rect()
-            horiz = self._view._scene._horizontal
-            vp_px = vp.width() if horiz else vp.height()
-            vis_str = _format_time(vp_px * timescale_per_px, unit, decimals=1)
+            vis_str = _format_time(
+                self._view._visible_time_span_ns(), unit, decimals=1)
             self._zoom_visible_label.setText(f"·  {vis_str} visible")
             self._zoom_scale_label.setToolTip(f"Zoom: {scale_str}\nVisible: {vis_str}")
         else:
@@ -110178,14 +111963,14 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             vp_hi = self._view.mapToScene(vp.bottomLeft()).y()
             if not center and row_lo >= vp_lo and row_hi <= vp_hi:
                 return                              # row fully visible - nothing to do
-            cur = self._view.mapToScene(vp.center())
+            cur = self._view.mapToScene(self._view.time_area_center())
             self._view.centerOn(cur.x(), orth)
         else:
             vp_lo = self._view.mapToScene(vp.topLeft()).x()
             vp_hi = self._view.mapToScene(vp.topRight()).x()
             if not center and row_lo >= vp_lo and row_hi <= vp_hi:
                 return                              # column fully visible - nothing to do
-            cur = self._view.mapToScene(vp.center())
+            cur = self._view.mapToScene(self._view.time_area_center())
             self._view.centerOn(orth, cur.y())
 
     def _zoom_to_cursor_range(self) -> None:
@@ -110314,12 +112099,6 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             raise ValueError("Invalid session file")
         if data.get("version") not in (1, 2, SESSION_PORTABLE_VERSION):
             raise ValueError(f"Unsupported session version: {data.get('version')}")
-
-        exp_name = data.get("traceName") or ""
-        cur_name = os.path.basename(self._current_file or "")
-        if exp_name and cur_name and exp_name != cur_name:
-            self.statusBar().showMessage(
-                f"Session is for \"{exp_name}\" (current: {cur_name})", 5000)
 
         self._push_undo_snapshot()
         sc = self._view._scene
@@ -110507,8 +112286,13 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             with open(path, encoding="utf-8") as fh:
                 data = json.load(fh)
             self._apply_portable_session_payload(data)
+            exp_name = data.get("traceName") or ""
+            cur_name = os.path.basename(self._current_file or "")
+            other = (f" — it is for \"{exp_name}\" (current: {cur_name})"
+                     if exp_name and cur_name and exp_name != cur_name else "")
             self.statusBar().showMessage(
-                f"Session imported from {os.path.basename(path)}", 4000)
+                f"Session imported from {os.path.basename(path)}{other}",
+                8000 if other else 4000)
         except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
             _critical_with_detail(
                 self, "Import Session",
@@ -110580,7 +112364,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         _MAX_CSV_ROWS = 100_000   # guard against memory exhaustion from huge files
         try:
             imported = 0
-            with open(path, "r", newline="", encoding="utf-8") as fh:
+            # The export writes a BOM; read as plain UTF-8 it hides the header row.
+            with open(path, "r", newline="", encoding="utf-8-sig") as fh:
                 reader = csv.reader(fh)
                 rows = list(itertools.islice(reader, _MAX_CSV_ROWS))
             if not rows:
@@ -111437,6 +113222,7 @@ Views (--view):
                pair_rate  time between migrations on a core pair (--from-core + --to-core)
                dispatch   task dispatch/scheduling latency       (--task)
                switch_overhead  per-core kernel switch gaps      (--core)
+               irq_latency  per-core/IRQ interrupt latency       (--core + --irq)
                concurrency  interval dwell at N active cores     (--active-cores)
 
 Sizing (--width/--height): timeline / plot / inspector dialog size
@@ -111464,8 +113250,21 @@ examples:
   %(prog)s trace.btf -o pair-rate.svg --view plot --metric pair_rate --from-core Core_5 --to-core Core_7
   %(prog)s trace.btf -o dispatch.svg --view plot --metric dispatch --task "SR0[271]"
   %(prog)s trace.btf -o switch.svg --view plot --metric switch_overhead --core Core_0
+  %(prog)s trace.btf -o irq.svg --view plot --metric irq_latency --core Core_0 --irq 7
   %(prog)s trace.btf -o concurrency.svg --view plot --metric concurrency --active-cores 4
 """
+
+class _ListMetricsAction(argparse.Action):
+    """``verify --list-metrics``: like ``--help``, needs no trace or rule file."""
+
+    def __init__(self, option_strings, dest=argparse.SUPPRESS, help=None):
+        super().__init__(option_strings, dest=argparse.SUPPRESS, nargs=0, help=help)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        supported_metrics = globals().get("supported_metrics")
+        print("\n".join(supported_metrics()))
+        parser.exit(0)
+
 
 def _make_arg_parser() -> Tuple[argparse.ArgumentParser, Dict[str, argparse.ArgumentParser]]:
     """Return (top-level parser, subcommand parsers keyed by name)."""
@@ -111563,7 +113362,7 @@ def _make_arg_parser() -> Tuple[argparse.ArgumentParser, Dict[str, argparse.Argu
         "compare",
         help="compare two traces side-by-side (Trace Compare → Export)",
         description=(
-            "Compare two .btf traces: summary metrics, top tasks by CPU%%, and "
+            "Compare two .btf traces: summary metrics, top tasks by CPU%, and "
             "core migration tables with A/B deltas.\n\n"
             "Pass two .btf paths, or one .zip / .btf.zip that contains two "
             ".btf members (same multi-BTF zip the GUI opens as two tabs).\n\n"
@@ -111635,9 +113434,9 @@ def _make_arg_parser() -> Tuple[argparse.ArgumentParser, Dict[str, argparse.Argu
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "examples:\n"
-            "  %(prog)s analyze run.btf --baseline base.btf --fail-on-regression\n"
-            "  %(prog)s analyze run.btf --save-baseline /tmp/base.json\n"
-            "  %(prog)s analyze run.btf --baseline /tmp/base.json --fail-on-regression\n"
+            "  %(prog)s run.btf --baseline base.btf --fail-on-regression\n"
+            "  %(prog)s run.btf --save-baseline /tmp/base.json\n"
+            "  %(prog)s run.btf --baseline /tmp/base.json --fail-on-regression\n"
         ),
     )
     analyze.add_argument(
@@ -111769,7 +113568,7 @@ def _make_arg_parser() -> Tuple[argparse.ArgumentParser, Dict[str, argparse.Argu
         "--metric",
         choices=("tick", "exec", "block", "inter", "response", "priority", "preempt", "interval", "tag",
                 "tag_interval", "mig_dwell", "mig_rate", "mig_gap", "pair_gap", "pair_rate",
-                "dispatch", "switch_overhead", "concurrency"),
+                "dispatch", "switch_overhead", "irq_latency", "concurrency"),
         default=None,
         help="metric to plot; required when --view plot",
     )
@@ -111798,7 +113597,11 @@ def _make_arg_parser() -> Tuple[argparse.ArgumentParser, Dict[str, argparse.Argu
     )
     snapshot.add_argument(
         "--core", default=None, metavar="CORE",
-        help="core name (e.g. 'Core_0' or '0'); required for --metric switch_overhead",
+        help="core name (e.g. 'Core_0' or '0'); required for --metric switch_overhead or irq_latency",
+    )
+    snapshot.add_argument(
+        "--irq", default=None, type=int, metavar="N",
+        help="IRQ id; required for --metric irq_latency",
     )
     snapshot.add_argument(
         "--active-cores", default=None, type=int, metavar="N", dest="active_cores",
@@ -111949,7 +113752,7 @@ def _make_arg_parser() -> Tuple[argparse.ArgumentParser, Dict[str, argparse.Argu
         help="print the result as JSON instead of a text report",
     )
     verify_p.add_argument(
-        "--list-metrics", action="store_true",
+        "--list-metrics", action=_ListMetricsAction,
         help="print every metric name a rule may target and exit",
     )
 
@@ -111960,14 +113763,14 @@ def _make_arg_parser() -> Tuple[argparse.ArgumentParser, Dict[str, argparse.Argu
             "Score expected-facts cases in a JSON dataset (file or directory).\n"
             "Without --config, uses canned responses in dataset.json (no live model).\n"
             "With --config, calls endpoints listed in the suite XML.\n\n"
-            "  %(prog)s ai-test --dataset tests/ai\n"
-            "  %(prog)s ai-test --dataset tests/ai --fail-under 70\n"
-            "  %(prog)s ai-test --config examples/ai/benchmark.xml -o AI_BENCHMARK.md\n"
-            "  %(prog)s ai-test --config examples/ai/benchmark.xml --compare-context\n"
-            "  %(prog)s ai-test --config examples/ai/benchmark.xml --insecure\n"
-            "  %(prog)s ai-test --config examples/ai/benchmark.xml "
+            "  %(prog)s --dataset tests/ai\n"
+            "  %(prog)s --dataset tests/ai --fail-under 70\n"
+            "  %(prog)s --config examples/ai/benchmark.xml -o AI_BENCHMARK.md\n"
+            "  %(prog)s --config examples/ai/benchmark.xml --compare-context\n"
+            "  %(prog)s --config examples/ai/benchmark.xml --insecure\n"
+            "  %(prog)s --config examples/ai/benchmark.xml "
             "--only-cases priority_inversion,period_jitter\n"
-            "  %(prog)s ai-test --config examples/ai/benchmark.xml --models gemini-3.7-flash "
+            "  %(prog)s --config examples/ai/benchmark.xml --models gemini-3.7-flash "
             "--context-mode full -o AI_BENCHMARK.md   # merges into the existing file\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -112147,7 +113950,17 @@ def _cli_report_run(args: argparse.Namespace) -> int:
     if getattr(args, "save_workspace", None):
         save_workspace = globals().get("save_workspace")
         _cfg = globals().get("config")
+        anonymize_btf_text = globals().get("anonymize_btf_text")
+        anonymize_json_strings = globals().get("anonymize_json_strings")
+        anonymize_with_map = globals().get("anonymize_with_map")
+        trace_task_alias_map = globals().get("trace_task_alias_map")
         embed = bool(getattr(args, "embed_trace", True))
+        # Same map for every member, so each Task-N in the .btfw lines up.
+        amap = trace_task_alias_map(trace) if panel._export_anonymize else {}
+
+        def _anon(obj):
+            return anonymize_json_strings(obj, amap) if amap else obj
+
         html_for_ws = None
         if fmt in ("html", "both", "all"):
             try:
@@ -112155,9 +113968,24 @@ def _cli_report_run(args: argparse.Namespace) -> int:
                     html_for_ws = fh.read()
             except OSError:
                 html_for_ws = None
+            if amap:
+                # The report written above numbers its aliases on "Name[id]";
+                # build this one with real names and the workspace's own map.
+                panel._export_anonymize = False
+                try:
+                    html_for_ws = anonymize_with_map(
+                        panel.build_statistics_html(full_labels=True), amap)
+                finally:
+                    panel._export_anonymize = True
+        trace_name = os.path.basename(trace_path)
         try:
-            with open(trace_path, "rb") as fh:
-                trace_raw = fh.read()
+            if embed and amap:
+                with _open_btf_text(trace_path) as fh:
+                    trace_raw = anonymize_btf_text(fh.read(), amap).encode("utf-8")
+                trace_name = "trace.btf"
+            else:
+                with open(trace_path, "rb") as fh:
+                    trace_raw = fh.read()
         except OSError as exc:
             print(f"error: cannot read trace for workspace: {exc}", file=sys.stderr)
             return 1
@@ -112166,12 +113994,13 @@ def _cli_report_run(args: argparse.Namespace) -> int:
             _f, _ = panel.build_analysis_findings()
             build_investigation_findings = globals().get("build_investigation_findings")
             investigation_finding_export = globals().get("investigation_finding_export")
-            findings = [investigation_finding_export(x) for x in build_investigation_findings(_f)]
+            findings = [_anon(investigation_finding_export(x))
+                        for x in build_investigation_findings(_f)]
         except Exception:
             findings = None
         try:
             build_trace_health_result = globals().get("build_trace_health_result")
-            health = build_trace_health_result(trace)
+            health = _anon(build_trace_health_result(trace))
         except Exception:
             health = None
         try:
@@ -112179,13 +114008,14 @@ def _cli_report_run(args: argparse.Namespace) -> int:
                 args.save_workspace,
                 trace_bytes=trace_raw if embed else None,
                 trace_ref="" if embed else trace_path,
-                trace_name=os.path.basename(trace_path),
+                trace_name=trace_name,
                 trace_size=len(trace_raw),
                 embed_trace=embed,
                 health=health,
                 findings=findings,
-                investigation=panel._export_investigation,
+                investigation=_anon(panel._export_investigation),
                 report_html=html_for_ws,
+                analysis_settings={"anonymized": True} if amap else None,
                 locale=str(getattr(_cfg, "APP_LOCALE", "") or ""),
                 btfviewer_version=str(getattr(_cfg, "_APP_VERSION", "") or ""),
             )
@@ -112334,12 +114164,7 @@ def _cli_verify_run(args: argparse.Namespace) -> int:
     format_verification_report = globals().get("format_verification_report")
     load_rule_file = globals().get("load_rule_file")
     run_verification = globals().get("run_verification")
-    supported_metrics = globals().get("supported_metrics")
-
-    if getattr(args, "list_metrics", False):
-        for m in supported_metrics():
-            print(m)
-        return 0
+    snapshot_in_ns = globals().get("snapshot_in_ns")
 
     err = _cli_validate_range_pair(args.lo, args.hi, "range")
     if err:
@@ -112359,7 +114184,8 @@ def _cli_verify_run(args: argparse.Namespace) -> int:
     assert trace is not None
 
     try:
-        snapshot = _trace_summary_snapshot(trace, args.lo, args.hi)
+        snapshot = snapshot_in_ns(
+            _trace_summary_snapshot(trace, args.lo, args.hi), trace.time_scale)
         health = None
         try:
             build_trace_health_result = globals().get("build_trace_health_result")
@@ -112528,6 +114354,9 @@ def _cli_analyze_run(args: argparse.Namespace) -> int:
                 api_key=active.get("api_key", ""),
                 api_key_env=active.get("api_key_env", ""),
                 preset=active.get("preset", ""),
+                response_language=(
+                    cfg.get("response_language") or DEFAULT_AI_RESPONSE_LANGUAGE),
+                tls_verify=parse_ai_tls_verify(active.get("tls_verify")),
                 log_mcp=parse_ai_mcp_log(cfg.get("mcp_log")),
             )
             content = ""
@@ -112730,13 +114559,7 @@ def _cli_save_widget_png(widget: "QWidget", path: str) -> bool:
 
 def _cli_save_widget_svg(widget: "QWidget", path: str, title: str) -> None:
     """Render *widget* to an SVG file (bypasses QFileDialog)."""
-    sz = widget.size()
-    gen = QSvgGenerator()
-    gen.setFileName(path)
-    gen.setSize(sz)
-    gen.setViewBox(QRectF(0, 0, sz.width(), sz.height()))
-    gen.setTitle(title)
-    gen.setDescription("Generated by BTFViewer")
+    gen = _svg_file(path, widget.size(), title)
     with _svg_safe_app_style():
         painter = QPainter(gen)
         try:
@@ -112760,12 +114583,7 @@ def _cli_save_timeline_svg(view: "TimelineView", path: str,
     # light page backgrounds (GitHub README light mode, etc.).
     canvas = (QColor("#1E1E1E") if getattr(scene, "_is_dark_ui", True)
               else QColor("#FFFFFF"))
-    gen = QSvgGenerator()
-    gen.setFileName(path)
-    gen.setSize(QSize(int(w), int(total_h)))
-    gen.setViewBox(QRectF(0, 0, w, total_h))
-    gen.setTitle("BTF Timeline")
-    gen.setDescription("Generated by BTFViewer")
+    gen = _svg_file(path, QSize(int(w), int(total_h)), "BTF Timeline")
     with _svg_safe_app_style():
         painter = QPainter(gen)
         try:
@@ -112820,14 +114638,14 @@ def _cli_scroll_view_to_task(view: "TimelineView", task_mk: str) -> None:
         vp_hi = view.mapToScene(vp.bottomLeft()).y()
         if row_lo >= vp_lo and row_hi <= vp_hi:
             return
-        cur = view.mapToScene(vp.center())
+        cur = view.mapToScene(view.time_area_center())
         view.centerOn(cur.x(), orth)
     else:
         vp_lo = view.mapToScene(vp.topLeft()).x()
         vp_hi = view.mapToScene(vp.topRight()).x()
         if row_lo >= vp_lo and row_hi <= vp_hi:
             return
-        cur = view.mapToScene(vp.center())
+        cur = view.mapToScene(view.time_area_center())
         view.centerOn(orth, cur.y())
 
 def _cli_snapshot_timeline(trace: "BtfTrace",
@@ -112847,11 +114665,17 @@ def _cli_snapshot_timeline(trace: "BtfTrace",
             return None, err, None
 
     view = TimelineView()
+    # The picture is --width x --height, not that less frame and scroll bars.
+    view.setFrameStyle(0)
+    view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     # Core View with a filtered task needs vertical room for one sub-row per core.
     default_h = 1100 if view_mode == "core" else 900
     view.resize(args.width or 1600, args.height or default_h)
     if args.theme == "light":
         view._scene.set_theme(False, rebuild=False)
+        # Between the rows, as in the window (_sync_timeline_view_theme).
+        view.setBackgroundBrush(QColor(MainWindow._theme_tokens(False)["win_bg"]))
     view.load_trace(trace)
     # Keep fit_mode off before show() so the debounced resize-to-fit handler
     # (triggered by show) cannot discard an upcoming --lo/--hi zoom.
@@ -112980,11 +114804,7 @@ def _cli_snapshot_inspector(
     dlg = _CorridorInspectorDialog(trace, parent=None, initial_mode=initial_mode)
     dlg.resize(int(args.width or 1000), int(args.height or 680))
     if args.lo is not None and args.hi is not None:
-        dlg._scope_lo, dlg._scope_hi = int(args.lo), int(args.hi)
-        dlg._scope_suffix = (
-            f"  ({_format_time(args.lo, trace.time_scale)} \u2026 "
-            f"{_format_time(args.hi, trace.time_scale)})")
-        dlg._rebuild()
+        dlg.show_range(int(args.lo), int(args.hi))
     if not (dlg._model or {}).get("has_data"):
         return None, "error: no migrations in scope for --view heatmap/chord"
     if args.drill_row is not None:
@@ -113001,9 +114821,10 @@ def _cli_snapshot_inspector(
             bi = c.get("peak_bin", 0)
         elif int(bi) < 0 or int(bi) >= bins:
             return None, f"error: --drill-bin {bi} out of range (0..{bins - 1})"
-        dlg._expanded_corridors.add(dlg._corridor_key(c))
-        dlg._populate_tree()
         dlg._select_corridor(c, int(bi) if bi is not None else None)
+        item = dlg._find_corridor_item(c)
+        if item is not None:
+            item.setExpanded(True)
     dlg.show()
     _process_ui_events_safely()
     # Three-column inspector (tree | heatmap | Topology/Path info). Chord
@@ -113071,6 +114892,16 @@ def _cli_snapshot_plot(trace: "BtfTrace",
         if args.task:
             print("warning: --task is not used with --metric switch_overhead "
                   "(use --core)", file=sys.stderr)
+    elif metric == "irq_latency":
+        if not args.core or args.irq is None:
+            return None, "error: --core and --irq are required for --metric irq_latency"
+        core, err = _cli_resolve_core(trace, args.core)
+        if err:
+            return None, err
+        mk = irq_latency_plot_key(core, int(args.irq))
+        if args.task:
+            print("warning: --task is not used with --metric irq_latency "
+                  "(use --core and --irq)", file=sys.stderr)
     elif metric == "concurrency":
         if args.active_cores is None:
             return None, "error: --active-cores is required for --metric concurrency"
@@ -113098,8 +114929,11 @@ def _cli_snapshot_plot(trace: "BtfTrace",
         if args.from_core or args.to_core:
             print("warning: --from-core/--to-core are only used with "
                   "--metric pair_gap/pair_rate", file=sys.stderr)
-    if metric != "switch_overhead" and args.core:
-        print("warning: --core is only used with --metric switch_overhead",
+    if metric not in ("switch_overhead", "irq_latency") and args.core:
+        print("warning: --core is only used with --metric switch_overhead or irq_latency",
+              file=sys.stderr)
+    if metric != "irq_latency" and args.irq is not None:
+        print("warning: --irq is only used with --metric irq_latency",
               file=sys.stderr)
     if metric != "concurrency" and args.active_cores is not None:
         print("warning: --active-cores is only used with --metric concurrency",
@@ -113135,6 +114969,8 @@ def _cli_snapshot_plot(trace: "BtfTrace",
     if built is None or not built[1]:
         if metric == "switch_overhead":
             detail = args.core or "n/a"
+        elif metric == "irq_latency":
+            detail = f"{args.core or 'n/a'} irq={args.irq}"
         elif metric == "concurrency":
             detail = f"active-cores={args.active_cores}"
         elif metric.startswith("pair_"):
@@ -113154,18 +114990,27 @@ def _cli_snapshot_plot(trace: "BtfTrace",
         scope_detail=detail,
         y_as_time=y_as_time,
         show_variability=metric in (
-            "exec", "block", "inter", "response", "dispatch", "switch_overhead"),
+            "exec", "block", "inter", "response", "dispatch", "switch_overhead",
+            "irq_latency"),
         parent=None,
     )
-    if args.width or args.height:
-        dlg.resize(args.width or dlg.width(), args.height or dlg.height())
+    want = QSize(args.width or dlg.width(), args.height or dlg.height())
+    dlg.resize(want)
     dlg.show()
     _process_ui_events_safely()
+    if dlg.size() != want:
+        # showEvent fits the dialog to the screen; the off-screen one is only
+        # 800 pixels wide, which would cut the picture.
+        dlg.resize(want)
+        _process_ui_events_safely()
+        dlg.share_plot_panes()
     _process_ui_events_safely()
     return dlg, None
 
 def _cli_snapshot_run(args: argparse.Namespace) -> int:
     err = _cli_validate_range_pair(args.lo, args.hi, "range")
+    if not err and min(args.width or 0, args.height or 0) < 0:
+        err = "error: --width and --height must be positive"
     if err:
         print(err, file=sys.stderr)
         return 1
@@ -113292,7 +115137,7 @@ def _cli_slice_run(args: argparse.Namespace) -> int:
                 return 1
             text, _kept = reconstruct_btf_slice(trace, int(args.lo), int(args.hi))
         write_btf_text(text, out)
-    except (OSError, TypeError, ValueError, AttributeError, RuntimeError) as exc:
+    except Exception as exc:  # also damaged .gz, .bz2 and .zip files
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(out)
@@ -113336,7 +115181,8 @@ def _cli_ai_test_run(args: argparse.Namespace) -> int:
         return 1
     fail_under = getattr(args, "fail_under", None)
     if fail_under is None:
-        fail_under = int((suite or {}).get("fail_under") or 70)
+        fail_under = (suite or {}).get("fail_under")
+        fail_under = 70 if fail_under is None else int(fail_under)
     else:
         fail_under = int(fail_under)
     if not out_path and suite:
@@ -113480,6 +115326,9 @@ def _cli_ai_test_run(args: argparse.Namespace) -> int:
                     prior_text = fh.read()
             except OSError:
                 prior_text = ""
+            except UnicodeDecodeError as exc:
+                print(f"error: cannot read {out_path}: {exc}", file=sys.stderr)
+                return 1
             if prior_text.strip():
                 merge_offline, merge_live = merge_benchmark_report(
                     prior_text, offline=offline, live=live)
@@ -113510,7 +115359,8 @@ def _cli_ai_test_run(args: argparse.Namespace) -> int:
         if fail_under:
             return 0 if live.get("ok") else 1
         had_error = any(
-            m.get("error") for m in (live.get("models") or [])
+            r.get("error") for m in (live.get("models") or [])
+            for r in [m, *m["rows"]]
         )
         return 1 if had_error else 0
     return 0 if (offline or {}).get("ok") else 1

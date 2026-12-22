@@ -343,7 +343,7 @@ import StiTooltip  from './StiTooltip.vue'
 import SegmentTooltip from './SegmentTooltip.vue'
 import { render as renderTimeline, renderVertical, buildRowLayout, buildColumnLayout, drawHoverLine, drawHoverLineVertical, drawRangeSelect, drawRangeSelectVertical, drawMeasureRuler, drawMeasureRulerVertical, drawCursors, drawCursorsVertical, drawMarksHorizontal, drawMarksVertical, drawFindHits, drawFindHitsVertical, drawFindingHits, drawFindingHitsVertical, RULER_H, isStiTagChannel, RULER_W, COL_W, HEADER_H, formatTime, rowBandHeight, visibleRowIndexRange, taskPassesRowFilter, filteredCoreViewTasks, coreViewTaskFilterActive } from '../renderer/TimelineRenderer.js'
 import { getTimelineLayout, setTimelineLayout } from '../utils/timelineLayout.js'
-import { buildZoomPresetOptions, matchZoomPresetValue } from '../utils/zoomPresets.js'
+import { buildZoomPresetOptions, matchZoomPresetValue, oneToOneTpp } from '../utils/zoomPresets.js'
 import { renderToSvg } from '../renderer/SvgExporter.js'
 import { captureLabelColumnBlob, captureColumnHeaderBlob } from '../renderer/labelColumnCapture.js'
 import { InteractionHandler } from '../renderer/InteractionHandler.js'
@@ -1590,7 +1590,7 @@ function zoomToCursorRange() {
 
 function zoom1to1(wasFit = false) {
   if (!props.trace) return
-  const tspx = layout().timescalePerPxDefault
+  const tspx = oneToOneTpp(layout().timescalePerPxDefault, props.trace.timeScale)
   const lo = props.trace.timeMin >= 0 ? Math.max(0, props.trace.timeMin) : props.trace.timeMin
   const hi = props.trace.timeMax
   const centerNs = wasFit ? lo : getViewportCenter()
@@ -1615,7 +1615,7 @@ function applyCenteredSpan(lo, hi, centerNs, span) {
     timeEnd = hi
   }
   timeStart = Math.max(lo, timeStart)
-  timeEnd = Math.min(hi, Math.max(timeStart + 1, timeEnd))
+  timeEnd = Math.min(hi, Math.max(timeStart + Math.min(1, span), timeEnd))
   viewport.timeStart = timeStart
   viewport.timeEnd = timeEnd
   emitViewportChange()
@@ -1633,7 +1633,7 @@ function zoomToPercent(pct) {
   const hi = props.trace.timeMax
   const full = Math.max(1, hi - lo)
   const axis = timeAxisPx()
-  const minTpp = layout().timescalePerPxDefault
+  const minTpp = oneToOneTpp(layout().timescalePerPxDefault, props.trace.timeScale)
   const fitTpp = full / axis
   let tpp = fitTpp * Number(pct) / 100
   tpp = Math.max(minTpp, Math.min(tpp, fitTpp))
@@ -1647,7 +1647,7 @@ function getZoomPresetSnapshot() {
   const hi = props.trace.timeMax
   const full = Math.max(1, hi - lo)
   const axis = timeAxisPx()
-  const minTpp = layout().timescalePerPxDefault
+  const minTpp = oneToOneTpp(layout().timescalePerPxDefault, props.trace.timeScale)
   const fitTpp = full / axis
   const opts = buildZoomPresetOptions(fitTpp, minTpp)
   const span = Math.max(0, viewport.timeEnd - viewport.timeStart)
@@ -1707,19 +1707,23 @@ function scrollRowAxis(fraction) {
   if (vert) {
     const totalW = cachedColumnLayout.value?.totalWidth ?? 0
     const maxScroll = Math.max(0, totalW - viewport.canvasW)
-    viewport.scrollX = Math.max(0, Math.min(maxScroll, (viewport.scrollX || 0) + maxScroll * fraction))
+    // Step is a fraction of the visible width, as desktop _orth_axis_step_px.
+    viewport.scrollX = Math.max(0, Math.min(maxScroll, (viewport.scrollX || 0) + viewport.canvasW * fraction))
   } else {
     const totalH = cachedRowLayout.value?.totalHeight ?? 0
     const visH = Math.max(0, viewport.canvasH - RULER_H)
     const maxScroll = Math.max(0, totalH - visH)
-    viewport.scrollY = Math.max(0, Math.min(maxScroll, (viewport.scrollY || 0) + maxScroll * fraction))
+    // Step is a fraction of the visible height, as desktop _orth_axis_step_px.
+    viewport.scrollY = Math.max(0, Math.min(maxScroll, (viewport.scrollY || 0) + visH * fraction))
   }
   emitViewportChange()
   scheduleRender(true)
 }
 
 function placeCursorAtCenter(shiftSnap = false) {
-  const ns = getHoverTime() ?? getLastActiveCursorTime() ?? getViewportCenter()
+  // Hover, else viewport centre (desktop add_cursor_at_hover_or_center). The
+  // last cursor is not a fallback: toggling there would remove it.
+  const ns = getHoverTime() ?? getViewportCenter()
   _handler?.placeCursorAt(ns, shiftSnap)
 }
 
@@ -2289,6 +2293,7 @@ watch([() => props.options.orientation, () => props.options.viewMode], () => {
   } else {
     viewport.scrollX = 0
   }
+  rebuildPackedRows() // for the paint below; the layout watcher runs later
   clampScrollToContent()
   _ovBgCanvas = null
   if (props.trace && isLargeTrace()) beginLoadSettle()

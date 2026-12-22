@@ -18,7 +18,7 @@ from btf_viewer_pkg._bootstrap import install  # noqa: E402
 
 install()
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
 
 from btf_viewer_pkg.stats import _SettingsDialog, _SettingsHelpLabel  # noqa: E402
 
@@ -47,7 +47,6 @@ class SettingsInitialPageTests(unittest.TestCase):
             show_stats=True,
             show_marks=True,
             show_hover_highlight=True,
-            zoom_unit="us",
             label_width=120,
             row_height=18,
             row_gap=2,
@@ -58,6 +57,24 @@ class SettingsInitialPageTests(unittest.TestCase):
             is_dark=True,
             initial_page=page,
         )
+
+    def test_pages_scroll_when_too_high(self) -> None:
+        """A large UI font or a low dialog must not squeeze the rows."""
+        from PySide6.QtWidgets import QScrollArea
+
+        dlg = self._dlg("Display")
+        dlg.resize(640, 400)
+        dlg.show()
+        self.addCleanup(dlg.hide)
+        for name, index in (("Display", 1), ("Layout", 2)):
+            dlg._sidebar.setCurrentRow(index)
+            QApplication.processEvents()
+            area = dlg._content_stack.currentWidget()
+            self.assertIsInstance(area, QScrollArea, name)
+            self.assertGreater(area.verticalScrollBar().maximum(), 0, name)
+            for label in area.widget().findChildren(QLabel):
+                self.assertGreaterEqual(
+                    label.height(), label.sizeHint().height(), label.text())
 
     def test_display_page_selected(self) -> None:
         dlg = self._dlg("Display")

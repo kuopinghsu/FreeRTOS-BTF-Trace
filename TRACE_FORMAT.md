@@ -172,7 +172,19 @@ On SMP targets, the core ID comes from `types[30:24]`. It appears as `Core_N` in
 | `TASK_PRIORITY_INHERIT` (16) | `traceTASK_PRIORITY_INHERIT` | holder ID | inherited priority | `STI` | `task` | `trigger` | `priority_inherit Name[id] pri:N` |
 | `TASK_PRIORITY_DISINHERIT` (17) | `traceTASK_PRIORITY_DISINHERIT` | holder ID | base priority | `STI` | `task` | `trigger` | `priority_disinherit Name[id] pri:N` |
 | `TASK_SET_AFFINITY` (18) | `traceENTER_vTaskCoreAffinitySet` | task ID | affinity mask | `STI` | `task` | `trigger` | `affinity_set Name[id] 0xMASK` |
+| `INTERRUPT_LATENCY` (19) | `btf_trace_interrupt_latency` | IRQ ID | elapsed counter ticks | `STI` | `interrupt_latency` | `trigger` | `irq:N ticks:N hz:N` |
 | `TAG … TAG7` (90–97) | `traceTAG(t, v)` | tag value | 0 | `STI` | `tag0_event … tag7_event` | `trigger` | `N` |
+
+### Interrupt latency sample
+
+Event 19 is an additive extension of the v1.4 event enumeration (unchanged
+44-byte header and 16-byte record). The event timestamp is trace-write time;
+the duration is the precomputed unsigned 32-bit counter delta in `param2`,
+including wrap-safe subtraction. Inverted deltas above 2³¹−1 ticks are
+dropped and counted; `traceEND()` prints the dropped-sample total. The
+note carries the counter frequency so sub-microsecond durations remain
+available even in us-scale BTF. Older converters may reject the new event ID.
+See [INTERRUPT_LATENCY.md](INTERRUPT_LATENCY.md) for the measurement contract.
 
 ### Queue type
 

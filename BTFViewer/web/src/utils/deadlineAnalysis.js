@@ -5,6 +5,17 @@
 import { formatTimeFixed, nsToTraceUnits } from './timeFormat.js'
 import { parseTaskName, taskDisplayName, taskReprGet, isIdleTaskName } from './colors.js'
 
+/** The deadline (ns) set for the task shown as `name`, 0 without one.
+ *  `Name[id]=…` is for one task; `Name=…` for every task of that name without
+ *  a line of its own. */
+export function deadlineLimitNs(deadlines, mk, name) {
+  for (const key of [mk, name, parseTaskName(name).name]) {
+    const limitNs = Math.trunc(Number(deadlines?.[key]))
+    if (limitNs > 0) return limitNs
+  }
+  return 0
+}
+
 /**
  * @param {object} trace
  * @param {object} settings { taskDeadlines?: Record<string, number>, cpuBudgetPct?: number }
@@ -27,15 +38,8 @@ export function computeDeadlineViolations(trace, settings = {}, lo = null, hi = 
     if (isIdleTaskName(name) || name === 'TICK') continue
 
     const disp = taskDisplayName(repr)
-    const keys = [mk, name, disp]
-    let limitNs = null
-    for (const k of keys) {
-      if (deadlines[k] != null) {
-        limitNs = Number(deadlines[k])
-        break
-      }
-    }
-    if (limitNs != null && Number.isFinite(limitNs) && limitNs > 0) {
+    const limitNs = deadlineLimitNs(deadlines, mk, disp)
+    if (limitNs > 0) {
       // Settings store true nanoseconds; segment times are trace-native units.
       const limitTu = nsToTraceUnits(limitNs, scale)
       for (const seg of segs) {

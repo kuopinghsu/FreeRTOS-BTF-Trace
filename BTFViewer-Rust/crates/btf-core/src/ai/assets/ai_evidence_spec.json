@@ -1,0 +1,325 @@
+{
+ "evidence_panel_tools": [
+  "investigate",
+  "correlate_events",
+  "find_critical_path",
+  "detect_priority_inversion",
+  "compare_performance",
+  "search_timeline",
+  "explain_finding",
+  "interpret_query",
+  "validate_experiment",
+  "manage_hypotheses",
+  "plan_investigation",
+  "suggest_scope",
+  "detect_contradictions",
+  "assess_evidence_sufficiency",
+  "cluster_findings",
+  "generate_fingerprint",
+  "find_similar_investigations",
+  "regression_localize",
+  "build_causal_chain",
+  "generate_experiment_plan",
+  "record_experiment_outcome",
+  "score_investigation",
+  "analyze_temporal_causality",
+  "build_task_dependency_graph",
+  "decompose_response_time",
+  "rank_root_causes",
+  "verify_claim",
+  "challenge_conclusion",
+  "investigation_memory",
+  "cluster_incidents",
+  "close_investigation",
+  "analyze_distribution",
+  "analyze_periodicity",
+  "summarize_investigation_context"
+ ],
+ "finding_section_map": {
+  "load_imbalance": "cores",
+  "load_balance_ok": "cores",
+  "load_balance_moderate": "cores",
+  "top_cpu": "tasks",
+  "exec_max": "exec",
+  "blocking": "block",
+  "priority_inversion": "priority",
+  "thrashing": "migrations",
+  "hot_pairs": "core_pairs",
+  "deadlines": "deadline",
+  "tick_health": "health",
+  "missed_ticks": "health",
+  "sync_bounce": "sync",
+  "sync_issues": "sync",
+  "migration_burst_anomaly": "migrations",
+  "wcet_anomaly": "exec",
+  "irq_latency": "irq_latency"
+ },
+ "prose_stats_section_hints": [
+  [
+   "core-pair",
+   "core_pairs"
+  ],
+  [
+   "core pair",
+   "core_pairs"
+  ],
+  [
+   "priority inheritance",
+   "priority"
+  ],
+  [
+   "execution time",
+   "exec"
+  ],
+  [
+   "timeline anomal",
+   "anomalies"
+  ],
+  [
+   "tick health",
+   "health"
+  ],
+  [
+   "tick interval",
+   "health"
+  ],
+  [
+   "mutex block",
+   "block"
+  ],
+  [
+   "core migration",
+   "migrations"
+  ],
+  [
+   "dwell time",
+   "migrations"
+  ],
+  [
+   "load balance",
+   "cores"
+  ],
+  [
+   "wcet",
+   "exec"
+  ]
+ ],
+ "evidence_status_keys": [
+  "high",
+  "medium",
+  "low",
+  "untested",
+  "confirmed",
+  "rejected",
+  "plausible",
+  "supported",
+  "possible",
+  "needs_evidence",
+  "need_evidence"
+ ],
+ "evidence_prefix_keys": [
+  "critical_path",
+  "correlated_events",
+  "performance_comparison"
+ ],
+ "sns_empty_message": {
+  "English": "Follow-ups are in Evidence & Validation. Click [Run] to continue.",
+  "Traditional Chinese (繁體中文)": "後續步驟請見「證據與驗證」。按 [Run] 繼續。",
+  "Simplified Chinese (简体中文)": "后续步骤请见「证据与验证」。点击 [Run] 继续。",
+  "Japanese (日本語)": "次の手順は Evidence & Validation にあります。[Run] で続行してください。",
+  "Korean (한국어)": "후속 단계는 Evidence & Validation에 있습니다. [Run]을 눌러 계속하세요.",
+  "German": "Follow-ups are in Evidence & Validation. Click [Run] to continue.",
+  "French": "Follow-ups are in Evidence & Validation. Click [Run] to continue.",
+  "Spanish": "Follow-ups are in Evidence & Validation. Click [Run] to continue."
+ },
+ "hypothesis_statuses": [
+  "supported",
+  "possible",
+  "rejected",
+  "need_evidence"
+ ],
+ "investigation_modes": [
+  "quick",
+  "diagnose",
+  "compare",
+  "optimize",
+  "report"
+ ],
+ "investigation_mode_plans": {
+  "quick": {
+   "goal": "Find the most likely problem",
+   "tools": [
+    "detect_anomalies",
+    "investigate"
+   ],
+   "template": "triage",
+   "mode": "quick",
+   "ok": true
+  },
+  "diagnose": {
+   "goal": "Find cause → gather evidence → verify",
+   "tools": [
+    "investigate",
+    "correlate_events",
+    "find_critical_path",
+    "build_task_dependency_graph",
+    "analyze_temporal_causality",
+    "rank_root_causes",
+    "challenge_conclusion"
+   ],
+   "template": "investigate",
+   "mode": "diagnose",
+   "ok": true
+  },
+  "compare": {
+   "goal": "Explain why A differs from B",
+   "tools": [
+    "compare_performance",
+    "regression_explain"
+   ],
+   "template": "compare",
+   "mode": "compare",
+   "ok": true
+  },
+  "optimize": {
+   "goal": "Find cause → propose experiments → rank them",
+   "tools": [
+    "investigate",
+    "what_if",
+    "optimize_experiment",
+    "recommend_experiments"
+   ],
+   "template": "optimize",
+   "mode": "optimize",
+   "ok": true
+  },
+  "report": {
+   "goal": "Turn confirmed findings into an engineering report",
+   "tools": [
+    "generate_report",
+    "export_report"
+   ],
+   "template": "diagnostic_report",
+   "mode": "report",
+   "ok": true
+  }
+ },
+ "investigation_scope_options": [
+  "execution",
+  "blocking",
+  "migrations",
+  "priority inheritance",
+  "nearby events",
+  "findings",
+  "tick"
+ ],
+ "known_metrics": [
+  "balance",
+  "blocking",
+  "contention",
+  "cpu",
+  "deadline",
+  "dwell",
+  "execution",
+  "findings",
+  "inheritance",
+  "latency",
+  "load",
+  "migrations",
+  "mutex",
+  "preemption",
+  "priority",
+  "priority_inheritance",
+  "response",
+  "sync",
+  "tick",
+  "wcet"
+ ],
+ "tool_reasons": {
+  "detect_anomalies": "Rank Findings as Critical / Warning / Info before drilling in",
+  "investigate": "Build hypotheses and an evidence chain for the focus finding",
+  "correlate_events": "Check whether blocking, migrations, and sync overlap the spike",
+  "query_raw_metric": "Pull a scoped per-task series instead of guessing numbers",
+  "find_critical_path": "Walk preempt / block / mutex around the evidence time",
+  "detect_priority_inversion": "Test L/M/H inversion as an alternative to contention",
+  "search_timeline": "Locate STI / tag / task timestamps like Find",
+  "compare_performance": "Measure A vs B deltas instead of narrating them",
+  "what_if": "Score a concrete pin / priority / contention experiment",
+  "optimize_experiment": "Rank automatic mitigation candidates",
+  "explain_finding": "Produce a levelled explanation of the selected finding",
+  "interpret_query": "Turn the user's question into an explicit investigation scope",
+  "validate_experiment": "Compare expected experiment deltas with a new capture",
+  "manage_hypotheses": "Mark a hypothesis supported, rejected, or needing evidence",
+  "plan_investigation": "Plan the cheapest tool sequence and rank hypotheses first",
+  "suggest_scope": "Recommend task and time window before gathering evidence",
+  "detect_contradictions": "Challenge the leading hypothesis against metrics",
+  "assess_evidence_sufficiency": "Stop when coverage is enough",
+  "cluster_findings": "Group related findings into one incident",
+  "generate_fingerprint": "Compact scheduling/sync/timing signature",
+  "find_similar_investigations": "Match this fingerprint to recorded outcomes",
+  "regression_localize": "Pin A vs B inflation to a task and region",
+  "build_causal_chain": "Causal vs correlated vs temporal edges",
+  "generate_experiment_plan": "Rank concrete firmware / what-if experiments",
+  "record_experiment_outcome": "Feed measured results back into recommendations",
+  "score_investigation": "Evidence efficiency, cost, stop, and falsification scores",
+  "analyze_temporal_causality": "Order findings into a happens-before chain",
+  "build_task_dependency_graph": "Task/resource graph from BTF sync, preemption, and migration",
+  "decompose_response_time": "Split delay into blocking, preemption, and execution",
+  "rank_root_causes": "Rank likely causes across findings and hypotheses",
+  "verify_claim": "Check a causal claim against findings and scope",
+  "challenge_conclusion": "List alternatives and missing evidence",
+  "investigation_memory": "Store or recall similar past investigations",
+  "cluster_incidents": "Group findings by time proximity",
+  "close_investigation": "Record a conclusion and close the case",
+  "analyze_distribution": "p50/p90/p99/p99.9, stddev, CV, and 3-sigma outlier rate",
+  "analyze_periodicity": "Period/jitter (RMS, peak-to-peak) and kind: drift vs release vs WCET vs scheduler",
+  "summarize_investigation_context": "Compact findings, hypotheses, and tools run"
+ },
+ "next_step_kinds": [
+  "investigate",
+  "verify",
+  "scope",
+  "statistics",
+  "compare",
+  "experiment",
+  "follow_up"
+ ],
+ "next_step_limit_default": 3,
+ "next_step_limit_max": 3,
+ "stats_next_hints": [
+  "mutex",
+  "blocking",
+  "migration",
+  "heatmap",
+  "priority",
+  "inheritance",
+  "utilisation",
+  "utilization",
+  "load balance",
+  "tick",
+  "execution max",
+  "statistics",
+  "core util"
+ ],
+ "experiment_tools": [
+  "optimize",
+  "optimize_experiment",
+  "recommend_experiments",
+  "what_if"
+ ],
+ "material_finding_sev": [
+  "critical",
+  "error",
+  "high",
+  "warn",
+  "warning"
+ ],
+ "historical_metric_keys": [
+  "migrations",
+  "migration_rate",
+  "blocking",
+  "wcet"
+ ],
+ "case_schema": "btf-investigation-case",
+ "case_version": 1
+}

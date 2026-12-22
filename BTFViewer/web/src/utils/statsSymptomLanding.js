@@ -24,6 +24,7 @@ export function symptomCard(cardId) {
 
 export function recommendSymptomFromFinding(finding) {
   if (!finding || typeof finding !== 'object') return null
+  if (finding.id === 'irq_latency') return 'unknown'
   const blob = `${finding.title || ''} ${finding.text || ''}`.toLowerCase()
   if (/deadline|budget|miss/.test(blob)) return 'deadline'
   if (/migrat|thrash|bounce|affinity/.test(blob)) return 'migration'

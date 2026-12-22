@@ -16,6 +16,17 @@ describe('aiMarkdown', () => {
     assert.equal(markdownToSafeHtml('*a*_b_*c*'), '<p><em>a</em><em>b</em><em>c</em></p>')
   })
 
+  it('keeps underscores that belong to a name', () => {
+    assert.equal(
+      markdownToSafeHtml('Sensor_Task_A, foo__bar__baz _x_ (_y_)'),
+      '<p>Sensor_Task_A, foo__bar__baz <em>x</em> (<em>y</em>)</p>',
+    )
+    assert.equal(
+      markdownToSafeHtml('*a*_b_*c* ___d___ __e__ ***f***'),
+      '<p><em>a</em><em>b</em><em>c</em> <strong><em>d</em></strong> <strong>e</strong> <strong><em>f</strong></em></p>',
+    )
+  })
+
   it('renders headings, lists, bold, code, and jump links', () => {
     const html = markdownToSafeHtml(
       '## Title\n\n'

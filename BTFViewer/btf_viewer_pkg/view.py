@@ -227,7 +227,7 @@ def _in_ai_actions_bar(w: QWidget) -> bool:
     while p is not None:
         if p.objectName() in (
                 "aiActions", "aiToolbar", "aiTemplates", "aiHeader", "aiMoreMenu",
-                "aiComposer", "aiGuide", "aiGuideStepper",
+                "aiToolActions", "aiComposer", "aiGuide", "aiGuideStepper",
                 "aiIntentGroups", "aiIntentEmpty", "aiLogFrame",
                 "aiIntentChipRow", "aiIntentChip"):
             return True
@@ -799,6 +799,7 @@ class TimelineView(QGraphicsView):
     viewport_changed     = Signal()
     label_width_changed  = Signal(int)
     label_width_resizing = Signal(int)  # live drag; CPU load repaints without persisting
+    orientation_changed  = Signal()     # horizontal <-> vertical, before the re-layout
     cursors_changed      = Signal(list)
     mark_moved           = Signal(str, int, int)  # kind, id, new_ns - final drop
     mark_dragging        = Signal(str, int, int)  # kind, id, new_ns - live during drag
@@ -1044,6 +1045,25 @@ class TimelineView(QGraphicsView):
             return False
         return True
 
+    def time_area_center(self) -> QPoint:
+        """Viewport point in the middle of the time area (past the frozen labels)."""
+        c = self.viewport().rect().center()
+        half_lw = int(self._scene._label_width) // 2
+        return (QPoint(c.x() + half_lw, c.y()) if self._scene._horizontal
+                else QPoint(c.x(), c.y() + half_lw))
+
+    def centerOn(self, x: float, y: float) -> None:  # noqa: N802
+        """Bring a scene point to ``time_area_center()``.
+
+        Qt centres on the whole viewport, half a label column too far left, so
+        the start of a centred range would end up behind the frozen names.
+        """
+        half_lw = int(self._scene._label_width) // 2
+        if self._scene._horizontal:
+            super().centerOn(x - half_lw, y)
+        else:
+            super().centerOn(x, y - half_lw)
+
     def _timeline_offset_px(self, vp_pos: QPoint) -> float:
         """Pixels from the viewport origin to *vp_pos* along the time axis (past labels)."""
         lw = float(self._scene._label_width)
@@ -1070,7 +1090,7 @@ class TimelineView(QGraphicsView):
         trace = self._scene._trace
         ns = max(trace.time_min, min(trace.time_max, int(ns)))
         is_horiz = self._scene._horizontal
-        vp_center = self.viewport().rect().center()
+        vp_center = self.time_area_center()
         offset = ((vp_center.x() - vp_pos.x()) if is_horiz
                   else (vp_center.y() - vp_pos.y()))
         if self._should_use_virtual_scroll():
@@ -1715,8 +1735,12 @@ class TimelineView(QGraphicsView):
         edge_ns = max(1, int(page_ns * 0.02))
         max_left_ns = trace.time_max - page_ns
         left_ns = int(round(max(trace.time_min, min(trace.time_max, ns_lo))))
+        self._sync_native_scene_scrollbar()
+        end_loaded = (self._native_scroll_for_ns_lo(float(max_left_ns))
+                      <= self._native_time_axis_bar().maximum())
         if (ns_hi >= trace.time_max - edge_ns
-                and left_ns >= max_left_ns - edge_ns):
+                and left_ns >= max_left_ns - edge_ns
+                and end_loaded):
             self._pending_shift_ns_lo = None
             self._pending_shift_ns_hi = None
             self._window_shift_timer.stop()
@@ -1781,14 +1805,14 @@ class TimelineView(QGraphicsView):
         if self._should_use_virtual_scroll():
             if not self._virtual_time_scroll_active:
                 self._set_virtual_scroll_enabled(True)
-            vp_center = self.viewport().rect().center()
+            vp_center = self.time_area_center()
             half_off = self._timeline_offset_px(vp_center)
             ns_lo = float(ns) - half_off * self._scene._timescale_per_px
             self._apply_virt_time_scroll_px(self._virt_px_from_ns_lo(ns_lo))
             return
         new_coord = self._scene.ns_to_scene_coord(ns)
         if orth_scene is None:
-            vp_cur = self.mapToScene(self.viewport().rect().center())
+            vp_cur = self.mapToScene(self.time_area_center())
             orth_scene = vp_cur.y() if self._scene._horizontal else vp_cur.x()
         if self._scene._horizontal:
             self.centerOn(new_coord, orth_scene)
@@ -1917,8 +1941,7 @@ class TimelineView(QGraphicsView):
         self.cursors_changed.emit(self._scene.cursor_times())
 
     def add_cursor_at_view_center(self) -> None:
-        vp = self.viewport().rect()
-        scene_pt = self.mapToScene(vp.center())
+        scene_pt = self.mapToScene(self.time_area_center())
         coord = scene_pt.x() if self._scene._horizontal else scene_pt.y()
         ns = self._scene.scene_to_ns(coord)
         self._place_or_remove_cursor(ns)
@@ -1936,9 +1959,8 @@ class TimelineView(QGraphicsView):
             self.add_cursor_at_view_center()
 
     def view_center_ns(self) -> int:
-        """Return the timestamp currently at the viewport centre."""
-        vp = self.viewport().rect()
-        scene_pt = self.mapToScene(vp.center())
+        """Return the timestamp in the middle of the time area."""
+        scene_pt = self.mapToScene(self.time_area_center())
         coord = scene_pt.x() if self._scene._horizontal else scene_pt.y()
         return self._scene.scene_to_ns(coord)
 
@@ -1970,6 +1992,20 @@ class TimelineView(QGraphicsView):
         self._navigate_time_to_ns(ns)
         self.viewport().update()
 
+    def time_at_left_edge(self) -> float:
+        """Time at the left (vertical layout: upper) end of the time area."""
+        if self._virtual_time_scroll_active:
+            return float(self._ns_lo_from_virt_px(self._virt_time_scroll_px))
+        return float(self._visible_time_ns_range()[0])
+
+    def scroll_left_edge_to(self, ns: float) -> None:
+        """Put *ns* at the left end of the time area (keep zoom)."""
+        if self._scene._trace is None or not self._should_use_virtual_scroll():
+            return
+        if not self._virtual_time_scroll_active:
+            self._set_virtual_scroll_enabled(True)
+        self._apply_virt_time_scroll_px(self._virt_px_from_ns_lo(ns), force_window=True)
+
     def align_time_start(self) -> None:
         """Pin the trace start to the left of the time plot (keep zoom)."""
         if self._scene._trace is None:
@@ -1999,10 +2035,10 @@ class TimelineView(QGraphicsView):
             return
         if trace is None:
             self._scene.set_horizontal(horizontal)
+            self.orientation_changed.emit()
             return
 
-        vp = self.viewport().rect()
-        old_scene_pt = self.mapToScene(vp.center())
+        old_scene_pt = self.mapToScene(self.time_area_center())
         old_time_coord = old_scene_pt.x() if old_h else old_scene_pt.y()
         old_ns = self._scene.scene_to_ns(old_time_coord)
         old_orth = old_scene_pt.y() if old_h else old_scene_pt.x()
@@ -2012,6 +2048,7 @@ class TimelineView(QGraphicsView):
 
         self._scene._horizontal = horizontal
         self._scene._skip_orth_culling = True
+        self.orientation_changed.emit()
 
         if self._fit_mode:
             self._scene._skip_orth_culling = True
@@ -2087,9 +2124,9 @@ class TimelineView(QGraphicsView):
         self._zoom_accum *= 1.0 / _ZOOM_STEP_IN_SPAN
         if center_ns is not None:
             self._zoom_anchor_ns = int(center_ns)
-            self._zoom_anchor_pos = self.viewport().rect().center()
+            self._zoom_anchor_pos = self.time_area_center()
         elif self._zoom_anchor_pos is None:
-            self._zoom_anchor_pos = self.viewport().rect().center()
+            self._zoom_anchor_pos = self.time_area_center()
         self._zoom_timer.start()
 
     def zoom_out(self, center_ns: Optional[int] = None) -> None:
@@ -2100,9 +2137,9 @@ class TimelineView(QGraphicsView):
         self._zoom_accum *= 1.0 / _ZOOM_STEP_OUT_SPAN
         if center_ns is not None:
             self._zoom_anchor_ns = int(center_ns)
-            self._zoom_anchor_pos = self.viewport().rect().center()
+            self._zoom_anchor_pos = self.time_area_center()
         elif self._zoom_anchor_pos is None:
-            self._zoom_anchor_pos = self.viewport().rect().center()
+            self._zoom_anchor_pos = self.time_area_center()
         self._zoom_timer.start()
 
     def _cancel_pending_zoom(self) -> None:
@@ -2149,9 +2186,8 @@ class TimelineView(QGraphicsView):
         vp_px = max(vp.width() if is_horiz else vp.height(), 100)
         self._scene.zoom_to_range(ns_lo, ns_hi, vp_px)
         ns_lo_scene = self._scene.ns_to_scene_coord(ns_lo)
-        label_w = self._scene._label_width
-        center_coord = ns_lo_scene - label_w + vp_px / 2
-        cur_scene = self.mapToScene(vp.center())
+        center_coord = ns_lo_scene + self._timeline_viewport_px() / 2
+        cur_scene = self.mapToScene(self.time_area_center())
         if is_horiz:
             self.centerOn(center_coord, cur_scene.y())
         else:
@@ -2202,7 +2238,7 @@ class TimelineView(QGraphicsView):
         # so centering on the trace midpoint almost never lands on a segment.
         # Instead, scroll to time_min so the first segments are immediately
         # visible - which is the same position the viewer starts at on launch.
-        vp_center = self.viewport().rect().center()
+        vp_center = self.time_area_center()
         scene_pt  = self.mapToScene(vp_center)
         if was_fit_mode:
             center_ns = trace.time_min
@@ -2377,7 +2413,7 @@ class TimelineView(QGraphicsView):
         if not core_names:
             return None
 
-        vp_center = self.mapToScene(self.viewport().rect().center())
+        vp_center = self.mapToScene(self.time_area_center())
         center_orth = vp_center.y() if sc._horizontal else vp_center.x()
 
         stride = (sc._row_height + sc._row_gap) if sc._horizontal else max(
@@ -2502,7 +2538,7 @@ class TimelineView(QGraphicsView):
 
         time_coord = sc.ns_to_scene_coord(target_ns)
         time_end_coord = sc.ns_to_scene_coord(target_seg_end)
-        vp_center_scene = self.mapToScene(self.viewport().rect().center())
+        vp_center_scene = self.mapToScene(self.time_area_center())
         visible_rect = self.mapToScene(self.viewport().rect()).boundingRect()
 
         orth_span = sc.task_orth_scene_span(target_task, target_core)
@@ -2536,7 +2572,7 @@ class TimelineView(QGraphicsView):
 
         if not time_in_view or orth_out_of_view:
             if self._should_use_virtual_scroll() and not orth_out_of_view:
-                vp_center_pt = self.viewport().rect().center()
+                vp_center_pt = self.time_area_center()
                 vp_scene = self.mapToScene(vp_center_pt)
                 orth_keep = vp_scene.y() if sc._horizontal else vp_scene.x()
                 self._reposition_time_at_viewport(
@@ -2691,8 +2727,7 @@ class TimelineView(QGraphicsView):
     def _zoom_to_segment(self, seg) -> None:
         """Zoom the viewport to fit *seg* with a small margin."""
         # Save current zoom state so a second double-click can restore it.
-        vp     = self.viewport().rect()
-        vp_cur = self.mapToScene(vp.center())
+        vp_cur = self.mapToScene(self.time_area_center())
         if self._scene._horizontal:
             save_ns   = self._scene.scene_to_ns(vp_cur.x())
             save_orth = vp_cur.y()
@@ -3248,14 +3283,13 @@ class TimelineView(QGraphicsView):
             self.setDragMode(QGraphicsView.ScrollHandDrag)
             if abs(end_ns - start_ns) > 0:
                 ns_lo, ns_hi = min(start_ns, end_ns), max(start_ns, end_ns)
-                vw = max(self.viewport().width(), 100)
                 self._fit_mode = False
-                self._scene.zoom_to_range(ns_lo, ns_hi, vw)
+                self._scene.zoom_to_range(ns_lo, ns_hi, self._time_axis_viewport_px())
                 self.zoom_changed.emit(self._scene.timescale_per_px)
                 # Scroll so the selected range is centred
                 center_ns   = (ns_lo + ns_hi) // 2
                 new_coord   = self._scene.ns_to_scene_coord(center_ns)
-                vp_center   = self.viewport().rect().center()
+                vp_center   = self.time_area_center()
                 cur_scene   = self.mapToScene(vp_center)
                 if self._scene._horizontal:
                     self.centerOn(new_coord, cur_scene.y())
@@ -3398,8 +3432,9 @@ class TimelineView(QGraphicsView):
         coord = scene_pt.x() if self._scene._horizontal else scene_pt.y()
         ns = self._scene.scene_to_ns(coord)
 
-        # Shared icon color - timeline always uses a dark background
-        _icon_color = "#D4D4D4"
+        # Shared icon color: readable on the menu's background
+        _icon_color = ("#D4D4D4" if getattr(self._scene, "_is_dark_ui", True)
+                       else "#555555")
 
         _has_cursors = bool(self._scene.cursor_times())
         _has_bm = getattr(self, '_has_bookmarks', False)
@@ -3555,7 +3590,7 @@ class TimelineView(QGraphicsView):
         return ad.x() // 8, ad.y() // 8
 
     def wheelEvent(self, event: QWheelEvent) -> None:
-        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+        if _ctrl_like_held(event.modifiers()):
             angle  = event.angleDelta().y()
             factor = 1.15 if angle > 0 else 1 / 1.15
             # Accumulate factor; record anchor from the *first* event in the
@@ -3647,7 +3682,7 @@ class TimelineView(QGraphicsView):
                     return
         self._fit_mode = False   # any manual zoom leaves fit mode
         if vp_pos is None:
-            vp_pos = self.viewport().rect().center()
+            vp_pos = self.time_area_center()
         is_horiz = self._scene._horizontal
         # Convert anchor viewport position to ns coordinate
         scene_pt = self.mapToScene(vp_pos)
@@ -3662,7 +3697,7 @@ class TimelineView(QGraphicsView):
                 (center_coord - sc._label_width) * sc._timescale_per_px
             ) + sc._scene_origin_ns
         # Compute the viewport-center offset from the anchor
-        vp_center = self.viewport().rect().center()
+        vp_center = self.time_area_center()
 
         prev_timescale_per_px = self._scene.timescale_per_px
         trace = self._scene._trace

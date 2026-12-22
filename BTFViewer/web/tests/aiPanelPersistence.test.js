@@ -43,6 +43,14 @@ describe('AI conversation turn layout', () => {
     assert.doesNotMatch(aiPanel, /function skipBatch/)
   })
 
+  it('Undo takes back the whole last answer, never the user\'s own change', () => {
+    assert.match(aiPanel, /v-if="undoableBatchId && queryMeta\(i\)\.batchIds\.includes\(undoableBatchId\)"/)
+    assert.match(app, /:keep-undo="onAiKeepUndo" :undo-tools="onAiUndoTools"/)
+    const undo = app.match(/async function onAiUndoTools\(\) \{.*?function onAiResponseLanguage/)[0]
+    assert.match(undo, /await restoreAiGuiSnapshot\(snap\)/)
+    assert.doesNotMatch(undo, /onUndo\(\)/)
+  })
+
   it('lifts the reply token budget for Notebook collaboration turns', () => {
     // A btf-viewer-nb-proposal JSON must not be truncated by the Compact
     // 500-token cap or an unset (server-default) budget.
@@ -280,5 +288,20 @@ describe('right-panel tab visibility (desktop parity)', () => {
     assert.ok(legendTab >= 0 && legendPanel >= 0)
     assert.ok(legendPanel > legendTab, 'LegendPanel must live on the Legend page')
     assert.ok(marksTab >= 0 && marksTab < legendTab)
+  })
+})
+
+describe('saved knowledge', () => {
+  it('is matched with the finding each tool result investigates', () => {
+    assert.match(
+      aiPanel,
+      /savedKnowledgeForResult\(res, prev, loadAiUserHistoricalKnowledge\(\)\) if \(saved\) merged\.historical_knowledge = saved/,
+    )
+  })
+
+  it('stays out of an anonymized workspace', () => {
+    assert.match(app, /anon\(workspaceAiCase\(\{ anonymize: !!\(amap && amap\.size\) \}\)\)/)
+    assert.match(app, /investigationSnapshot\?\.\(\{ anonymize \}\)/)
+    assert.match(aiPanel, /payload = withoutSavedKnowledge\(payload\)/)
   })
 })

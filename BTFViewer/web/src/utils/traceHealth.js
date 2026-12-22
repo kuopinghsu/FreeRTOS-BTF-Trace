@@ -13,6 +13,7 @@
  */
 
 import { collectTraceQualityWarnings } from './traceQuality.js'
+import { interruptLatencyRejectedCount, interruptLatencyRows } from './irqLatency.js'
 
 export const STATUS_PASS = 'pass'
 export const STATUS_CAUTION = 'caution'
@@ -363,6 +364,12 @@ function metricAvailability(trace, segs, lo, hi, checks) {
   if (!(hasCreate || hasResume)) add('Dispatch / Scheduling Latency', AVAILABILITY_UNAVAILABLE, 'no task create or named resume events')
   else if (!hasResume) add('Dispatch / Scheduling Latency', AVAILABILITY_LIMITED, 'create→first run only; no named resume events')
   else add('Dispatch / Scheduling Latency', AVAILABILITY_AVAILABLE)
+  const irqRows = interruptLatencyRows(trace, lo, hi)
+  const irqRejected = interruptLatencyRejectedCount(trace, lo, hi)
+  if (!irqRows.length && !irqRejected) add('Interrupt Latency', AVAILABILITY_UNAVAILABLE, 'no interrupt_latency STI samples')
+  else if (!irqRows.length) add('Interrupt Latency', AVAILABILITY_UNAVAILABLE, 'interrupt_latency STI notes are malformed')
+  else if (irqRejected) add('Interrupt Latency', AVAILABILITY_LIMITED, `${irqRejected} malformed interrupt_latency note(s) excluded`)
+  else add('Interrupt Latency', AVAILABILITY_AVAILABLE)
   if (cores.size < 2) add('Core Migrations', AVAILABILITY_UNAVAILABLE, 'single core in scope')
   else add('Core Migrations', AVAILABILITY_AVAILABLE)
   if (!hasAffinity) add('Core Affinity', AVAILABILITY_UNAVAILABLE, 'no affinity_set events')

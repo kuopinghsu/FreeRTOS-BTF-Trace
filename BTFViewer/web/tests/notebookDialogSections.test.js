@@ -244,8 +244,21 @@ describe('Responsive layout', () => {
 
 describe('Keyboard behavior', () => {
   it('Escape closes the innermost open menu before closing the dialog', () => {
-    assert.match(dlg, /@keydown\.esc="onEscape"/)
-    assert.match(dlg, /function onEscape/)
+    const body = dlg.slice(dlg.indexOf('function onEscape'), dlg.indexOf('defineExpose({ onEscape })'))
+    const close = body.indexOf("emit('close')")
+    assert.ok(close > 0)
+    for (const menu of ['stepSelectorOpen', 'moreMenuOpen', 'addEvidenceMenuOpen',
+      'linkPickerFor', 'historyOpen', 'restoreConfirmFor']) {
+      const at = body.indexOf(`if (${menu}.value)`)
+      assert.ok(at > 0 && at < close, `${menu} must close before the dialog`)
+    }
+  })
+
+  it('Escape has one path: App.vue asks the dialog, which has no key handler of its own', () => {
+    const keys = app.slice(app.indexOf('function onGlobalKeydown(e) {'))
+    assert.match(keys, /if \(notebookDialogRef\.value\) notebookDialogRef\.value\.onEscape\(\)/)
+    assert.match(app, /ref="notebookDialogRef"/)
+    assert.doesNotMatch(dlg, /@keydown\.esc/)
   })
 })
 
@@ -480,5 +493,14 @@ describe('§10 proposal review is shown inline in the Notebook right panel', () 
     assert.match(ai, /NB_PROPOSAL_REPLY_FORMAT/)
     assert.match(ai, /btf-viewer-nb-proposal\/1/)
     assert.match(ai, /NB_AI_TASKS/)
+  })
+
+  it('the Notebook and the AI answers for it belong to the trace in front', () => {
+    const at = app.indexOf('<InvestigationNotebookDialog')
+    assert.match(app.slice(at, at + 200), /:key="activeTabId"/)
+    const from = app.indexOf('watch(activeTabId, (newId, oldId)')
+    const onSwitch = app.slice(from, app.indexOf('const lockKey', from))
+    assert.match(onSwitch, /notebookProposal\.value = null/)
+    assert.match(onSwitch, /notebookCollab\.value = null/)
   })
 })

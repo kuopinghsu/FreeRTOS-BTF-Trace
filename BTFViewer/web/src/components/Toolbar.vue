@@ -24,7 +24,7 @@
       v-if="!useFsaOpen"
       class="tb-btn file-btn"
       data-demo-target="toolbar_open"
-      title="Open a BTF trace, demo XML, or .btfw package (workspace or demo) (Ctrl+O)"
+      title="Open BTF trace file  (Ctrl+O)"
       aria-label="Open a BTF trace, demo XML, or .btfw package (workspace or demo) (Ctrl+O)"
     >
       <svg
@@ -52,7 +52,7 @@
       v-else
       class="tb-btn"
       data-demo-target="toolbar_open"
-      title="Open a BTF trace, demo XML, or .btfw package (workspace or demo) (Ctrl+O)"
+      title="Open BTF trace file  (Ctrl+O)"
       aria-label="Open a BTF trace, demo XML, or .btfw package (workspace or demo) (Ctrl+O)"
       @click="onOpenClick"
     >
@@ -644,6 +644,7 @@ import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick, watch } 
 import DomSelect from './DomSelect.vue'
 import { IC } from '../utils/toolbarIcons.js'
 import { getTimelineLayout } from '../utils/timelineLayout.js'
+import { formatTimescalePerPx } from '../utils/timeFormat.js'
 import { supportsFileHandles, pickAndReadOpen, OPEN_FILE_ACCEPT } from '../utils/fileOpen.js'
 import { classifyPickedOpen } from '../utils/demoPack.js'
 import { appIconSvgMarkup } from '../utils/htmlReport.js'
@@ -660,7 +661,6 @@ const props = defineProps({
   loading:     { type: Boolean, default: false },
   loadingPct:  { type: Number,  default: 0 },
   loadingMsg:  { type: String,  default: '' },
-  timeScale:   { type: String, default: 'ns' },
   recording:   { type: Boolean, default: false },
   zoomPresetValue: { type: String, default: 'fit' },
   zoomPresetOptions: { type: Array, default: () => [{ value: 'fit', label: 'Fit' }] },
@@ -700,8 +700,8 @@ function toggleExpandAll() {
 
 const zoom1to1Title = computed(() => {
   const tspx = getTimelineLayout().timescalePerPxDefault
-  const u = props.timeScale || 'ns'
-  return `Zoom to 1:1 scale (${tspx} ${u}/px)`
+  // Desktop _refresh_zoom_ui_unit: "Zoom to 10.0 ns/pixel".
+  return `Zoom to ${formatTimescalePerPx(tspx, 'ns').replace('/px', '/pixel')}`
 })
 
 

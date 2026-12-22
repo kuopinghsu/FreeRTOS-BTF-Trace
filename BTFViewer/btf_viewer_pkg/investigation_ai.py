@@ -245,12 +245,13 @@ def extract_notebook_proposal(text: Optional[str]) -> Optional[Dict[str, Any]]:
 NB_PROPOSAL_REPLY_TOKENS = 4096
 
 NB_PROPOSAL_TRUNCATED_HINT = (
-    "The AI's reply was cut off before the Notebook proposal finished. The "
-    "model likely hit its output limit or stopped early -- try a larger / "
-    "stronger model, shrink the request (narrower Scope, fewer findings, clear "
-    "a long chat), and for a local server make sure its context window is large "
-    "(Ollama: `OLLAMA_CONTEXT_LENGTH` / `num_ctx` >= 8192, and restart it). "
-    "Then run this action again."
+    # Same characters as web NB_PROPOSAL_TRUNCATED_HINT (’ — ≥).
+    "The AI’s reply was cut off before the Notebook proposal finished. The "
+    "model likely hit its output limit or stopped early — try a larger / "
+    "stronger model, shrink the request (narrower Scope, fewer findings, "
+    "clear a long chat), and for a local server make sure its context window "
+    "is large (Ollama: `OLLAMA_CONTEXT_LENGTH` / `num_ctx` ≥ 8192, and "
+    "restart it). Then run this action again."
 )
 
 

@@ -1,5 +1,7 @@
 /** Phase 1–3 investigation planner. Keep in sync with btf_viewer_pkg/ai_planner.py. */
 
+import { roundHalfEven } from './numericFormat.js'
+
 const TASK_RE = /([A-Za-z_][\w.-]*\s*\[[^\]]+\])/
 const PATTERN_KEYS = [
   ['migration', ['migrat', 'thrash', 'bounce', 'ping-pong']],
@@ -24,6 +26,18 @@ export function setExperimentOutcomes(rows = []) {
   for (const row of rows || []) {
     if (row && typeof row === 'object') OUTCOMES.push({ ...row })
   }
+}
+
+/** Make the saved outcomes (JSON text) the current ones.
+ * Call it before recording: the list is saved as a whole, so an outcome added
+ * to a list that was never loaded would replace the saved history. Empty or
+ * unreadable text counts as nothing saved. */
+export function loadExperimentOutcomes(raw) {
+  let rows = []
+  try {
+    rows = JSON.parse(raw || '[]')
+  } catch { /* unreadable */ }
+  if (Array.isArray(rows)) setExperimentOutcomes(rows)
 }
 
 function blob(finding) {
@@ -242,7 +256,7 @@ export function assessEvidenceSufficiency(findings = [], {
   const tools = (toolsRun || []).map((t) => String(t))
   let pct = coverage?.percent
   if (pct == null) pct = Math.min(95, 20 + 15 * Math.min(list.length, 4) + 8 * Math.min(tools.length, 6))
-  pct = Math.round(Number(pct) || 0)
+  pct = roundHalfEven(Number(pct) || 0)
   const contradicted = (contradictions || []).some(
     (c) => c && String(c.verdict || '').toUpperCase() === 'CONTRADICTED',
   )
@@ -393,19 +407,19 @@ function fpTags(fp) {
   return tags
 }
 
-export function findSimilarInvestigations(findings = [], { history = [], limit = 5 } = {}) {
+/** The recorded experiments whose findings look like the current ones. */
+export function findSimilarInvestigations(findings = [], { limit = 5 } = {}) {
   const current = generateFingerprint(findings)
   const tags = fpTags(current)
-  const hist = [...(history || []).filter((h) => h && typeof h === 'object'), ...OUTCOMES]
   const scored = []
-  hist.forEach((row, i) => {
+  OUTCOMES.forEach((row, i) => {
     const fp = row.fingerprint && typeof row.fingerprint === 'object' ? row.fingerprint : row
     const other = fpTags(fp)
     let sim = 0
     if (tags.size || other.size) {
       const inter = [...tags].filter((t) => other.has(t)).length
       const union = new Set([...tags, ...other]).size
-      sim = Math.round(100 * inter / Math.max(union, 1))
+      sim = roundHalfEven(100 * inter / Math.max(union, 1))
     }
     if (sim <= 0) return
     scored.push({
@@ -594,7 +608,7 @@ export function scoreInvestigationMetrics({
   const nTools = Math.max(toolsL.length, 1)
   const exp = expected && typeof expected === 'object' ? expected : {}
   const fs = Number.parseInt(findingScore, 10) || 0
-  const evidenceEfficiency = Math.round(Math.min(100, fs / nTools * (nTools <= 3 ? 3 : 1)))
+  const evidenceEfficiency = roundHalfEven(Math.min(100, fs / nTools * (nTools <= 3 ? 3 : 1)))
   const lat = elapsedS == null ? 0 : Number(elapsedS) || 0
   const investigationCost = Math.max(0, Math.min(100, 100 - 4 * toolsL.length - Math.min(40, lat)))
   const conf = String(confidence || '').toLowerCase()
@@ -611,7 +625,7 @@ export function scoreInvestigationMetrics({
   let scopeAccuracy = 100
   if (wantTasks.length) {
     const hits = wantTasks.filter((t) => conc.includes(t)).length
-    scopeAccuracy = Math.round(100 * hits / wantTasks.length)
+    scopeAccuracy = roundHalfEven(100 * hits / wantTasks.length)
   }
   let stopEfficiency = 100
   if (!toolsL.includes('assess_evidence_sufficiency')) {
@@ -619,7 +633,7 @@ export function scoreInvestigationMetrics({
   }
   return {
     evidence_efficiency: evidenceEfficiency,
-    investigation_cost: Math.round(investigationCost),
+    investigation_cost: Math.trunc(investigationCost),  // desktop int() truncates
     false_confidence: falseConfidence,
     falsification_quality: falsificationQuality,
     scope_accuracy: scopeAccuracy,

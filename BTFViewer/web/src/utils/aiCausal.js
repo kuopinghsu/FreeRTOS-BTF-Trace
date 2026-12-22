@@ -1,5 +1,19 @@
 /** Causal / temporal investigation engines. Keep in sync with btf_viewer_pkg/ai_causal.py. */
 
+import { roundHalfEven } from './numericFormat.js'
+
+/** Number text for tool messages — same as desktop ai_causal._msg_num: whole
+ *  values in full, otherwise `sig` significant digits (toFixed: half-up on the
+ *  exact value), never in exponent form. */
+function msgNum(value, sig = 4) {
+  const v = Number(value)
+  if (!Number.isFinite(v) || Number.isInteger(v)) return String(v)
+  const places = Math.max(0, sig - 1 - Math.floor(Math.log10(Math.abs(v))))
+  let text = v.toFixed(Math.min(100, places))
+  if (text.includes('.')) text = text.replace(/0+$/, '').replace(/\.$/, '')
+  return text === '-0' || text === '' ? '0' : text
+}
+
 const TASK_RE = /([A-Za-z_][\w.-]*\s*\[[^\]]+\])/g
 const JUMP_RE = /jump:([0-9]+(?:\.[0-9]+)?)/g
 const NUM_RE = /([-+]?[0-9]*\.?[0-9]+)\s*(ms|us|µs|ns|%)?/i
@@ -286,11 +300,13 @@ export function collectDependencyEdges({
       })
     }
   }
+  // As the desktop orders text: a tie can decide what the graph leaves out.
+  const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0)
   return [...bag.values()].sort((a, b) => (
     (b.weight - a.weight)
-    || String(a.from).localeCompare(b.from)
-    || String(a.to).localeCompare(b.to)
-    || String(a.kind).localeCompare(b.kind)
+    || byText(a.from, b.from)
+    || byText(a.to, b.to)
+    || byText(a.kind, b.kind)
   ))
 }
 
@@ -348,10 +364,12 @@ function responsibleTasks(edges, want) {
     .slice(0, 12)
 }
 
-function capGraphEdges(edges, maxNodes = GRAPH_MAX_NODES, maxEdges = GRAPH_MAX_EDGES) {
+/** The largest edges, those of the task asked about before all others. */
+function capGraphEdges(edges, want = '', maxNodes = GRAPH_MAX_NODES, maxEdges = GRAPH_MAX_EDGES) {
   const picked = []
   const nodes = new Set()
-  for (const e of edges) {
+  const own = e => Boolean(want) && (matchesFocus(e.from, want) || matchesFocus(e.to, want))
+  for (const e of [...edges.filter(own), ...edges.filter(e => !own(e))]) {
     const nxt = new Set([...nodes, e.from, e.to])
     if (picked.length >= maxEdges) break
     if (nxt.size > maxNodes) continue
@@ -411,7 +429,7 @@ export function buildTaskDependencyGraph(findings = [], {
   }
   const scoped = filterGraphNeighborhood(raw, want)
   const responsible = responsibleTasks(scoped, want)
-  const capped = capGraphEdges(scoped, maxNodes, maxEdges)
+  const capped = capGraphEdges(scoped, want, maxNodes, maxEdges)
   const nodes = {}
   for (const e of capped) {
     if (!nodes[e.from]) nodes[e.from] = e.from_type || nodeType(e.from)
@@ -721,7 +739,7 @@ export function analyzeDistribution(values = [], {
   if (!n) return { ok: false, message: 'No numeric samples' }
   const pct = (p) => {
     if (n === 1) return nums[0]
-    return nums[Math.min(n - 1, Math.max(0, Math.round((p / 100) * (n - 1))))]
+    return nums[Math.min(n - 1, Math.max(0, roundHalfEven((p / 100) * (n - 1))))]
   }
   const r6 = (x) => Math.round(x * 1e6) / 1e6
   const mean = nums.reduce((a, b) => a + b, 0) / n
@@ -748,7 +766,7 @@ export function analyzeDistribution(values = [], {
   }
   return {
     ok: true,
-    message: `n=${n} p50=${p50} p90=${p90} p95=${p95} p99=${p99} p99.9=${p999} cv=${cv} outliers=${outlierRate}%`,
+    message: `n=${n} p50=${msgNum(p50)} p90=${msgNum(p90)} p95=${msgNum(p95)} p99=${msgNum(p99)} p99.9=${msgNum(p999)} cv=${msgNum(cv, 3)} outliers=${msgNum(outlierRate, 3)}%`,
     metric: String(metric || ''),
     task: String(task || ''),
     source: src || 'values',
@@ -773,7 +791,7 @@ export function analyzeDistribution(values = [], {
 function percentile(nums, p) {
   const n = nums.length
   if (n === 1) return nums[0]
-  return nums[Math.min(n - 1, Math.max(0, Math.round((p / 100) * (n - 1))))]
+  return nums[Math.min(n - 1, Math.max(0, roundHalfEven((p / 100) * (n - 1))))]
 }
 
 function inWindow(t, lo, hi) {
@@ -884,8 +902,8 @@ export function analyzePeriodicity(times = [], {
   return {
     ok: true,
     message:
-      `Expected period: ${exp}  Measured p50=${p50} p99=${p99} max=${maxGap}  `
-      + `Jitter RMS=${rms} peak-to-peak=${p2p}  (${kind})`,
+      `Expected period: ${msgNum(exp)}  Measured p50=${msgNum(p50)} p99=${msgNum(p99)} max=${msgNum(maxGap)}  `
+      + `Jitter RMS=${msgNum(rms)} peak-to-peak=${msgNum(p2p)}  (${kind})`,
     n: ts.length,
     source: String(source || 'auto'),
     expected: Math.round(exp * 1e6) / 1e6,

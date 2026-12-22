@@ -31,7 +31,7 @@ BTFViewer helps you move from a timing symptom to evidence that others can revie
 | Area | Capabilities |
 |---|---|
 | **Timeline and measurement** | Task or CPU-core views, horizontal or vertical layouts, zoom, pan, search, cursors, bookmarks, and annotations |
-| **Statistics and diagnostics** | Utilisation, execution, blocking, dispatch latency, jitter, preemption, migration, mutex, semaphore, queue, deadline, and anomaly analysis |
+| **Statistics and diagnostics** | Utilisation, execution, blocking, dispatch latency, interrupt latency, jitter, preemption, migration, mutex, semaphore, queue, deadline, and anomaly analysis |
 | **Trace comparison** | Multi-tab sessions, before-and-after deltas, distribution comparisons, saved baselines, and experiment validation |
 | **AI Assistant** | Finding triage, focused investigation, evidence verification, what-if analysis, and comparison explanations |
 | **Export and automation** | PNG, SVG, HTML reports, Perfetto, selected BTF ranges, and Desktop CLI support for scripts and CI |
@@ -522,7 +522,7 @@ Press `Ctrl+S` (or the activity-rail camera) to capture the current timeline vie
 | 1 | **Tool rail** | **Select** first, then the annotation tools: arrow, double-arrow, line, rectangle, ellipse, text, highlighter, numbered badge, blur / redact, crop. Icon-only, one active tool; each has a single-key shortcut shown in its tooltip. |
 | 2 | **Default style** | Colour, stroke width (`−` / `+`), and dash for the **next** shape drawn. Number keys `1`–`9`, `0` also set the width. Editing an existing shape is done in the inspector (5). |
 | 3 | **History** | Full undo / redo — draw, move, resize, restyle, delete and crop are all steps (`Ctrl+Z`, `Ctrl+Shift+Z`). |
-| 4 | **Zoom & pan** | Zoom-out and zoom-in (magnifier buttons), a percentage readout, and **Fit**. `Ctrl`+scroll zooms toward the pointer; hold `Space` and drag to pan. The view opens fitted. |
+| 4 | **Zoom & pan** | Zoom-out and zoom-in (magnifier buttons), a percentage readout, and **Fit**. Pinch with two fingers, or hold `Ctrl` and turn the mouse wheel, to zoom toward the pointer; hold `Space` and drag to pan. The view opens fitted. |
 | 5 | **Floating inspector** | Appears on the selected shape and tracks it: colour (with recent colours and an image eyedropper), stroke, dash, opacity, label / text, font, z-order, duplicate, and a trash button to delete the shape. |
 | 6 | **Footer** | **Copy to Clipboard**, **Save PNG…**, **Close**. When a crop is set, only the cropped region is exported. |
 

@@ -1,0 +1,1431 @@
+//! Metrics plot dialog (`_MetricsPlotDialog`): scatter + histogram for one
+//! Statistics metric, metric tabs, scope banner, histogram scale, exports.
+//!
+//! Drawing goes through [`Canvas`] so the same code paints the egui widget
+//! and writes the SVG export (`_export_svg` renders the content widget).
+
+use crate::theme::{hex, with_alpha, Tokens};
+use btf_core::plot::{self, hist, misc, Payload, PlotColor, PlotData, PlotRequest};
+use btf_core::stats::StatsCtx;
+use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+
+/// Qt `QFont().setPointSize(7)` axis labels and `8` for hover tips.
+const SF: f32 = 7.5;
+const TF: f32 = 8.5;
+
+/// What the dialog asks the main window to do.
+pub enum PlotEvent {
+    /// `plot_point_clicked(payload, mark_ns, note)` → jump + annotate.
+    Point {
+        payload: Payload,
+        mark_ns: i64,
+        note: String,
+        ends: Option<(i64, i64)>,
+    },
+    /// "Open Heatmap" / "Open Chord" for a core pair.
+    Inspector {
+        from: String,
+        to: String,
+        chord: bool,
+    },
+    /// Export PNG: grab this screen rect (points) and save it (`path`:
+    /// skip the file dialog).
+    ExportPng {
+        rect: Rect,
+        title: String,
+        path: Option<std::path::PathBuf>,
+    },
+    /// Export SVG: the rendered content as SVG text.
+    ExportSvg {
+        svg: String,
+        title: String,
+        path: Option<std::path::PathBuf>,
+    },
+    /// The settings of the tag channel shown.
+    TagMenu { channel: String, at: Pos2 },
+    /// "Query with AI…" → `query_ai_requested("investigate", extra)`.
+    QueryAi { extra: String },
+}
+
+#[derive(Default)]
+pub struct PlotDialog {
+    pub open: bool,
+    pub req: PlotRequest,
+    data: Option<PlotData>,
+    /// (trace ptr, scope, n cursors) the data was built for.
+    scope_key: Option<(u64, Option<(i64, i64)>, usize)>,
+    banner: (bool, String, String),
+    hist_mode: usize,
+    model: Option<(usize, Option<hist::HistModel>)>,
+    sstats: Option<(hist::ScatterStats, hist::ScatterAxis)>,
+    tag_prefs: Option<misc::TagPrefs>,
+    highlight: Option<usize>,
+    hover: Option<usize>,
+    cross: Option<usize>,
+    hist_hover: Option<usize>,
+    /// Scatter share of the scatter + histogram height.
+    split: Option<f32>,
+    reposition: bool,
+    time_scale: String,
+    /// Content rect of the last frame (test exports).
+    content_rect: Option<Rect>,
+    /// Test hook: export PNG + SVG into this folder on the next frame.
+    pub test_export: Option<std::path::PathBuf>,
+}
+
+fn scope_key(cx: &StatsCtx) -> (u64, Option<(i64, i64)>, usize) {
+    let scope = match (cx.lo, cx.hi) {
+        (Some(a), Some(b)) => Some((a, b)),
+        _ => None,
+    };
+    (cx.t.uid(), scope, cx.n_cur)
+}
+
+impl PlotDialog {
+    /// `_open_plot`: build and show; `false` (nothing shown) when there is no
+    /// data, exactly like Python's early returns.
+    pub fn open_req(&mut self, cx: &StatsCtx, req: PlotRequest) -> bool {
+        let Some(d) = plot::build_nonempty(cx, &req) else {
+            return false;
+        };
+        self.req = req;
+        self.req.preemptor = d.preemptor.clone().or(self.req.preemptor.take());
+        self.open = true;
+        self.reposition = true;
+        self.split = None;
+        self.set_data(cx, d);
+        true
+    }
+
+    fn set_data(&mut self, cx: &StatsCtx, d: PlotData) {
+        self.time_scale = cx.ts().to_string();
+        self.scope_key = Some(scope_key(cx));
+        self.banner = plot::scope_banner(cx);
+        self.tag_prefs = (d.kind == "tag").then(|| misc::tag_chart_preferences(cx.t, &d.mk));
+        let ys: Vec<f64> = d.points.iter().map(|p| p.y).collect();
+        let xs: Vec<i64> = d.points.iter().map(|p| p.x).collect();
+        self.sstats = (!ys.is_empty()).then(|| {
+            (
+                hist::scatter_stats(&ys),
+                hist::scatter_axis(
+                    &xs,
+                    &ys,
+                    &self.time_scale,
+                    plot::y_as_time(&d.kind),
+                    self.tag_prefs.as_ref(),
+                ),
+            )
+        });
+        // update_data resets the histogram scale to Auto.
+        self.hist_mode = 0;
+        self.model = None;
+        self.highlight = self.highlight.filter(|&i| i < d.points.len());
+        self.hover = None;
+        self.cross = None;
+        self.hist_hover = None;
+        self.data = Some(d);
+    }
+
+    /// `_refresh_open_plot`: live update when the cursor scope changes.
+    pub fn refresh_if_scope_changed(&mut self, cx: &StatsCtx) {
+        if !self.open || self.scope_key == Some(scope_key(cx)) {
+            return;
+        }
+        // Another trace tab: `clear_plot_session`.
+        if self.scope_key.map(|k| k.0) != Some(scope_key(cx).0) {
+            self.close();
+            return;
+        }
+        self.scope_key = Some(scope_key(cx));
+        if let Some(d) = plot::build(cx, &self.req) {
+            self.set_data(cx, d);
+        }
+    }
+
+    /// `_refresh_open_plot`: the data changed.
+    pub fn refresh(&mut self, cx: &StatsCtx) {
+        if !self.open || self.scope_key.map(|k| k.0) != Some(scope_key(cx).0) {
+            return;
+        }
+        if let Some(d) = plot::build(cx, &self.req) {
+            self.set_data(cx, d);
+        }
+    }
+
+    /// `_on_plot_tab_changed`: switch metric in place; keep the old tab when
+    /// the new one has nothing to show.
+    fn switch_tab(&mut self, cx: &StatsCtx, kind: &str) {
+        let mut req = self.req.clone();
+        req.kind = kind.to_string();
+        if let Some(d) = plot::build_nonempty(cx, &req) {
+            self.req = req;
+            self.set_data(cx, d);
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.data = None;
+        self.scope_key = None;
+    }
+
+    fn model(&mut self) -> Option<&hist::HistModel> {
+        let d = self.data.as_ref()?;
+        if self.model.as_ref().map(|m| m.0) != Some(self.hist_mode) {
+            // `_HistogramWidget` keeps its values sorted.
+            let mut ys: Vec<f64> = d.points.iter().map(|p| p.y).collect();
+            ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let mode = ["auto", "linear", "percentile", "log"][self.hist_mode];
+            let m = hist::build_model(
+                &ys,
+                &self.time_scale,
+                mode,
+                plot::y_as_time(&d.kind),
+                plot::show_variability(&d.kind),
+            );
+            self.model = Some((self.hist_mode, m));
+        }
+        self.model.as_ref().and_then(|m| m.1.as_ref())
+    }
+
+    /// Show the dialog. `cx` is the current stats context (tab switches
+    /// rebuild with it).
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        cx: Option<&StatsCtx>,
+        tk: &Tokens,
+        colorblind: bool,
+    ) -> Vec<PlotEvent> {
+        let mut ev = vec![];
+        if !self.open || self.data.is_none() {
+            return ev;
+        }
+        let title = self
+            .data
+            .as_ref()
+            .map(|d| d.title.clone())
+            .unwrap_or_default();
+        let ai_title = title.clone();
+        let mut open = true;
+        let id = egui::Id::unique("metrics_plot_dialog");
+        crate::win::activate(ctx, egui::Order::Middle, id, false);
+        let mut win = egui::Window::new(egui::RichText::new(&title).strong())
+            .id(id)
+            .open(&mut open)
+            // Qt dialogs appear and close without fading (and Export PNG
+            // must never grab a half-transparent frame).
+            .fade_in(false)
+            .fade_out(false)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([820.0, 620.0])
+            .min_size([500.0, 400.0]);
+        if self.reposition {
+            let sr = ctx.content_rect();
+            let size = Vec2::new(
+                820.0f32.min(sr.width() - 64.0).max(500.0),
+                620.0f32.min(sr.height() - 64.0).max(420.0),
+            );
+            win = crate::win::opening(ctx, egui::Order::Middle, id, "Metrics plot", None, size).apply(win);
+            self.reposition = false;
+            ctx.request_repaint();
+        }
+        let mut close_clicked = crate::win::esc(ctx, id);
+        let mut tab_click: Option<String> = None;
+        win.show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            let d_kind = self
+                .data
+                .as_ref()
+                .map(|d| d.kind.clone())
+                .unwrap_or_default();
+            if d_kind == "tag" {
+                ui.horizontal(|ui| {
+                    ui.label("Representation");
+                    let format = self.tag_prefs.as_ref().map_or("", |p| &p.format);
+                    let r = crate::tag_menu::button(ui, &format!("{} ▾", misc::tag_format_label(format)));
+                    if r.clicked() {
+                        ev.push(PlotEvent::TagMenu { channel: self.req.mk.clone(), at: r.rect.left_bottom() });
+                    }
+                });
+            }
+            if let Some(tabs) = plot::tabs(&d_kind) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (k, label) in tabs {
+                        if tab_button(ui, tk, label, *k == d_kind)
+                            .on_hover_text(format!("Show the {label} distribution"))
+                            .clicked()
+                        {
+                            tab_click = Some(k.to_string());
+                        }
+                    }
+                });
+            }
+            scope_banner(ui, tk, &self.banner);
+            // ---- content: scatter / splitter / histogram panel
+            let btn_h = 30.0;
+            let avail = ui.available_size();
+            let content = Rect::from_min_size(
+                ui.cursor().min,
+                Vec2::new(avail.x, (avail.y - btn_h).max(300.0)),
+            );
+            ui.allocate_rect(content, Sense::hover());
+            self.content_ui(ui, content, tk, colorblind, &mut ev);
+            self.content_rect = Some(content);
+            if let Some(dir) = self.test_export.take().filter(|d| {
+                // "editor": the button's own path, into the Snapshot Editor
+                let ed = d.as_os_str() == "editor";
+                if ed {
+                    ev.push(PlotEvent::ExportPng { rect: content, title: title.clone(), path: None });
+                }
+                !ed
+            }) {
+                let svg = self.render_svg(ui.ctx(), content.size(), tk, colorblind);
+                ev.push(PlotEvent::ExportSvg {
+                    svg,
+                    title: title.clone(),
+                    path: Some(dir.join("plot.svg")),
+                });
+                ev.push(PlotEvent::ExportPng {
+                    rect: content,
+                    title: title.clone(),
+                    path: Some(dir.join("plot.png")),
+                });
+            }
+            // ---- button row
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button("Export PNG").clicked() {
+                    ev.push(PlotEvent::ExportPng {
+                        rect: content,
+                        title: title.clone(),
+                        path: None,
+                    });
+                }
+                if ui.button("Export SVG").clicked() {
+                    let svg = self.render_svg(ui.ctx(), content.size(), tk, colorblind);
+                    ev.push(PlotEvent::ExportSvg {
+                        svg,
+                        title: title.clone(),
+                        path: None,
+                    });
+                }
+                if let Some((fc, tc)) = d_kind
+                    .starts_with("pair_")
+                    .then(|| misc_pair(&self.req.mk))
+                    .flatten()
+                {
+                    if ui
+                        .button("Open Heatmap")
+                        .on_hover_text(
+                            "Open the Migration & Corridor Inspector focused on this core pair",
+                        )
+                        .clicked()
+                    {
+                        ev.push(PlotEvent::Inspector {
+                            from: fc.clone(),
+                            to: tc.clone(),
+                            chord: false,
+                        });
+                    }
+                    if ui
+                        .button("Open Chord")
+                        .on_hover_text(
+                            "Open the Migration & Corridor Inspector with this pair highlighted",
+                        )
+                        .clicked()
+                    {
+                        ev.push(PlotEvent::Inspector {
+                            from: fc,
+                            to: tc,
+                            chord: true,
+                        });
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        close_clicked = true;
+                    }
+                    // `_query_plot_distribution_ai`.
+                    if ui
+                        .add_enabled(crate::ai_panel::ai_enabled(), egui::Button::new("Query with AI…"))
+                        .on_disabled_hover_text("Enable the AI Assistant in Settings → AI")
+                        .clicked()
+                    {
+                        ev.push(PlotEvent::QueryAi {
+                            extra: format!(
+                                "Explain this statistics distribution: metric={} task={} title={}. \
+                                 Use query_raw_metric and search_timeline. Identify the tail, jitter, and the next Statistics page or timeline jump.",
+                                self.req.kind, self.req.mk, ai_title
+                            ),
+                        });
+                    }
+                });
+            });
+            ui.expand_to_include_rect(ui.max_rect());
+        });
+        // `_format_plot_point_note` for a clicked point.
+        if let (Some(cx), Some(d), Some(i)) = (cx, self.data.as_ref(), self.highlight) {
+            for e in ev.iter_mut() {
+                if let PlotEvent::Point { note, .. } = e {
+                    if note.is_empty() {
+                        *note = plot::point_note(
+                            cx.t,
+                            &d.kind,
+                            &d.mk,
+                            self.req.preemptor.as_deref(),
+                            &d.points[i],
+                        );
+                    }
+                }
+            }
+        }
+        if let (Some(k), Some(cx)) = (tab_click, cx) {
+            self.switch_tab(cx, &k);
+        }
+        if !open || close_clicked {
+            self.close();
+        }
+        ev
+    }
+
+    pub fn content_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        content: Rect,
+        tk: &Tokens,
+        colorblind: bool,
+        ev: &mut Vec<PlotEvent>,
+    ) {
+        let handle_h = 7.0;
+        let total = content.height() - handle_h;
+        let hist_min = 180.0;
+        let scatter_min = 160.0;
+        let frac = self.split.unwrap_or_else(|| {
+            // `_fit_plot_panes`: histogram ≈ 42 %, at least 180 px.
+            let hist = (total * 0.42).max(hist_min);
+            ((total - hist).max(scatter_min)) / total
+        });
+        let scatter_h = (total * frac).clamp(scatter_min, (total - hist_min).max(scatter_min));
+        let sc_rect = Rect::from_min_size(content.min, Vec2::new(content.width(), scatter_h));
+        let handle = Rect::from_min_size(
+            Pos2::new(content.left(), sc_rect.bottom()),
+            Vec2::new(content.width(), handle_h),
+        );
+        let hp_rect = Rect::from_min_max(Pos2::new(content.left(), handle.bottom()), content.max);
+        // splitter handle
+        let hr = ui.interact(handle, ui.scope_id().with("plot_split"), Sense::drag());
+        if hr.dragged() {
+            if let Some(p) = hr.interact_pointer_pos() {
+                let s = (p.y - content.top() - handle_h / 2.0)
+                    .clamp(scatter_min, (total - hist_min).max(scatter_min));
+                self.split = Some(s / total);
+            }
+        }
+        if hr.hovered() || hr.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
+        let grip = if tk.dark {
+            hex(0x6A6A6A)
+        } else {
+            hex(0x9A9A9A)
+        };
+        for i in 0..6 {
+            let x = handle.center().x - 7.5 + i as f32 * 3.0;
+            ui.painter().rect_filled(
+                Rect::from_center_size(Pos2::new(x, handle.center().y), Vec2::splat(1.5)),
+                0.0,
+                grip,
+            );
+        }
+        self.scatter_ui(ui, sc_rect, tk, colorblind, ev);
+        // histogram toolbar + histogram
+        let tb = Rect::from_min_size(hp_rect.min, Vec2::new(hp_rect.width(), 26.0));
+        let mut tbui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(tb)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        tbui.spacing_mut().item_spacing.x = 8.0;
+        tbui.label("Histogram scale");
+        let y_time = self
+            .data
+            .as_ref()
+            .map(|d| plot::y_as_time(&d.kind))
+            .unwrap_or(true);
+        let labels = [
+            "Auto",
+            "Linear",
+            "p5–p95",
+            if y_time { "Log duration" } else { "Log scale" },
+        ];
+        let before = self.hist_mode;
+        egui::ComboBox::from_id_salt("plot_hist_scale")
+            .selected_text(labels[self.hist_mode])
+            .show_ui(&mut tbui, |ui| {
+                for (i, l) in labels.iter().enumerate() {
+                    ui.selectable_value(&mut self.hist_mode, i, *l);
+                }
+            });
+        if before != self.hist_mode {
+            self.hist_hover = None;
+        }
+        let h_rect = Rect::from_min_max(Pos2::new(hp_rect.left(), tb.bottom() + 2.0), hp_rect.max);
+        self.hist_ui(ui, h_rect, tk, colorblind);
+    }
+
+    fn base_color(&self, dark: bool, colorblind: bool) -> Color32 {
+        match self.data.as_ref().map(|d| &d.color) {
+            Some(PlotColor::Task(raw)) => crate::theme::task_color(raw, dark, colorblind),
+            Some(PlotColor::Core(c)) => crate::theme::core_color(c, dark, colorblind),
+            Some(PlotColor::Interval(id)) => crate::theme::interval_color(id),
+            Some(PlotColor::Tag(ch)) => tag_color(ch),
+            Some(PlotColor::Hex(v)) => hex(*v),
+            None => hex(0x64B5F6),
+        }
+    }
+
+    fn scatter_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        r: Rect,
+        tk: &Tokens,
+        colorblind: bool,
+        ev: &mut Vec<PlotEvent>,
+    ) {
+        let resp = ui.interact(r, ui.scope_id().with("plot_scatter"), Sense::click());
+        let fonts_ctx = ui.ctx().clone();
+        let geo = {
+            let mut c = EguiCanvas {
+                p: ui.painter_at(r),
+                ctx: &fonts_ctx,
+            };
+            self.paint_scatter(&mut c, r, tk.dark, colorblind, true)
+        };
+        let Some(geo) = geo else { return };
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        let (cross, hover) = match resp.hover_pos() {
+            Some(p) => (geo.nearest(p, None), geo.nearest(p, Some(12.0))),
+            None => (None, None),
+        };
+        if cross != self.cross || hover != self.hover {
+            self.cross = cross;
+            self.hover = hover;
+            ui.ctx().request_repaint();
+        }
+        if resp.clicked() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                if let Some(i) = geo.nearest(p, Some(8.0)) {
+                    ev.extend(self.click_point(i, None));
+                }
+            }
+        }
+    }
+
+    /// `_ScatterWidget.mousePressEvent` → `_on_plot_scatter_click` for point
+    /// `i`: highlight it and, when clickable, ask for the jump. The note is
+    /// filled in here when `t` is given, else by [`Self::show`].
+    pub fn click_point(&mut self, i: usize, t: Option<&btf_core::BtfTrace>) -> Option<PlotEvent> {
+        let d = self.data.as_ref()?;
+        let pt = d.points.get(i)?;
+        self.highlight = Some(i);
+        if !plot::is_clickable(&d.kind, pt) {
+            return None;
+        }
+        let note = t
+            .map(|t| plot::point_note(t, &d.kind, &d.mk, self.req.preemptor.as_deref(), pt))
+            .unwrap_or_default();
+        Some(PlotEvent::Point {
+            payload: pt.payload.clone(),
+            mark_ns: plot::mark_ns(pt),
+            note,
+            ends: plot::endpoints(pt),
+        })
+    }
+
+    /// `_ScatterWidget.paintEvent`. Returns the point geometry for hit tests.
+    fn paint_scatter(
+        &self,
+        c: &mut dyn Canvas,
+        r: Rect,
+        dark: bool,
+        colorblind: bool,
+        interactive: bool,
+    ) -> Option<ScatterGeo> {
+        let d = self.data.as_ref()?;
+        let (w, h) = (r.width(), r.height());
+        let y_time = plot::y_as_time(&d.kind);
+        let ml = if y_time { 56.0 } else { 96.0 };
+        let (mt, mb) = (14.0, 36.0);
+        let bg = if dark { hex(0x1E1E1E) } else { hex(0xF8F8F8) };
+        let grid = if dark { hex(0x2E2E2E) } else { hex(0xE0E0E0) };
+        let txt = if dark { hex(0xAAAAAA) } else { hex(0x555555) };
+        let axln = if dark { hex(0x555555) } else { hex(0xAAAAAA) };
+        c.rect(r, bg);
+        if d.points.is_empty() {
+            c.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                "No data in selected range",
+                12.0,
+                txt,
+            );
+            return None;
+        }
+        let (st, ax) = self.sstats.as_ref()?;
+        let mr = ["min", "avg", "p5", "p50", "p95", "max"]
+            .iter()
+            .map(|l| c.text_width(l, SF))
+            .fold(0.0f32, f32::max)
+            .round()
+            + 12.0;
+        let mr = mr.max(14.0);
+        let pw = w - ml - mr;
+        let ph = h - mt - mb;
+        let x0 = d.points.iter().map(|p| p.x).min().unwrap_or(0);
+        let x1 = d.points.iter().map(|p| p.x).max().unwrap_or(0);
+        let xspan = ((x1 - x0) as f64).max(1.0);
+        let prefs = self.tag_prefs.clone().unwrap_or_default();
+        let chart = |v: f64| {
+            if y_time {
+                v
+            } else {
+                misc::tag_transform(v, &prefs)
+            }
+        };
+        let (y0, y1) = (ax.y0, ax.y1);
+        let yspan = if y_time {
+            if y1 > y0 {
+                y1 - y0
+            } else {
+                1.0
+            }
+        } else {
+            chart(y1) - chart(y0)
+        };
+        let sx = |x: f64| r.left() + ml + (((x - x0 as f64) / xspan * pw as f64) as i64) as f32;
+        let sy = |y: f64| {
+            r.top() + mt + ph - (((chart(y) - chart(y0)) / yspan * ph as f64) as i64) as f32
+        };
+        let (l, t) = (r.left(), r.top());
+        for fi in 0..5 {
+            let gy = t + mt + ((fi as f32 / 4.0 * ph) as i64) as f32;
+            c.line(
+                Pos2::new(l + ml, gy),
+                Pos2::new(l + ml + pw, gy),
+                Stroke::new(1.0, grid),
+                Dash::Dot,
+            );
+        }
+        c.line(
+            Pos2::new(l + ml, t + mt),
+            Pos2::new(l + ml, t + mt + ph),
+            Stroke::new(1.0, axln),
+            Dash::Solid,
+        );
+        c.line(
+            Pos2::new(l + ml, t + mt + ph),
+            Pos2::new(l + ml + pw, t + mt + ph),
+            Stroke::new(1.0, axln),
+            Dash::Solid,
+        );
+        for (fi, lbl) in ax.ylabels.iter().enumerate() {
+            let gy = t + mt + ph - ((fi as f32 / 4.0 * ph) as i64) as f32;
+            c.text(
+                Pos2::new(l + ml - 4.0, gy),
+                Align2::RIGHT_CENTER,
+                lbl,
+                SF,
+                txt,
+            );
+        }
+        for (fi, lbl) in ax.xlabels.iter().enumerate() {
+            let gx = sx(x0 as f64 + xspan * fi as f64 / 2.0);
+            c.text(
+                Pos2::new(gx, t + mt + ph + 4.0),
+                Align2::CENTER_TOP,
+                lbl,
+                SF,
+                txt,
+            );
+        }
+        if plot::show_variability(&d.kind) {
+            let lo = y0.max(st.avg - st.stddev);
+            let hi = y1.min(st.avg + st.stddev);
+            let (top, bot) = (sy(hi), sy(lo));
+            c.rect(
+                Rect::from_min_size(Pos2::new(l + ml, top), Vec2::new(pw, (bot - top).max(1.0))),
+                with_alpha(hex(0xCE93D8), if dark { 38 } else { 30 }),
+            );
+        }
+        for (val, lbl, col) in [
+            (st.avg, "avg", 0xCE93D8),
+            (st.p5, "p5", 0x29B6F6),
+            (st.p50, "p50", 0x4CAF50),
+            (st.p95, "p95", 0xFF9800),
+        ] {
+            let gy = sy(val);
+            c.line(
+                Pos2::new(l + ml, gy),
+                Pos2::new(l + ml + pw, gy),
+                Stroke::new(1.0, hex(col)),
+                Dash::Dash,
+            );
+            c.text(
+                Pos2::new(l + ml + pw + 2.0, gy + 4.0),
+                Align2::LEFT_BOTTOM,
+                lbl,
+                SF,
+                hex(col),
+            );
+        }
+        let pts: Vec<Pos2> = d
+            .points
+            .iter()
+            .map(|p| Pos2::new(sx(p.x as f64), sy(p.y)))
+            .collect();
+        if interactive {
+            if let Some(i) = self.cross {
+                let p = pts[i];
+                let acc = if dark { hex(0xFFA03C) } else { hex(0xC8460A) };
+                c.grad_line(
+                    Pos2::new(p.x, t + mt),
+                    Pos2::new(p.x, t + mt + ph),
+                    acc,
+                    210,
+                );
+                c.grad_line(
+                    Pos2::new(l + ml, p.y),
+                    Pos2::new(l + ml + pw, p.y),
+                    acc,
+                    210,
+                );
+            }
+        }
+        let base = self.base_color(dark, colorblind);
+        for (i, (p, pt)) in pts.iter().zip(&d.points).enumerate() {
+            if interactive && self.highlight == Some(i) {
+                c.circle(*p, 5.0, Color32::WHITE);
+            } else {
+                let col = pt.color.map(hex).unwrap_or(base);
+                c.circle(*p, 3.0, with_alpha(col, 200));
+            }
+        }
+        if interactive {
+            if let Some(i) = self.hover {
+                let pt = &d.points[i];
+                let ts = &self.time_scale;
+                let line1 = if y_time {
+                    btf_core::timefmt::format_time(pt.y.trunc(), ts, 3)
+                } else {
+                    misc::format_tag_value(pt.y)
+                };
+                let line2 = format!("@ {}", btf_core::timefmt::format_time(pt.x as f64, ts, 3));
+                tip_box(c, pts[i], r, &line1, &line2, dark);
+            }
+        }
+        Some(ScatterGeo {
+            pts,
+            area: Rect::from_min_size(Pos2::new(l + ml, t + mt), Vec2::new(pw, ph)),
+        })
+    }
+
+    fn hist_ui(&mut self, ui: &mut egui::Ui, r: Rect, tk: &Tokens, colorblind: bool) {
+        let base = self.base_color(tk.dark, colorblind);
+        let y_time = self
+            .data
+            .as_ref()
+            .map(|d| plot::y_as_time(&d.kind))
+            .unwrap_or(true);
+        let empty = self
+            .data
+            .as_ref()
+            .map(|d| d.points.is_empty())
+            .unwrap_or(true);
+        let ts = self.time_scale.clone();
+        let mut hover = self.hist_hover;
+        let m = self.model().cloned();
+        hist_widget(
+            ui,
+            r,
+            ui.scope_id().with("plot_hist"),
+            empty,
+            m.as_ref(),
+            base,
+            tk.dark,
+            &ts,
+            y_time,
+            &mut hover,
+        );
+        self.hist_hover = hover;
+    }
+
+    /// `_HistogramWidget.paintEvent` for the dialog's samples.
+    fn paint_hist(
+        &mut self,
+        c: &mut dyn Canvas,
+        r: Rect,
+        dark: bool,
+        colorblind: bool,
+        hover: Option<usize>,
+    ) -> Vec<HitSlot> {
+        let base = self.base_color(dark, colorblind);
+        let y_time = self
+            .data
+            .as_ref()
+            .map(|d| plot::y_as_time(&d.kind))
+            .unwrap_or(true);
+        let empty = self
+            .data
+            .as_ref()
+            .map(|d| d.points.is_empty())
+            .unwrap_or(true);
+        let ts = self.time_scale.clone();
+        let m = self.model().cloned();
+        paint_hist_model(c, r, empty, m.as_ref(), base, dark, &ts, y_time, hover)
+    }
+
+    /// `_export_svg`: the content widget rendered to SVG.
+    pub fn render_svg(
+        &mut self,
+        ctx: &egui::Context,
+        size: Vec2,
+        tk: &Tokens,
+        colorblind: bool,
+    ) -> String {
+        let mut c = SvgCanvas {
+            ctx,
+            out: String::new(),
+        };
+        let handle_h = 7.0;
+        let total = size.y - handle_h;
+        let frac = self
+            .split
+            .unwrap_or_else(|| ((total - (total * 0.42).max(180.0)).max(160.0)) / total);
+        let scatter_h = (total * frac).clamp(160.0, (total - 180.0).max(160.0));
+        let sc = Rect::from_min_size(Pos2::ZERO, Vec2::new(size.x, scatter_h));
+        let hp = Rect::from_min_max(Pos2::new(0.0, scatter_h + handle_h), size.to_pos2());
+        c.rect(Rect::from_min_size(Pos2::ZERO, size), tk.win_bg);
+        self.paint_scatter(&mut c, sc, tk.dark, colorblind, false);
+        let fg = tk.fg;
+        c.text(
+            Pos2::new(0.0, hp.top() + 13.0),
+            Align2::LEFT_CENTER,
+            "Histogram scale",
+            12.0,
+            fg,
+        );
+        let y_time = self
+            .data
+            .as_ref()
+            .map(|d| plot::y_as_time(&d.kind))
+            .unwrap_or(true);
+        let labels = [
+            "Auto",
+            "Linear",
+            "p5–p95",
+            if y_time { "Log duration" } else { "Log scale" },
+        ];
+        c.text(
+            Pos2::new(110.0, hp.top() + 13.0),
+            Align2::LEFT_CENTER,
+            labels[self.hist_mode],
+            12.0,
+            fg,
+        );
+        let hr = Rect::from_min_max(Pos2::new(0.0, hp.top() + 28.0), hp.max);
+        self.paint_hist(&mut c, hr, tk.dark, colorblind, None);
+        let title = self
+            .data
+            .as_ref()
+            .map(|d| d.title.clone())
+            .unwrap_or_default();
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">\n<title>{}</title>\n<desc>Generated by BTFViewer</desc>\n{}</svg>\n",
+            xml_escape(&title),
+            c.out,
+            w = size.x.round(),
+            h = size.y.round()
+        )
+    }
+}
+
+/// `_parse_pair_plot_key` (`_PAIR_PLOT_KEY_SEP` is NUL).
+fn misc_pair(key: &str) -> Option<(String, String)> {
+    let (fc, tc) = key.split_once('\u{0}')?;
+    (!fc.is_empty() && !tc.is_empty()).then(|| (fc.to_string(), tc.to_string()))
+}
+
+/// `_tag_color(channel)`.
+fn tag_color(ch: &str) -> Color32 {
+    let digit = ch
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect::<String>();
+    let idx = digit
+        .parse::<usize>()
+        .map(|v| v % crate::theme::TAG_COLORS.len())
+        .unwrap_or(0);
+    hex(crate::theme::TAG_COLORS[idx])
+}
+
+struct ScatterGeo {
+    pts: Vec<Pos2>,
+    area: Rect,
+}
+
+impl ScatterGeo {
+    /// `_nearest_point_index` (inside the plot area) / `_nearest_point`
+    /// (within `threshold` px).
+    fn nearest(&self, p: Pos2, threshold: Option<f32>) -> Option<usize> {
+        if !self.area.contains(p) {
+            return None;
+        }
+        let mut best = (f32::INFINITY, None);
+        for (i, q) in self.pts.iter().enumerate() {
+            let d = (q.x - p.x).powi(2) + (q.y - p.y).powi(2);
+            if d < best.0 {
+                best = (d, Some(i));
+            }
+        }
+        match threshold {
+            Some(th) if best.0 > th * th => None,
+            _ => best.1,
+        }
+    }
+}
+
+struct HitSlot {
+    x: f32,
+    w: f32,
+    top: f32,
+    bottom: f32,
+    bar_top: f32,
+}
+
+fn tip_box(c: &mut dyn Canvas, anchor: Pos2, r: Rect, line1: &str, line2: &str, dark: bool) {
+    let tw = c.text_width(line1, TF).max(c.text_width(line2, TF));
+    let lh = TF + 4.0;
+    let pad = 6.0;
+    let bw = tw + pad * 2.0;
+    let bh = lh * 2.0 + 6.0 + pad * 2.0;
+    let mut bx = anchor.x + 10.0;
+    let mut by = anchor.y - bh / 2.0;
+    if bx + bw > r.right() - 2.0 {
+        bx = anchor.x - bw - 10.0;
+    }
+    if by < r.top() + 2.0 {
+        by = r.top() + 2.0;
+    }
+    if by + bh > r.bottom() - 2.0 {
+        by = r.bottom() - bh - 2.0;
+    }
+    let bg = with_alpha(if dark { hex(0x2A2A2A) } else { hex(0xF0F0F0) }, 230);
+    let border = if dark { hex(0x555555) } else { hex(0xBBBBBB) };
+    c.rrect(
+        Rect::from_min_size(Pos2::new(bx, by), Vec2::new(bw, bh)),
+        4.0,
+        bg,
+        Stroke::new(1.0, border),
+    );
+    c.text(
+        Pos2::new(bx + pad, by + pad),
+        Align2::LEFT_TOP,
+        line1,
+        TF,
+        if dark { hex(0xEEEEEE) } else { hex(0x222222) },
+    );
+    c.text(
+        Pos2::new(bx + pad, by + pad + lh + 3.0),
+        Align2::LEFT_TOP,
+        line2,
+        TF,
+        if dark { hex(0xAAAAAA) } else { hex(0x666666) },
+    );
+}
+
+/// `_tab_button_stylesheet`: segmented metric tab.
+fn tab_button(ui: &mut egui::Ui, tk: &Tokens, label: &str, checked: bool) -> egui::Response {
+    let font = FontId::proportional(13.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, Color32::WHITE);
+    let size = Vec2::new(galley.size().x + 24.0, galley.size().y + 10.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let (border, hover) = if tk.dark {
+        (hex(0x5A5A5A), hex(0x3A3A3A))
+    } else {
+        (hex(0xC0C0C0), hex(0xE8E8E8))
+    };
+    let p = ui.painter();
+    let (fill, edge, bottom, fg) = if checked {
+        (hex(0x1976D2), hex(0x1976D2), hex(0x0D47A1), Color32::WHITE)
+    } else if resp.hovered() {
+        (hover, border, border, tk.fg)
+    } else {
+        (Color32::TRANSPARENT, border, border, tk.fg)
+    };
+    p.rect(
+        rect,
+        4.0,
+        fill,
+        Stroke::new(1.0, edge),
+        egui::StrokeKind::Inside,
+    );
+    p.line_segment(
+        [
+            Pos2::new(rect.left() + 3.0, rect.bottom() - 1.0),
+            Pos2::new(rect.right() - 3.0, rect.bottom() - 1.0),
+        ],
+        Stroke::new(2.0, bottom),
+    );
+    let g = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(13.0), fg);
+    p.galley(rect.center() - g.size() / 2.0, g, fg);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// `_apply_scope_banner`.
+fn scope_banner(ui: &mut egui::Ui, tk: &Tokens, b: &(bool, String, String)) {
+    let (scoped, badge, detail) = b;
+    let at = ui.cursor().min;
+    let w = ui.available_width();
+    let h = crate::corridor::scope_banner_at(ui, tk, at, w, *scoped, badge, detail);
+    ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+}
+
+/// An interactive `_HistogramWidget` at `r`: paints `m` and tracks the
+/// hovered bar in `hover` (`mouseMoveEvent` / `leaveEvent`).
+#[allow(clippy::too_many_arguments)]
+pub fn hist_widget(
+    ui: &mut egui::Ui,
+    r: Rect,
+    id: egui::Id,
+    empty: bool,
+    m: Option<&hist::HistModel>,
+    base: Color32,
+    dark: bool,
+    ts: &str,
+    y_time: bool,
+    hover: &mut Option<usize>,
+) {
+    let resp = ui.interact(r, id, Sense::hover());
+    let ctx = ui.ctx().clone();
+    let slots = {
+        let mut c = EguiCanvas {
+            p: ui.painter_at(r),
+            ctx: &ctx,
+        };
+        paint_hist_model(&mut c, r, empty, m, base, dark, ts, y_time, *hover)
+    };
+    let idx = resp.hover_pos().and_then(|p| {
+        slots
+            .iter()
+            .position(|s| p.y >= s.top && p.y <= s.bottom && p.x >= s.x && p.x <= s.x + s.w)
+    });
+    if idx != *hover {
+        *hover = idx;
+        ui.ctx().request_repaint();
+    }
+}
+
+/// `_HistogramWidget.paintEvent`: the model (built on an 820×240 frame)
+/// rescaled into `r`. Returns the bar hit slots.
+#[allow(clippy::too_many_arguments)]
+fn paint_hist_model(
+    c: &mut dyn Canvas,
+    r: Rect,
+    empty: bool,
+    m: Option<&hist::HistModel>,
+    base: Color32,
+    dark: bool,
+    ts: &str,
+    y_time: bool,
+    hover: Option<usize>,
+) -> Vec<HitSlot> {
+    let bg = if dark { hex(0x1E1E1E) } else { hex(0xF8F8F8) };
+    let grid = if dark { hex(0x2E2E2E) } else { hex(0xE0E0E0) };
+    let txt = if dark { hex(0xAAAAAA) } else { hex(0x555555) };
+    let axln = if dark { hex(0x555555) } else { hex(0xAAAAAA) };
+    c.rect(r, bg);
+    if empty {
+        c.text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            "No data in selected range",
+            12.0,
+            txt,
+        );
+        return vec![];
+    }
+    let Some(m) = m else { return vec![] };
+    let (w, h) = (r.width(), r.height());
+    let (l, t) = (r.left(), r.top());
+    let ml = m.margin_left as f32;
+    let mt = m.margin_top as f32;
+    let mb = m.margin_bottom as f32;
+    let mr = ["min", "avg", "p5", "p50", "p95", "max"]
+        .iter()
+        .map(|s| c.text_width(s, SF))
+        .fold(0.0f32, f32::max)
+        .round()
+        + 10.0;
+    let mr = mr.max(14.0);
+    let pw = w - ml - mr;
+    let ph = h - mt - mb;
+    let scale = pw / (m.plot_w.max(1) as f32);
+    let ph_k = ph / m.plot_h.max(1) as f32;
+    let vy = |gy: i64| t + ((mt + (gy - m.margin_top) as f32 * ph_k) as i64) as f32;
+    let vx = |gx: i64| l + ((ml + (gx - m.margin_left) as f32 * scale) as i64) as f32;
+    c.text(
+        Pos2::new(l + ml, t + 12.0),
+        Align2::LEFT_CENTER,
+        &m.caption,
+        SF,
+        txt,
+    );
+    for (gy, _) in &m.y_ticks {
+        let y = vy(*gy);
+        c.line(
+            Pos2::new(l + ml, y),
+            Pos2::new(l + ml + pw, y),
+            Stroke::new(1.0, grid),
+            Dash::Dot,
+        );
+    }
+    c.line(
+        Pos2::new(l + ml, t + mt),
+        Pos2::new(l + ml, t + mt + ph),
+        Stroke::new(1.0, axln),
+        Dash::Solid,
+    );
+    c.line(
+        Pos2::new(l + ml, t + mt + ph),
+        Pos2::new(l + ml + pw, t + mt + ph),
+        Stroke::new(1.0, axln),
+        Dash::Solid,
+    );
+    c.line(
+        Pos2::new(l + ml + pw, t + mt),
+        Pos2::new(l + ml + pw, t + mt + ph),
+        Stroke::new(1.0, axln),
+        Dash::Dash,
+    );
+    for (gy, lbl) in &m.y_ticks {
+        c.text(
+            Pos2::new(l + ml - 4.0, vy(*gy)),
+            Align2::RIGHT_CENTER,
+            lbl,
+            SF,
+            txt,
+        );
+    }
+    for (gy, lbl) in &m.cdf_ticks {
+        c.text(
+            Pos2::new(l + ml + pw + 4.0, vy(*gy)),
+            Align2::LEFT_CENTER,
+            lbl,
+            SF,
+            txt,
+        );
+    }
+    for (gx, lbl) in &m.x_ticks {
+        c.text(
+            Pos2::new(vx(*gx), t + mt + ph + 4.0),
+            Align2::CENTER_TOP,
+            lbl,
+            SF,
+            txt,
+        );
+    }
+    if let Some((b0, b1)) = m.sigma_band {
+        let (x0, x1) = (vx(b0), vx(b1));
+        c.rect(
+            Rect::from_min_size(Pos2::new(x0, t + mt), Vec2::new((x1 - x0).max(1.0), ph)),
+            with_alpha(hex(0xCE93D8), if dark { 38 } else { 30 }),
+        );
+    }
+    let mut slots = vec![];
+    for (i, b) in m.bars.iter().enumerate() {
+        let x = vx(b.x);
+        let y = vy(b.y);
+        let bh = ((b.h as f32 * ph_k) as i64) as f32;
+        let bw = ((b.w as f32 * scale) as i64).max(1) as f32;
+        slots.push(HitSlot {
+            x,
+            w: bw,
+            top: t + mt,
+            bottom: t + mt + ph,
+            bar_top: y,
+        });
+        let hovered = hover == Some(i);
+        let a = match (b.kind == "regular", hovered) {
+            (true, true) => 255,
+            (true, false) => 180,
+            (false, true) => 170,
+            (false, false) => 100,
+        };
+        c.rect(
+            Rect::from_min_size(Pos2::new(x, y), Vec2::new(bw, bh)),
+            with_alpha(base, a),
+        );
+    }
+    if m.cdf_points.len() > 1 {
+        let pts: Vec<Pos2> = m
+            .cdf_points
+            .iter()
+            .map(|(gx, gy)| Pos2::new(vx(*gx), vy(*gy)))
+            .collect();
+        c.polyline(&pts, Stroke::new(1.5, hex(0x90CAF9)));
+    }
+    for (gx, lbl, col) in &m.ref_lines {
+        let x = vx(*gx);
+        c.line(
+            Pos2::new(x, t + mt),
+            Pos2::new(x, t + mt + ph),
+            Stroke::new(2.0, hex(*col)),
+            Dash::Dash,
+        );
+        c.text(
+            Pos2::new(x + 3.0, t + mt + 12.0),
+            Align2::LEFT_BOTTOM,
+            lbl,
+            SF,
+            hex(*col),
+        );
+    }
+    if let Some(i) = hover.filter(|&i| i < m.bars.len() && i < slots.len()) {
+        let (l1, l2) = hist::bar_tip_lines(&m.bars[i], m.n, ts, y_time);
+        let s = &slots[i];
+        tip_box(
+            c,
+            Pos2::new(s.x + (s.w / 2.0).floor(), s.bar_top),
+            r,
+            &l1,
+            &l2,
+            dark,
+        );
+    }
+    slots
+}
+
+// ------------------------------------------------------------------ canvas
+
+#[derive(Clone, Copy, PartialEq)]
+enum Dash {
+    Solid,
+    /// Qt `DotLine`: 1 on, 2 off (in pen widths).
+    Dot,
+    /// Qt `DashLine`: 4 on, 2 off (in pen widths).
+    Dash,
+}
+
+trait Canvas {
+    fn rect(&mut self, r: Rect, fill: Color32);
+    fn rrect(&mut self, r: Rect, radius: f32, fill: Color32, stroke: Stroke);
+    fn line(&mut self, a: Pos2, b: Pos2, s: Stroke, dash: Dash);
+    fn circle(&mut self, c: Pos2, r: f32, fill: Color32);
+    fn polyline(&mut self, pts: &[Pos2], s: Stroke);
+    fn text(&mut self, pos: Pos2, align: Align2, text: &str, size: f32, color: Color32);
+    fn text_width(&self, text: &str, size: f32) -> f32;
+    /// A line whose alpha fades 0 → `peak` → 0 along its length.
+    fn grad_line(&mut self, a: Pos2, b: Pos2, color: Color32, peak: u8);
+}
+
+fn dash_pattern(dash: Dash, width: f32) -> Option<(f32, f32)> {
+    match dash {
+        Dash::Solid => None,
+        Dash::Dot => Some((width.max(1.0), 2.0 * width.max(1.0))),
+        Dash::Dash => Some((4.0 * width.max(1.0), 2.0 * width.max(1.0))),
+    }
+}
+
+struct EguiCanvas<'a> {
+    p: egui::Painter,
+    ctx: &'a egui::Context,
+}
+
+impl Canvas for EguiCanvas<'_> {
+    fn rect(&mut self, r: Rect, fill: Color32) {
+        self.p.rect_filled(r, 0.0, fill);
+    }
+    fn rrect(&mut self, r: Rect, radius: f32, fill: Color32, stroke: Stroke) {
+        self.p
+            .rect(r, radius, fill, stroke, egui::StrokeKind::Inside);
+    }
+    fn line(&mut self, a: Pos2, b: Pos2, s: Stroke, dash: Dash) {
+        let (a, b) = (snap(a, s.width), snap(b, s.width));
+        match dash_pattern(dash, s.width) {
+            None => {
+                self.p.line_segment([a, b], s);
+            }
+            Some((on, off)) => {
+                self.p.extend(egui::Shape::dashed_line(&[a, b], s, on, off));
+            }
+        }
+    }
+    fn circle(&mut self, c: Pos2, r: f32, fill: Color32) {
+        self.p.circle_filled(c, r, fill);
+    }
+    fn polyline(&mut self, pts: &[Pos2], s: Stroke) {
+        self.p.add(egui::Shape::line(pts.to_vec(), s));
+    }
+    fn text(&mut self, pos: Pos2, align: Align2, text: &str, size: f32, color: Color32) {
+        self.p
+            .text(pos, align, text, FontId::proportional(size), color);
+    }
+    fn text_width(&self, text: &str, size: f32) -> f32 {
+        self.ctx.fonts_mut(|f| {
+            f.layout_no_wrap(text.to_string(), FontId::proportional(size), Color32::WHITE)
+                .size()
+                .x
+        })
+    }
+    fn grad_line(&mut self, a: Pos2, b: Pos2, color: Color32, peak: u8) {
+        let n = 24;
+        for i in 0..n {
+            let t0 = i as f32 / n as f32;
+            let t1 = (i + 1) as f32 / n as f32;
+            let tm = (t0 + t1) / 2.0;
+            let alpha = (peak as f32 * (1.0 - (tm - 0.5).abs() * 2.0)).round() as u8;
+            let p0 = snap(a + (b - a) * t0, 1.0);
+            let p1 = snap(a + (b - a) * t1, 1.0);
+            self.p
+                .line_segment([p0, p1], Stroke::new(1.0, with_alpha(color, alpha)));
+        }
+    }
+}
+
+/// Centre 1-px strokes on pixels (Qt draws integer-coordinate lines crisp).
+fn snap(p: Pos2, w: f32) -> Pos2 {
+    if (w.round() as i32) % 2 == 1 {
+        Pos2::new(p.x.floor() + 0.5, p.y.floor() + 0.5)
+    } else {
+        p
+    }
+}
+
+struct SvgCanvas<'a> {
+    ctx: &'a egui::Context,
+    out: String,
+}
+
+fn svg_color(c: Color32) -> String {
+    format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b())
+}
+
+fn svg_alpha(c: Color32) -> f32 {
+    c.a() as f32 / 255.0
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+impl Canvas for SvgCanvas<'_> {
+    fn rect(&mut self, r: Rect, fill: Color32) {
+        let c = fill.to_srgba_unmultiplied();
+        let col = Color32::from_rgb(c[0], c[1], c[2]);
+        self.out.push_str(&format!(
+            "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" fill=\"{}\" fill-opacity=\"{:.3}\"/>\n",
+            r.left(),
+            r.top(),
+            r.width(),
+            r.height(),
+            svg_color(col),
+            c[3] as f32 / 255.0
+        ));
+    }
+    fn rrect(&mut self, r: Rect, radius: f32, fill: Color32, stroke: Stroke) {
+        let c = fill.to_srgba_unmultiplied();
+        self.out.push_str(&format!(
+            "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"{radius}\" fill=\"{}\" fill-opacity=\"{:.3}\" stroke=\"{}\" stroke-width=\"{}\"/>\n",
+            r.left(),
+            r.top(),
+            r.width(),
+            r.height(),
+            svg_color(Color32::from_rgb(c[0], c[1], c[2])),
+            c[3] as f32 / 255.0,
+            svg_color(stroke.color),
+            stroke.width
+        ));
+    }
+    fn line(&mut self, a: Pos2, b: Pos2, s: Stroke, dash: Dash) {
+        let da = match dash_pattern(dash, s.width) {
+            Some((on, off)) => format!(" stroke-dasharray=\"{on} {off}\""),
+            None => String::new(),
+        };
+        self.out.push_str(&format!(
+            "<line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"{}\" stroke-opacity=\"{:.3}\" stroke-width=\"{}\"{da}/>\n",
+            a.x,
+            a.y,
+            b.x,
+            b.y,
+            svg_color(s.color),
+            svg_alpha(s.color),
+            s.width
+        ));
+    }
+    fn circle(&mut self, c: Pos2, r: f32, fill: Color32) {
+        let u = fill.to_srgba_unmultiplied();
+        self.out.push_str(&format!(
+            "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"{r}\" fill=\"{}\" fill-opacity=\"{:.3}\"/>\n",
+            c.x,
+            c.y,
+            svg_color(Color32::from_rgb(u[0], u[1], u[2])),
+            u[3] as f32 / 255.0
+        ));
+    }
+    fn polyline(&mut self, pts: &[Pos2], s: Stroke) {
+        let pts: Vec<String> = pts
+            .iter()
+            .map(|p| format!("{:.1},{:.1}", p.x, p.y))
+            .collect();
+        self.out.push_str(&format!(
+            "<polyline points=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{}\"/>\n",
+            pts.join(" "),
+            svg_color(s.color),
+            s.width
+        ));
+    }
+    fn text(&mut self, pos: Pos2, align: Align2, text: &str, size: f32, color: Color32) {
+        let anchor = match align.x() {
+            egui::Align::Min => "start",
+            egui::Align::Center => "middle",
+            egui::Align::Max => "end",
+        };
+        let (dy, base) = match align.y() {
+            egui::Align::Min => (size * 0.85, "auto"),
+            egui::Align::Center => (size * 0.35, "auto"),
+            egui::Align::Max => (-size * 0.2, "auto"),
+        };
+        self.out.push_str(&format!(
+            "<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"{size}\" fill=\"{}\" text-anchor=\"{anchor}\" dominant-baseline=\"{base}\">{}</text>\n",
+            pos.x,
+            pos.y + dy,
+            svg_color(color),
+            xml_escape(text)
+        ));
+    }
+    fn text_width(&self, text: &str, size: f32) -> f32 {
+        self.ctx.fonts_mut(|f| {
+            f.layout_no_wrap(text.to_string(), FontId::proportional(size), Color32::WHITE)
+                .size()
+                .x
+        })
+    }
+    fn grad_line(&mut self, a: Pos2, b: Pos2, color: Color32, peak: u8) {
+        self.line(a, b, Stroke::new(1.0, with_alpha(color, peak)), Dash::Solid);
+    }
+}

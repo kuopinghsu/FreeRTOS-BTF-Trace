@@ -9,7 +9,10 @@ import {
   buildCoreUtilCompareRows,
   buildExecutionCompareRows,
   buildInterArrivalCompareRows,
+  buildPreemptionCompareRows,
   buildSummaryCompareRows,
+  buildSyncCompareRows,
+  cursorRangeForCursors,
   coreUtilPctRows,
   execSliceSamples,
   interArrivalSamples,
@@ -407,6 +410,20 @@ describe('new compare builders', () => {
     const dl = rows.find(r => r.label === 'Deadline misses')
     assert.ok(dl.a > 0)
     assert.equal(dl.b, 0)
+
+    // A plain name stands for every task of that name.
+    for (const deadlines of [{ Worker: 150 }, { Worker: 1, 'Worker[1]': 150 }]) {
+      assert.deepEqual(buildSummaryCompareRows(longA, shortB, null, null, false, deadlines), rows)
+    }
+
+    // Deadlines are set in ns: 150 µs is met by the ns trace, missed in µs.
+    const misses = (scale) => {
+      longA.timeScale = scale
+      return buildSummaryCompareRows(longA, longA, null, null, false, { 'Worker[1]': 150_000 })
+        .find(r => r.label === 'Deadline misses')
+    }
+    assert.deepEqual([misses('us').a, misses('us').b], [dl.a, dl.a])
+    assert.deepEqual([misses('ns').a, misses('ns').b], [0, 0])
   })
 
   it('top tasks lookup uses the full dataset', () => {
@@ -465,4 +482,66 @@ it('exports context in Overview and one decision block in Summary', () => {
 it('rounds sample averages with the desktop half-even convention', () => {
   assert.equal(summarizeTimeSamples([2192, 2193], 'ns').avgNs, 2192)
   assert.equal(summarizeTimeSamples([2193, 2194], 'ns').avgNs, 2194)
+})
+
+describe('buildPreemptionCompareRows', () => {
+  /** Tasks on a core of their own, each preempted `times` by others. */
+  function preempted(victims) {
+    const segments = []
+    victims.forEach(([task, times, other = () => `By_${task}[9]`], i) => {
+      const core = `Core_${i}`
+      for (let n = 0; n <= times; n++) {
+        segments.push(makeSeg(task, core, n * 20, n * 20 + 10))
+        if (n < times) segments.push(makeSeg(other(n), core, n * 20 + 10, n * 20 + 20))
+      }
+    })
+    return makeTrace({ timeMax: 100_000, segments })
+  }
+
+  it('ranks by the higher count of the two traces', () => {
+    const a = preempted([['Both[1]', 5], ['OnlyA[2]', 8], ['Few[3]', 3]])
+    const b = preempted([['Both[1]', 6], ['OnlyB[4]', 12], ['Few[3]', 4]])
+    const rows = buildPreemptionCompareRows(a, b).filter(r => !r.name.startsWith('By_'))
+    assert.deepEqual(rows.map(r => [r.name, r.countA, r.countB]), [
+      ['OnlyB[4]', 0, 12], ['OnlyA[2]', 8, 0], ['Both[1]', 5, 6], ['Few[3]', 3, 4],
+    ])
+    assert.equal(buildPreemptionCompareRows(a, b, null, null, false, 1)[0].name, 'OnlyB[4]')
+  })
+
+  it('counts every preemption, however many tasks took part', () => {
+    const a = preempted([['Main[1]', 2100, n => `P${n}[${n + 10}]`]])
+    const [row] = buildPreemptionCompareRows(a, a)
+    assert.deepEqual([row.name, row.countA, row.totalA], ['Main[1]', 2100, '21.000 ms'])
+  })
+})
+
+describe('buildSyncCompareRows', () => {
+  it('has the rows of the desktop, lock-bounce migrations included', () => {
+    const core = n => `Core_${n % 2}`
+    const bouncing = makeTrace({
+      hasSyncObjectInstrumentation: true,
+      segments: [0, 1, 2, 3].map(n => makeSeg('Mover[1]', core(n), n * 100, n * 100 + 50)),
+    })
+    const hold = { holderMk: 'Mover[1]', takeCore: 'Core_0', giveCore: 'Core_1', startNs: 0, stopNs: 210, durationNs: 210 }
+    bouncing.syncObjects = new Map([['mutex:M', { kind: 'mutex', key: 'mutex:M', ptr: 'M', holds: [hold], issues: [] }]])
+    const plain = makeTrace({ segments: [makeSeg('Mover[1]', 'Core_0', 0, 50)] })
+    const rows = buildSyncCompareRows(bouncing, plain)
+    assert.deepEqual(rows.map(r => r.label), [
+      'Sync objects', 'Holds (paired)', 'Issues', 'Lock-bounce migrations',
+      'Core Affinity Violations (bounce)', 'Mutex objects', 'Semaphore objects', 'Queue objects',
+    ])
+    // It moved at 100, 200 and 300, and held the mutex until 210.
+    assert.deepEqual([rows[3].a, rows[3].b, rows[3].delta], [2, 0, '+2'])
+    const tab = { cursors: [150, null, 400, null], scopeToCursors: true }
+    assert.equal(buildSyncCompareRows(bouncing, plain, tab, null, true)[3].a, 1)
+  })
+})
+
+describe('cursorRangeForCursors', () => {
+  it('leaves empty cursor slots out', () => {
+    const none = { lo: null, hi: null }
+    assert.deepEqual(cursorRangeForCursors([null, null, null, null]), none)
+    assert.deepEqual(cursorRangeForCursors([500, null, null, null]), none)
+    assert.deepEqual(cursorRangeForCursors([null, 900, null, 500]), { lo: 500, hi: 900 })
+  })
 })

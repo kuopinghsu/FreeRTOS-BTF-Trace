@@ -38,6 +38,11 @@ class BuildMapTests(unittest.TestCase):
             build_task_alias_map(["  A ", "A", "", None, "B"]),
             {"A": "Task-1", "B": "Task-2"})
 
+    def test_unscheduled_names_do_not_shift_the_numbering(self):
+        self.assertEqual(
+            build_task_alias_map(["Zed", "Run"], ["Alpha", "Run", None]),
+            {"Run": "Task-1", "Zed": "Task-2", "Alpha": "Task-3"})
+
 
 class SubstitutionTests(unittest.TestCase):
     def setUp(self):
@@ -81,6 +86,7 @@ class ParityTests(unittest.TestCase):
         js = (BTF_ROOT / "web" / "src" / "utils" / "anonymizeExport.js").read_text("utf-8")
         for py_name, js_name in (
             ("def build_task_alias_map", "export function buildTaskAliasMap"),
+            ("def trace_task_alias_map", "export function traceTaskAliasMap"),
             ("def anonymize_with_map", "export function anonymizeWithMap"),
             ("def anonymize_json_strings", "export function anonymizeJsonStrings"),
             ("anonymize_btf_text = anonymize_with_map",

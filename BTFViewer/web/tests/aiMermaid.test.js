@@ -63,6 +63,34 @@ describe('aiMermaid', () => {
     assert.doesNotMatch(html, /language-mermaid/)
   })
 
+  it('reads the labels, decisions and chains models write', () => {
+    const texts = src => [...mermaidToSvg(src).matchAll(/<text[^>]*>([^<]*)<\/text>/g)].map(m => m[1])
+    for (const [src, labels, edges] of [
+      ['A["SM[46]"] -->|"waits for"| B["SM[47]<br/>holds it"]', ['waits for', 'SM[46]', 'SM[47] holds it'], 1],
+      ['A[SM[46]] --> B[Core_1]', ['SM[46]', 'Core_1'], 1],
+      ['A("Low (idle)") --> B{Late?}', ['Low (idle)', 'Late?'], 1],
+      ['B{Late?} -->|yes| C{{SM[46]}}', ['yes', 'Late?', 'SM[46]'], 1],
+      ['A --> B -.-> C ==> D', ['A', 'B', 'C', 'D'], 3],
+      ['subgraph one\nA[x]\nend', ['x'], 0],
+    ]) {
+      const full = `flowchart TD\n${src}`
+      assert.deepEqual(texts(full), labels, src)
+      assert.equal((mermaidToSvg(full).match(/<line /g) || []).length, edges, src)
+    }
+    assert.deepEqual(mermaidLinkTargets('graph TD\nA["SM[46]"] --> B{Core_1}'), [
+      { kind: 'highlight', value: 'SM[46]' }, { kind: 'highlight', value: 'Core_1' },
+    ])
+  })
+
+  it('reads sequence arrows without spaces', () => {
+    const src = 'sequenceDiagram\nactor L as SM[46]\nL->>+H: take\nH-->>-L: give\n'
+      + 'Idle-x->>H: run\nNote over , H: nobody\n'
+    assert.deepEqual(mermaidHitRegions(src).map(h => h.value), ['SM[46]', 'H', 'Idle-x'])
+    const svg = mermaidToSvg(src)
+    assert.equal((svg.match(/stroke-dasharray="5 3"/g) || []).length, 1)
+    assert.doesNotMatch(svg, /nobody|NaN/)
+  })
+
   it('wraps long flowchart node labels inside taller rectangles', () => {
     const label = 'Mutex contention on the shared queue blocks the high priority worker'
     const lines = wrapNodeLabel(label)
@@ -169,6 +197,17 @@ describe('aiMermaid', () => {
       assert.equal(pal.nodeText, dark ? '#dbe2ea' : '#1E1E1E')
       assert.equal(pal.bg, dark ? '#12161d' : '#F7F9FC')
       assert.equal(pal.arrow, dark ? '#6fbf9a' : '#166534')
+    }
+  })
+
+  it('takes prose that starts with "Graph" for prose', () => {
+    for (const text of ['Graph shows the load rises.', 'Graph TDMA slots\nnext', 'Flowchart of the boot']) {
+      const html = markdownToSafeHtml(text)
+      assert.doesNotMatch(html, /<pre/, text)
+      assert.ok(html.includes(text.split('\n')[0]), html)
+    }
+    for (const text of ['graph LR\nA --> B', 'Flowchart TD\nA --> B', 'sequenceDiagram\nA->>B: x']) {
+      assert.match(markdownToSafeHtml(text), /<svg|<img/, text)
     }
   })
 })

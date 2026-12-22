@@ -394,10 +394,10 @@
                       </div>
                     </details>
                     <button
-                      v-if="queryMeta(i).batchIds.length"
+                      v-if="undoableBatchId && queryMeta(i).batchIds.includes(undoableBatchId)"
                       type="button"
                       class="ai-link-btn"
-                      @click="undoMergedTools(queryMeta(i).batchIds)"
+                      @click="undoLastAnswer"
                     >
                       Undo
                     </button>
@@ -416,7 +416,7 @@
                 class="ai-link-btn ai-view-context"
                 @click="showRequestContext(m)"
               >
-                View request context
+                {{ REQUEST_CONTEXT_LINK_LABEL }}
               </button>
               <!-- No per-round tool cards in the chat: GUI actions auto-apply and the
              only tool surface is the one "Tool Usage" block on completion
@@ -542,7 +542,7 @@
           <button
             type="button"
             class="ai-link-btn"
-            @click="undoBatch(appliedBatchId)"
+            @click="undoLastAnswer"
           >
             Undo last actions
           </button>
@@ -764,6 +764,7 @@ import {
   parseBtfRangeHref,
   parseBtfStatsHref,
   toolResultMessage,
+  toolMutatesGui,
   validateToolCall,
   canonicalToolName,
   looksLikeNextstepPseudoTool,
@@ -771,8 +772,10 @@ import {
 } from '../utils/aiTools.js'
 import { isTraceQueryTool } from '../utils/aiToolUsage.js'
 import {
+  appliedGuiTools,
   formatAnalysisStatus,
   formatToolUsageSummaryLine,
+  lastAnswerBatchIds,
   toolUsageFromChatTools,
   planQueryBlocks,
 } from '../utils/aiResponseFlow.js'
@@ -802,7 +805,12 @@ import {
   normalizeAiContextMode,
   formatConfidenceEvolution,
   formatPrivacyChip,
+  formatRequestContextText,
+  REQUEST_CONTEXT_LINK_LABEL,
+  REQUEST_CONTEXT_MISSING_NOTE,
   historicalKnowledgeForFinding,
+  savedKnowledgeForResult,
+  withoutSavedKnowledge,
   investigationModePlan,
   interpretInvestigationQuery,
   investigationModePrompt,
@@ -910,6 +918,10 @@ const props = defineProps({
   buildCompareContext: { type: Function, default: null },
   /** (tools) => result[] */
   executeTools: { type: Function, default: null },
+  /** (sameAnswer) => before a batch that changes the window; `sameAnswer`: the
+   *  last one belonged to the same answer */
+  keepUndo: { type: Function, default: null },
+  /** () => put the window back as it was before that answer */
   undoTools: { type: Function, default: null },
   /** () => { file, span, cores, scope, findings, cursors, highlight, view_mode, orientation, annotations } */
   getGuiState: { type: Function, default: null },
@@ -1016,6 +1028,9 @@ let chatMessages = []
 let toolRound = 0
 let lastAnalysisFindings = []
 let batchSeq = 0
+/** The batches "Undo" takes back: those of the last answer that did something
+ *  to the window. */
+const undoBatches = ref([])
 let activeTemplateId = ''
 let skipInterpretOnce = false
 const investigationPlan = ref(null)
@@ -1117,6 +1132,8 @@ function updateEvidenceFromToolResult(name, res) {
       userCatalog: loadAiUserHistoricalKnowledge(),
     })
   }
+  const saved = savedKnowledgeForResult(res, prev, loadAiUserHistoricalKnowledge())
+  if (saved) merged.historical_knowledge = saved
   refreshEvidencePanelNextSteps(merged, {
     loadedTabCount: loadedTabs.value.length || 1,
     findings: analysisFindingsList(),
@@ -1214,14 +1231,19 @@ const failedWord = computed(
   () => evidencePanelLabels(props.responseLanguage).failed_word || 'failed',
 )
 
-async function undoMergedTools(batchIds) {
+const undoableBatchId = computed(() => (
+  appliedGuiTools(messages.value, undoBatches.value).length ? undoBatches.value[0] : ''
+))
+
+function undoLastAnswer() {
   if (typeof props.undoTools === 'function') props.undoTools()
-  for (const id of batchIds || []) {
-    const msg = findBatch(id)
-    if (msg?.tools) msg.tools.forEach((t) => { t.status = 'undone' })
-  }
+  for (const t of appliedGuiTools(messages.value, undoBatches.value)) t.status = 'undone'
+  undoBatches.value = []
   status.value = 'Reverted last AI GUI actions.'
 }
+
+/** The trace of the last actions was closed: nothing to undo. */
+function dropUndo() { undoBatches.value = [] }
 
 watch(() => props.responseLanguage, (v) => {
   const lang = v || DEFAULT_AI_RESPONSE_LANGUAGE
@@ -1292,18 +1314,12 @@ const pendingBatchId = computed(() => {
   return ''
 })
 
-const appliedBatchId = computed(() => {
-  for (let i = messages.value.length - 1; i >= 0; i -= 1) {
-    const m = messages.value[i]
-    if (m?.tools?.some(t => t.status === 'applied')) return m.batchId || ''
-  }
-  return ''
-})
-
 const toolBarFallback = computed(() => {
-  // GUI actions auto-apply and per-round cards are never rendered, so the
-  // toolbar carries the single "Undo last actions" whenever a batch ran.
-  return !!appliedBatchId.value
+  // "Undo" is in the answer's Tool Usage card; an answer that was stopped has
+  // no card, so it is offered here.
+  const undo = undoableBatchId.value
+  return !!undo && !busy.value
+    && ![...queryPlan.value.meta.values()].some(m => m.batchIds.includes(undo))
 })
 
 function templateDisabled(t) {
@@ -1466,25 +1482,10 @@ const usageTip = computed(() => formatCostMeter(costMeter.value))
 function showRequestContext(m) {
   const ctx = m?.requestContext
   if (!ctx || typeof ctx !== 'object') {
-    status.value = 'No request context recorded for this reply.'
+    status.value = REQUEST_CONTEXT_MISSING_NOTE
     return
   }
-  const filters = Array.isArray(ctx.filters) && ctx.filters.length
-    ? ctx.filters.join(' · ')
-    : 'None'
-  const lines = [
-    `Mode: ${ctx.mode || '—'}`,
-    `Language: ${ctx.language || '—'}`,
-    `Scope: ${ctx.scope || '—'}`,
-    `Filters: ${filters}`,
-    `Findings: ${ctx.findingCount ?? '—'}`,
-    `Trace unit: ${ctx.traceTimeUnit || '—'}`,
-    `Privacy: ${ctx.privacy || '—'}`,
-    `Endpoint: ${ctx.endpoint || '—'}`,
-    `Template: ${ctx.template || '—'}`,
-  ]
-  if (ctx.summary) lines.push(`Investigation summary:\n${ctx.summary}`)
-  window.alert(lines.join('\n'))
+  window.alert(formatRequestContextText(ctx))
 }
 
 function onSplitPointerMove(ev) {
@@ -1906,6 +1907,7 @@ async function scrollLog() {
 function clear() {
   if (busy.value) stop()
   messages.value = []
+  dropUndo()
   chatMessages = []
   toolRound = 0
   lastAnalysisFindings = []
@@ -1932,11 +1934,21 @@ function resetPersonalizationState() {
   splitBottom.value = loadAiSplitBottom()
 }
 
-function investigationSnapshot() {
+/** The session to save. `anonymize` leaves out what came from saved knowledge. */
+function investigationSnapshot({ anonymize = false } = {}) {
+  let payload = evidencePayload
+  let chat = messages.value
+  if (anonymize) {
+    payload = withoutSavedKnowledge(payload)
+    if (payload !== evidencePayload) {
+      const content = formatEvidencePanelMarkdown(payload, props.responseLanguage)
+      chat = chat.map(m => (m.role === 'evidence' ? { ...m, content } : m))
+    }
+  }
   return parseInvestigationSession(dumpInvestigationSession({
-    payload: evidencePayload,
+    payload,
     plan: investigationPlan.value,
-    messages: messages.value,
+    messages: chat,
   }))
 }
 
@@ -1961,6 +1973,7 @@ function restoreInvestigation(raw, { replace = false } = {}) {
     // (mirrors `_apply_investigation_session`'s filter in ai_assistant.py):
     // without this, an intermediate tool-round turn whose `tools` metadata
     // planQueryBlocks doesn't recognize would render as an empty bubble.
+    dropUndo()
     messages.value = msgs
       .filter(m => m.role && (String(m.content || '').trim() || m.tools?.length))
       .map(m => {
@@ -2599,6 +2612,12 @@ function commitBatch(batchId, skipped) {
   } else {
     try {
       const hostTools = msg.tools.filter(t => !isExportTool(t.name))
+      if (hostTools.some(t => !t.error && toolMutatesGui(t.name))) {
+        const answer = lastAnswerBatchIds(messages.value)
+        const same = undoBatches.value.some(id => answer.includes(id))
+        undoBatches.value = [...(same ? undoBatches.value : []), batchId]
+        props.keepUndo?.(same)
+      }
       const hostResults = hostTools.length && typeof props.executeTools === 'function'
         ? (props.executeTools(hostTools) || [])
         : []
@@ -2692,13 +2711,6 @@ async function continueAfterTools() {
   }
 }
 
-async function undoBatch(_batchId) {
-  if (typeof props.undoTools === 'function') props.undoTools()
-  const msg = findBatch(_batchId)
-  if (msg?.tools) msg.tools.forEach((t) => { t.status = 'undone' })
-  status.value = 'Reverted last AI GUI actions.'
-}
-
 async function send(overrideQuery = null, overrideCtx = null) {
   const query = (overrideQuery != null ? String(overrideQuery) : draft.value).trim()
   if (!query || busy.value || !props.aiEnabled) return
@@ -2756,18 +2768,28 @@ async function send(overrideQuery = null, overrideCtx = null) {
       ? overrideCtx
       : await Promise.resolve(props.getContext())
     const ctx = normalizeAiContext(raw)
-    const privacy = applyCloudPrivacy(ctx.findingsText || '', query, {
+    // §9 — the Notebook context is folded into the sent message only (never the
+    // bubble). Fold it in *before* cloud privacy so its task names, notes and
+    // annotations are redacted too (desktop redacts the whole query).
+    const nbContext = pendingNotebookContext
+    const NB_SEP = '\n\n---\nInvestigation context (this is exactly what is shared):\n\n'
+    const fullQuery = nbContext ? `${query}${NB_SEP}${nbContext}` : query
+    const privacy = applyCloudPrivacy(ctx.findingsText || '', fullQuery, {
       endpointIsLocal: isLocalAiHost(active.baseUrl),
       redactTaskNames: !!props.aiRedactTaskNames,
       sensitive: !!props.aiTraceSensitive,
     })
     if (privacy.blocked) {
+      pendingNotebookContext = ''
       status.value = privacy.note || 'Cloud AI disabled.'
       messages.value.pop()
       return
     }
     ctx.findingsText = privacy.findings_text || ctx.findingsText || ''
-    const sendQuery = privacy.query || query
+    pendingNotebookContext = ''
+    const sentQuery = privacy.query || fullQuery
+    const sepAt = nbContext ? sentQuery.indexOf(NB_SEP) : -1
+    const sendQuery = sepAt >= 0 ? sentQuery.slice(0, sepAt) : (nbContext ? query : sentQuery)
     if (sendQuery !== query) {
       const last = messages.value[messages.value.length - 1]
       if (last && last.role === 'user') last.content = sendQuery
@@ -2790,12 +2812,6 @@ async function send(overrideQuery = null, overrideCtx = null) {
       template: activeTemplateId || '',
       summary: invSummary || '',
     }
-    // §9 — fold the Notebook context into the sent message only (never the bubble).
-    const nbContext = pendingNotebookContext
-    pendingNotebookContext = ''
-    const sentQuery = nbContext
-      ? `${sendQuery}\n\n---\nInvestigation context (this is exactly what is shared):\n\n${nbContext}`
-      : sendQuery
     const prior = chatMessages
     chatMessages = compactChatHistory([
       { role: 'system', content: buildAiSystemPrompt(props.responseLanguage, mode) },
@@ -2912,6 +2928,7 @@ defineExpose({
   askValidateExperiment,
   onInvestigationMode,
   clear,
+  dropUndo,
   resetPersonalizationState,
   saveConversationAs,
   scrollLog,

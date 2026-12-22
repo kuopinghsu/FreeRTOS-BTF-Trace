@@ -321,6 +321,7 @@ class AiWebParityTests(unittest.TestCase):
             ("def collect_worst_events", "export function collectWorstEvents"),
             ("def best_finding_scope", "export function bestFindingScope"),
             ("def finding_overlay_times", "export function findingOverlayTimes"),
+            ("def _event_matches_task", "export function eventMatchesTask"),
             ("def task_inspector_line", "export function taskInspectorLine"),
             ("def compare_summary_strip", "export function compareSummaryStrip"),
             ("def compare_summary_decision_html", "export function compareSummaryDecisionHtml"),
@@ -755,7 +756,11 @@ class AiWebParityTests(unittest.TestCase):
         self.assertIn("pushUndoSnapshot()", app)
         mw = (BTF_ROOT / "btf_viewer_pkg/mainwindow.py").read_text(encoding="utf-8")
         self.assertIn("self._push_undo_snapshot()", mw)
-        self.assertIn("self._cmd_undo()", mw)
+        # The AI's Undo never falls back to the user's own last change.
+        undo = mw.split("def _ai_undo_tools", 1)[1].split("\n    def ", 1)[0]
+        self.assertNotIn("_cmd_undo", undo)
+        undo = app.split("function onAiUndoTools", 1)[1].split("\n}\n", 1)[0]
+        self.assertNotIn("onUndo()", undo)
 
     def test_highlight_normalizes_to_merge_key(self) -> None:
         mw = (BTF_ROOT / "btf_viewer_pkg/mainwindow.py").read_text(encoding="utf-8")
@@ -2485,8 +2490,9 @@ class AiWebParityTests(unittest.TestCase):
         self.assertIn("startsWith('style ')", mermaid_js)
         self.assertIn("Models often omit", assist)
         self.assertIn("Models often omit", md_js)
-        self.assertIn("graph|flowchart|sequencediagram", assist)
-        self.assertIn("graph|flowchart|sequencediagram", md_js)
+        bare = r"^(?:(?:graph|flowchart)\s+(?:TB|TD|BT|RL|LR)\b|sequencediagram$)"
+        self.assertIn(bare, assist)
+        self.assertIn(bare, md_js)
         self.assertIn("is_dark=is_dark)", assist)
         self.assertIn("mermaid_block_html(", assist)
         self.assertIn("dark = true", md_js)

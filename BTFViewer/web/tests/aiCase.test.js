@@ -6,6 +6,7 @@ import {
   applyExperimentToHypotheses,
   experimentPercentsFromCompare,
   formatPrivacyChip,
+  formatRequestContextText,
   sanitizeAnnotationsText,
   shouldConfirmInterpretedQuery,
   VALIDATE_EXPERIMENT_PROMPT,
@@ -19,6 +20,9 @@ import {
   evidenceQualityFromScore,
   extractClaims,
   historicalKnowledgeForFinding,
+  newUserHistoricalEntry,
+  savedKnowledgeForResult,
+  withoutSavedKnowledge,
   inferModelCapability,
   interpretQuestion,
   investigationModePrompt,
@@ -189,6 +193,51 @@ describe('aiCase investigation lifecycle', () => {
       assert.equal(row.false_confirmation_rate, 0, row.id)
       assert.equal(row.false_causal_rate, 0, row.id)
     }
+  })
+
+  it('names the saved entry that fits a finding best', () => {
+    const cpu = { title: 'Highest CPU consumers', task: 'Med[151]' }
+    const delay = { title: 'Off-CPU / scheduling-delay candidates', task: 'Med[151]' }
+    const balance = {
+      title: 'Core Utilization balance', text: 'One core is busier; see Excessive use.',
+    }
+    const moves = { title: 'Excessive core migration', task: 'CS[10]' }
+    const saved = [cpu, delay, moves, balance].map(f => newUserHistoricalEntry(f))
+    const match = (finding, userCatalog) => historicalKnowledgeForFinding(
+      finding, { current: finding, userCatalog })
+    for (const finding of [cpu, delay, moves, balance]) {
+      for (const entries of [saved, [...saved].reverse()]) {
+        assert.equal(match(finding, entries).previous_issue, finding.title)
+      }
+    }
+    // Another finding of the same task still resembles it …
+    assert.equal(match(cpu, [saved[1]]).source, 'user')
+    // … but one shared word ("core") does not.
+    assert.notEqual(match(balance, [saved[2]]).source, 'user')
+    // Of two entries that fit equally well, the one saved last wins.
+    const again = [{ ...saved[0], fix: 'old' }, { ...saved[0], fix: 'new' }]
+    assert.equal(match(cpu, again).known_fix, 'new')
+    // "typical" is the built-in catalog's build, not one of the user's.
+    assert.doesNotMatch(match(cpu, [{ ...saved[0], build: 'typical' }]).message, /seen in/)
+    assert.match(match(cpu, [{ ...saved[0], build: 'v1.2' }]).message, /seen in v1\.2/)
+  })
+
+  it('keeps saved knowledge with the investigated finding', () => {
+    const finding = { title: 'Highest CPU consumers', task: 'Med[151]' }
+    const saved = [newUserHistoricalEntry(finding)]
+    const hit = savedKnowledgeForResult({ ok: true, data: { finding } }, {}, saved)
+    assert.equal(hit.previous_issue, 'Highest CPU consumers')
+    const evidence = { conclusion: 'x', historical_knowledge: hit }
+    // A later step that names no finding keeps it; another finding drops it.
+    assert.equal(savedKnowledgeForResult({ ok: true, data: {} }, evidence, saved), hit)
+    assert.equal(savedKnowledgeForResult(
+      { ok: true, data: { finding: { title: 'Late ISR' } } }, evidence, saved), null)
+    const catalog = { historical_knowledge: { source: 'catalog' } }
+    assert.equal(savedKnowledgeForResult({ ok: true }, catalog, saved), null)
+    // Anonymized files leave the saved entry out, and nothing else.
+    assert.deepEqual(withoutSavedKnowledge(evidence), { conclusion: 'x' })
+    assert.equal(withoutSavedKnowledge(catalog), catalog)
+    assert.equal(withoutSavedKnowledge(null), null)
   })
 
   it('matches catalog knowledge and round-trips user templates', () => {
@@ -477,5 +526,32 @@ describe('aiCase investigation lifecycle', () => {
     assert.equal(ids.includes('tick_health'), false)
     assert.equal(leftover.stop_reason, null)
     assert.ok(leftover.steps.length <= NEXT_STEP_LIMIT_MAX)
+  })
+})
+
+describe('formatRequestContextText', () => {
+  it('lists what one request sent, in the desktop/web order', () => {
+    const text = formatRequestContextText({
+      mode: 'Compact', language: 'English', scope: 'C1–C2',
+      filters: ['Task: A', 'Core: 1'], findingCount: 2, traceTimeUnit: 'us',
+      privacy: '🟢 Local', endpoint: 'Ollama · Local', template: 'investigate',
+      summary: 'Leading: mutex hold',
+    })
+    assert.equal(text, [
+      'Mode: Compact', 'Language: English', 'Scope: C1–C2',
+      'Filters: Task: A · Core: 1', 'Findings: 2', 'Trace unit: us',
+      'Privacy: 🟢 Local', 'Endpoint: Ollama · Local', 'Template: investigate',
+      'Investigation summary:\nLeading: mutex hold',
+    ].join('\n'))
+  })
+
+  it('shows placeholders for missing fields and keeps a zero finding count', () => {
+    const lines = formatRequestContextText({ filters: [], findingCount: 0 }).split('\n')
+    assert.deepEqual(lines, [
+      'Mode: —', 'Language: —', 'Scope: —', 'Filters: None', 'Findings: 0',
+      'Trace unit: —', 'Privacy: —', 'Endpoint: —', 'Template: —',
+    ])
+    assert.equal(formatRequestContextText({ finding_count: 3 }).split('\n')[4], 'Findings: 3')
+    assert.equal(formatRequestContextText(null), '')
   })
 })

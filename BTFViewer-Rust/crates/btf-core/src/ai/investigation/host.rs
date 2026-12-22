@@ -1,0 +1,223 @@
+//! The AI query tools as `MainWindow._ai_dispatch_one` runs them: the window
+//! state a tool reads ([`ToolHost`]), the argument plumbing of each
+//! `if name == AI_TOOL_…` branch, and the in-memory / `[ai]` settings stores.
+//!
+//! [`execute`] is `_ai_execute_tools` for one call (validation, dispatch,
+//! result wrapping). The viewer builds a host from its tabs and applies the
+//! returned [`Effect`]s; `btf-ai-query-tools-dump` builds one from a step file
+//! (`tools/ai_query_tools_parity.sh` compares each answer with Python's).
+//!
+//! The tools live in the group modules next to this one (`tools_causal`,
+//! `tools_planner`, `tools_advice`, `tools_timeline`, `tools_compare`); each
+//! has a `dispatch(name, args, host)` that returns `None` for a tool that is
+//! not its own.
+use super::py;
+use crate::ai::pyjson::{self, py_str};
+use crate::ai::tools::{tool_result_payload, validate_tool_call};
+use crate::ai::truthy;
+use crate::BtfTrace;
+use serde_json::Value;
+
+/// One loaded trace tab (`self._tabs[i]`).
+pub struct TabRef<'a> {
+    /// `_trace_display_name(tab.path)`, or `Tab N` without a path.
+    pub name: String,
+    pub trace: &'a BtfTrace,
+    /// `_cursor_range_for_tab`: (lo, hi) with two or more cursors placed.
+    pub cursor_range: Option<(i64, i64)>,
+}
+
+/// What Python keeps at module level or on the window between tool calls;
+/// all empty in a new process.
+#[derive(Clone, Debug, Default)]
+pub struct Stores {
+    /// `ai_planner._EXPERIMENT_OUTCOMES`.
+    pub experiment_outcomes: Vec<Value>,
+    /// `ai_causal._INVESTIGATION_MEMORY`.
+    pub investigation_memory: Vec<Value>,
+    /// `MainWindow._last_ai_compare`.
+    pub last_compare: Option<Value>,
+}
+
+/// The `[ai]` section of the settings file (`self._settings.get("ai", key,
+/// "")` / `.set("ai", key, value, flush=False)`).
+pub trait AiSettings {
+    fn get(&self, key: &str) -> String;
+    fn set(&mut self, key: &str, value: &str);
+}
+
+/// What a tool did to the window besides answering.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    /// `_jump_to_ns(ns)`.
+    Jump(i64),
+    /// `_add_annotation_with_note(ns, note, show_marks_panel=False, push_undo=False)`.
+    Annotate(i64, String),
+    /// `_ai_show_trace_compare(idx_a, idx_b)`.
+    OpenCompare(usize, usize),
+}
+
+/// The window as `_ai_dispatch_one` sees it.
+pub struct ToolHost<'a> {
+    /// `self._trace` (the current tab's).
+    pub trace: &'a BtfTrace,
+    /// `panel.build_analysis_findings()[0]` for the Statistics scope.
+    pub findings: &'a [Value],
+    /// `_ai_build_context()["findings_text"]`.
+    pub findings_text: &'a str,
+    /// `panel._stats_range()`: (lo, hi) while Statistics is limited to cursors.
+    pub stats_range: Option<(i64, i64)>,
+    /// `(min, max)` of `view._scene.cursor_times()` with two or more placed.
+    pub cursor_range: Option<(i64, i64)>,
+    /// `self._annotations` as `(ns, note)`.
+    pub annotations: Vec<(i64, String)>,
+    /// Every tab, in tab order.
+    pub tabs: Vec<TabRef<'a>>,
+    /// `panel._task_deadlines_ns` (Trace Compare uses them).
+    pub task_deadlines_ns: &'a indexmap::IndexMap<String, i64>,
+    pub settings: &'a mut dyn AiSettings,
+    pub stores: &'a mut Stores,
+    pub effects: Vec<Effect>,
+}
+
+impl ToolHost<'_> {
+    /// `json.loads(self._settings.get("ai", key, ""))` when it is a list.
+    pub fn settings_list(&self, key: &str) -> Option<Vec<Value>> {
+        match serde_json::from_str::<Value>(&self.settings.get(key)) {
+            Ok(Value::Array(a)) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// `self._settings.set("ai", key, json.dumps(value, ensure_ascii=True), flush=False)`.
+    pub fn settings_put(&mut self, key: &str, value: &Value) {
+        self.settings.set(key, &pyjson::dumps(value, pyjson::Opts::DEFAULT));
+    }
+}
+
+// ---------------------------------------------------------------- arguments
+
+/// `str(args.get(k) or "")`.
+pub(crate) fn arg_str(a: &Value, k: &str) -> String {
+    py::str_or(a, k, "")
+}
+
+/// `str(args.get(k) or default)`.
+pub(crate) fn arg_str_or(a: &Value, k: &str, default: &str) -> String {
+    py::str_or(a, k, default)
+}
+
+/// `int(args.get(k) or default)` for the numbers the validator lets through
+/// (floats truncate toward zero).
+pub(crate) fn arg_int_or(a: &Value, k: &str, default: i64) -> i64 {
+    match a.get(k) {
+        Some(v) if truthy(v) => match v {
+            Value::Number(n) => n.as_i64().unwrap_or_else(|| n.as_f64().unwrap_or(0.0).trunc() as i64),
+            Value::Bool(b) => *b as i64,
+            Value::String(s) => s.trim().parse::<i64>().unwrap_or(default),
+            _ => default,
+        },
+        _ => default,
+    }
+}
+
+/// `float(args.get(k) or default)`.
+pub(crate) fn arg_f64_or(a: &Value, k: &str, default: f64) -> f64 {
+    match a.get(k) {
+        Some(v) if truthy(v) => py::py_float(v).unwrap_or(default),
+        _ => default,
+    }
+}
+
+/// `args.get(k) or []` when it is a list.
+pub(crate) fn arg_list(a: &Value, k: &str) -> Vec<Value> {
+    match a.get(k) {
+        Some(Value::Array(v)) => v.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// `[str(x) for x in (args.get(k) or [])]`.
+pub(crate) fn arg_str_list(a: &Value, k: &str) -> Vec<String> {
+    arg_list(a, k).iter().map(py_str).collect()
+}
+
+// ---------------------------------------------------------------- dispatch
+
+/// `_ai_dispatch_one` for the query tools. `None`: not one of them (a viewer
+/// action such as `set_cursors`, or an unknown name).
+pub fn dispatch(name: &str, a: &Value, h: &mut ToolHost) -> Option<Result<Value, String>> {
+    type Group = fn(&str, &Value, &mut ToolHost) -> Option<Result<Value, String>>;
+    const GROUPS: &[Group] = &[
+        super::tools_findings::dispatch,
+        super::tools_causal::dispatch,
+        super::tools_planner::dispatch,
+        super::tools_advice::dispatch,
+        super::tools_timeline::dispatch,
+        super::tools_compare::dispatch,
+    ];
+    GROUPS.iter().find_map(|g| g(name, a, h))
+}
+
+/// `_ai_execute_tools` for one call: validate, dispatch, wrap. `None` when
+/// the tool is not a query tool (the caller runs it or reports it).
+pub fn execute(name: &str, arguments: &Value, h: &mut ToolHost) -> Option<Value> {
+    let norm = match validate_tool_call(name, arguments) {
+        Ok(v) => v,
+        Err(e) => return Some(tool_result_payload(false, &e)),
+    };
+    Some(wrap_result(dispatch(name, &norm, h)?))
+}
+
+/// What `_ai_execute_tools` appends for a dispatch result.
+pub fn wrap_result(r: Result<Value, String>) -> Value {
+    match r {
+        Ok(Value::Object(o)) if o.contains_key("ok") => Value::Object(o),
+        Ok(Value::String(s)) => tool_result_payload(true, &s),
+        Ok(v) => tool_result_payload(true, &py_str(&v)),
+        Err(e) => tool_result_payload(false, &e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai::tools::{is_query_tool, viewer_tool_names};
+
+    struct NoSettings;
+    impl AiSettings for NoSettings {
+        fn get(&self, _: &str) -> String {
+            String::new()
+        }
+        fn set(&mut self, _: &str, _: &str) {}
+    }
+
+    /// Every tool the model may ask a question with has an engine here,
+    /// except the two that read the timeline in the viewer.
+    #[test]
+    fn every_query_tool_has_an_engine() {
+        let text = "#timeScale us\n0,Core_0,0,T,A[1],0,resume,\n9,Core_0,0,T,A[1],0,preempt,\n";
+        let trace = crate::parse_btf_text(text, &mut |_, _| {}).unwrap();
+        let (deadlines, mut stores) = (Default::default(), Stores::default());
+        let mut names: Vec<&str> = viewer_tool_names().into_iter().filter(|n| is_query_tool(n)).collect();
+        names.retain(|n| !matches!(*n, "query_raw_metric" | "search_timeline"));
+        assert_eq!(names.len(), 45);
+        for name in names.into_iter().chain(["bookmark_finding", "investigation_replay"]) {
+            let mut settings = NoSettings;
+            let mut h = ToolHost {
+                trace: &trace,
+                findings: &[],
+                findings_text: "",
+                stats_range: None,
+                cursor_range: None,
+                annotations: vec![],
+                tabs: vec![TabRef { name: "a".into(), trace: &trace, cursor_range: None }],
+                task_deadlines_ns: &deadlines,
+                settings: &mut settings,
+                stores: &mut stores,
+                effects: vec![],
+            };
+            assert!(dispatch(name, &serde_json::json!({}), &mut h).is_some(), "{name}");
+        }
+    }
+}

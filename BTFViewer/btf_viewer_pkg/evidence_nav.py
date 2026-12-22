@@ -10,17 +10,17 @@ Rules (lockstep with ``web/src/utils/evidenceNav.js``):
   Scope / C1–Cn analysis window).
 * Highlight the related Task when known.
 * Never silently change Scope or Filters.
-* When several representative events exist, prefer the longest / worst in the
-  finding's evidence set (same ranking as ``best_finding_scope``).
+* A finding without a timestamp of its own goes to the slice or off-CPU gap it
+  reports (the one the timeline's incident marker shows), or else to the
+  longest episode of the task it names (as ``best_finding_scope``).
 * When no exact Evidence can be located, return ``ok=False`` with a reason —
   callers show a status message instead of inventing a jump.
 """
 from __future__ import annotations
 
-import re
 from typing import Any, Dict, List, Optional, Sequence
 
-from .ux_explore import best_finding_scope  # noqa: F401 — re-exported for callers
+from .ux_explore import _JUMP_RE, best_finding_scope, finding_task, finding_worst_event
 
 # Visible affordance glyph used next to actionable Evidence timestamps.
 EVIDENCE_GLYPH = "\u2197"  # ↗
@@ -28,49 +28,14 @@ EVIDENCE_GLYPH = "\u2197"  # ↗
 # Tooltip for Evidence-affordance cells (Statistics / Findings / Compare).
 EVIDENCE_TOOLTIP = "Jump to Evidence (does not change Scope or Filters)"
 
-_TIME_TOKEN_RE = re.compile(
-    r"(?:jump:)?(\d+(?:\.\d+)?)\s*(ns|us|µs|μs|ms|s)?",
-    re.IGNORECASE,
-)
-
-_UNIT_NS = {
-    "": 1.0,
-    "ns": 1.0,
-    "us": 1_000.0,
-    "µs": 1_000.0,
-    "μs": 1_000.0,
-    "ms": 1_000_000.0,
-    "s": 1_000_000_000.0,
-}
-
 
 def parse_evidence_timestamps(*texts: str) -> List[int]:
-    """Extract candidate timestamps (ns) from free-form Evidence strings."""
-    out: List[int] = []
-    seen = set()
-    for text in texts:
-        blob = str(text or "")
-        for m in _TIME_TOKEN_RE.finditer(blob):
-            try:
-                value = float(m.group(1))
-            except (TypeError, ValueError):
-                continue
-            unit = (m.group(2) or "").lower()
-            # Bare integers in evidence_text are often counts, not times —
-            # only accept unitless values when tagged with jump: or clearly large.
-            raw = m.group(0)
-            if not unit and "jump:" not in raw.lower():
-                if value < 1_000_000:  # smaller than 1 ms as bare ns is ambiguous
-                    continue
-                scale = 1.0
-            else:
-                scale = _UNIT_NS.get(unit, 1.0)
-            ns = int(value * scale)
-            if ns in seen or ns < 0:
-                continue
-            seen.add(ns)
-            out.append(ns)
-    return out
+    """Timestamps written as ``jump:N`` (trace units) in Evidence strings.
+
+    Every other number is a duration ("Max 30.741 ms"), a count or a share.
+    """
+    return list(dict.fromkeys(
+        int(float(t)) for text in texts for t in _JUMP_RE.findall(str(text or ""))))
 
 
 def resolve_finding_evidence(
@@ -114,6 +79,7 @@ def resolve_finding_evidence(
         )
     )
 
+    worst = finding_worst_event(finding, events)
     scope = best_finding_scope(finding, events, time_min, time_max)
     task = str((scope or {}).get("task") or finding.get("task") or "").strip()
     mk = str((scope or {}).get("mk") or "").strip()
@@ -127,7 +93,13 @@ def resolve_finding_evidence(
         note = "Evidence timestamp from finding"
         if multi:
             note = "Representative (latest) Evidence among multiple samples"
-    elif scope is not None:
+    elif worst is not None:
+        ns = int(worst["jump_ns"])
+        task = str(worst.get("task") or "")
+        mk = str(worst.get("mk") or "")
+        what = "slice" if worst["kind"] == "exec" else "off-CPU gap"
+        note = f"Longest {what} of {task}"
+    elif scope is not None and finding_task(finding):
         # Fall back to mid-point of recommended episode — still no Scope change.
         lo = int(scope.get("lo") or 0)
         hi = int(scope.get("hi") or lo)

@@ -56,3 +56,20 @@ describe('computeStatsTables variability metrics', () => {
     assert.equal(result.inter.length, 0)
   })
 })
+
+describe('computeStatsTables order', () => {
+  it('lists the most CPU time first, then the most runs, then by name', () => {
+    // Busy: one run of 50. b and A: two runs of 10. Once: one run of 20.
+    const store = makeStore([0, 50, 60, 70, 80, 90], [50, 60, 70, 80, 90, 110])
+    const names = { Busy: [0], b: [1, 3], A: [2, 4], Once: [5] }
+    const { exec } = computeStatsTables(store, {
+      tasks: Object.keys(names),
+      taskRepr: new Map(Object.keys(names).map(n => [n, n])),
+      segIndicesByMk: new Map(Object.entries(names)),
+      lo: null,
+      hi: null,
+      totalNs: 110,
+    })
+    assert.deepEqual(exec.map(r => r.name), ['Busy', 'A', 'b', 'Once'])
+  })
+})

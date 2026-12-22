@@ -20,7 +20,6 @@
       :loading="loading"
       :loading-pct="loadingPct"
       :loading-msg="loadingMsg"
-      :time-scale="trace?.timeScale || 'ns'"
       :recording="demoRecording"
       :zoom-preset-value="zoomPresetValue"
       :zoom-preset-options="zoomPresetOptions"
@@ -987,6 +986,7 @@
                   @update:section-pins="onStatsSectionPinsChange"
                   @update:section-order="onStatsSectionOrderChange"
                   @highlight-task="onHighlightClick"
+                  @core-click="onAiHighlight"
                   @plot-point-activate="onStatsPlotPointActivate"
                   @explore-range="applyExploreRange"
                   @segment-jump="onStatsSegmentJump"
@@ -1035,6 +1035,7 @@
                   :get-loaded-tabs="listAiLoadedTabs"
                   :build-compare-context="buildAiCompareContext"
                   :execute-tools="onAiExecuteTools"
+                  :keep-undo="onAiKeepUndo"
                   :undo-tools="onAiUndoTools"
                   :get-gui-state="aiGuiStateForReport"
                   @open-settings="openSettingsFromAnalysis('ai')"
@@ -1225,7 +1226,6 @@
       v-if="settingsOpen"
       :eclipse-host="eclipseHost"
       :model-value="appSettings"
-      :time-scale="trace?.timeScale || 'ns'"
       :initial-tab="settingsInitialTab"
       @close="onSettingsCancel"
       @preview="onSettingsPreview"
@@ -1268,8 +1268,14 @@
             </div>
             <div class="help-grid">
               <div class="k">
-                ?
+                ? / F1
               </div><div>Open/close help</div>
+              <div class="k">
+                Shift+F1
+              </div><div>Open the Statistics reference</div>
+              <div class="k">
+                Ctrl+O
+              </div><div>Open a trace file</div>
               <div class="k">
                 Ctrl+,
               </div><div>Open settings</div>
@@ -1694,6 +1700,8 @@
 
     <InvestigationNotebookDialog
       v-if="notebookDialogOpen && trace && investigation"
+      :key="activeTabId"
+      ref="notebookDialogRef"
       :investigation="investigation"
       :history="notebookHistory"
       :findings="analysisFindings"
@@ -1972,8 +1980,8 @@ import SettingsDialog from './components/SettingsDialog.vue'
 import DomSelect from './components/DomSelect.vue'
 import { formatTime }   from './renderer/TimelineRenderer.js'
 import { zoomStatusFromViewport } from './utils/timeFormat.js'
-import { taskMergeKey, setColorblindMode, setDarkMode, parseTaskName, isIdleTaskName } from './utils/colors.js'
-import { buildTaskAliasMap, anonymizeBtfText, anonymizeJsonStrings } from './utils/anonymizeExport.js'
+import { taskMergeKey, setColorblindMode, setDarkMode } from './utils/colors.js'
+import { traceTaskAliasMap, anonymizeBtfText, anonymizeJsonStrings } from './utils/anonymizeExport.js'
 import { taskPassesRowFilter, rawTaskNameMatchesTextFilter, normalizeTaskFilterText, coreFilterActive, taskRunsOnSelectedCore } from './utils/taskFilter.js'
 import {
   AI_TOOL_ADD_ANNOTATION,
@@ -2081,7 +2089,7 @@ import {
   periodicityTraceContext,
   dependencyTraceContext,
   summarizeInvestigationContextTool,
-  setExperimentOutcomes,
+  loadExperimentOutcomes,
   experimentOutcomes,
   setInvestigationMemory,
   investigationMemoryStore,
@@ -2100,8 +2108,10 @@ import {
 } from './utils/aiTools.js'
 import { detectAnomalies, parseWhatIfChange, snapshotFromSummary, updateBaselineProfile, scoreAgainstBaseline, normalizeComparePayload } from './utils/aiInvestigation.js'
 import { formatAnalysisStory } from './utils/aiPlanner.js'
-import { bestFindingScope, harvestUxEvents, findingOverlayTimes, taskInspectorLine } from './utils/uxExplore.js'
-import { mergeIncidentOverlayTimes } from './utils/incidentOverlay.js'
+import {
+  bestFindingScope, harvestMutexHolds, harvestUxEvents, pairMutexWaits, taskInspectorLine,
+} from './utils/uxExplore.js'
+import { incidentOverlayTimes } from './utils/incidentOverlay.js'
 import { resolveFindingEvidence } from './utils/evidenceNav.js'
 import {
   formatLoadingMessage,
@@ -2144,6 +2154,7 @@ import {
 import { loadSettings, saveSettings, applySettingsToRuntime, applyUiFontSize, resizeTabCursors, normalizeSettings,
   loadAiBaselineProfile, saveAiBaselineProfile,
   loadAiUserInvestigationTemplates, saveAiUserInvestigationTemplates,
+  AI_EXPERIMENT_OUTCOMES_KEY, AI_INVESTIGATION_MEMORY_KEY,
   clearAiPersistentState,
 } from './utils/settingsStore.js'
 import { setTimelineLayout } from './utils/timelineLayout.js'
@@ -2183,9 +2194,11 @@ import {
 } from './utils/investigationAi.js'
 import {
   exportTargets, defaultExportTarget, cursorRange as exportCursorRange,
-  perfettoFilename, workspaceFilename,
+  perfettoFilename, workspaceFilename, exportBaseName,
 } from './utils/exportActions.js'
 import { buildWorkspaceBlob, openWorkspaceBlob, WORKSPACE_EXT } from './utils/workspace.js'
+import { compactCursorSlots, removeCursorSlot } from './utils/cursorSlots.js'
+import { takeBack } from './utils/aiResponseFlow.js'
 import { buildInvestigationFindings, investigationFindingExport } from './utils/investigationFindings.js'
 import {
   buildEvidencePackage, estimateTokens, formatEvidencePackagePreview,
@@ -3908,6 +3921,9 @@ watch(activeTabId, (newId, oldId) => {
     analysisOpen.value = false
     findingsTriageState.value = defaultTriageState()
     findingsSelectedId.value = ''
+    // An AI answer or proposal belongs to the notebook that asked for it.
+    notebookProposal.value = null
+    notebookCollab.value = null
     const leaving = tabs.value.find(t => t.id === oldId)
     if (leaving) saveFiltersToActiveTab(leaving)
   }
@@ -4032,6 +4048,7 @@ const traceHealthResult = computed(() => {
 
 // ---- Investigation notebook --------------------------------------------
 const notebookDialogOpen = ref(false)
+const notebookDialogRef = ref(null)
 // §9 — compact Notebook context shown in the AI panel while collaborating.
 const notebookCollab = ref(null)
 // §10 — a pending AI proposal awaiting explicit review.
@@ -4165,8 +4182,9 @@ async function onNotebookCollaborate({ action = '', selectedEvidenceIds = null, 
       notebookCollab.value.refineSuggestion = parseQuestionSuggestion(replyText)
     }
   }
-  // Return focus to the Notebook so the user can act on the reply.
-  notebookDialogOpen.value = true
+  // Return focus to the Notebook so the user can act on the reply, unless
+  // another trace came to the front meanwhile.
+  if (notebookCollab.value) notebookDialogOpen.value = true
 }
 
 /** §10 — the AI answered a collaboration with a structured proposal. Never
@@ -4267,14 +4285,8 @@ function onExportAiEvidencePackage({ question = '' } = {}) {
     scope: analysisScopeLabel.value ? analysisScopeLabel.value.trim().replace(/^\(|\)$/g, '') : 'Full trace',
     analysisRange: range ? { start: range.lo, end: range.hi } : null,
     traceName: activeTab.value?.name || '',
-    traceSummary: {
-      span_ns: tr.timeMax - tr.timeMin,
-      tasks: (tr.tasks || []).length,
-      segments: (tr.segments || []).length,
-      sti_events: (tr.stiEvents || []).length,
-      migrations: (tr.migrations || []).length,
-      time_scale: tr.timeScale,
-    },
+    // Scoped summary snapshot — desktop _trace_summary_snapshot(trace, lo, hi).
+    traceSummary: traceSummarySnapshot(tr, range?.lo ?? null, range?.hi ?? null),
     health: traceHealthResult.value,
     findings,
     investigation: investigation.value,
@@ -4328,18 +4340,16 @@ function onAddFindingToInvestigation(f) {
 
 const analysisQuality = computed(() => collectTraceQualityWarnings(trace.value))
 const findingHits = computed(() => {
-  if (!appSettings.showIncidentOverlay) return []
-  const fromFindings = findingOverlayTimes(analysisFindings.value || [])
-  let ux = []
-  if (trace.value) {
-    const scopeOn = activeTab.value?.scopeToCursors !== false
-    const range = getStatsRange(cursors.value, scopeOn)
-    ux = harvestUxEvents(trace.value, range?.lo ?? null, range?.hi ?? null)
-  }
-  return mergeIncidentOverlayTimes(ux, fromFindings, {
-    includeAnomalies: true,
-    limit: 120,
-  })
+  const tr = trace.value
+  if (!appSettings.showIncidentOverlay || !tr) return []
+  const range = getStatsRange(cursors.value, activeTab.value?.scopeToCursors !== false)
+  return incidentOverlayTimes(
+    analysisFindings.value,
+    analysisUxEvents.value,
+    pairMutexWaits(harvestMutexHolds(tr, range?.lo ?? null, range?.hi ?? null), undefined, tr.timeScale),
+    appSettings.taskDeadlines,
+    tr.timeScale,
+  )
 })
 const taskInspectorText = computed(() => taskInspectorLine(
   selectedTaskFromHighlight({
@@ -4600,12 +4610,6 @@ async function attachParsedTrace(name, packedOrTrace, {
       tasks: trace.taskNames?.length ?? 0,
       cores: trace.coreNames?.length ?? 0,
     })
-
-    setTimeout(() => {
-      import('./utils/statsWorkerClient.js')
-        .then(m => m.registerTraceWithStatsWorker(trace))
-        .catch(() => {})
-    }, 0)
   } catch (err) {
     if (!signal?.aborted) dismissLoadingOverlay()
     throw err
@@ -4900,6 +4904,9 @@ function onJumpToTraceEnd() {
 
 function onJumpToTime(ns) {
   jumpDialogOpen.value = false
+  // Clamp to the trace like desktop scroll_to_ns (the dialog no longer rejects).
+  const tr = trace.value
+  if (tr) ns = Math.max(tr.timeMin, Math.min(tr.timeMax, ns))
   timelinePanelRef.value?.jumpToNs(ns)
   syncTimelineViewport()
 }
@@ -5483,8 +5490,17 @@ function applyExploreRange(spec = {}) {
   scheduleSessionSave()
 }
 
-let _aiGuiUndo = null
+/** The window before the last AI answer that changed it, per trace, and the
+ *  trace's cursors and marks before and after each batch:
+ *  [{ tabId, trace, snap, steps }]. */
+let _aiGuiUndo = []
 let lastAiCompare = null
+
+watch(() => tabs.value.map(t => t.trace), (open) => {
+  if (!_aiGuiUndo.length) return
+  _aiGuiUndo = _aiGuiUndo.filter(u => open.includes(u.trace))
+  if (!_aiGuiUndo.length) aiPanelRef.value?.dropUndo()
+})
 
 function captureAiGuiSnapshot() {
   return {
@@ -5509,15 +5525,13 @@ function captureAiGuiSnapshot() {
   }
 }
 
-function restoreAiGuiSnapshot(snap) {
-  if (!snap) return
+async function restoreAiGuiSnapshot(snap) {
   cursors.value = Array.isArray(snap.cursors) ? [...snap.cursors] : cursors.value
   if (snap.viewMode) timelineOptions.viewMode = snap.viewMode
   if (snap.orientation) timelineOptions.orientation = snap.orientation
   pinnedHighlightKey.value = snap.highlight || null
   timelineOptions.highlightKey = snap.highlight || null
   timelineOptions.lockedTaskKey = snap.highlight || null
-  if (snap.viewport) timelinePanelRef.value?.applyViewport?.(snap.viewport)
   if (!snap.inspectorOpen) inspectorOpen.value = false
   if (Array.isArray(snap.marks)) {
     marks.value = snap.marks.map(m => ({ ...m }))
@@ -5548,6 +5562,9 @@ function restoreAiGuiSnapshot(snap) {
     }
   }
   persistTimelineViewPrefs()
+  // A change of layout resets the scroll one tick later.
+  await nextTick()
+  if (snap.viewport) timelinePanelRef.value?.applyViewport?.(snap.viewport)
   syncTimelineViewport()
   scheduleRender()
 }
@@ -5614,12 +5631,9 @@ function onAiHighlight(name) {
 
 function onAiExecuteTools(calls) {
   const mutating = (calls || []).some(c => toolMutatesGui(String(c?.name || '')))
-  if (mutating) {
-    _aiGuiUndo = captureAiGuiSnapshot()
-    pushUndoSnapshot()
-  } else {
-    _aiGuiUndo = null
-  }
+  const undo = _aiGuiUndo.find(u => u.trace === trace.value)
+  const before = mutating && undo ? aiTabMarks() : null
+  if (mutating) pushUndoSnapshot()
   const results = []
   for (const call of calls || []) {
     const name = String(call.name || '')
@@ -5641,7 +5655,16 @@ function onAiExecuteTools(calls) {
       results.push({ ok: false, message: err?.message || String(err) })
     }
   }
+  if (before) undo.steps.push([before, aiTabMarks()])
   return results
+}
+
+/** The outcomes saved in this browser. When storage is blocked, the ones
+ * recorded in this session stay as they are. */
+function loadSavedExperimentOutcomes() {
+  try {
+    loadExperimentOutcomes(localStorage.getItem(AI_EXPERIMENT_OUTCOMES_KEY))
+  } catch { /* storage blocked */ }
 }
 
 function dispatchAiTool(name, args) {
@@ -5810,13 +5833,7 @@ function dispatchAiTool(name, args) {
     })
   }
   if (name === AI_TOOL_INTERPRET_QUERY) {
-    const times = cursors.value || []
-    let lo = null
-    let hi = null
-    if (times.length >= 2) {
-      lo = Math.min(...times)
-      hi = Math.max(...times)
-    }
+    const { lo, hi } = cursorRangeForCursors(cursors.value)
     return interpretQueryTool(args.question || '', analysisFindings.value || [], {
       cursorLo: lo,
       cursorHi: hi,
@@ -5845,13 +5862,7 @@ function dispatchAiTool(name, args) {
     })
   }
   if (name === AI_TOOL_SUGGEST_SCOPE) {
-    const times = cursors.value || []
-    let lo = null
-    let hi = null
-    if (times.length >= 2) {
-      lo = Math.min(...times)
-      hi = Math.max(...times)
-    }
+    const { lo, hi } = cursorRangeForCursors(cursors.value)
     return suggestScopeTool(args.question || '', findings, { cursorLo: lo, cursorHi: hi })
   }
   if (name === AI_TOOL_DETECT_CONTRADICTIONS) {
@@ -5866,15 +5877,8 @@ function dispatchAiTool(name, args) {
   if (name === AI_TOOL_CLUSTER_FINDINGS) return clusterFindingsTool(findings)
   if (name === AI_TOOL_GENERATE_FINGERPRINT) return generateFingerprintTool(findings)
   if (name === AI_TOOL_FIND_SIMILAR_INVESTIGATIONS) {
-    let hist
-    try {
-      hist = JSON.parse(localStorage.getItem('btf-experiment-outcomes') || '[]')
-    } catch { hist = [] }
-    if (Array.isArray(hist)) setExperimentOutcomes(hist)
-    return findSimilarInvestigationsTool(findings, {
-      history: Array.isArray(hist) ? hist : [],
-      limit: args.limit ?? 5,
-    })
+    loadSavedExperimentOutcomes()
+    return findSimilarInvestigationsTool(findings, { limit: args.limit ?? 5 })
   }
   if (name === AI_TOOL_REGRESSION_LOCALIZE) {
     const norm = normalizeComparePayload(lastAiCompare)
@@ -5892,6 +5896,7 @@ function dispatchAiTool(name, args) {
     })
   }
   if (name === AI_TOOL_RECORD_EXPERIMENT_OUTCOME) {
+    loadSavedExperimentOutcomes()
     const payload = recordExperimentOutcomeTool({
       change: args.change || '',
       predicted: args.predicted || '',
@@ -5900,7 +5905,7 @@ function dispatchAiTool(name, args) {
       findings,
     })
     try {
-      localStorage.setItem('btf-experiment-outcomes', JSON.stringify(experimentOutcomes()))
+      localStorage.setItem(AI_EXPERIMENT_OUTCOMES_KEY, JSON.stringify(experimentOutcomes()))
     } catch { /* ignore quota */ }
     return payload
   }
@@ -5916,13 +5921,7 @@ function dispatchAiTool(name, args) {
     return analyzeTemporalCausalityTool(findings, { task: args.task || '' })
   }
   if (name === AI_TOOL_BUILD_TASK_DEPENDENCY_GRAPH) {
-    const times = cursors.value || []
-    let lo = null
-    let hi = null
-    if (times.length >= 2) {
-      lo = Math.min(...times)
-      hi = Math.max(...times)
-    }
+    const { lo, hi } = cursorRangeForCursors(cursors.value)
     const ctx = dependencyTraceContext(trace.value, lo, hi)
     return buildTaskDependencyGraphTool(findings, {
       task: args.task || '',
@@ -5940,13 +5939,7 @@ function dispatchAiTool(name, args) {
     return rankRootCausesTool(findings, { hypotheses: hyps })
   }
   if (name === AI_TOOL_VERIFY_CLAIM) {
-    const times = cursors.value || []
-    let lo = null
-    let hi = null
-    if (times.length >= 2) {
-      lo = Math.min(...times)
-      hi = Math.max(...times)
-    }
+    const { lo, hi } = cursorRangeForCursors(cursors.value)
     return verifyClaimTool(args.claim || '', {
       claimType: args.claim_type || 'causal',
       subject: args.subject || '',
@@ -5963,7 +5956,7 @@ function dispatchAiTool(name, args) {
   if (name === AI_TOOL_INVESTIGATION_MEMORY) {
     let hist
     try {
-      hist = JSON.parse(localStorage.getItem('btf-investigation-memory') || '[]')
+      hist = JSON.parse(localStorage.getItem(AI_INVESTIGATION_MEMORY_KEY) || '[]')
     } catch { hist = [] }
     if (Array.isArray(hist)) setInvestigationMemory(hist)
     const payload = investigationMemoryTool(args.action || 'recall', {
@@ -5972,7 +5965,7 @@ function dispatchAiTool(name, args) {
       limit: args.limit ?? 5,
     })
     try {
-      localStorage.setItem('btf-investigation-memory', JSON.stringify(investigationMemoryStore()))
+      localStorage.setItem(AI_INVESTIGATION_MEMORY_KEY, JSON.stringify(investigationMemoryStore()))
     } catch { /* ignore quota */ }
     return payload
   }
@@ -5986,13 +5979,7 @@ function dispatchAiTool(name, args) {
     })
   }
   if (name === AI_TOOL_ANALYZE_DISTRIBUTION) {
-    const times = cursors.value || []
-    let lo = null
-    let hi = null
-    if (times.length >= 2) {
-      lo = Math.min(...times)
-      hi = Math.max(...times)
-    }
+    const { lo, hi } = cursorRangeForCursors(cursors.value)
     let values = [...(args.values || [])]
     let metric = args.metric || ''
     let task = args.task || ''
@@ -6000,6 +5987,7 @@ function dispatchAiTool(name, args) {
     let truncated = false
     if (!values.length) {
       const ctx = distributionTraceContext(trace.value, task, metric, lo, hi)
+      if (ctx.error) return { ok: false, message: ctx.error }
       const harvested = [...(ctx.values || [])]
       if (harvested.length) {
         values = harvested
@@ -6018,13 +6006,7 @@ function dispatchAiTool(name, args) {
     })
   }
   if (name === AI_TOOL_ANALYZE_PERIODICITY) {
-    const times = cursors.value || []
-    let lo = null
-    let hi = null
-    if (times.length >= 2) {
-      lo = Math.min(...times)
-      hi = Math.max(...times)
-    }
+    const { lo, hi } = cursorRangeForCursors(cursors.value)
     const ctx = periodicityTraceContext(trace.value, args.task || '')
     return analyzePeriodicityTool(args.times || [], {
       findings,
@@ -6356,12 +6338,46 @@ function onOpenTraceCompare() {
   openTraceCompare(null, null)
 }
 
-function onAiUndoTools() {
-  if (_aiGuiUndo) {
-    restoreAiGuiSnapshot(_aiGuiUndo)
-    _aiGuiUndo = null
-  } else {
-    onUndo()
+/** Before an AI answer changes the window: remember it for Undo, once per
+ *  answer and trace. */
+function onAiKeepUndo(sameAnswer) {
+  if (!sameAnswer) _aiGuiUndo = []
+  if (!trace.value || _aiGuiUndo.some(u => u.trace === trace.value)) return
+  _aiGuiUndo.push({
+    tabId: activeTabId.value, trace: trace.value, snap: captureAiGuiSnapshot(), steps: [],
+  })
+}
+
+/** The placed cursors and the marks of the active trace. */
+function aiTabMarks() {
+  return {
+    cursors: (cursors.value || []).filter(c => c != null),
+    marks: (marks.value || []).map(m => ({ ...m })),
+  }
+}
+
+/** Put the window back as it was before the last answer that changed it, but
+ *  keep the cursors and marks the user set since. */
+async function onAiUndoTools() {
+  const undo = _aiGuiUndo
+  _aiGuiUndo = []
+  for (const { tabId, snap, steps } of undo.reverse()) {
+    if (activeTabId.value !== tabId) {
+      activeTabId.value = tabId
+      // The tab switch applies the tab's own viewport one tick later.
+      await nextTick()
+      await nextTick()
+    }
+    // Ctrl+Z brings back what was there until now.
+    pushUndoSnapshot()
+    const now = aiTabMarks()
+    const kept = key => takeBack(now[key], steps.map(([b, a]) => [b[key], a[key]]))
+    const max = appSettings.maxCursors || 4
+    // The oldest go when there are too many, as when placing one.
+    snap.cursors = compactCursorSlots(kept('cursors').slice(-max), max)
+    snap.marks = kept('marks').sort((a, b) => a.ns - b.ns)
+    snap.markNextId = Math.max(snap.markNextId, ...snap.marks.map(m => m.id + 1))
+    await restoreAiGuiSnapshot(snap)
   }
 }
 
@@ -6495,21 +6511,10 @@ async function onExportSvg() {
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
-  a.download = combined ? 'timeline-with-load.svg' : 'timeline-export.svg'
+  // <trace-base>.svg, as desktop _on_save_svg suggests.
+  a.download = `${exportBaseName(activeTab.value?.name, 'trace')}.svg`
   a.click()
   URL.revokeObjectURL(url)
-}
-
-/** `Map<real_task_name, "Task-N">` for the Export dialog's Anonymize option —
- *  same task set / numbering the desktop `_export_task_alias_map` builds. */
-function exportTaskAliasMap() {
-  const tr = trace.value
-  const names = new Set()
-  for (const raw of (tr?.taskRepr?.values?.() || [])) {
-    const p = parseTaskName(String(raw))
-    if (p.name && p.name !== 'TICK' && !isIdleTaskName(p.name)) names.add(p.name)
-  }
-  return buildTaskAliasMap(names)
 }
 
 function onExportBtfSlice({ anonymize = false } = {}) {
@@ -6544,7 +6549,7 @@ function onExportBtfSlice({ anonymize = false } = {}) {
     kept = out.kept
   }
   if (anonymize) {
-    const amap = exportTaskAliasMap()
+    const amap = traceTaskAliasMap(trace.value)
     if (amap.size) text = anonymizeBtfText(text, amap)
   }
   const base = (activeTab.value?.name || 'selection').replace(/\.btf(\.gz)?$/i, '')
@@ -6576,7 +6581,7 @@ function onExportPerfetto(scope = 'full', { anonymize = false } = {}) {
   }
   try {
     const fname = perfettoFilename(activeTab.value?.name)
-    const amap = anonymize ? exportTaskAliasMap() : null
+    const amap = anonymize ? traceTaskAliasMap(trace.value) : null
     if (amap && amap.size) {
       const payload = anonymizeJsonStrings(buildPerfettoChromeTrace(trace.value, range), amap)
       downloadBlob(new Blob([JSON.stringify(payload)], { type: 'application/json' }), fname)
@@ -6630,8 +6635,8 @@ function onExportRun({ target, embedTrace, perfettoScope, anonymize }) {
 }
 
 /** AI investigation session for the .btfw — only when there is a real chat. */
-function workspaceAiCase() {
-  const snap = aiPanelRef.value?.investigationSnapshot?.()
+function workspaceAiCase({ anonymize = false } = {}) {
+  const snap = aiPanelRef.value?.investigationSnapshot?.({ anonymize })
   return (snap && Array.isArray(snap.messages) && snap.messages.length) ? snap : null
 }
 
@@ -6642,7 +6647,7 @@ function onExportWorkspace({ embedTrace = true, anonymize = false } = {}) {
   }
   try {
     saveFiltersToActiveTab()
-    const amap = anonymize ? exportTaskAliasMap() : null
+    const amap = anonymize ? traceTaskAliasMap(trace.value) : null
     const anon = (amap && amap.size)
       ? (obj) => anonymizeJsonStrings(obj, amap)
       : (obj) => obj
@@ -6683,11 +6688,11 @@ function onExportWorkspace({ embedTrace = true, anonymize = false } = {}) {
       traceName: activeTab.value.name,
       traceSize: traceBytes ? traceBytes.length : srcText.length,
       embedTrace: !!traceBytes,
-      viewState,
+      viewState: anon(viewState),
       health: anon(traceHealthResult.value),
       findings,
       investigation: investigationDump ? anon(investigationDump) : null,
-      aiCase: anon(workspaceAiCase()),
+      aiCase: anon(workspaceAiCase({ anonymize: !!(amap && amap.size) })),
       reportHtml,
       analysisSettings: (amap && amap.size) ? { anonymized: true } : undefined,
       locale: 'en',
@@ -6900,8 +6905,9 @@ async function captureLeftPaneBlob() {
   }
 }
 
-function screenshotFilename(includesCpuLoad) {
-  return includesCpuLoad ? 'timeline-with-load.png' : 'timeline-snapshot.png'
+// Desktop SnapshotEditorDialog always suggests "annotated-snapshot.png".
+function screenshotFilename(_includesCpuLoad) {
+  return 'annotated-snapshot.png'
 }
 
 async function captureLeftPaneSvgBlob(cpu) {
@@ -7002,9 +7008,8 @@ function clearCursors() {
 
 function onDeleteCursor(idx) {
   pushUndoSnapshot()
-  const c = [...cursors.value]
-  c[idx] = null
-  cursors.value = c
+  // Close the gap so the rest renumber, as desktop remove_cursor_at_index.
+  cursors.value = removeCursorSlot(cursors.value, idx)
 }
 
 function pushUndoSnapshot() {
@@ -7395,11 +7400,19 @@ function onGlobalKeydown(e) {
     return
   }
   // Esc closes the Export / Investigation Notebook dialogs even while a field
-  // inside them is focused (standard modal behaviour).
+  // inside them is focused (standard modal behaviour); an open menu of the
+  // Notebook closes first.
   if (e.key === 'Escape' && (exportDialogOpen.value || notebookDialogOpen.value)) {
     e.preventDefault()
     if (exportDialogOpen.value) exportDialogOpen.value = false
+    else if (notebookDialogRef.value) notebookDialogRef.value.onEscape()
     else notebookDialogOpen.value = false
+    return
+  }
+  // So does the Migration & Corridor Inspector, whose lists close first.
+  if (e.key === 'Escape' && inspectorOpen.value && !demoRunning.value && e.target?.closest?.('.ci-dialog')) {
+    if (!e.defaultPrevented) onInspectorClose()
+    e.preventDefault()
     return
   }
   if (isTypingTarget(e.target)) return
@@ -7428,7 +7441,8 @@ function onGlobalKeydown(e) {
     return
   }
 
-  if (e.key === '?' || (e.key === '/' && e.shiftKey)) {
+  // "?" and F1 open the shortcuts reference (desktop Help menu binds both).
+  if (e.key === '?' || (e.key === '/' && e.shiftKey) || (e.key === 'F1' && !e.shiftKey && !e.ctrlKey && !e.metaKey)) {
     e.preventDefault()
     aboutOpen.value = false
     helpOpen.value = !helpOpen.value
@@ -7896,10 +7910,11 @@ function _toggleMarkAt(type, ns) {
 }
 
 function onAddMark() {
-  // Priority: mouse hover position → last-moved/placed cursor → viewport center
+  // Priority: mouse hover position → first placed cursor → viewport center
   if (!trace.value) return
   const hoverNs  = timelinePanelRef.value?.getHoverTime?.() ?? null
-  const cursorNs = timelinePanelRef.value?.getLastActiveCursorTime?.() ?? null
+  // First placed cursor (C1), as desktop _add_bookmark_at_center.
+  const cursorNs = (cursors.value || []).find(c => c != null) ?? null
   const ns = hoverNs ?? cursorNs ?? (timelinePanelRef.value?.getViewportCenter?.()
     ?? (trace.value.timeMin + (trace.value.timeMax - trace.value.timeMin) / 2))
   if (_toggleMarkAt('bookmark', ns)) return
@@ -7909,7 +7924,8 @@ function onAddMark() {
 function onAddAnnotationAtCenter() {
   if (!trace.value) return
   const hoverNs  = timelinePanelRef.value?.getHoverTime?.() ?? null
-  const cursorNs = timelinePanelRef.value?.getLastActiveCursorTime?.() ?? null
+  // First placed cursor (C1), as desktop _add_bookmark_at_center.
+  const cursorNs = (cursors.value || []).find(c => c != null) ?? null
   const ns = hoverNs ?? cursorNs ?? (timelinePanelRef.value?.getViewportCenter?.()
     ?? (trace.value.timeMin + (trace.value.timeMax - trace.value.timeMin) / 2))
   if (_toggleMarkAt('annotation', ns)) return
@@ -8101,9 +8117,9 @@ async function onImportSession(file) {
   try {
     const text = await file.text()
     const data = parsePortableSession(text)
-    if (data.traceName && activeTab.value.name && data.traceName !== activeTab.value.name) {
-      showToast(`Session is for "${data.traceName}" (current: ${activeTab.value.name})`, 'info')
-    }
+    const other = data.traceName && activeTab.value.name && data.traceName !== activeTab.value.name
+      ? ` — it is for "${data.traceName}" (current: ${activeTab.value.name})`
+      : ''
     pushUndoSnapshot()
     const needed = sessionCursorsSlotCount(data, appSettings.maxCursors)
     if (needed > appSettings.maxCursors) {
@@ -8125,7 +8141,7 @@ async function onImportSession(file) {
       scheduleRender()
       autofitCpuLoadPaneHeight()
     })
-    showToast('Session imported', 'info')
+    showToast(`Session imported${other}`, 'info')
   } catch (err) {
     showToast(err?.message || 'Failed to import session', 'error')
   }

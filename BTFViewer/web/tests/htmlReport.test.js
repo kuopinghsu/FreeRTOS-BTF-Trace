@@ -65,4 +65,19 @@ describe('htmlReport TOC', () => {
     assert.match(html, /id="sec-analysis-findings" open/)
     assert.match(html, /href="#sec-core-migration-count"/)
   })
+
+  it('ends a card at its own closing tag', () => {
+    const chat = [0, 1, 2].map(i => `<section class="msg user">m${i}</section>`).join('')
+    const html = htmlApplyCollapsibleToc(
+      '<!--TOC-->'
+      + `<section class="report-card"><h2>Appendix</h2>${chat}<p>note</p></section>`
+      + '<section class="report-card"><h2>Last</h2><p>z</p></section>')
+    assert.ok(html.includes(`<summary><h2>Appendix</h2></summary>${chat}<p>note</p></details>`
+      + '<details class="report-card" id="sec-last">'))
+    assert.match(html, /2 sections/)
+    assert.equal(html.split('</section>').length - 1, 3)
+    // A card that is never closed stays as it is.
+    const broken = '<section class="report-card"><h2>A</h2><section>x</section>'
+    assert.equal(htmlApplyCollapsibleToc(broken), broken)
+  })
 })

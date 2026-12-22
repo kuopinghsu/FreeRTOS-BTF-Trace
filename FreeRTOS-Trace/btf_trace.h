@@ -62,6 +62,7 @@ typedef enum {
     TRACE_EVENT_TASK_PRIORITY_INHERIT    = 16,
     TRACE_EVENT_TASK_PRIORITY_DISINHERIT = 17,
     TRACE_EVENT_TASK_SET_AFFINITY        = 18,
+    TRACE_EVENT_INTERRUPT_LATENCY        = 19,
     TRACE_EVENT_TAG                      = 90,
     TRACE_EVENT_TAG1                     = 91,
     TRACE_EVENT_TAG2                     = 92,
@@ -117,6 +118,14 @@ void btf_traceINTERVAL_STOP(int id);
 void btf_trace_add_task(uint8_t *task_name, uint32_t task_id, uint32_t priority, event_t event);
 void btf_trace_add_event(uint32_t param1, uint32_t param2, event_t event);
 void btf_trace_increment_tick(uint32_t xTickCount);
+/* Both endpoints are 32-bit samples of the same free-running trace clock.
+ * Sample them before any trace/kernel lock, then call this recorder from a
+ * FreeRTOS-safe ISR. Elapsed ticks use unsigned subtraction, so one 2^32
+ * counter wrap between request and entry is preserved. A signed-negative
+ * delta (more than 2^31-1 ticks) is rejected as an inverted sample and
+ * counted; traceEND() prints the dropped-sample total. */
+void btf_trace_interrupt_latency(uint32_t irq, uint32_t request_ticks,
+                                 uint32_t entry_ticks);
 void btf_dump(void);
 
 /** Quality / integrity flags written as BTF `#key value` meta lines. */

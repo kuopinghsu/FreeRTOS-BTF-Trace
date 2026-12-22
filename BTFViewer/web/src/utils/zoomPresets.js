@@ -1,3 +1,5 @@
+import { nsToTraceUnits } from './timeFormat.js'
+
 /**
  * Toolbar zoom presets (parity with desktop _ZOOM_PRESET_PERCENTAGES).
  * Each percentage is the fraction of the full trace that is visible:
@@ -5,6 +7,24 @@
  */
 
 export const ZOOM_PRESET_PERCENTAGES = Object.freeze([1, 2, 5, 10, 25, 50, 75])
+
+/**
+ * The "1:1 zoom level" setting in time units of the trace. The setting is in
+ * ns/px whatever the trace's own unit is, as on the desktop.
+ */
+export function oneToOneTpp(nsPerPx, timeScale) {
+  return nsToTraceUnits(nsPerPx, timeScale || 'ns')
+}
+
+/**
+ * How much a wheel event zooms: 15 % for a notch, less for the many small
+ * steps of a touch pad. Browsers send a pinch as steps of 100 × ln(scale).
+ */
+export function wheelZoomFactor({ deltaY, deltaMode }) {
+  const steps = -(deltaMode ? deltaY * 40 : deltaY) / 100 // lines, or pixels
+  const most = Math.log(1.15)
+  return Math.exp(Math.max(-most, Math.min(most, steps)))
+}
 
 /**
  * @param {number} fitTpp  Time-per-pixel at Fit (full span / axis pixels)

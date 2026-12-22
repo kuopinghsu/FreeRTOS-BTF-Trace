@@ -1,6 +1,7 @@
 """Phase 1–3 investigation planner (Desktop). Keep in sync with web aiPlanner.js."""
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -29,6 +30,23 @@ def set_experiment_outcomes(rows: Optional[Sequence[dict]] = None) -> None:
     for row in rows or []:
         if isinstance(row, dict):
             _OUTCOMES.append(dict(row))
+
+
+def load_experiment_outcomes(raw: Any) -> None:
+    """Make the saved outcomes (JSON text) the current ones.
+
+    Call it before recording: the list is saved as a whole, so an outcome
+    added to a list that was never loaded would replace the saved history.
+    Empty or unreadable text counts as nothing saved.
+    """
+    rows: Any = []
+    if raw:
+        try:
+            rows = json.loads(raw)
+        except (TypeError, ValueError):
+            rows = []
+    if isinstance(rows, list):
+        set_experiment_outcomes(rows)
 
 
 def _blob(finding: dict) -> str:
@@ -488,15 +506,13 @@ def _fp_tags(fp: dict) -> set:
 def find_similar_investigations(
     findings: Optional[Sequence[dict]] = None,
     *,
-    history: Optional[Sequence[dict]] = None,
     limit: int = 5,
 ) -> Dict[str, Any]:
+    """The recorded experiments whose findings look like the current ones."""
     current = generate_fingerprint(findings)
     tags = _fp_tags(current)
-    hist = [h for h in (history or []) if isinstance(h, dict)]
-    hist = hist + [h for h in _OUTCOMES if isinstance(h, dict)]
     scored: List[Dict[str, Any]] = []
-    for i, row in enumerate(hist):
+    for i, row in enumerate(_OUTCOMES):
         fp = row.get("fingerprint") if isinstance(row.get("fingerprint"), dict) else row
         other = _fp_tags(fp)
         if not tags and not other:

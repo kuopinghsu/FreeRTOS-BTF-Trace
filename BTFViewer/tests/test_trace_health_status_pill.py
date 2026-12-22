@@ -24,7 +24,7 @@ from btf_viewer_pkg._bootstrap import install  # noqa: E402
 
 install()
 
-from PySide6.QtWidgets import QApplication, QLabel, QSizePolicy  # noqa: E402
+from PySide6.QtWidgets import QApplication, QLabel, QSizePolicy, QWidget  # noqa: E402
 
 from btf_viewer_pkg.mainwindow import (  # noqa: E402
     MainWindow, _TraceHealthDetailDialog,
@@ -172,6 +172,37 @@ class TraceHealthPillStyleTests(unittest.TestCase):
         for spacer in (before, after):
             self.assertIsNotNone(spacer)
             self.assertEqual(spacer.sizePolicy().horizontalPolicy(), QSizePolicy.Policy.Expanding)
+
+
+class TraceHealthDialogDrawingTests(unittest.TestCase):
+    """The popup's list: one line between rows, and round dots."""
+
+    def test_rows_have_one_line_and_round_dots(self) -> None:
+        app = QApplication.instance() or QApplication([])
+        check = {"severity": "warning", "summary": "Text", "affected_range": {"lo": 1, "hi": 2},
+                 "metric_limitations": ["wcet"]}
+        dlg = _TraceHealthDetailDialog(
+            {"status": "caution", "issue_count": 2, "checks": [check, dict(check)]})
+        self.addCleanup(dlg.deleteLater)
+        dlg.show()
+        app.processEvents()
+        rows = dlg.findChildren(QWidget, "trace_health_row")
+        self.assertEqual(len(rows), 2)
+
+        def flat(row, y) -> bool:
+            img = row.grab().toImage()
+            d = img.devicePixelRatio()
+            return len({img.pixel(x, int(y * d)) for x in range(img.width())}) == 1
+
+        line, below = (rows[1].grab().toImage().pixel(5, y) for y in (0, 5))
+        self.assertNotEqual(line, below, "no line between the rows")
+        for lab in rows[1].findChildren(QLabel):
+            if lab.text():
+                top = lab.geometry().top()
+                self.assertTrue(flat(rows[1], top), f"a line above {lab.text()!r}")
+        for row in rows:
+            dot = next(x for x in row.findChildren(QLabel) if not x.pixmap().isNull())
+            self.assertGreaterEqual(dot.contentsRect().height(), 8, "the dot is cut off")
 
 
 if __name__ == "__main__":

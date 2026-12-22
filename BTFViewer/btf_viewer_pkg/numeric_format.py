@@ -4,6 +4,7 @@ Lockstep with ``web/src/utils/numericFormat.js``.
 """
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 PERCENTILE_DECIMALS = 3
@@ -37,7 +38,7 @@ def format_percentile(value: Optional[float], scale: str, kind: str = "") -> str
         v = float(value)
     except (TypeError, ValueError):
         return "—"
-    if not v and v != 0:
+    if not math.isfinite(v):
         return "—"
     return _num_format_time_trim(v, scale)
 
@@ -49,6 +50,8 @@ def format_ratio_pct(ratio: Optional[float]) -> str:
         v = float(ratio)
     except (TypeError, ValueError):
         return "—"
+    if not math.isfinite(v):
+        return "—"
     return f"{v * 100:.1f}%"
 
 
@@ -58,6 +61,8 @@ def format_cpu_pct(pct: Optional[float]) -> str:
     try:
         v = float(pct)
     except (TypeError, ValueError):
+        return "—"
+    if not math.isfinite(v):
         return "—"
     if v >= 99.95:
         return "100%"

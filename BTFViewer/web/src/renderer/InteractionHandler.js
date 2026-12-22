@@ -17,6 +17,10 @@
  *   'v' (vertical):            time on Y axis, columns on X axis
  */
 
+import { compactCursorSlots, removeCursorSlot } from '../utils/cursorSlots.js'
+
+// Desktop view._drag_threshold: movement (px) before a cursor press becomes a drag.
+const CURSOR_CLICK_THRESHOLD_PX = 6
 import { hitTestSti, hitTestRow, hitTestStiVertical, hitTestColumn,
          hitTestSegment, hitTestSegmentVertical,
          findNearestCursorIndex, findNearestMark,
@@ -147,8 +151,8 @@ export class InteractionHandler {
 
   setCursors(cursors) {
     const mc = maxCursorsFrom(this._opts)
-    this._cursors = cursors.slice(0, mc)
-    while (this._cursors.length < mc) this._cursors.push(null)
+    // Compact like desktop's cursor list (older sessions may carry gaps).
+    this._cursors = compactCursorSlots(cursors, mc)
   }
 
   /** Return the timestamp of the most recently placed or dragged cursor, or null. */
@@ -191,9 +195,7 @@ export class InteractionHandler {
     }
     if (bestIdx >= 0) {
       this._opts.onBeforeCursorChange?.()
-      cursors[bestIdx] = null
-      this._cursors = cursors
-      this._opts.onCursorsChange?.(cursors)
+      this._removeCursorIdx(bestIdx)
     }
   }
 
@@ -525,6 +527,9 @@ export class InteractionHandler {
         if (cursorHit !== -1) {
           this._opts.onBeforeCursorChange?.()
           this._draggingCursorIdx = cursorHit
+          // Desktop: a click (no drag past 6 px) near a cursor removes it.
+          this._cursorPressPos = { x: cx, y: cy }
+          this._cursorDragMoved = false
           this._canvas.style.cursor = vert ? 'ns-resize' : 'ew-resize'
           e.preventDefault()
           return
@@ -638,6 +643,11 @@ export class InteractionHandler {
     }
 
     if (this._draggingCursorIdx !== -1) {
+      const pp = this._cursorPressPos
+      if (!this._cursorDragMoved && pp
+          && Math.abs(cx - pp.x) <= CURSOR_CLICK_THRESHOLD_PX
+          && Math.abs(cy - pp.y) <= CURSOR_CLICK_THRESHOLD_PX) return
+      this._cursorDragMoved = true
       const tDrag = this._canvasToTime(cx, cy)
       if (tDrag !== null) {
         const next = [...this._cursors]
@@ -760,6 +770,13 @@ export class InteractionHandler {
       this._midRangeDragging = false
       return
     }
+    if (e.button === 0 && this._draggingCursorIdx !== -1 && !this._cursorDragMoved) {
+      // Desktop view.mouseReleaseEvent: click near a cursor removes it (the
+      // undo snapshot was taken on press).
+      this._removeCursorIdx(this._draggingCursorIdx)
+    }
+    this._cursorPressPos = null
+    this._cursorDragMoved = false
     this._draggingCursorIdx = -1
     this._draggingMarkId = null
     this._dragging = false
@@ -919,18 +936,23 @@ export class InteractionHandler {
       }
       for (let i = 0; i < cursors.length; i++) {
         if (cursors[i] !== null && Math.abs(cursors[i] - t) < snapNs) {
-          cursors[i] = null
+          this._removeCursorIdx(i)
           placed = true
           break
         }
       }
     }
-    if (placed) {
-      this._cursors = cursors
-      this._opts.onCursorsChange?.(cursors)
-    } else {
+    if (!placed) {
       this._assignCursorSlot(placeT)
     }
+  }
+
+  /** Remove cursor `idx` and renumber the rest (desktop remove_cursor_at_index). */
+  _removeCursorIdx(idx) {
+    this._cursors = removeCursorSlot(this._cursors, idx)
+    if (this._lastActiveCursorIdx === idx) this._lastActiveCursorIdx = -1
+    else if (this._lastActiveCursorIdx > idx) this._lastActiveCursorIdx -= 1
+    this._opts.onCursorsChange?.(this._cursors)
   }
 
   _assignCursorSlot(placeT) {

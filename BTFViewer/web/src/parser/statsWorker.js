@@ -15,6 +15,7 @@ let _openAtEndTasks = null
 self.onmessage = (e) => {
   const data = e.data
   if (data.type === 'register') {
+    _store = null // never answer for the trace before, should this one fail
     _store = SegStore.fromPacked(data.store)
     _tasks = data.tasks
     _taskRepr = new Map(data.taskRepr)
@@ -24,7 +25,6 @@ self.onmessage = (e) => {
     _timeMin = data.timeMin
     _timeMax = data.timeMax
     _openAtEndTasks = new Set(data.openAtEndTasks || [])
-    self.postMessage({ type: 'registered' })
     return
   }
 

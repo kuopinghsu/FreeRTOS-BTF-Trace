@@ -10,6 +10,7 @@ from .parser import _matching_tag_channels, _tag_channel_label, _tag_stats_rows
 import csv
 import io
 import json
+import math
 import re
 import urllib.parse
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -74,6 +75,12 @@ from .ai_causal import (
     rank_root_causes,
     summarize_investigation_context,
     verify_claim,
+)
+from .ai_case import (
+    explain_finding_payload,
+    interpret_investigation_query,
+    set_hypothesis_status,
+    validate_experiment,
 )
 
 AI_TOOL_SET_CURSORS = "set_cursors"
@@ -378,6 +385,7 @@ AI_RAW_METRIC_FINDINGS = "findings"
 AI_RAW_METRIC_ACTIVATION = "activation"
 AI_RAW_METRIC_READY_GAP = "ready_gap"
 AI_RAW_METRIC_SWITCH_REASON = "switch_reason"
+AI_RAW_METRIC_IRQ_LATENCY = "interrupt_latency"
 AI_RAW_METRIC_NAMES: Tuple[str, ...] = (
     AI_RAW_METRIC_PRIORITY,
     AI_RAW_METRIC_EXECUTION,
@@ -388,6 +396,7 @@ AI_RAW_METRIC_NAMES: Tuple[str, ...] = (
     AI_RAW_METRIC_ACTIVATION,
     AI_RAW_METRIC_READY_GAP,
     AI_RAW_METRIC_SWITCH_REASON,
+    AI_RAW_METRIC_IRQ_LATENCY,
 )
 _RAW_METRIC_ALIASES = {
     "priority_inheritance": AI_RAW_METRIC_PRIORITY,
@@ -407,7 +416,6 @@ _RAW_METRIC_ALIASES = {
     "blocking": AI_RAW_METRIC_BLOCKING,
     "block": AI_RAW_METRIC_BLOCKING,
     "wait": AI_RAW_METRIC_BLOCKING,
-    "latency": AI_RAW_METRIC_BLOCKING,
     "sync": AI_RAW_METRIC_SYNC,
     "mutex": AI_RAW_METRIC_SYNC,
     "semaphore": AI_RAW_METRIC_SYNC,
@@ -429,6 +437,12 @@ _RAW_METRIC_ALIASES = {
     "switchreason": AI_RAW_METRIC_SWITCH_REASON,
     "preempted": AI_RAW_METRIC_SWITCH_REASON,
     "voluntary": AI_RAW_METRIC_SWITCH_REASON,
+    "interrupt_latency": AI_RAW_METRIC_IRQ_LATENCY,
+    "irq_latency": AI_RAW_METRIC_IRQ_LATENCY,
+    "irq": AI_RAW_METRIC_IRQ_LATENCY,
+    "interrupt": AI_RAW_METRIC_IRQ_LATENCY,
+    "isr_latency": AI_RAW_METRIC_IRQ_LATENCY,
+    "timer_latency": AI_RAW_METRIC_IRQ_LATENCY,
 }
 _MAX_RAW_METRIC_ROWS = 40
 _MAX_SEARCH_HITS = 40
@@ -691,7 +705,7 @@ def ai_viewer_tools() -> List[Dict[str, Any]]:
                     "Open the Statistics panel and scroll to one section so the "
                     "engineer sees the numbers behind a claim. Does not change "
                     "scope or cursors. Common ids: health, cores, exec, block, "
-                    "inter, response, dispatch, priority, sync, queue, "
+                    "inter, response, dispatch, irq_latency, priority, sync, queue, "
                     "preemption, migrations, switch_reason, sched_load, "
                     "activation, ready_gap, idle, sync_level, wcet, tags, "
                     "intervals, deadline, tasks; a page title also works."
@@ -748,7 +762,10 @@ def ai_viewer_tools() -> List[Dict[str, Any]]:
                     "sync, findings, activation (release latency vs the ideal "
                     "periodic grid), ready_gap (time ready but not running — "
                     "starvation), switch_reason (voluntary vs forced off-CPU "
-                    "switch counts)."
+                    "switch counts), interrupt_latency (deadline-to-handler "
+                    "samples by core and IRQ; task may be *). "
+                    "Use blocking for off-CPU wait. Do not pass latency; "
+                    "that name is ambiguous."
                 ),
                 "parameters": {
                     "type": "object",
@@ -757,7 +774,7 @@ def ai_viewer_tools() -> List[Dict[str, Any]]:
                             "type": "string",
                             "description": (
                                 "Task display name (e.g. Low[266]), merge key, "
-                                "or numeric task id."
+                                "or numeric task id. Use * for interrupt_latency."
                             ),
                         },
                         "metric": {
@@ -766,7 +783,7 @@ def ai_viewer_tools() -> List[Dict[str, Any]]:
                             "description": "Which series to return.",
                         },
                     },
-                    "required": ["task", "metric"],
+                    "required": ["metric"],
                 },
             },
         },
@@ -2455,6 +2472,83 @@ def _as_float_list(value: Any) -> List[float]:
     return out
 
 
+
+def _js_string(value: Any) -> str:
+    """JS ``String(x)`` for the JSON shapes a model sends."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float) and value.is_integer() and abs(value) < 1e21:
+        return str(int(value))
+    if isinstance(value, (list, tuple)):
+        return ",".join("" if v is None else _js_string(v) for v in value)
+    if isinstance(value, dict):
+        return "[object Object]"
+    return str(value)
+
+
+def _js_quote(value: Any) -> str:
+    """JS ``JSON.stringify(value)`` for a message string (web quoting)."""
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+def _js_number(value: Any) -> Optional[float]:
+    """JS ``Number(x)``; ``None`` where JS gives NaN (or ±Infinity)."""
+    if value is None:
+        return 0.0
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+    if isinstance(value, (int, float)):
+        n = float(value)
+    elif isinstance(value, (list, tuple)):
+        if not value:
+            return 0.0
+        if len(value) > 1:
+            return None
+        return _js_number(_js_string(value))
+    elif isinstance(value, str):
+        t = value.strip()
+        if not t:
+            return 0.0
+        if "_" in t or t.lower() in ("nan", "inf", "+inf", "-inf", "infinity",
+                                     "+infinity", "-infinity"):
+            return None
+        try:
+            n = float(int(t, 16)) if t.lower().startswith("0x") else float(t)
+        except ValueError:
+            return None
+    else:
+        return None
+    return n if math.isfinite(n) else None
+
+
+def _js_int_arg(value: Any, default: int) -> int:
+    """``Math.trunc(Number(value ?? default))`` — web ``validateToolCall``.
+    Raises ``ValueError`` where the web rejects the argument."""
+    n = _js_number(default if value is None else value)
+    if n is None:
+        raise ValueError("not a finite number")
+    return int(math.trunc(n))
+
+
+def _js_float_arg(value: Any) -> float:
+    """``Number(value)`` that must be finite — ``ValueError`` otherwise."""
+    n = _js_number(value)
+    if n is None:
+        raise ValueError("not a finite number")
+    return n
+
+
+def _js_parse_int_arg(value: Any, default: int) -> int:
+    """``value == null ? default : parseInt(value, 10)``; ``ValueError`` on NaN."""
+    if value is None:
+        return int(default)
+    m = re.match(r"\s*([+-]?\d+)", _js_string(value))
+    if not m:
+        raise ValueError("not an integer")
+    return int(m.group(1))
+
+
 def _as_scalar_float(value: Any) -> Optional[float]:
     """Coerce a tool arg to float, matching JS ``Number(x)`` for common LLM shapes.
 
@@ -2547,7 +2641,7 @@ def _fmt_trace_num(value: Any) -> str:
 
 def normalize_raw_metric(name: Any) -> str:
     """Map a metric alias onto one of ``AI_RAW_METRIC_NAMES`` (empty if unknown)."""
-    want = str(name or "").strip().lower().replace("-", "_").replace(" ", "_")
+    want = re.sub(r"[-\s]", "_", str(name or "").strip().lower())
     return _RAW_METRIC_ALIASES.get(want, "")
 
 
@@ -2755,13 +2849,15 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
         return {"time": t, "note": note}, ""
     if name == AI_TOOL_QUERY_RAW_METRIC:
         task = str(a.get("task") or "").strip()
-        if not task:
-            return None, "task must be a non-empty string"
         metric = normalize_raw_metric(a.get("metric"))
         if not metric:
             return None, (
                 "metric must be one of: " + ", ".join(AI_RAW_METRIC_NAMES)
             )
+        if not task and metric == AI_RAW_METRIC_IRQ_LATENCY:
+            task = "*"
+        if not task:
+            return None, "task must be a non-empty string"
         return {"task": task, "metric": metric}, ""
     if name == AI_TOOL_EXPORT_REPORT:
         fmt = str(a.get("format") or "html").strip().lower()
@@ -2810,9 +2906,8 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
             "tab_b": str(a.get("tab_b") if a.get("tab_b") is not None else "").strip(),
         }, ""
     if name == AI_TOOL_INVESTIGATE:
-        depth_raw = a.get("depth", 2)
         try:
-            depth = int(depth_raw)
+            depth = _js_int_arg(a.get("depth"), 2)
         except (TypeError, ValueError):
             return None, "depth must be an integer 1–5"
         depth = max(1, min(5, depth))
@@ -2821,9 +2916,8 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
             "depth": depth,
         }, ""
     if name == AI_TOOL_DETECT_ANOMALIES:
-        lim_raw = a.get("limit", 10)
         try:
-            limit = int(lim_raw)
+            limit = _js_int_arg(a.get("limit"), 10)
         except (TypeError, ValueError):
             return None, "limit must be an integer 1–40"
         return {"limit": max(1, min(40, limit))}, ""
@@ -2884,9 +2978,8 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
             out["tasks"] = [t for t in tasks if isinstance(t, dict)]
         return out, ""
     if name == AI_TOOL_OPTIMIZE:
-        lim_raw = a.get("limit", 5)
         try:
-            limit = int(lim_raw)
+            limit = _js_int_arg(a.get("limit"), 5)
         except (TypeError, ValueError):
             return None, "limit must be an integer 1–20"
         return {"limit": max(1, min(20, limit))}, ""
@@ -2945,9 +3038,8 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
             "task": task,
         }, ""
     if name == AI_TOOL_OPTIMIZE_EXPERIMENT:
-        lim_raw = a.get("limit", 5)
         try:
-            limit = int(lim_raw)
+            limit = _js_int_arg(a.get("limit"), 5)
         except (TypeError, ValueError):
             return None, "limit must be an integer 1–12"
         return {
@@ -2970,9 +3062,8 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
             out["snapshot"] = snapshot
         return out, ""
     if name == AI_TOOL_RECOMMEND_EXPERIMENTS:
-        lim_raw = a.get("limit", 5)
         try:
-            limit = int(lim_raw)
+            limit = _js_int_arg(a.get("limit"), 5)
         except (TypeError, ValueError):
             return None, "limit must be an integer 1–20"
         return {
@@ -2995,16 +3086,15 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
         }, ""
     if name == AI_TOOL_DETECT_PRIORITY_INVERSION:
         out: Dict[str, Any] = {"task": str(a.get("task") or "").strip(), "window": None}
-        if a.get("window") is not None and str(a.get("window")).strip() != "":
+        if a.get("window") is not None and _js_string(a.get("window")).strip() != "":
             try:
-                out["window"] = max(0.0, float(a.get("window")))
+                out["window"] = max(0.0, _js_float_arg(a.get("window")))
             except (TypeError, ValueError):
                 return None, "window must be a number"
         return out, ""
     if name == AI_TOOL_FIND_RELATED_FINDINGS:
-        lim_raw = a.get("limit", 10)
         try:
-            limit = int(lim_raw)
+            limit = _js_int_arg(a.get("limit"), 10)
         except (TypeError, ValueError):
             return None, "limit must be an integer 1–40"
         out = {
@@ -3014,9 +3104,9 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
             "window": None,
             "limit": max(1, min(40, limit)),
         }
-        if a.get("window") is not None and str(a.get("window")).strip() != "":
+        if a.get("window") is not None and _js_string(a.get("window")).strip() != "":
             try:
-                out["window"] = max(0.0, float(a.get("window")))
+                out["window"] = max(0.0, _js_float_arg(a.get("window")))
             except (TypeError, ValueError):
                 return None, "window must be a number"
         return out, ""
@@ -3089,9 +3179,8 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
     ):
         return {}, ""
     if name == AI_TOOL_FIND_SIMILAR_INVESTIGATIONS:
-        limit = a.get("limit", 5)
         try:
-            limit = int(limit)
+            limit = _js_parse_int_arg(a.get("limit"), 5)
         except (TypeError, ValueError):
             return None, "limit must be an integer"
         return {"limit": limit}, ""
@@ -3101,9 +3190,8 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
             "label_b": str(a.get("label_b") or "B").strip() or "B",
         }, ""
     if name == AI_TOOL_GENERATE_EXPERIMENT_PLAN:
-        limit = a.get("limit", 3)
         try:
-            limit = int(limit)
+            limit = _js_parse_int_arg(a.get("limit"), 3)
         except (TypeError, ValueError):
             limit = 3
         return {
@@ -3163,9 +3251,8 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
         }, ""
     if name == AI_TOOL_INVESTIGATION_MEMORY:
         rec = a.get("record") if isinstance(a.get("record"), dict) else None
-        limit = a.get("limit", 5)
         try:
-            limit = int(limit)
+            limit = _js_parse_int_arg(a.get("limit"), 5)
         except (TypeError, ValueError):
             return None, "limit must be an integer"
         return {
@@ -3189,9 +3276,16 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
         vals = a.get("values")
         if vals is not None and not isinstance(vals, (list, tuple)):
             return None, "values must be an array"
+        metric = str(a.get("metric") or "").strip()
+        if metric and not normalize_distribution_metric(metric, str(a.get("task") or "")):
+            return None, (
+                "analyze_distribution does not support interrupt latency; "
+                "use query_raw_metric with interrupt_latency, or blocking "
+                "for off-CPU wait"
+            )
         return {
             "values": list(vals or []),
-            "metric": str(a.get("metric") or "").strip(),
+            "metric": metric,
             "task": str(a.get("task") or "").strip(),
         }, ""
     if name == AI_TOOL_ANALYZE_PERIODICITY:
@@ -3204,7 +3298,7 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
         expected = a.get("expected")
         if expected not in (None, ""):
             try:
-                expected = float(expected)
+                expected = _js_float_arg(expected)
             except (TypeError, ValueError):
                 return None, "expected must be a number"
         else:
@@ -3227,7 +3321,7 @@ def validate_tool_call(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Optio
             "conclusion": str(a.get("conclusion") or "").strip(),
             "tools_run": [str(t) for t in (tools or [])],
         }, ""
-    return None, f"unknown tool {name!r}"
+    return None, f"unknown tool {_js_quote(name)}"
 
 
 def summarise_tool_call(name: str, args: Optional[Dict[str, Any]]) -> str:
@@ -3289,7 +3383,7 @@ def summarise_tool_call(name: str, args: Optional[Dict[str, Any]]) -> str:
         q = str(a.get("query") or "").strip()
         mode = str(a.get("mode") or "contains").strip() or "contains"
         shown = q if len(q) <= 40 else q[:37] + "…"
-        return f"Search timeline [{mode}] {shown!r}"
+        return f"Search timeline [{mode}] {_js_quote(shown)}"
     if name == AI_TOOL_TRIGGER_COMPARE:
         a_tab = str(a.get("tab_a") or "0").strip() or "0"
         b_tab = str(a.get("tab_b") or "1").strip() or "1"
@@ -3369,7 +3463,7 @@ def summarise_tool_call(name: str, args: Optional[Dict[str, Any]]) -> str:
     if name == AI_TOOL_INTERPRET_QUERY:
         q = str(a.get("question") or "").strip()
         shown = q if len(q) <= 40 else q[:37] + "…"
-        return f"Interpret query {shown!r}" if shown else "Interpret query"
+        return f"Interpret query {_js_quote(shown)}" if shown else "Interpret query"
     if name == AI_TOOL_VALIDATE_EXPERIMENT:
         return "Validate experiment (expected vs actual)"
     if name == AI_TOOL_MANAGE_HYPOTHESES:
@@ -3434,8 +3528,9 @@ def tool_result_payload(ok: bool, message: str, **extra: Any) -> Dict[str, Any]:
 
 
 def format_tool_result_content(result: Dict[str, Any]) -> str:
-    """JSON string sent back to the model as ``role: tool`` content."""
-    return json.dumps(result, default=str)
+    """JSON string sent back to the model as ``role: tool`` content.
+    Compact raw UTF-8, byte-for-byte like web ``JSON.stringify(result)``."""
+    return json.dumps(result, default=str, ensure_ascii=False, separators=(",", ":"))
 
 
 def canonical_assistant_tool_message(
@@ -3803,10 +3898,12 @@ def _html_escape(text: Any) -> str:
 _TASK_FINDING_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_.-]*\[\d+\])")
 _CORE_FINDING_RE = re.compile(r"\b(?:Core[_\s-]?(\d+)|C(\d+))\b", re.IGNORECASE)
 _DUR_FINDING_RE = re.compile(r"\bdur(?:ation)?\s*=\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
-_SEVERITY_RE = re.compile(
-    r"\[?\s*(CRITICAL|WARNING|WARN|ERROR|INFO|HIGH|MEDIUM|LOW)\s*\]?",
-    re.IGNORECASE,
-)
+# "1. [WARNING] id=blocking Title": how the findings text starts a finding.
+_FINDING_TITLE_RE = re.compile(r"\d+\. \[([A-Za-z]+)\](?: id=\S+)? ?(.*)")
+_REPORT_SEVERITY = {
+    "CRITICAL": "High", "ERROR": "High", "HIGH": "High",
+    "WARNING": "Medium", "WARN": "Medium", "MEDIUM": "Medium",
+}
 
 
 def _fmt_evidence_delta(delta: float) -> str:
@@ -3915,33 +4012,35 @@ def _status_label_for_report(key: str) -> str:
 
 
 def _ranked_findings_from_text(findings: str) -> List[Dict[str, str]]:
+    """The findings in the findings text, most severe first.
+
+    A finding is its numbered title and the indented lines under it. Headings
+    are not findings, and the evidence lines only hold raw times.
+    """
     rows: List[Dict[str, str]] = []
+    in_finding = False
     for line in str(findings or "").splitlines():
-        raw = line.strip()
-        if not raw:
-            continue
-        sev = "Info"
-        m = _SEVERITY_RE.search(raw)
+        m = _FINDING_TITLE_RE.match(line)
         if m:
-            token = m.group(1).upper()
-            sev = {
-                "CRITICAL": "High", "ERROR": "High", "HIGH": "High",
-                "WARNING": "Medium", "WARN": "Medium", "MEDIUM": "Medium",
-                "INFO": "Info", "LOW": "Info",
-            }.get(token, "Info")
-        task_m = _TASK_FINDING_RE.search(raw)
-        task = task_m.group(1) if task_m else "—"
-        title = _SEVERITY_RE.sub("", raw)
-        title = re.sub(r"^\d+[\.)]\s*", "", title).strip(" -–—:")
-        rows.append({
-            "severity": sev,
-            "finding": title[:160] or raw[:160],
-            "task": task,
-            "scope": "Current scope",
-            "confidence": "Suspected",
-        })
-        if len(rows) >= 12:
-            break
+            in_finding = True
+            rows.append({
+                "severity": _REPORT_SEVERITY.get(m.group(1).upper(), "Info"),
+                "finding": m.group(2).strip(),
+                "task": "—",
+                "scope": "Current scope",
+                "confidence": "Suspected",
+            })
+        elif not line[:1].isspace():
+            in_finding = False
+        elif in_finding:
+            text = line.strip()
+            if text and not text.startswith("evidence:"):
+                rows[-1]["finding"] += f" — {text}"
+    for row in rows:
+        task_m = _TASK_FINDING_RE.search(row["finding"])
+        if task_m:
+            row["task"] = task_m.group(1)
+    rows.sort(key=lambda r: ("High", "Medium", "Info").index(r["severity"]))
     return rows
 
 
@@ -3990,9 +4089,10 @@ def build_ai_report_html(
     gui_d = dict(gui or {})
     payload = evidence_payload if isinstance(evidence_payload, dict) else {}
     lo, hi = _cursor_bounds_from_gui(gui_d)
+    ranked = _ranked_findings_from_text(findings)
 
     status_key = conclusion_status_from_payload(payload) if payload else (
-        "insufficient" if not str(findings or "").strip() else "suspected"
+        "suspected" if ranked else "insufficient"
     )
     status_label = _status_label_for_report(status_key)
     completeness = "Complete" if analysis_complete else "Analysis incomplete"
@@ -4028,13 +4128,8 @@ def build_ai_report_html(
         )
     if conclusion:
         exec_lines.append(f"<p>{_html_escape(conclusion)}</p>")
-    elif str(findings or "").strip():
-        first = next(
-            (ln.strip() for ln in str(findings).splitlines() if ln.strip()),
-            "",
-        )
-        if first:
-            exec_lines.append(f"<p>{_html_escape(first[:320])}</p>")
+    elif ranked:
+        exec_lines.append(f"<p>{_html_escape(ranked[0]['finding'])}</p>")
     else:
         exec_lines.append("<p>No consolidated finding yet.</p>")
 
@@ -4073,7 +4168,6 @@ def build_ai_report_html(
     )
 
     # --- Ranked findings ---
-    ranked = _ranked_findings_from_text(findings)
     if not ranked and conclusion:
         ranked = [{
             "severity": "Medium",
@@ -4359,7 +4453,7 @@ def search_timeline_hits(
             tag_channels.append(entry)
     return tool_result_payload(
         True,
-        f"{len(hits)} match(es) for {q!r} ({find_mode})",
+        f"{len(hits)} match(es) for {_js_quote(q)} ({find_mode})",
         data={
             "tag_channels": tag_channels,
             "times": shown,
@@ -4439,9 +4533,49 @@ def query_raw_metric(
     if not metric_id:
         return tool_result_payload(
             False, "metric must be one of: " + ", ".join(AI_RAW_METRIC_NAMES))
+    if metric_id == AI_RAW_METRIC_IRQ_LATENCY:
+        from .parser import (
+            format_interrupt_latency_rejected,
+            interrupt_latency_rejected_count,
+            interrupt_latency_rows,
+            interrupt_latency_summary,
+        )
+        rows = interrupt_latency_rows(trace, lo, hi)
+        summary = interrupt_latency_summary(rows)
+        rejected = interrupt_latency_rejected_count(trace, lo, hi)
+        rejected_note = format_interrupt_latency_rejected(rejected)
+        scope = {"lo": lo, "hi": hi} if lo is not None and hi is not None else None
+        data = {
+            "metric": metric_id,
+            "scope": scope,
+            "aggregate": True,
+            "count": 0 if summary is None else int(summary["samples"]),
+            "rejected": rejected,
+            "groups": rows[:_MAX_RAW_METRIC_ROWS],
+            "summary": summary,
+            "truncated": len(rows) > _MAX_RAW_METRIC_ROWS,
+            "note": (
+                "Durations are nanoseconds from STI note ticks/Hz. "
+                "Marker time is the later trace write, not interrupt entry. "
+                "Max is an observed maximum, not a guaranteed bound."
+                + (f" {rejected_note}" if rejected_note else "")
+            ),
+        }
+        if summary is None:
+            message = "no interrupt_latency samples in scope"
+            if rejected_note:
+                message = f"{message}. {rejected_note}"
+            return tool_result_payload(True, message, data=data)
+        message = (
+            f"{summary['samples']} interrupt latency sample(s); worst "
+            f"{summary['worst_core']} IRQ {summary['worst_irq']}"
+        )
+        if rejected_note:
+            message = f"{message}. {rejected_note}"
+        return tool_result_payload(True, message, data=data)
     resolved = resolve_task_key(str(task or "").strip(), _task_candidates_from_trace(trace))
     if not resolved:
-        return tool_result_payload(False, f"Unknown task {task!r}")
+        return tool_result_payload(False, f"Unknown task {_js_quote(task)}")
     try:
         from .parser import _task_merge_key
         mk = _task_merge_key(resolved)
@@ -4884,11 +5018,9 @@ def generate_fingerprint_tool(findings: Optional[Sequence[dict]] = None) -> Dict
 def find_similar_investigations_tool(
     findings: Optional[Sequence[dict]] = None,
     *,
-    history: Optional[Sequence[dict]] = None,
     limit: int = 5,
 ) -> Dict[str, Any]:
-    return _planner_payload(find_similar_investigations(
-        findings, history=history, limit=limit))
+    return _planner_payload(find_similar_investigations(findings, limit=limit))
 
 
 def regression_localize_tool(
@@ -5019,7 +5151,8 @@ def dependency_trace_context(
             )
             rec["count"] += 1
             rec["weight"] += int(duration or 0)
-        preemptions = sorted(agg.values(), key=lambda r: -r["weight"])[:40]
+        # Every pair: the graph keeps the largest once it knows the task asked about.
+        preemptions = sorted(agg.values(), key=lambda r: -r["weight"])
     except Exception:
         preemptions = []
 
@@ -5164,7 +5297,6 @@ _DIST_METRIC_ALIASES = {
     "blocking": "blocking",
     "block": "blocking",
     "wait": "blocking",
-    "latency": "blocking",
     "response": "blocking",
     "priority_inheritance": "priority_inheritance",
     "priority": "priority_inheritance",
@@ -5176,10 +5308,23 @@ _DIST_METRIC_ALIASES = {
 }
 
 
+_DIST_UNSUPPORTED_METRICS = {
+    "latency",
+    "interrupt_latency",
+    "irq_latency",
+    "irq",
+    "interrupt",
+    "isr_latency",
+    "timer_latency",
+}
+
+
 def normalize_distribution_metric(metric: str, task: str = "") -> str:
-    raw = str(metric or "").strip().lower()
+    raw = re.sub(r"[-\s]", "_", str(metric or "").strip().lower())
     if raw in ("", "auto"):
         return "execution" if str(task or "").strip() else "tick"
+    if raw in _DIST_UNSUPPORTED_METRICS:
+        return ""
     return _DIST_METRIC_ALIASES.get(
         raw, "execution" if str(task or "").strip() else "tick")
 
@@ -5195,6 +5340,19 @@ def distribution_trace_context(
     kind = normalize_distribution_metric(metric, task)
     values: List[float] = []
     resolved = ""
+    if not kind:
+        return {
+            "values": [],
+            "metric": "",
+            "source": "btf",
+            "truncated": False,
+            "task": str(task or "").strip(),
+            "error": (
+                "analyze_distribution does not support interrupt latency; "
+                "use query_raw_metric with interrupt_latency, or blocking "
+                "for off-CPU wait"
+            ),
+        }
     if kind == "tick":
         times = list(getattr(trace, "tick_sti_times", None) or getattr(
             trace, "tickStiTimes", None) or [])

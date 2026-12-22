@@ -18,7 +18,7 @@ from btf_viewer_pkg._bootstrap import install  # noqa: E402
 
 install()
 
-from btf_viewer_pkg.cli import _cli_verify_run  # noqa: E402
+from btf_viewer_pkg.cli import _cli_verify_main, _cli_verify_run  # noqa: E402
 from btf_viewer_pkg.verify_rules import (  # noqa: E402
     EXIT_FAIL, EXIT_INPUT, EXIT_PASS,
     format_verification_report, parse_rules, run_verification, supported_metrics,
@@ -91,6 +91,17 @@ class RuleEvaluationTests(unittest.TestCase):
         self.assertEqual(res["results"][0]["status"], "pass")
         self.assertEqual(res["results"][0]["value"], 17.0)
 
+    def test_limit_in_another_unit_than_the_metric(self):
+        for metric, key, limit, status in (
+                ("gap_max_ns", "maximum_us", 50, "pass"),
+                ("gap_max_ns", "maximum_us", 16, "fail"),
+                ("gap_max_us", "maximum_ns", 16_000, "fail"),
+                ("gap_max_us", "maximum_ms", 0.02, "pass"),
+                ("span_ns", "minimum_s", 2, "fail"),
+                ("migrations", "maximum_us", 700, "pass")):   # no time: as it is
+            res = self._run([{"metric": metric, key: limit}])
+            self.assertEqual(res["results"][0]["status"], status, (metric, key, limit))
+
     def test_unknown_metric_and_missing_data_are_data_errors(self):
         res = self._run([
             {"metric": "no_such_metric", "max": 1},
@@ -146,7 +157,7 @@ class CliVerifyExitCodeTests(unittest.TestCase):
 
     def _args(self, rules_path, **kw):
         base = dict(trace=str(self.trace), rules=rules_path, lo=None, hi=None,
-                    strict=False, json=False, list_metrics=False)
+                    strict=False, json=False)
         base.update(kw)
         return types.SimpleNamespace(**base)
 
@@ -170,6 +181,15 @@ class CliVerifyExitCodeTests(unittest.TestCase):
         ])))
         self.assertEqual(code, 1)
 
+    def test_times_of_a_trace_in_us(self):
+        """example-2cores is in µs: 0.7 s long, gaps of some 17 µs."""
+        code, out = self._run(self._args(self._rules([
+            {"metric": "gap_max_us", "min": 5, "max": 100},
+            {"metric": "span_ns", "minimum_ms": 100, "maximum_s": 10},
+            {"metric": "migration_rate_per_s", "max": 100_000},
+        ])))
+        self.assertEqual(code, 0, out)
+
     def test_exit_2_on_bad_rules(self):
         p = self.tmp / "bad.json"
         p.write_text("{ not json", encoding="utf-8")
@@ -183,9 +203,18 @@ class CliVerifyExitCodeTests(unittest.TestCase):
         self.assertEqual(code, 2)
 
     def test_list_metrics(self):
-        code, out = self._run(self._args("x", list_metrics=True))
-        self.assertEqual(code, 0)
-        self.assertIn("trace_health", out)
+        """Needs neither a trace nor a rule file."""
+        buf = io.StringIO()
+        with redirect_stdout(buf), self.assertRaises(SystemExit) as stop:
+            _cli_verify_main(["--list-metrics"])
+        self.assertEqual(stop.exception.code, 0)
+        self.assertEqual(buf.getvalue().split(), supported_metrics())
+
+    def test_exit_2_on_a_limit_that_is_no_number(self):
+        for limit in ("high", [1], {}):
+            code, _ = self._run(self._args(self._rules([
+                {"metric": "migrations", "max": limit}])))
+            self.assertEqual(code, 2, limit)
 
     def test_json_output(self):
         code, out = self._run(self._args(

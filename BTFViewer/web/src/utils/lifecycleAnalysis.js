@@ -102,7 +102,12 @@ export function buildTaskLifecycleRows(stiEvents, taskRepr, lo = null, hi = null
     }
     row.runCount = runCount
   }
-  rows.sort((a, b) => (a.label || '').localeCompare(b.label || ''))
+  // Code-point order, as desktop sorted(key=label).
+  rows.sort((a, b) => {
+    const x = a.label || ''
+    const y = b.label || ''
+    return x < y ? -1 : x > y ? 1 : 0
+  })
   return rows
 }
 

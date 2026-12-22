@@ -342,9 +342,9 @@
                         class="stats-table-row clickable"
                         :title="`Switch to Core View and expand ${row.core}`"
                         tabindex="0"
-                        @click="emit('highlightTask', row.core)"
-                        @keydown.enter.prevent="emit('highlightTask', row.core)"
-                        @keydown.space.prevent="emit('highlightTask', row.core)"
+                        @click="emit('coreClick', row.core)"
+                        @keydown.enter.prevent="emit('coreClick', row.core)"
+                        @keydown.space.prevent="emit('coreClick', row.core)"
                       >
                         <td class="task-col" :title="String(row.core ?? '')">
                           {{ row.core }}
@@ -2254,8 +2254,14 @@
               Execution Time Per Slice{{ scopeSuffixStr }}
             </StatsSectionHeader>
             <template v-if="!execSliceCollapsed">
+              <div
+                v-if="execSliceStats.length === 0 && statsTablesComputing"
+                class="range-hint"
+              >
+                Computing execution times…
+              </div>
               <StatsEmptyHint
-                v-if="execSliceStats.length === 0"
+                v-else-if="execSliceStats.length === 0"
                 v-bind="execEmpty"
                 @clear-scope="emit('clear-scope')"
                 @clear-filter="emit('clear-filter')"
@@ -2446,7 +2452,8 @@
                 v-if="blockingStats.length === 0"
                 class="range-hint"
               >
-                {{ statsRange ? 'No off-CPU gaps fully inside cursor range' : 'Need at least 2 activations per task' }}
+                {{ statsTablesComputing ? 'Computing off-CPU gaps…'
+                  : statsRange ? 'No off-CPU gaps fully inside cursor range' : 'Need at least 2 activations per task' }}
               </div>
               <div
                 v-else
@@ -2789,6 +2796,157 @@
             </template>
           </StatsSectionBlock>
           <StatsSectionBlock
+            :section-id="'irq_latency'"
+            :order="sectionOrderIndex('irq_latency')"
+            @reorder="onSectionReorder"
+          >
+            <StatsSectionHeader
+              :section-id="'irq_latency'"
+              :collapsed="irqLatencyCollapsed"
+              :pinned="isSectionPinned('irq_latency')"
+              @toggle="toggleSectionCollapse('irq_latency')"
+              @toggle-pin="toggleSectionPin('irq_latency')"
+              @open-reference="onOpenReference"
+            >
+              Interrupt Latency{{ scopeSuffixStr }}
+            </StatsSectionHeader>
+            <template v-if="!irqLatencyCollapsed">
+              <template v-if="irqLatencyStats.length === 0">
+                <StatsEmptyHint
+                  v-bind="irqLatencyEmpty"
+                  @clear-scope="emit('clear-scope')"
+                  @clear-filter="emit('clear-filter')"
+                />
+                <div
+                  v-if="irqLatencyRejectedNote"
+                  class="range-hint irq-latency-rejected"
+                  data-testid="irq-latency-rejected"
+                >
+                  {{ irqLatencyRejectedNote }}
+                </div>
+              </template>
+              <div
+                v-else
+                class="stats-table-block"
+              >
+                <div
+                  class="stats-table-wrap"
+                  :style="{ maxHeight: tableHeight('irq_latency') + 'px' }"
+                >
+                  <table class="stats-table">
+                    <thead>
+                      <tr>
+                        <th
+                          :class="thSortClass('irq_latency', 'core')"
+                          @click="toggleTableSort('irq_latency', 'core')"
+                        >
+                          Core
+                        </th>
+                        <th
+                          :class="thSortClass('irq_latency', 'irq')"
+                          @click="toggleTableSort('irq_latency', 'irq')"
+                        >
+                          IRQ
+                        </th>
+                        <th
+                          :class="thSortClass('irq_latency', 'count')"
+                          @click="toggleTableSort('irq_latency', 'count')"
+                        >
+                          Count
+                        </th>
+                        <th
+                          :class="thSortClass('irq_latency', 'min')"
+                          @click="toggleTableSort('irq_latency', 'min')"
+                        >
+                          Min
+                        </th>
+                        <th
+                          :class="thSortClass('irq_latency', 'avg')"
+                          @click="toggleTableSort('irq_latency', 'avg')"
+                        >
+                          Avg
+                        </th>
+                        <th
+                          :class="thSortClass('irq_latency', 'p50')"
+                          @click="toggleTableSort('irq_latency', 'p50')"
+                        >
+                          p50
+                        </th>
+                        <th
+                          :class="thSortClass('irq_latency', 'p95')"
+                          @click="toggleTableSort('irq_latency', 'p95')"
+                        >
+                          p95
+                        </th>
+                        <th
+                          :class="thSortClass('irq_latency', 'p99')"
+                          @click="toggleTableSort('irq_latency', 'p99')"
+                        >
+                          p99
+                        </th>
+                        <th
+                          :class="thSortClass('irq_latency', 'max')"
+                          @click="toggleTableSort('irq_latency', 'max')"
+                        >
+                          Max
+                        </th>
+                        <th
+                          :class="thSortClass('irq_latency', 'jitter')"
+                          @click="toggleTableSort('irq_latency', 'jitter')"
+                        >
+                          Jitter
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr
+                        v-for="row in sortedIrqLatencyStats"
+                        :key="`${row.core}-${row.irq}`"
+                        class="stats-table-row clickable"
+                        :title="`Open interrupt-latency histogram for ${row.core} IRQ ${row.irq}`"
+                        tabindex="0"
+                        @click="openIrqLatencyPlot(row)"
+                        @keydown.enter.prevent="openIrqLatencyPlot(row)"
+                        @keydown.space.prevent="openIrqLatencyPlot(row)"
+                      >
+                        <td>{{ row.core }}</td>
+                        <td>{{ row.irq }}</td>
+                        <td>{{ row.count }}</td>
+                        <td>{{ formatInterruptLatencyNs(row.minNs) }}</td>
+                        <td>{{ formatInterruptLatencyNs(row.avgNs) }}</td>
+                        <td>{{ formatInterruptLatencyNs(row.p50Ns) }}</td>
+                        <td>{{ formatInterruptLatencyNs(row.p95Ns) }}</td>
+                        <td>{{ formatInterruptLatencyNs(row.p99Ns) }}</td>
+                        <td>{{ formatInterruptLatencyNs(row.maxNs) }}</td>
+                        <td>{{ formatInterruptLatencyNs(row.jitterNs) }}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <div
+                  class="stats-section-resizer"
+                  role="separator"
+                  aria-label="Resize interrupt latency table"
+                  aria-orientation="horizontal"
+                  @mousedown.prevent="onTableResizeStart('irq_latency', $event)"
+                />
+                <div
+                  class="range-hint"
+                  data-testid="irq-latency-note"
+                >
+                  Duration is ticks × 1e9 / Hz from the STI note. Jitter is Max − Min. Scope uses the trace-write marker time. Click a row to open the histogram.
+                </div>
+                <div
+                  v-if="irqLatencyRejectedNote"
+                  class="range-hint irq-latency-rejected"
+                  data-testid="irq-latency-rejected"
+                >
+                  {{ irqLatencyRejectedNote }}
+                </div>
+              </div>
+            </template>
+          </StatsSectionBlock>
+          <StatsSectionBlock
             :section-id="'inter'"
             :order="sectionOrderIndex('inter')"
             @reorder="onSectionReorder"
@@ -2809,7 +2967,7 @@
                 v-if="interArrivalStats.length === 0"
                 class="range-hint"
               >
-                Need at least 2 activations per task
+                {{ statsTablesComputing ? 'Computing inter-arrival times…' : 'Need at least 2 activations per task' }}
               </div>
               <div
                 v-else
@@ -3756,7 +3914,7 @@
                 v-else-if="preemptionRows.length === 0"
                 class="range-hint"
               >
-                {{ statsRange ? 'No preemption events in cursor range' : 'No preemption events found' }}
+                {{ statsRange ? 'No preemption events in cursor range' : 'No preemption events found (single-task or idle-only trace)' }}
               </div>
               <div
                 v-else
@@ -4692,7 +4850,7 @@
                 v-if="queueStats.length === 0"
                 class="range-hint"
               >
-                {{ statsRange ? 'No queue activity in cursor range' : 'No queue STI events in trace' }}
+                {{ statsRange ? 'No queue activity in cursor range' : 'No queue send/recv STI events in trace' }}
               </div>
               <div
                 v-else
@@ -6582,6 +6740,7 @@ import { intervalInstanceDetailRows } from '../utils/intervalAnalysis.js'
 import { EVIDENCE_GLYPH, EVIDENCE_TOOLTIP, resolveTimestampEvidence } from '../utils/evidenceNav.js'
 import { migrationRows, buildCorePairRows, summarizeMigrations, buildCoreTimeBreakdown, migrationDwellPlotPoints, migrationRatePlotPoints, migrationGapPlotPoints, pairGapPlotPoints, pairRatePlotPoints, pairPlotKey, pairMigrations, pairBouncePrefer, buildLockBounceNsSet } from '../utils/migrationAnalysis.js'
 import { dispatchLatencyRows, switchOverheadRows, concurrentCoreActiveRows, dispatchLatencyPlotPoints, switchOverheadPlotPoints, concurrencyLevelPlotPoints, collectDispatchLatencyByMk } from '../utils/schedulerSmpMetrics.js'
+import { formatInterruptLatencyNs, formatInterruptLatencyRejected, interruptLatencyRejectedCount, interruptLatencyRows, interruptLatencyPlotPoints, irqLatencyPlotKey, parseIrqLatencyPlotKey } from '../utils/irqLatency.js'
 import { coreUtilPctRows } from '../utils/traceCompare.js'
 import { renderWorkflowAnalysisHtml, collectTraceAnalysisFindings } from '../utils/workflowAnalysis.js'
 import { capStatsTableRows } from '../utils/statsLoad.js'
@@ -6628,6 +6787,7 @@ import {
   SYNC_LEVEL_SORT_ACCESSORS,
   SWITCH_OVERHEAD_SORT_ACCESSORS,
   DISPATCH_SORT_ACCESSORS,
+  IRQ_LATENCY_SORT_ACCESSORS,
   CORE_PAIR_SORT_ACCESSORS,
   LIFECYCLE_SORT_ACCESSORS,
   AFFINITY_SORT_ACCESSORS,
@@ -6678,7 +6838,10 @@ import {
   htmlUtilBarRow,
   htmlUtilSection,
   evidenceRefsFromFindings,
+  reportText,
+  setReportTaskNameReplacer,
 } from '../utils/statsHtmlReport.js'
+import { reportTextAnonymizer, traceTaskAliasMap } from '../utils/anonymizeExport.js'
 import { buildTraceHealthResult, traceHealthStatusLabel } from '../utils/traceHealth.js'
 import { buildInvestigationFindings } from '../utils/investigationFindings.js'
 import { conclusionEvidenceChains, detectBrokenReferences, traceIdentity } from '../utils/investigationNotebook.js'
@@ -6740,7 +6903,7 @@ const props = defineProps({
 })
 
 const emit = defineEmits([
-  'highlightTask', 'plotPointActivate', 'segmentJump', 'update:openPlot', 'update:sectionHeights',
+  'highlightTask', 'coreClick', 'plotPointActivate', 'segmentJump', 'update:openPlot', 'update:sectionHeights',
   'update:scopeToCursors', 'update:sectionCollapsedState', 'update:sectionPins',
   'update:sectionOrder',
   'openPairHeatmap', 'openPairChord', 'openSettings',
@@ -6794,9 +6957,18 @@ const idleCollapsed = ref(defaultSectionCollapsed('idle'))
 const syncLevelCollapsed = ref(defaultSectionCollapsed('sync_level'))
 const switchOverheadCollapsed = ref(defaultSectionCollapsed('switch_overhead'))
 const dispatchCollapsed = ref(defaultSectionCollapsed('dispatch'))
+const irqLatencyCollapsed = ref(defaultSectionCollapsed('irq_latency'))
+// Plot kinds that show the avg/σ band and variability strip — same list as
+// desktop _StatsPanel._open_plot show_variability.
+const PLOT_VARIABILITY_KINDS = new Set([
+  'exec', 'block', 'inter', 'response', 'dispatch', 'switch_overhead',
+  'irq_latency', 'activation', 'ready_gap', 'idle', 'sync_hold', 'mutex_wait',
+  'concurrency',
+])
 const affinityCollapsed = ref(defaultSectionCollapsed('affinity'))
 const periodCollapsed = ref(defaultSectionCollapsed('period'))
 const taskCoreCollapsed = ref(defaultSectionCollapsed('task_core'))
+const taskCoreSelection = ref(null)
 const waitOwnerCollapsed = ref(defaultSectionCollapsed('wait_owner'))
 const taskHealthCollapsed = ref(defaultSectionCollapsed('task_health'))
 const responseCollapsed = ref(defaultSectionCollapsed('response'))
@@ -6855,6 +7027,7 @@ const SECTION_COLLAPSE_REFS = {
   exec: execSliceCollapsed,
   block: blockingCollapsed,
   dispatch: dispatchCollapsed,
+  irq_latency: irqLatencyCollapsed,
   inter: interArrivalCollapsed,
   preemption: preemptionCollapsed,
   priority: priorityCollapsed,
@@ -7131,9 +7304,12 @@ function resolveStatsEmpty({
   }
   if (needsSti) {
     const p = emptyStateParts('stats_needs_sti')
+    const message = statsRange.value
+      ? (scopedMessage || fullMessage)
+      : (fullMessage || scopedMessage)
     return {
       ...p,
-      message: scopedMessage || fullMessage || p.message,
+      message: message || p.message,
     }
   }
   if (needsMulticore && !statsRange.value) {
@@ -7186,11 +7362,14 @@ watch(pinnedSet, (pins) => {
 const workerExecRows = ref([])
 const workerBlockRows = ref([])
 const workerInterRows = ref([])
-const workerTaskCpuNs = ref(null)
+/** Task CPU times in the cursor range: { total, times }. */
+const workerTaskCpu = ref(null)
+const statsTablesComputing = ref(false)
 const preemptionRows = ref([])
 const preemptionTruncated = ref(false)
 const preemptionComputing = ref(false)
 let _statsRefreshTimer = null
+let _statsGen = 0
 let _preemptionGen = 0
 
 function formatStatsRow(row, scale) {
@@ -7215,33 +7394,36 @@ function formatStatsRow(row, scale) {
   }
 }
 
-async function refreshStatsTables() {
-  const tr = props.trace
-  if (!tr?.segStore) {
-    workerExecRows.value = []
-    workerBlockRows.value = []
-    workerInterRows.value = []
-    workerTaskCpuNs.value = null
-    return
-  }
+function clearStatsTables() {
+  workerExecRows.value = []
+  workerBlockRows.value = []
+  workerInterRows.value = []
+  workerTaskCpu.value = null
+}
 
+async function refreshStatsTables() {
+  const gen = ++_statsGen
+  const tr = props.trace
+  const r = statsRange.value
   const wantExec = !execSliceCollapsed.value
   const wantBlock = !blockingCollapsed.value
   const wantInter = !interArrivalCollapsed.value
-  if (!wantExec && !wantBlock && !wantInter) {
-    workerExecRows.value = []
-    workerBlockRows.value = []
-    workerInterRows.value = []
+  // For the full trace, Top Tasks has the times at hand.
+  const wantCpu = !!r && !tasksCollapsed.value
+  if (!tr?.segStore || !(wantExec || wantBlock || wantInter || wantCpu)) {
+    clearStatsTables()
+    statsTablesComputing.value = false
     return
   }
 
-  const r = statsRange.value
   const lo = r?.lo ?? null
   const hi = r?.hi ?? null
   const totalNs = r ? (r.hi - r.lo) : (tr.timeMax - tr.timeMin)
   const scale = tr.timeScale
 
-  let data = await requestStatsCompute({ lo, hi, wantExec, wantBlock, wantInter })
+  let data = await requestStatsCompute(tr, { lo, hi, wantExec, wantBlock, wantInter })
+  // Another trace, range or set of sections has been asked for meanwhile.
+  if (gen !== _statsGen) return
 
   if (!data) {
     const result = computeStatsTables(tr.segStore, {
@@ -7277,7 +7459,8 @@ async function refreshStatsTables() {
     workerInterRows.value = data.inter.map(row => formatStatsRow(row, scale))
   } else if (!wantInter) workerInterRows.value = []
 
-  if (data.taskCpuNs) workerTaskCpuNs.value = data.taskCpuNs
+  workerTaskCpu.value = r ? { total: totalNs, times: data.taskCpuNs } : null
+  statsTablesComputing.value = false
 }
 
 function schedulePreemptionRefresh() {
@@ -7311,6 +7494,7 @@ function schedulePreemptionRefresh() {
 function scheduleStatsRefresh() {
   if (props.statsPaused) return
   clearTimeout(_statsRefreshTimer)
+  statsTablesComputing.value = true
   _statsRefreshTimer = setTimeout(() => { refreshStatsTables() }, 120)
 }
 
@@ -7448,6 +7632,7 @@ const tableSort = ref({
   exec: defaultStatsTableSort(),
   block: defaultStatsTableSort(),
   dispatch: defaultStatsTableSort(),
+  irq_latency: defaultStatsTableSort(),
   inter: defaultStatsTableSort(),
   health: defaultStatsTableSort(),
   preemption: defaultStatsTableSort(),
@@ -7587,6 +7772,7 @@ function onTableResizeEnd() {
 
 onBeforeUnmount(() => {
   clearTimeout(_statsRefreshTimer)
+  _statsGen++
   _preemptionGen++
   onTableResizeEnd()
 })
@@ -7615,6 +7801,11 @@ const syncLevelEmpty = computed(() => resolveStatsEmpty({
 const dispatchEmpty = computed(() => resolveStatsEmpty({
   scopedMessage: 'No dispatch samples in cursor range (needs STI resume Name[id] or task create → first run)',
   fullMessage: 'No dispatch samples — needs STI task resume Name[id] (vTaskResume) or create→first-run pairs',
+  needsSti: true,
+}))
+const irqLatencyEmpty = computed(() => resolveStatsEmpty({
+  scopedMessage: 'No interrupt_latency STI samples in cursor range',
+  fullMessage: 'No interrupt_latency STI samples in this trace',
   needsSti: true,
 }))
 
@@ -7647,6 +7838,7 @@ function openSymptom(card) {
     migrations: migrationCollapsed,
     period: periodCollapsed,
     dispatch: dispatchCollapsed,
+    irq_latency: irqLatencyCollapsed,
     mutex_block: mutexBlockCollapsed,
     deadline: deadlineCollapsed,
     anomalies: anomaliesCollapsed,
@@ -7663,6 +7855,7 @@ watch(() => props.trace, (tr) => {
   if (tr) {
     symptomGuideOpen.value = false
   }
+  taskCoreSelection.value = null
 }, { immediate: true })
 
 const scopeSuffixStr = computed(() => scopeSuffix(statsRange.value))
@@ -7757,10 +7950,11 @@ const mutexWaitRows = computed(() => {
   const tr = props.trace
   if (!tr) return []
   const r = statsRange.value
-  return pairMutexWaits(harvestMutexHolds(tr, r?.lo ?? null, r?.hi ?? null))
+  return pairMutexWaits(harvestMutexHolds(tr, r?.lo ?? null, r?.hi ?? null), undefined, tr.timeScale)
 })
 const anomalyRows = computed(() => detectTimelineAnomalies(
   uxEvents.value, 12, mutexWaitRows.value, props.analysisSettings?.taskDeadlines || {},
+  props.trace?.timeScale,
 ))
 const sortedAnomalyRows = computed(() =>
   sortStatsRows(anomalyRows.value, tableSort.value.anomalies, ANOMALY_SORT_ACCESSORS))
@@ -7857,7 +8051,7 @@ const waitOwnerModel = computed(() => {
   const tr = props.trace
   if (!tr) return { tasks: [], cells: {} }
   const r = statsRange.value
-  return waiterOwnerMatrix(pairMutexWaits(harvestMutexHolds(tr, r?.lo ?? null, r?.hi ?? null)))
+  return waiterOwnerMatrix(pairMutexWaits(harvestMutexHolds(tr, r?.lo ?? null, r?.hi ?? null), undefined, tr.timeScale))
 })
 const sortedWaitOwnerTasks = computed(() => {
   const tasks = waitOwnerModel.value.tasks || []
@@ -7927,7 +8121,6 @@ function onTaskCoreCellClick(row, core) {
   })
 }
 
-const taskCoreSelection = ref(null)
 const taskCoreSelectionLabel = computed(() => {
   const s = taskCoreSelection.value
   if (!s?.mk) return 'Select a cell for investigation actions'
@@ -8255,11 +8448,11 @@ const analysisFindings = computed(() => {
 const topTasks = computed(() => {
   const tr = props.trace
   if (!tr) return []
-  const r = statsRange.value
-  const total = r ? (r.hi - r.lo) : (tr.timeMax - tr.timeMin)
+  // Until the range's times are there, the full trace's with its own total.
+  const { total, times } = (statsRange.value && workerTaskCpu.value)
+    || { total: tr.timeMax - tr.timeMin, times: tr.taskCpuNs || [] }
   if (total <= 0) return []
-  const source = (r && workerTaskCpuNs.value) ? workerTaskCpuNs.value : (tr.taskCpuNs || [])
-  return source.slice(0, 10).map(([mk, t]) => ({
+  return times.slice(0, 10).map(([mk, t]) => ({
     mk,
     name: taskDisplayName(taskReprGet(tr, mk) || mk),
     pct: 100.0 * t / total,
@@ -8683,6 +8876,24 @@ const dispatchLatencyStats = computed(() => {
 const sortedDispatchLatencyStats = computed(() =>
   sortStatsRows(dispatchLatencyStats.value, tableSort.value.dispatch, DISPATCH_SORT_ACCESSORS))
 
+const irqLatencyStats = computed(() => {
+  const tr = props.trace
+  if (!tr) return []
+  const r = statsRange.value
+  return interruptLatencyRows(tr, r?.lo ?? null, r?.hi ?? null)
+})
+
+const irqLatencyRejectedNote = computed(() => {
+  const tr = props.trace
+  if (!tr) return ''
+  const r = statsRange.value
+  return formatInterruptLatencyRejected(
+    interruptLatencyRejectedCount(tr, r?.lo ?? null, r?.hi ?? null))
+})
+
+const sortedIrqLatencyStats = computed(() =>
+  sortStatsRows(irqLatencyStats.value, tableSort.value.irq_latency, IRQ_LATENCY_SORT_ACCESSORS))
+
 const coreAffinityRows = computed(() => {
   const tr = props.trace
   if (!tr?.stiEvents?.length) return []
@@ -8857,6 +9068,17 @@ function jumpToSegment(mk, kind, findMax) {
     seg = findExtremeInterArrivalSegment(segs, lo, hi, findMax)
   }
   if (seg) activateExtremeSegment(mk, kind, seg, findMax)
+}
+
+function openIrqLatencyPlot(row) {
+  if (!row) return
+  openPlotRef.value = {
+    kind: 'irq_latency',
+    mk: irqLatencyPlotKey(row.core, row.irq),
+    core: row.core,
+    irq: row.irq,
+  }
+  selectedPlotPoint.value = -1
 }
 
 function jumpToDispatchExtreme(row, findMax) {
@@ -9225,6 +9447,32 @@ function _buildDispatchPlot(trace, mk, range) {
   }
 }
 
+function _buildIrqLatencyPlot(trace, key, range) {
+  const parsed = parseIrqLatencyPlotKey(key)
+  if (!parsed || !trace) return null
+  const suffix = scopeSuffix(range)
+  const lo = range?.lo ?? null
+  const hi = range?.hi ?? null
+  const rawPoints = interruptLatencyPlotPoints(trace, parsed.core, parsed.irq, lo, hi)
+  if (!rawPoints.length) return null
+  const points = rawPoints.map((pt, index) => ({
+    index,
+    xNs: pt.xNs,
+    yValue: pt.yValue,
+    payload: pt.payload,
+    label: `${parsed.core} IRQ ${parsed.irq}: interrupt latency ${formatTime(pt.yValue, trace.timeScale)} at marker ${formatTime(pt.xNs, trace.timeScale)}`,
+  }))
+  return {
+    kind: 'irq_latency',
+    mk: key,
+    core: parsed.core,
+    irq: parsed.irq,
+    title: `${parsed.core} IRQ ${parsed.irq} — Interrupt Latency${suffix}`,
+    color: coreColor(parsed.core),
+    points,
+  }
+}
+
 function _buildSwitchOverheadPlot(trace, core, range) {
   const suffix = scopeSuffix(range)
   const lo = range?.lo ?? null
@@ -9402,6 +9650,9 @@ const plotData = computed(() => {
   if (open.kind === 'switch_overhead') {
     return _buildSwitchOverheadPlot(props.trace, open.core || open.mk, range)
   }
+  if (open.kind === 'irq_latency') {
+    return _buildIrqLatencyPlot(props.trace, open.mk, range)
+  }
   if (open.kind === 'concurrency') {
     return _buildConcurrencyPlot(props.trace, open.activeCores ?? open.mk, range)
   }
@@ -9555,7 +9806,7 @@ function _buildMutexWaitPlot(trace, mk, objKey, range) {
   const suffix = scopeSuffix(range)
   const lo = range?.lo ?? null
   const hi = range?.hi ?? null
-  const waits = pairMutexWaits(harvestMutexHolds(trace, lo, hi))
+  const waits = pairMutexWaits(harvestMutexHolds(trace, lo, hi), undefined, trace.timeScale)
   const rawPoints = mutexWaitPlotPoints(waits, mk, objKey)
   if (!rawPoints.length) return null
   const repr = trace.taskRepr.get(mk) || mk
@@ -9756,16 +10007,21 @@ const scatterModel = computed(() => {
   const transform = value => isTagValue ? tagTransform(value, preferences) : value
   const inverse = value => isTagValue ? tagInverse(value, preferences) : value
   if (isTagValue) [yMin, yMax] = tagAxisBounds(ys, preferences)
-  else yMax = Math.max(1, ...ys)
+  else {
+    // Floor only an all-zero series; sub-unit samples (e.g. interrupt latency
+    // in a us-scale trace) keep their own range.
+    const yPeak = Math.max(...ys)
+    yMax = yPeak > 0 ? yPeak : 1
+  }
   const ySpan = transform(yMax) - transform(yMin)
   const xSpan = Math.max(1, x1 - x0)
   const plotW = width - margin.left - margin.right
   const plotH = height - margin.top - margin.bottom
   const summary = _summarizeNumericSamples(ys)
-  const showVariability = ['exec', 'block', 'inter', 'dispatch', 'switch_overhead'].includes(plot.kind)
+  const showVariability = PLOT_VARIABILITY_KINDS.has(plot.kind)
   const yFormat = plot.kind === 'tag'
     ? (v) => formatTagValue(v)
-    : (v) => formatTime(Math.round(v), props.trace.timeScale)
+    : (v) => formatTime(yMax < 10 ? v : Math.round(v), props.trace.timeScale)
 
   const scaleX = value => margin.left + ((value - x0) / xSpan) * plotW
   const scaleY = value => margin.top + plotH - ((transform(value) - transform(yMin)) / ySpan) * plotH
@@ -9903,7 +10159,7 @@ const histogramModel = computed(() => {
     formatValue,
     valueAsTime: !isTagPlot,
     color: plot.color,
-    showVariability: ['exec', 'block', 'inter', 'dispatch', 'switch_overhead'].includes(plot.kind),
+    showVariability: PLOT_VARIABILITY_KINDS.has(plot.kind),
   })
 })
 
@@ -9993,31 +10249,8 @@ function _trimTimePad(v) {
   return frac ? `${m[1]}.${frac}${m[3]}` : `${m[1]}${m[3]}`
 }
 
-// Set by exportHtml() for the duration of a report build; identity otherwise.
-// Aliases task names to Task-N for a shareable export (mirrors desktop
-// `report --anonymize`).
-let _exportAnonFn = v => v
-
-function buildExportAnonymizer(tr, on) {
-  if (!on || !tr) return v => v
-  const names = new Set()
-  for (const raw of (tr.taskRepr?.values?.() || [])) {
-    const p = parseTaskName(String(raw))
-    if (p.name && p.name !== 'TICK' && !isIdleTaskName(p.name)) names.add(p.name)
-  }
-  const sorted = [...names].sort()
-  const amap = new Map(sorted.map((n, i) => [n, `Task-${i + 1}`]))
-  const ordered = [...names].sort((a, b) => b.length - a.length)
-  return v => {
-    let s = String(v ?? '')
-    if (!s) return s
-    for (const n of ordered) if (s.includes(n)) s = s.split(n).join(amap.get(n))
-    return s
-  }
-}
-
 function _htmlCell(v) {
-  return _trimTimePad(_exportAnonFn(String(v ?? '')))
+  return _trimTimePad(reportText(v))
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -10585,9 +10818,23 @@ function _renderDeadlineReportHtml(suffix) {
     <tbody>${cvBody}</tbody></table></section>`
 }
 
+/** Statistics report download. Anonymized, every task name in it becomes a
+ *  stable Task-N alias (mirrors desktop `report --anonymize`). */
 function exportHtml({ returnHtml = false, anonymize = false } = {}) {
+  const anon = anonymize || exportAnon.value
+  setReportTaskNameReplacer(anon ? reportTextAnonymizer(traceTaskAliasMap(props.trace)) : null)
+  let html
+  try {
+    html = _buildReportHtml()
+  } finally {
+    setReportTaskNameReplacer(null)
+  }
+  if (!returnHtml) _downloadText(`statistics-${_stamp()}.html`, html, 'text/html;charset=utf-8')
+  return html
+}
+
+function _buildReportHtml() {
   const tr = props.trace
-  _exportAnonFn = buildExportAnonymizer(tr, anonymize || exportAnon.value)
   const r = statsRange.value
   const suffix = scopeSuffixStr.value
   const execReportRows = _execSliceRowsForReport(tr, r)
@@ -10634,11 +10881,7 @@ function exportHtml({ returnHtml = false, anonymize = false } = {}) {
   const migTotal = migReportRows.reduce((s, row) => s + (Number(row.migrations) || 0), 0)
   const migHtml = _migrationCountHtml(migReportRows, migTotal, suffix, migrationGapBaselineNote(tr, lo, hi))
 
-  const findings = (analysisFindings.value || []).map(f => (
-    exportAnon.value
-      ? { ...f, title: _exportAnonFn(f.title || ''), text: _exportAnonFn(f.text || '') }
-      : f
-  ))
+  const findings = analysisFindings.value || []
   const analysisHtml = renderWorkflowAnalysisHtml(findings, suffix)
   const _healthFmt = ns => formatTime(ns, tr.timeScale)
   const traceHealthResult = buildTraceHealthResult(tr, lo, hi, _healthFmt)
@@ -11061,15 +11304,38 @@ function exportHtml({ returnHtml = false, anonymize = false } = {}) {
             `<tr><td>${_htmlCell(r.label)}</td><td>${r.activations}</td>` +
             `<td>${_htmlCell(r.min)}</td><td>${_htmlCell(r.avg)}</td><td>${_htmlCell(r.max)}</td>` +
             `<td>${_htmlCell(r.jitter)}</td><td>${_htmlCell(r.stddev)}</td>` +
-            `<td>${_htmlCell(r.p95)}</td><td>${_htmlCell(r.p99)}</td></tr>`
+            `<td>${_htmlCell(r.p50)}</td><td>${_htmlCell(r.p95)}</td><td>${_htmlCell(r.p99)}</td></tr>`
           ).join('')
-        : '<tr><td colspan="9" class="empty">No dispatch samples (needs STI resume Name[id] or create→first-run)</td></tr>'
+        : '<tr><td colspan="10" class="empty">No dispatch samples (needs STI resume Name[id] or create→first-run)</td></tr>'
       return `<section class="report-card"><h2>Dispatch / Scheduling Latency${_htmlCell(suffix)}</h2>` +
         '<p class="detail-note">Ready from STI resume / create; sync wakes not attributed.</p>' +
         '<table><thead><tr><th>Task</th><th>Activations</th><th>Min</th><th>Avg</th>' +
-        '<th>Max</th><th>Jitter</th><th>σ</th><th>p95</th><th>p99</th></tr></thead>' +
+        '<th>Max</th><th>Jitter</th><th>σ</th><th>p50</th><th>p95</th><th>p99</th></tr></thead>' +
         `<tbody>${body}</tbody></table>` +
         `${_noteP(dispatchSourceNote(tr, collectDispatchLatencyByMk(tr, lo, hi)))}</section>`
+    })()}
+    ${(() => {
+      const rows = interruptLatencyRows(tr, lo, hi)
+      const rejectedNote = formatInterruptLatencyRejected(
+        interruptLatencyRejectedCount(tr, lo, hi))
+      const body = rows.length
+        ? rows.map(r =>
+            `<tr><td>${_htmlCell(r.core)}</td><td>${r.irq}</td><td>${r.count}</td>` +
+            `<td>${_htmlCell(formatInterruptLatencyNs(r.minNs))}</td>` +
+            `<td>${_htmlCell(formatInterruptLatencyNs(r.avgNs))}</td>` +
+            `<td>${_htmlCell(formatInterruptLatencyNs(r.p50Ns))}</td>` +
+            `<td>${_htmlCell(formatInterruptLatencyNs(r.p95Ns))}</td>` +
+            `<td>${_htmlCell(formatInterruptLatencyNs(r.p99Ns))}</td>` +
+            `<td>${_htmlCell(formatInterruptLatencyNs(r.maxNs))}</td>` +
+            `<td>${_htmlCell(formatInterruptLatencyNs(r.jitterNs))}</td></tr>`
+          ).join('')
+        : '<tr><td colspan="10" class="empty">No interrupt_latency STI samples</td></tr>'
+      return `<section class="report-card"><h2>Interrupt Latency${_htmlCell(suffix)}</h2>` +
+        '<p class="detail-note">Deadline-to-handler latency from STI notes. The marker time is the later trace write, not interrupt entry.</p>' +
+        (rejectedNote ? `<p class="detail-note">${_htmlCell(rejectedNote)}</p>` : '') +
+        '<table><thead><tr><th>Core</th><th>IRQ</th><th>Count</th><th>Min</th>' +
+        '<th>Avg</th><th>p50</th><th>p95</th><th>p99</th><th>Max</th><th>Jitter</th></tr></thead>' +
+        `<tbody>${body}</tbody></table></section>`
     })()}
     ${_renderHtmlTableReport(`Inter-Arrival Time${suffix}`, interReportRows)}
     ${(() => {
@@ -11299,11 +11565,7 @@ function exportHtml({ returnHtml = false, anonymize = false } = {}) {
     reportClass: 'report-wide',
   })
 
-  const finalHtml = htmlApplyCollapsibleToc(html, true, STATS_TOC_GROUPS)
-  _exportAnonFn = v => v
-  if (returnHtml) return finalHtml
-  _downloadText(`statistics-${_stamp()}.html`, finalHtml, 'text/html;charset=utf-8')
-  return finalHtml
+  return htmlApplyCollapsibleToc(html, true, STATS_TOC_GROUPS)
 }
 
 // ---- Range statistics (from 2+ cursor positions) -----------------------
@@ -11379,11 +11641,14 @@ watch(() => props.cursors, (cursors) => {
 
 watch(() => props.trace, () => {
   clearScrollTailPin()
+  // Never show one trace's rows under another's name.
+  _statsGen++
+  clearStatsTables()
   scheduleStatsRefresh()
 }, { immediate: true })
 
 watch(
-  [statsRange, execSliceCollapsed, blockingCollapsed, interArrivalCollapsed, scopeToCursorsModel, () => props.statsPaused],
+  [statsRange, tasksCollapsed, execSliceCollapsed, blockingCollapsed, interArrivalCollapsed, scopeToCursorsModel, () => props.statsPaused],
   () => {
     if (props.statsPaused) return
     scheduleStatsRefresh()
@@ -11715,6 +11980,12 @@ defineExpose({
 
 .chevron.collapsed {
   transform: rotate(-90deg);
+}
+
+/* Desktop parity: malformed-note warning uses the same amber (#D97706). */
+.range-hint.irq-latency-rejected {
+  color: #D97706;
+  opacity: 1;
 }
 
 .range-hint {

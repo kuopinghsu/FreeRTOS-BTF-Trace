@@ -23,28 +23,30 @@ def _svg_sans_family() -> str:
         return "Arial"
 
 _PARTICIPANT_RE = re.compile(
-    r"^participant\s+(\S+)(?:\s+as\s+(.+))?$", re.IGNORECASE
+    r"^(?:participant|actor)\s+(\S+)(?:\s+as\s+(.+))?$", re.IGNORECASE
 )
+# The sender is the shortest match, so the arrow of ``H-->>L`` keeps its dashes;
+# ``+`` / ``-`` before the receiver (activation marks) are not part of its name.
 _ARROW_RE = re.compile(
-    r"^(\S+)\s*(-->>|->>|->|--x|-x|-->)\s*(\S+)\s*:\s*(.*)$"
+    r"^(\S+?)\s*(-->>|->>|->|--x|-x|-->)\s*[+-]?([^\s+\->:]\S*)\s*:\s*(.*)$"
 )
 _NOTE_RE = re.compile(
     r"^Note\s+(?:over|left of|right of)\s+([^:]+):\s*(.*)$", re.IGNORECASE
 )
+# A flowchart line is ``node (link node)*``. A label may be quoted
+# (``A["SM[46]"]``) and a square one may hold a task id (``A[SM[46]]``).
 _NODE_RE = re.compile(
-    r"^([A-Za-z0-9_]+)\s*(?:"
-    r"\[([^\]]+)\]|\(([^\)]+)\)|\{\{([^}]+)\}\}|\{([^}]+)\})?\s*$"
+    r"([A-Za-z0-9_]+)\s*(?:"
+    r'\[("[^"]*"|(?:[^\[\]]|\[[^\[\]]*\])+|[^\]]+)\]'
+    r'|\(("[^"]*"|[^\)]+)\)'
+    r'|\{\{("[^"]*"|[^}]+)\}\}'
+    r'|\{("[^"]*"|[^}]+)\})?\s*'
 )
 # Supports A --> B, A -->|lab| B, and A -- lab --> B (models often emit the last).
-_EDGE_RE = re.compile(
-    r"^([A-Za-z0-9_]+)\s*(?:\[([^\]]+)\]|\(([^\)]+)\))?"
-    r"\s*(?:"
-    r"-->\|([^|]+)\|"
-    r"|--\s+(.+?)\s+-->"
-    r"|-->"
-    r")"
-    r"\s*([A-Za-z0-9_]+)\s*(?:\[([^\]]+)\]|\(([^\)]+)\))?\s*$"
+_LINK_RE = re.compile(
+    r"(?:(?:-->|-\.->|==>|---)(?:\s*\|([^|]+)\|)?|--\s+(.+?)\s+-->)\s*"
 )
+_BREAK_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
 _JUMP_RE = re.compile(r"jump:([0-9]+(?:\.[0-9]+)?)")
 # Graph node ids (F, E0, C3, H1, S0) — not timeline targets.
 _GRAPH_NODE_ID_RE = re.compile(r"^[A-Za-z]\d{0,3}$")
@@ -128,6 +130,39 @@ def _svg_arrowhead(x1: float, y1: float, x2: float, y2: float, color: str, size:
     )
 
 
+def _plain_label(text: Optional[str]) -> str:
+    """A label without its quotes and line-break tags."""
+    s = (text or "").strip()
+    if len(s) >= 2 and s[0] == s[-1] == '"':
+        s = s[1:-1]
+    return _BREAK_RE.sub(" ", s).strip()
+
+
+def _flow_line(line: str) -> Tuple[List[Tuple[str, str]], List[str]]:
+    """``(nodes, links)`` of one flowchart line: ``(id, label)`` pairs and the
+    label of the link after each of them. Two empty lists when it is neither."""
+    nodes: List[Tuple[str, str]] = []
+    links: List[str] = []
+    pos = 0
+    while True:
+        nm = _NODE_RE.match(line, pos)
+        if not nm:
+            return [], []
+        label = nm.group(2) or nm.group(3) or nm.group(4) or nm.group(5)
+        nodes.append((nm.group(1), _plain_label(label)))
+        pos = nm.end()
+        if pos >= len(line):
+            break
+        lm = _LINK_RE.match(line, pos)
+        if not lm:
+            return [], []
+        links.append(_plain_label(lm.group(1) or lm.group(2)))
+        pos = lm.end()
+    if not links and nodes[0] == ("end", ""):
+        return [], []  # closes a subgraph
+    return nodes, links
+
+
 def extract_mermaid_fences(text: str) -> List[str]:
     """Return mermaid code bodies from fenced blocks."""
     out: List[str] = []
@@ -175,20 +210,11 @@ def mermaid_link_targets(source: str) -> List[Tuple[str, str]]:
             continue
         pm = _PARTICIPANT_RE.match(s)
         if pm:
-            _add_hl(pm.group(2) or pm.group(1) or "")
+            _add_hl(_plain_label(pm.group(2)) or pm.group(1) or "")
             continue
-        em = _EDGE_RE.match(s)
-        if em:
-            # Prefer display labels; bare ids (F, C0) are not timeline targets.
-            _add_hl(em.group(2) or em.group(3) or "")
-            _add_hl(em.group(7) or em.group(8) or "")
-            continue
-        nm = _NODE_RE.match(s)
-        if nm:
-            _add_hl(
-                nm.group(2) or nm.group(3) or nm.group(4)
-                or nm.group(5) or ""
-            )
+        # Prefer display labels; bare ids (F, C0) are not timeline targets.
+        for _nid, label in _flow_line(s)[0]:
+            _add_hl(label)
     return found
 
 
@@ -313,20 +339,19 @@ def mermaid_block_html(
     if as_img:
         png = _svg_to_png_bytes(svg, fill=mermaid_palette(is_dark)["bg"])
         if png:
-            raw, iw, ih = png
+            raw, iw, _ih = png
             b64 = base64.b64encode(raw).decode("ascii")
             fig = (
+                # No height: Qt then keeps the shape of a picture wider than
+                # the chat (its max-width narrows the width only).
                 f'<img class="ai-mermaid-img" alt="mermaid diagram" '
-                f'width="{iw}" height="{ih}" '
+                f'width="{iw}" '
                 f'src="data:image/png;base64,{b64}">'
             )
         else:
             b64 = base64.b64encode(svg.encode("utf-8")).decode("ascii")
             wm = re.search(r'\bwidth="(\d+(?:\.\d+)?)"', svg)
-            hm = re.search(r'\bheight="(\d+(?:\.\d+)?)"', svg)
-            size_attr = ""
-            if wm and hm:
-                size_attr = f' width="{wm.group(1)}" height="{hm.group(1)}"'
+            size_attr = f' width="{wm.group(1)}"' if wm else ""
             fig = (
                 f'<img class="ai-mermaid-img" alt="mermaid diagram"{size_attr} '
                 f'src="data:image/svg+xml;base64,{b64}">'
@@ -390,19 +415,21 @@ def _parse_sequence(source: str) -> Tuple[List[Tuple[str, str]], Dict[str, int],
             continue
         pm = _PARTICIPANT_RE.match(line)
         if pm:
-            _ensure(pm.group(1), pm.group(2))
+            _ensure(pm.group(1), _plain_label(pm.group(2)))
             continue
         am = _ARROW_RE.match(line)
         if am:
             _ensure(am.group(1))
             _ensure(am.group(3))
-            rows.append(("arrow", am.group(1), am.group(3), am.group(2), am.group(4).strip()))
+            rows.append(("arrow", am.group(1), am.group(3), am.group(2), _plain_label(am.group(4))))
             continue
         nm = _NOTE_RE.match(line)
         if nm:
             who = nm.group(1).split(",")[0].strip()
+            if not who:
+                continue
             _ensure(who)
-            rows.append(("note", who, nm.group(2).strip()))
+            rows.append(("note", who, _plain_label(nm.group(2))))
     return participants, index, rows
 
 
@@ -534,22 +561,11 @@ def _parse_flowchart(
             continue
         if line.startswith("%%") or line.lower().startswith("style "):
             continue
-        em = _EDGE_RE.match(line)
-        if em:
-            _add_node(em.group(1), em.group(2) or em.group(3))
-            _add_node(em.group(6), em.group(7) or em.group(8))
-            edges.append((
-                em.group(1),
-                em.group(6),
-                (em.group(4) or em.group(5) or "").strip(),
-            ))
-            continue
-        nm = _NODE_RE.match(line)
-        if nm:
-            _add_node(
-                nm.group(1),
-                nm.group(2) or nm.group(3) or nm.group(4) or nm.group(5),
-            )
+        found, links = _flow_line(line)
+        for nid, label in found:
+            _add_node(nid, label)
+        for i, label in enumerate(links):
+            edges.append((found[i][0], found[i + 1][0], label))
     return nodes, order, edges
 
 

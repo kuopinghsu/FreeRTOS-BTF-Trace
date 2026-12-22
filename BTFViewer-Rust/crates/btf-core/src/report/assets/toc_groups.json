@@ -1,0 +1,73 @@
+[
+ [
+  "Overview and Findings",
+  [
+   "Performance Overview",
+   "Analysis Scope",
+   "Evidence Refs",
+   "Analysis Findings",
+   "Trace Health Check",
+   "Investigation",
+   "Trace Metadata"
+  ]
+ ],
+ [
+  "CPU and Scheduling",
+  [
+   "Core Utilization",
+   "Trace Health (TICK)",
+   "Core Time Breakdown",
+   "Concurrent Core Active Distribution",
+   "Switch Reason Breakdown",
+   "Scheduling Load Over Time",
+   "Kernel Switch Overhead",
+   "Idle Analysis",
+   "Top Tasks by CPU"
+  ]
+ ],
+ [
+  "Migrations and Core Affinity",
+  [
+   "Core Migration Count",
+   "Core-Pair Migration Summary",
+   "Core Affinity",
+   "Task × Core",
+   "Core Utilization Over Time",
+   "Task Lifecycle",
+   "Deadlines / CPU budget",
+   "Task Health"
+  ]
+ ],
+ [
+  "Timing, Latency and Jitter",
+  [
+   "Investigate Anomalies",
+   "Execution Time Per Slice",
+   "Off-CPU Gap",
+   "Dispatch / Scheduling Latency",
+   "Interrupt Latency",
+   "Inter-Arrival Time",
+   "Fitted Periodic Deviation",
+   "Ready-Gap (Starvation)",
+   "Period / Jitter",
+   "Response Time",
+   "Unified Jitter"
+  ]
+ ],
+ [
+  "Synchronization and Custom Events",
+  [
+   "Preemption Chain Analysis",
+   "Preemption Matrix",
+   "Priority Inheritance",
+   "Mutex / Semaphore",
+   "Waiter × Owner",
+   "Mutex Blocking",
+   "Queue",
+   "Queue Backlog / Semaphore Level",
+   "Interval Analysis",
+   "Tag Analysis",
+   "Statistics Notes"
+  ]
+ ]
+]

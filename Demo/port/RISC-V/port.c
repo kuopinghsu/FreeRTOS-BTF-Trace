@@ -46,6 +46,33 @@ size_t   xTaskReturnAddress = ( size_t ) portTASK_RETURN_ADDRESS;
 
 extern void xPortStartFirstTask( void );
 
+#if configBTF_IRQ_LATENCY
+/* Direct-mode handler calls this after saving context, before re-arming MTIP.
+ * Endpoints are the low 32 bits of the shared mtime/mtimecmp clock, the same
+ * width as xGetCycles(). The sample is captured before trace-lock acquisition;
+ * log time is intentionally later. Elapsed ticks are computed later with
+ * unsigned 32-bit subtraction so a counter wrap remains correct. */
+typedef struct {
+    UBaseType_t deadline;
+    UBaseType_t entry;
+} PortIRQSample;
+
+static uint32_t prvReadTimer32( uintptr_t uxAddress )
+{
+    return *( volatile uint32_t * ) uxAddress;
+}
+
+/* Each field is one XLEN word, so the ABI returns them in a0/a1. */
+PortIRQSample xPortCaptureTimerLatency( void )
+{
+    const uint32_t ulEntry = prvReadTimer32( ( uintptr_t ) configMTIME_BASE_ADDRESS );
+    const uintptr_t uxCompare = ( uintptr_t ) configMTIMECMP_BASE_ADDRESS
+                              + 8UL * ( uintptr_t ) portGET_CORE_ID();
+    const uint32_t ulDeadline = prvReadTimer32( uxCompare );
+    return ( PortIRQSample ) { ulDeadline, ulEntry };
+}
+#endif
+
 /* ====================================================================
  * SINGLE-CORE  (configNUMBER_OF_CORES == 1 or not defined)
  * ==================================================================== */
@@ -231,6 +258,9 @@ typedef struct
 } ISRLock_t;
 
 static ISRLock_t xISRLock = { 0u, 0u };
+/* 0/1 lock word. amoswap always writes the new value, so it cannot be used
+ * on the owner-id field: a losing hart would overwrite the real owner. */
+static volatile uint32_t xISRLockRaw = 0u;
 
 /* The task lock must be RECURSIVE (per-core reference-counted) because
  * the FreeRTOS SMP V11 kernel acquires it in two nested ways:
@@ -318,17 +348,8 @@ void vPortGetISRLock( void )
     }
     else
     {
-        /* Spin until the lock is free, then claim it with an AMO. */
-        uint32_t prev;
-        do {
-            while( xISRLock.owner != 0u )
-                __asm__ volatile( "" ::: "memory" );
-            __asm__ volatile(
-                "amoswap.w.aqrl %0, %2, (%1)"
-                : "=r"( prev )
-                : "r"( &xISRLock.owner ), "r"( id )
-                : "memory" );
-        } while( prev != 0u );
+        prvSpinLockRaw( &xISRLockRaw );
+        xISRLock.owner = id;
         xISRLock.count = 1u;
     }
 }
@@ -348,8 +369,8 @@ void vPortReleaseISRLock( void )
         else
         {
             xISRLock.count = 0u;
-            __asm__ volatile( "fence rw, rw" ::: "memory" );
             xISRLock.owner = 0u;
+            prvSpinUnlockRaw( &xISRLockRaw );
         }
     }
 }
@@ -456,11 +477,29 @@ void vPortSetupTimerInterrupt( void )
     }
     else
     {
+#if configBTF_IRQ_LATENCY
+        /* Measurement-only local MTIP; only hart 0 increments kernel ticks.
+         * Reconstruct the 64-bit deadline from 32-bit halves; retry if the
+         * high word changes while the low word wraps. */
+        do {
+            ulCurrentTimeHigh = *pulTimeHigh;
+            ulCurrentTimeLow  = *pulTimeLow;
+        } while( ulCurrentTimeHigh != *pulTimeHigh );
+
+        ullNextTimes[ ulHartId ]  = ( uint64_t ) ulCurrentTimeHigh;
+        ullNextTimes[ ulHartId ] <<= 32ULL;
+        ullNextTimes[ ulHartId ] |= ( uint64_t ) ulCurrentTimeLow;
+        ullNextTimes[ ulHartId ] += ( uint64_t ) uxTimerIncrementsForOneTick;
+        *pullMachineTimerCompareRegisters[ ulHartId ] = ullNextTimes[ ulHartId ];
+        ullNextTimes[ ulHartId ] += uxTimerIncrementsForOneTick;
+        __asm volatile( "csrs mie, %0" :: "r"( 0x888u ) : "memory" );
+#else
         /* Secondary harts: no local tick timer — only IPI (MSIP) and external IRQs. */
         *pullMachineTimerCompareRegisters[ ulHartId ] = UINT64_MAX;
 
         /* MSIE | MEIE (no MTIE). */
         __asm volatile( "csrs mie, %0" :: "r"( 0x808u ) : "memory" );
+#endif
     }
 }
 

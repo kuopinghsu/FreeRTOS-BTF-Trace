@@ -627,7 +627,7 @@ class DemoApiUiTests(unittest.TestCase):
         """<cursors zoom="true"/> then <fit_view/> then <zoom_out/> must
         match toolbar Zoom fit to C1–Cn + Zoom Out (not Zoom Full View):
         C1–C2 fill the view (~µs/px), zoom-out is one 1.43× step, and
-        C1–C2 sit at the viewport center."""
+        C1–C2 sit in the middle of the time area."""
         if not DEMO_BTF.is_file():
             self.skipTest(f"missing demo BTF: {DEMO_BTF}")
         win = MainWindow()
@@ -683,7 +683,7 @@ class DemoApiUiTests(unittest.TestCase):
             scene._timescale_per_px, range_tpp * 1.2,
             "zoom_out must stay one toolbar step past the C1–C2 Fit scale")
 
-        vp_c = view.mapToScene(view.viewport().rect().center())
+        vp_c = view.mapToScene(view.time_area_center())
         mid_coord = vp_c.x() if scene._horizontal else vp_c.y()
         cur_coord = (
             scene.ns_to_scene_coord(c1_ns) + scene.ns_to_scene_coord(c2_ns)
@@ -691,7 +691,7 @@ class DemoApiUiTests(unittest.TestCase):
         span = max(view.viewport().width() if scene._horizontal else view.viewport().height(), 1)
         self.assertLess(
             abs(cur_coord - mid_coord) / span, 0.08,
-            "C1–C2 midpoint must sit at the viewport center after fit+zoom_out")
+            "C1–C2 midpoint must sit in the middle of the time area after fit+zoom_out")
 
     def test_cursor_zoom_animation_updates_status_bar_zoom_label(self) -> None:
         """Regression: the status-bar zoom label (and zoom-preset combo) must

@@ -40,6 +40,20 @@ _MINI_TRACE = """\
 2800,Core_1,0,T,[0/2]Other,1,terminate
 """
 
+# Names that used to survive anonymizing: longer than every chart label, owning
+# an interval (labelled with the bare name), and a task that never runs.
+_LONG = ("Confidential_Motor_Controller", "Confidential_Radio_Scheduler")
+_NEVER = "Confidential_Unused_Worker"
+_LEAKY_TRACE = "#version 1.0.0\n#timeScale us\n" + "".join(
+    f"{t},Core_{c},0,T,[{c}/{c + 1}]{name},1,resume\n"
+    f"{t + 300 + 40 * c},Core_{c},0,T,[{c}/{c + 1}]{name},1,preempt\n"
+    for t in range(1000, 41000, 1000) for c, name in enumerate(_LONG)
+) + f"""\
+1100,Core_0,0,STI,interval_start,0,trigger,7 tid:1
+1200,Core_0,0,STI,interval_stop,0,trigger,7 tid:1
+1250,Core_0,0,STI,task,0,trigger,create {_NEVER}[9]
+"""
+
 
 def _args(trace: str, output: str, fmt: str, *, anonymize: bool = False,
           investigation: str = None, save_workspace: str = None,
@@ -172,6 +186,19 @@ class CliReportTests(unittest.TestCase):
         if d["findings"]:
             self.assertIn("rule_id", d["findings"][0])
 
+    def test_json_report_migration_dwell_is_a_time(self) -> None:
+        import json
+        trace = self.tmp / "mig.btf"
+        trace.write_text("#version 1.0.0\n#timeScale us\n" + "".join(
+            f"{t},Core_{t // 1000 % 2},0,T,[0/1]Rover,1,resume\n"
+            f"{t + 300},Core_{t // 1000 % 2},0,T,[0/1]Rover,1,preempt\n"
+            for t in range(1000, 9000, 1000)), encoding="utf-8")
+        out = self.tmp / "mig.json"
+        self.assertEqual(_cli_report_run(_args(str(trace), str(out), "json")), 0)
+        top = json.loads(out.read_text(encoding="utf-8"))["migrations_top"]
+        self.assertEqual([r["migrations"] for r in top], [7])
+        self.assertRegex(top[0]["dwell"], r"^[\d.]+ (ns|µs|ms|s)$")
+
     def test_json_report_inferred_from_extension(self) -> None:
         out = self.tmp / "auto.json"
         rc = _cli_report_run(_args(str(self.trace), str(out), None))
@@ -275,6 +302,126 @@ class CliReportTests(unittest.TestCase):
         html = anon.read_text(encoding="utf-8")
         self.assertNotIn("Worker", html)
         self.assertIn("Task-", html)
+
+    def test_anonymize_hides_cut_bare_and_unscheduled_names(self) -> None:
+        trace = self.tmp / "leaky.btf"
+        trace.write_text(_LEAKY_TRACE, encoding="utf-8")
+        for fmt in ("html", "csv", "json"):
+            with self.subTest(fmt=fmt):
+                plain, anon = self.tmp / f"p.{fmt}", self.tmp / f"a.{fmt}"
+                self.assertEqual(_cli_report_run(_args(str(trace), str(plain), fmt)), 0)
+                self.assertEqual(_cli_report_run(
+                    _args(str(trace), str(anon), fmt, anonymize=True)), 0)
+                before = plain.read_text(encoding="utf-8-sig")
+                after = anon.read_text(encoding="utf-8-sig")
+                if fmt == "html":
+                    # Every route is present in the readable report.
+                    self.assertIn(f">{_LONG[0][:16]}</div>", before)   # Task × Core
+                    self.assertIn(f">{_LONG[0][:16]}</text>", before)  # Response
+                    self.assertIn(f">{_LONG[0][:18]}</span>", before)  # Health
+                if fmt != "json":
+                    self.assertIn(f"Interval 7 · {_LONG[0]}", before)
+                    self.assertIn(f"{_NEVER}[9]", before)
+                    self.assertIn("Interval 7 · Task-1", after)
+                    self.assertIn("Task-3", after)  # numbered after those that ran
+                self.assertNotIn("Confidential", after)
+
+    def _leaky_case(self) -> Path:
+        """A saved Notebook that writes the tasks by their bare names."""
+        from btf_viewer_pkg.investigation_notebook import (
+            add_bookmark, dump_investigation, new_investigation, set_conclusion,
+        )
+        case = self.tmp / "case.json"
+        case.write_text(dump_investigation(set_conclusion(add_bookmark(
+            new_investigation(title=f"{_LONG[0]} is late"), type="observation",
+            title=f"{_LONG[1]} preempted", note=f"by {_LONG[0]}[1]", bookmark_id="o",
+            refs=[{"kind": "entity", "entity": f"{_LONG[1]}[2]"},
+                  {"kind": "entity", "entity": f"{_LONG[1]}[77]"}],
+        ), f"{_NEVER} is missing")), encoding="utf-8")
+        return case
+
+    def test_anonymize_hides_bare_names_in_the_notebook(self) -> None:
+        import json
+        trace = self.tmp / "leaky.btf"
+        trace.write_text(_LEAKY_TRACE, encoding="utf-8")
+        case = str(self._leaky_case())
+        out = {}
+        for fmt in ("html", "json"):
+            for anon in (False, True):
+                path = self.tmp / f"{anon}.{fmt}"
+                self.assertEqual(_cli_report_run(_args(
+                    str(trace), str(path), fmt, investigation=case, anonymize=anon)), 0)
+                out[fmt, anon] = path.read_text(encoding="utf-8")
+            self.assertIn(f"{_LONG[0]} is late", out[fmt, False])
+            self.assertNotIn("Confidential", out[fmt, True])
+        self.assertIn("Task-1 is late", out["html", True])
+        self.assertIn("by Task-1", out["html", True])
+        # References are checked against the real names, then replaced: the
+        # other order would report every task as "not in the trace".
+        self.assertNotIn("is not in the trace", out["html", True])
+        for anon in (False, True):
+            inv = json.loads(out["json", anon])["investigation"]
+            self.assertEqual(inv["broken_references"]["issues"], [])
+        self.assertEqual([r["entity"] for r in inv["bookmarks"][0]["refs"]],
+                         ["Task-2", "Task-2[77]"])
+
+    def test_anonymized_workspace_holds_no_task_names(self) -> None:
+        import gzip
+        import json
+        import zipfile
+        from btf_viewer_pkg.parser import _parse_btf
+
+        trace = self.tmp / "leaky.btf.gz"
+        trace.write_bytes(gzip.compress(_LEAKY_TRACE.encode("utf-8")))
+        case = self._leaky_case()
+
+        def members(name: str, **kw) -> dict:
+            path = self.tmp / f"{name}.btfw"
+            self.assertEqual(_cli_report_run(_args(
+                str(trace), str(self.tmp / f"{name}.html"), "html",
+                investigation=str(case), save_workspace=str(path), **kw)), 0)
+            with zipfile.ZipFile(path) as zf:
+                return {n: zf.read(n) for n in zf.namelist()}
+
+        plain, anon = members("plain"), members("anon", anonymize=True)
+        self.assertEqual(plain["trace/source.btf"], trace.read_bytes())
+        self.assertEqual(set(plain), set(anon))
+        self.assertIn(b"Confidential", plain["analysis/findings.json"])
+        for name, data in anon.items():
+            with self.subTest(member=name):
+                self.assertNotIn(b"Confidential", data)
+        manifest = json.loads(anon["manifest.json"])
+        self.assertEqual(manifest["trace"]["name"], "trace.btf")  # no longer gzip
+        self.assertTrue(manifest["analysis"]["settings"]["anonymized"])
+
+        # The embedded trace still opens, and every member uses the same aliases.
+        out = self.tmp / "embedded.btf"
+        out.write_bytes(anon["trace/source.btf"])
+        self.assertEqual({s.task for s in _parse_btf(str(out)).segments},
+                         {"[0/1]Task-1", "[1/2]Task-2"})
+        self.assertIn(b"Interval 7 \xc2\xb7 Task-1<", anon["reports/report.html"])
+        book = json.loads(next(v for k, v in anon.items() if "bookmarks" in k))
+        self.assertEqual(book["title"], "Task-1 is late")
+        self.assertEqual(book["conclusion"], "Task-3 is missing")
+
+    def test_full_labels_leave_no_cut_name_for_a_later_replacement(self) -> None:
+        from btf_viewer_pkg.stats_html import (
+            evidence_refs_from_findings, html_health_bars, html_matrix_heatmap,
+            html_percentile_bars,
+        )
+        name = _LONG[0]
+        row = {"task": name, "score": 5, "p50_ns": 1, "p95_ns": 2, "p99_ns": 3}
+        finding = {"title": "t", "evidence_text": "x" * 150 + " " + name}
+        for clip in (True, False):
+            with self.subTest(clip=clip):
+                texts = [
+                    html_health_bars([row], clip=clip).split('class="lab">')[1],
+                    html_percentile_bars([row], clip=clip),
+                    html_matrix_heatmap([name], ["C0"], [[1]], title="t", clip=clip)
+                    .split('rowlabel"')[1].split(">")[1],
+                    evidence_refs_from_findings([finding], clip=clip)[0]["time_text"],
+                ]
+                self.assertEqual([name in t for t in texts], [not clip] * 4)
 
     def test_scoped_report_labels_cursor_range(self) -> None:
         out = self.tmp / "s.csv"

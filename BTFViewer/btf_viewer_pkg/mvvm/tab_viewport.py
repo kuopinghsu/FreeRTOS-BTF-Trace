@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from ..config import _sanitize_tab_filters, _snapshot_tab_filters
@@ -20,6 +21,7 @@ def capture_viewport(view: "TimelineView") -> TabViewportModel:
         zoom_tpp=-1.0 if fit else float(sc.timescale_per_px),
         cursors=list(sc.cursor_times()),
         filters=_snapshot_tab_filters(sc),
+        start=None if fit else view.time_at_left_edge(),
     )
 
 def apply_viewport(view: "TimelineView", vp: TabViewportModel) -> None:
@@ -49,15 +51,20 @@ def apply_viewport(view: "TimelineView", vp: TabViewportModel) -> None:
         sc.rebuild()
         sc.task_filter_changed.emit()
 
+    if vp.start is not None and not view._fit_mode:
+        view.scroll_left_edge_to(vp.start)
     view._refresh_nav_pan_window(force_show=view._navigator_eligible())
 
 def viewport_to_rc_payload(vp: TabViewportModel) -> Dict[str, Any]:
-    return {
+    payload = {
         "fit_mode": vp.fit_mode,
         "zoom": vp.zoom_tpp,
         "cursors": list(vp.cursors),
         "filters": dict(vp.filters),
     }
+    if vp.start is not None and not vp.fit_mode:
+        payload["start"] = vp.start
+    return payload
 
 def viewport_from_rc_payload(payload: Dict[str, Any]) -> TabViewportModel:
     fit_mode = bool(payload.get("fit_mode", True))
@@ -68,6 +75,9 @@ def viewport_from_rc_payload(payload: Dict[str, Any]) -> TabViewportModel:
             cursors.append(int(ns))
         except (ValueError, TypeError):
             pass
+    start = payload.get("start")
+    if isinstance(start, bool) or not isinstance(start, (int, float)) or not math.isfinite(start):
+        start = None
     raw_filters = payload.get("filters") or {}
     filters = _sanitize_tab_filters(raw_filters) or {}
     return TabViewportModel(
@@ -75,6 +85,7 @@ def viewport_from_rc_payload(payload: Dict[str, Any]) -> TabViewportModel:
         zoom_tpp=-1.0 if fit_mode else zoom,
         cursors=cursors,
         filters=filters,
+        start=None if fit_mode or start is None else float(start),
     )
 
 def viewport_to_json(vp: TabViewportModel) -> str:

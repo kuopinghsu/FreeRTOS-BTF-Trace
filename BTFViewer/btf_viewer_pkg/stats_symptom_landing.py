@@ -83,6 +83,8 @@ def symptom_card(card_id: str) -> Optional[Dict[str, Any]]:
 def recommend_symptom_from_finding(finding: Optional[Dict[str, Any]]) -> Optional[str]:
     if not isinstance(finding, dict):
         return None
+    if finding.get("id") == "irq_latency":
+        return "unknown"
     blob = f"{finding.get('title') or ''} {finding.get('text') or ''}".lower()
     if any(k in blob for k in ("deadline", "budget", "miss")):
         return "deadline"

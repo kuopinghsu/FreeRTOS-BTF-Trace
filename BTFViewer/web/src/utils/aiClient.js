@@ -1323,7 +1323,8 @@ export function buildAiRuntimeMetadata({
   } else if (String(scope || '').trim()) {
     meta.active_scope = { kind: 'full', start: null, end: null }
   }
-  const n = Number(cores)
+  // Unknown core count ('' / null) → omit, as desktop (Number('') would be 0).
+  const n = cores == null || cores === '' ? NaN : Number(cores)
   if (Number.isFinite(n)) meta.smp_enabled = n > 1
   const mode = String(contextMode || '').trim()
   if (mode) meta.context_mode = normalizeAiContextMode(mode)

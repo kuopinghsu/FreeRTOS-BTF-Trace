@@ -181,12 +181,14 @@ def _compact_summary(summary: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 # --------------------------------------------------------------------------
 def estimate_tokens(package: Dict[str, Any]) -> int:
     """Rough token estimate for the serialised package (~4 chars/token)."""
-    text = json.dumps(package, ensure_ascii=False, sort_keys=True)
+    # Compact separators, like web JSON.stringify(sortKeys(pkg)).
+    text = json.dumps(package, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return max(1, (len(text) + 3) // 4)
 
 
 def evidence_package_size(package: Dict[str, Any]) -> Dict[str, int]:
-    text = json.dumps(package, ensure_ascii=False, sort_keys=True)
+    # Compact separators, like web JSON.stringify(sortKeys(pkg)).
+    text = json.dumps(package, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return {
         "bytes": len(text.encode("utf-8")),
         "chars": len(text),

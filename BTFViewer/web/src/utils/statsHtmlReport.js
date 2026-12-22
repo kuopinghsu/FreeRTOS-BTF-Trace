@@ -25,7 +25,8 @@ export const STATS_TOC_GROUPS = [
   ]],
   ['Timing, Latency and Jitter', [
     'Investigate Anomalies', 'Execution Time Per Slice',
-    'Off-CPU Gap', 'Dispatch / Scheduling Latency', 'Inter-Arrival Time',
+    'Off-CPU Gap', 'Dispatch / Scheduling Latency', 'Interrupt Latency',
+    'Inter-Arrival Time',
     'Fitted Periodic Deviation', 'Ready-Gap (Starvation)',
     'Period / Jitter', 'Response Time', 'Unified Jitter',
   ]],
@@ -440,12 +441,40 @@ thead th.sortable:hover { background: var(--accent-soft); }
 }
 `.trim()
 
-function esc(v) {
+// Set while an anonymized report is built: replaces task names in a text.
+let taskNameReplacer = null
+
+/**
+ * Replace the task names in every text the helpers below write; `null` ends it.
+ * They all write text through `esc`, so none of them can leak a name.
+ */
+export function setReportTaskNameReplacer(fn) {
+  taskNameReplacer = fn || null
+}
+
+/** `v` as report text: its task names replaced while a replacer is set. */
+export function reportText(v) {
+  const s = String(v ?? '')
+  return taskNameReplacer ? taskNameReplacer(s) : s
+}
+
+/** Shorten a label, but never a name still to be replaced: it would not match. */
+function clip(v, n) {
+  const s = String(v ?? '')
+  return taskNameReplacer ? s : s.slice(0, n)
+}
+
+/** Escape fixed wording (headings, section links), which holds no task name. */
+function escFixed(v) {
   return String(v ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
+}
+
+function esc(v) {
+  return escFixed(reportText(v))
 }
 
 export function htmlInspectHref(sectionTitle) {
@@ -509,7 +538,7 @@ export function evidenceRefsFromFindings(findings, { formatNs = null, limit = 12
     }
     if (!timeText) {
       const et = String(f.evidence_text || f.evidenceText || '').trim()
-      if (et) timeText = et.slice(0, 160)
+      if (et) timeText = clip(et, 160)
     }
     if (!timeText) continue
     out.push({ label, time_text: timeText })
@@ -610,7 +639,7 @@ export function htmlUtilSection(title, rows, kind, { leadHtml = '' } = {}) {
   const items = (rows || []).map(([label, pct]) => htmlUtilBarRow(label, pct, kind)).join('')
   const listCls = kind === 'core' ? 'util-list util-list-core' : 'util-list'
   const body = items ? `<div class="${listCls}">${items}</div>` : '<p class="empty">No data</p>'
-  return `<section class="report-card"><h2>${esc(title)}</h2>${leadHtml}${body}</section>`
+  return `<section class="report-card"><h2>${escFixed(title)}</h2>${leadHtml}${body}</section>`
 }
 
 /** Theme-aware verdict banner. `bodyHtml` is already escaped by the caller. */
@@ -721,7 +750,7 @@ export function htmlFindingCards(findings, scopeTitle = '') {
     const inspect = String(f.inspect || '').trim()
     const href = String(f.inspect_href || f.inspectHref || '').trim() || (inspect ? htmlInspectHref(inspect) : '')
     const inspectHtml = inspect
-      ? `<div class="finding-meta"><strong>Inspect:</strong> <a href="${esc(href)}">${esc(inspect)}</a></div>`
+      ? `<div class="finding-meta"><strong>Inspect:</strong> <a href="${escFixed(href)}">${escFixed(inspect)}</a></div>`
       : ''
     const impact = String(f.impact || '').trim()
     let evidence = String(f.evidence_text || f.evidenceText || '').trim()
@@ -740,7 +769,7 @@ export function htmlFindingCards(findings, scopeTitle = '') {
       + (basis ? `<div class="finding-meta"><strong>Basis:</strong> ${esc(basis)}</div>` : '')
       + (evidence ? `<div class="finding-meta"><strong>Evidence:</strong> ${esc(evidence)}</div>` : '')
       + inspectHtml
-      + (conf ? `<div class="finding-meta"><strong>Confidence:</strong> ${esc(conf)}</div>` : '')
+      + (conf ? `<div class="finding-meta"><strong>Confidence:</strong> ${escFixed(conf)}</div>` : '')
       + '</article>'
   }).join('')
   return '<section class="report-card notes analysis-findings">'
@@ -763,7 +792,7 @@ const TRACE_HEALTH_STATUS_META = {
 /** Report card listing how each latency metric is measured. */
 export function htmlMetricDefinitionsCard() {
   const items = METRIC_DEFINITIONS
-    .map(([, term, text]) => `<dt>${esc(term)}</dt><dd>${esc(text)}</dd>`).join('')
+    .map(([, term, text]) => `<dt>${escFixed(term)}</dt><dd>${escFixed(text)}</dd>`).join('')
   return '<section class="report-card notes metric-definitions">'
     + '<h2 id="metric-definitions">Metric definitions</h2>'
     + '<p class="detail-note">How the timing values in this report are measured.</p>'
@@ -1027,14 +1056,14 @@ export function htmlMatrixHeatmap(rowLabels, colLabels, cells, {
   ]
   cols.forEach(col => {
     const colS = String(col)
-    parts.push(`<div class="heat-grid-collabel" title="${esc(colS)}">${esc(colS.slice(0, 6))}</div>`)
+    parts.push(`<div class="heat-grid-collabel" title="${esc(colS)}">${esc(clip(colS, 6))}</div>`)
   })
   if (extraLabel) {
-    parts.push(`<div class="heat-grid-collabel" title="${esc(extraLabel)}">${esc(String(extraLabel).slice(0, 8))}</div>`)
+    parts.push(`<div class="heat-grid-collabel" title="${esc(extraLabel)}">${esc(clip(extraLabel, 8))}</div>`)
   }
   rows.forEach((row, i) => {
     const rowS = String(row)
-    parts.push(`<div class="heat-grid-rowlabel" title="${esc(rowS)}">${esc(rowS.slice(0, 16))}</div>`)
+    parts.push(`<div class="heat-grid-rowlabel" title="${esc(rowS)}">${esc(clip(rowS, 16))}</div>`)
     const line = cells[i] || []
     cols.forEach((col, j) => {
       const colS = String(col)
@@ -1101,7 +1130,7 @@ export function htmlPercentileBars(rows, { title = 'Response P50–P99', width =
     const x0 = labelW + plotW * p50 / maxV
     const x1 = labelW + plotW * Math.max(p99, p50) / maxV
     const x95 = labelW + plotW * p95 / maxV
-    parts.push(`<text class="pctile-label" x="8" y="${y + 14}" font-size="11">${esc(String(r.task || '').slice(0, 16))}</text>`)
+    parts.push(`<text class="pctile-label" x="8" y="${y + 14}" font-size="11">${esc(clip(r.task || '', 16))}</text>`)
     parts.push(`<rect class="pctile-bar" x="${x0.toFixed(1)}" y="${y + 6}" width="${Math.max(x1 - x0, 2).toFixed(1)}" height="8" rx="3"/>`)
     parts.push(`<line class="pctile-marker" x1="${x95.toFixed(1)}" y1="${y + 4}" x2="${x95.toFixed(1)}" y2="${y + 16}" stroke-width="2"/>`)
   })
@@ -1127,7 +1156,7 @@ export function htmlHealthBars(rows) {
     const reason = reasons.length ? reasons.join(', ') : 'no deductions'
     const task = String(r.task || '')
     return `<div class="pct-bar" title="${esc(task)}: score ${score}/100 · ${esc(reason)}">`
-      + `<span class="lab">${esc(task.slice(0, 18))}</span>`
+      + `<span class="lab">${esc(clip(task, 18))}</span>`
       + `<div class="track"><div class="fill" style="width:${score}%"></div></div>`
       + `<span>${score} · ${esc(reason)}</span></div>`
   }).join('')}</div>`

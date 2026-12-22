@@ -1800,6 +1800,30 @@ export function htmlTocNav(entries, groups = null) {
     + `${groupedItems}</nav>`
 }
 
+/** Replace each report card with `wrap(classes, attrs, innerHtml)`.
+ * A card can hold `<section>` elements of its own (every chat message in an
+ * AI report is one), so it ends at its own closing tag, not the first. */
+function replaceReportCards(docHtml, wrap) {
+  const cardRe = /<section class="(report-card[^"]*)"([^>]*)>/g
+  const tagRe = /<section\b[^>]*>|<\/section>/g
+  let out = ''
+  let pos = 0
+  for (;;) {
+    cardRe.lastIndex = pos
+    const card = cardRe.exec(docHtml)
+    if (!card) break
+    const start = cardRe.lastIndex
+    let depth = 1
+    let tag
+    tagRe.lastIndex = start
+    while (depth && (tag = tagRe.exec(docHtml))) depth += tag[0].startsWith('</') ? -1 : 1
+    if (!tag) break
+    out += docHtml.slice(pos, card.index) + wrap(card[1], card[2], docHtml.slice(start, tag.index))
+    pos = tagRe.lastIndex
+  }
+  return out + docHtml.slice(pos)
+}
+
 /** Wrap every ``<section class="report-card ...">`` in ``<details>`` and build TOC nav.
  * Pass `defaultExpanded = true` to open every section by default. */
 export function htmlMakeCollapsibleSections(docHtml, defaultExpanded = [], tocGroups = null) {
@@ -1807,9 +1831,9 @@ export function htmlMakeCollapsibleSections(docHtml, defaultExpanded = [], tocGr
   const prefixes = expandAll ? [] : (defaultExpanded || [])
   const toc = []
   const used = new Set()
-  const newDoc = String(docHtml || '').replace(
-    /<section class="(report-card[^"]*)"([^>]*)>([\s\S]*?)<\/section>/g,
-    (_match, classes, attrs, inner) => {
+  const newDoc = replaceReportCards(
+    String(docHtml || ''),
+    (classes, attrs, inner) => {
       const h2Match = inner.match(/<h2[^>]*>[\s\S]*?<\/h2>/)
       const titleHtml = h2Match ? h2Match[0] : '<h2>Section</h2>'
       const titleText = titleHtml.replace(/<[^>]+>/g, '')

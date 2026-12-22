@@ -30,6 +30,7 @@ help:
 	@echo "Variables:"
 	@echo "  FREERTOS_VER=$(FREERTOS_VER)"
 	@echo "  RISCV_PREFIX=$(RISCV_PREFIX)"
+	@echo "  IRQ_LATENCY=0|1     Optional timer latency probe (TICKLESS=0)"
 	@echo ""
 	@echo "BTF Viewer (separate tree):"
 	@echo "  make -C BTFViewer help"

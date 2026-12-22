@@ -327,7 +327,7 @@
                 max="200"
                 step="0.5"
               >
-              <span class="settings-unit">{{ zoomUnit }}/px</span>
+              <span class="settings-unit">ns/px</span>
             </label>
             <label class="settings-row">
               <span class="settings-label">Max cursors</span>
@@ -731,7 +731,7 @@
         <button
           type="button"
           class="settings-btn secondary"
-          title="Restore built-in defaults, including Statistics pins, order, and expand/collapse. Also removes any AI presets added by Import… and clears saved API keys."
+          title="Restore built-in defaults, including Statistics pins, order, and expand/collapse. Also removes any AI presets added by Import… and clears saved API keys, the AI chat, and what the AI saved (knowledge, templates, baseline, experiments, memory)."
           @click="onReset"
         >
           Reset to Defaults
@@ -802,7 +802,6 @@ import {
 const props = defineProps({
   eclipseHost: { type: Boolean, default: false },
   modelValue: { type: Object, required: true },
-  timeScale:  { type: String, default: 'ns' },
   initialTab: { type: String, default: 'appearance' },
 })
 
@@ -1264,11 +1263,6 @@ watch(deadlinesText, () => {
 
 const suppressPreview = ref(true)
 let previewTimer = null
-
-const zoomUnit = computed(() => {
-  const ts = props.timeScale || 'ns'
-  return ts === 'us' ? 'µs' : ts
-})
 
 function onReset() {
   resetLayout = true

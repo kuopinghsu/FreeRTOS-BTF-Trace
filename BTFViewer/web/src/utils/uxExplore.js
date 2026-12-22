@@ -3,7 +3,10 @@
  * Keep in sync with btf_viewer_pkg/ux_explore.py.
  */
 import { parseTaskName, isIdleTaskName, taskDisplayName } from './colors.js'
+import { deadlineLimitNs } from './deadlineAnalysis.js'
 import { segFullyInRange } from './statsRange.js'
+import { segOpenAtEnd } from './statsAnalysis.js'
+import { formatTimeFixed, nsToTraceUnits } from './timeFormat.js'
 
 export const KIND_SECTION = Object.freeze({
   exec: 'exec',
@@ -79,8 +82,8 @@ export function formatBurstReason(count, label, windowNs) {
   return `${Number(count).toLocaleString('en-US')} ${stem}s within ${formatBurstWindowNs(windowNs)}`
 }
 
-const JUMP_RE = /jump:([0-9]+(?:\.[0-9]+)?)/gi
-const TASK_RE = /\b([A-Za-z_][\w.-]*\[\d+\])/
+export const JUMP_RE = /jump:([0-9]+(?:\.[0-9]+)?)/gi
+export const TASK_RE = /\b([A-Za-z_][\w.-]*\[\d+\])/
 const DELTA_RE = /^([+\-−])?\s*([\d.]+)\s*(?:(ns|µs|us|μs|ms|s|\/s|%|pp)(\/s)?)?$/i
 const UNIT_NS = {
   ns: 1,
@@ -162,7 +165,27 @@ export function collectWorstEvents(events, limit = 12) {
   return ranked
 }
 
-export function detectTimelineAnomalies(events, limit = 12, mutexWaits = null, deadlines = null) {
+/** The `responses` over their task's deadline, each with that limit.
+ *  Settings store deadlines in nanoseconds; durations and the limits given
+ *  here are in trace units. */
+function deadlineMisses(responses, deadlines, timeScale) {
+  const misses = []
+  if (!Object.keys(deadlines || {}).length) return misses
+  const limits = new Map()
+  for (const ev of responses || []) {
+    const mk = String(ev.mk || '')
+    if (!limits.has(mk)) {
+      limits.set(mk, nsToTraceUnits(deadlineLimitNs(deadlines, mk, String(ev.task || '')), timeScale))
+    }
+    const limitTu = limits.get(mk)
+    if (limitTu && Math.trunc(ev.duration || 0) > limitTu) misses.push([ev, limitTu])
+  }
+  return misses
+}
+
+/** Long tails, bursts and missed `deadlines` (ns).
+ *  `timeScale` is the unit of the event times (`trace.timeScale`). */
+export function detectTimelineAnomalies(events, limit = 12, mutexWaits = null, deadlines = null, timeScale = 'ns') {
   const lim = Math.max(1, Math.min(40, Number(limit) || 12))
   const rows = (events || []).filter(e => e && typeof e === 'object')
   const flagged = []
@@ -211,17 +234,17 @@ export function detectTimelineAnomalies(events, limit = 12, mutexWaits = null, d
     const best = pool.reduce((a, b) => (Number(b.duration || 0) > Number(a.duration || 0) ? b : a))
     if (Number(best.duration || 0) > 0) add(best, `longest ${KIND_LABEL[kind] || kind} in scope`)
   }
-  for (const ev of migrationBursts(rows)) {
+  for (const ev of migrationBursts(rows, timeScale)) {
     add(ev, ev.reason || 'migration burst')
   }
-  for (const ev of kindBursts(rows, 'block', BURST_WINDOW_NS, 4, 'preemption burst')) {
+  for (const ev of kindBursts(rows, 'block', BURST_WINDOW_NS, 4, 'preemption burst', timeScale)) {
     add(ev, ev.reason || 'preemption burst')
   }
-  for (const ev of kindBursts(rows, 'inter', BURST_WINDOW_NS, 4, 'wakeup burst')) {
+  for (const ev of kindBursts(rows, 'inter', BURST_WINDOW_NS, 4, 'wakeup burst', timeScale)) {
     add(ev, ev.reason || 'wakeup burst')
   }
   const isrRows = rows.filter(e => e.kind === 'exec' && isIsrName(e.task))
-  for (const ev of kindBursts(isrRows, 'exec', BURST_WINDOW_NS, 3, 'ISR burst')) {
+  for (const ev of kindBursts(isrRows, 'exec', BURST_WINDOW_NS, 3, 'ISR burst', timeScale)) {
     add({ ...ev, kind: 'isr' }, ev.reason || 'ISR burst')
   }
   const respEvents = analyzeResponseTimes(rows).events || []
@@ -275,18 +298,9 @@ export function detectTimelineAnomalies(events, limit = 12, mutexWaits = null, d
       }, `mutex wait spike on ${bestW.object || 'mutex'}`)
     }
   }
-  const dlMap = {}
-  for (const [k, v] of Object.entries(deadlines || {})) {
-    const n = Math.trunc(v || 0)
-    if (n > 0) dlMap[String(k)] = n
-  }
-  if (Object.keys(dlMap).length) {
-    for (const ev of respEvents) {
-      const limNs = dlMap[String(ev.mk || '')] || dlMap[String(ev.task || '')]
-      const dur = Math.trunc(ev.duration || 0)
-      if (!limNs || dur <= limNs) continue
-      add({ ...ev, kind: 'deadline' }, `deadline miss (${dur} > ${limNs})`)
-    }
+  for (const [ev, limitTu] of deadlineMisses(respEvents, deadlines, timeScale)) {
+    add({ ...ev, kind: 'deadline' },
+      `deadline miss (${formatTimeFixed(Math.trunc(ev.duration), timeScale)} > ${formatTimeFixed(limitTu, timeScale)})`)
   }
   for (const ev of coreBusyAnomalies(rows)) add(ev, ev.reason || 'CPU utilization spike')
   for (const ev of idleGapAnomalies(rows)) add(ev, ev.reason || 'unusual idle')
@@ -1636,6 +1650,8 @@ function harvestUxEventsFromSegments(trace, lo, hi) {
       const dur = end - start
       if (dur <= 0) continue
       if (lo != null && hi != null && !segFullyInRange(seg, lo, hi)) continue
+      // A slice cut at trace end is only a lower bound (desktop skips it too).
+      if (segOpenAtEnd(seg, trace)) continue
       events.push(makeEvent('exec', name, String(mk), start, end, dur, start, seg.core))
     }
     for (let i = 1; i < ordered.length; i++) {
@@ -1716,7 +1732,7 @@ function mapGet(mapping, key, fallback) {
   return fallback
 }
 
-function eventMatchesTask(ev, task) {
+export function eventMatchesTask(ev, task) {
   const t = String(task || '').trim().toLowerCase()
   if (!t) return false
   return t === String(ev.task || '').trim().toLowerCase()
@@ -1724,7 +1740,8 @@ function eventMatchesTask(ev, task) {
     || String(ev.task || '').toLowerCase().includes(t)
 }
 
-function migrationBursts(events, windowNs = 1000) {
+function migrationBursts(events, timeScale) {
+  const windowTu = nsToTraceUnits(BURST_WINDOW_NS, timeScale)
   const byMk = new Map()
   for (const ev of events) {
     if (ev.kind !== 'migration') continue
@@ -1740,7 +1757,7 @@ function migrationBursts(events, windowNs = 1000) {
     while (i < group.length) {
       let j = i
       while (j + 1 < group.length
-        && Number(group[j + 1].start || 0) - Number(group[i].start || 0) <= windowNs) {
+        && Number(group[j + 1].start || 0) - Number(group[i].start || 0) <= windowTu) {
         j += 1
       }
       const count = j - i + 1
@@ -1755,7 +1772,7 @@ function migrationBursts(events, windowNs = 1000) {
             Math.trunc(last.stop || last.start || 0) - Math.trunc(first.start || 0),
             count,
           ),
-          reason: formatBurstReason(count, 'migration', windowNs),
+          reason: formatBurstReason(count, 'migration', BURST_WINDOW_NS),
         })
         i = j + 1
       } else {
@@ -1969,7 +1986,8 @@ export function harvestMutexHolds(trace, lo = null, hi = null) {
   return out
 }
 
-export function pairMutexWaits(holds, slackNs = MUTEX_HANDOFF_SLACK_NS) {
+/** `slackNs` is real time; the holds are in `timeScale` units. */
+export function pairMutexWaits(holds, slackNs = MUTEX_HANDOFF_SLACK_NS, timeScale = 'ns') {
   const byObj = new Map()
   for (const h of holds || []) {
     if (!h) continue
@@ -1977,7 +1995,7 @@ export function pairMutexWaits(holds, slackNs = MUTEX_HANDOFF_SLACK_NS) {
     if (!byObj.has(key)) byObj.set(key, [])
     byObj.get(key).push(h)
   }
-  const slack = Math.max(0, Math.trunc(slackNs || 0))
+  const slack = nsToTraceUnits(Math.max(0, Math.trunc(slackNs || 0)), timeScale)
   const waits = []
   for (const [obj, group] of byObj) {
     group.sort((a, b) => Number(a.start || 0) - Number(b.start || 0))
@@ -2217,7 +2235,8 @@ function scopeReason(events, task, fallback) {
   return `Contains${task ? ` for ${task}` : ''}: ${bits.join(', ')}`
 }
 
-function kindBursts(events, kind, windowNs, minCount, label) {
+function kindBursts(events, kind, windowNs, minCount, label, timeScale) {
+  const windowTu = nsToTraceUnits(windowNs, timeScale)
   const group = (events || [])
     .filter(e => e && e.kind === kind)
     .sort((a, b) => Number(a.start || 0) - Number(b.start || 0))
@@ -2227,7 +2246,7 @@ function kindBursts(events, kind, windowNs, minCount, label) {
   while (i < group.length) {
     let j = i
     while (j + 1 < group.length
-      && Number(group[j + 1].start || 0) - Number(group[i].start || 0) <= windowNs) {
+      && Number(group[j + 1].start || 0) - Number(group[i].start || 0) <= windowTu) {
       j += 1
     }
     const count = j - i + 1
@@ -3011,8 +3030,8 @@ export function recurringPatternsAcross(anomaliesA, anomaliesB, minCount = 1) {
 export function compareAnalysisTables(traceA, traceB, loA = null, hiA = null, loB = null, hiB = null, deadlines = null, rowLimit = 15) {
   const evsA = harvestUxEvents(traceA, loA, hiA)
   const evsB = harvestUxEvents(traceB, loB, hiB)
-  const waitsA = pairMutexWaits(harvestMutexHolds(traceA, loA, hiA))
-  const waitsB = pairMutexWaits(harvestMutexHolds(traceB, loB, hiB))
+  const waitsA = pairMutexWaits(harvestMutexHolds(traceA, loA, hiA), undefined, traceA.timeScale)
+  const waitsB = pairMutexWaits(harvestMutexHolds(traceB, loB, hiB), undefined, traceB.timeScale)
   const ra = analyzeResponseTimes(evsA).rows || []
   const rb = analyzeResponseTimes(evsB).rows || []
   const byA = new Map(ra.map(r => [String(r.task || r.mk), r]))
@@ -3052,26 +3071,16 @@ export function compareAnalysisTables(traceA, traceB, loA = null, hiA = null, lo
     mutexRows.push({ name, total_a: ta, total_b: tb, delta_ns: ta - tb })
   }
   mutexRows.sort((a, b) => Math.abs(b.delta_ns) - Math.abs(a.delta_ns))
-  const dlMap = {}
-  for (const [k, v] of Object.entries(deadlines || {})) {
-    const n = Math.trunc(v || 0)
-    if (n > 0) dlMap[String(k)] = n
-  }
-  let missesA = 0
-  let missesB = 0
-  if (Object.keys(dlMap).length) {
-    for (const ev of analyzeResponseTimes(evsA).events || []) {
-      const lim = dlMap[String(ev.mk || '')] || dlMap[String(ev.task || '')]
-      if (lim && Math.trunc(ev.duration || 0) > lim) missesA += 1
-    }
-    for (const ev of analyzeResponseTimes(evsB).events || []) {
-      const lim = dlMap[String(ev.mk || '')] || dlMap[String(ev.task || '')]
-      if (lim && Math.trunc(ev.duration || 0) > lim) missesB += 1
-    }
-  }
+  const scaleA = traceA?.timeScale || 'ns'
+  const scaleB = traceB?.timeScale || 'ns'
+  const countMisses = (evs, scale) => (Object.keys(deadlines || {}).length
+    ? deadlineMisses(analyzeResponseTimes(evs).events, deadlines, scale).length
+    : 0)
+  const missesA = countMisses(evsA, scaleA)
+  const missesB = countMisses(evsB, scaleB)
   const shared = recurringPatternsAcross(
-    detectTimelineAnomalies(evsA, 12, waitsA, dlMap),
-    detectTimelineAnomalies(evsB, 12, waitsB, dlMap),
+    detectTimelineAnomalies(evsA, 12, waitsA, deadlines, scaleA),
+    detectTimelineAnomalies(evsB, 12, waitsB, deadlines, scaleB),
   )
   let unlimited = rowLimit == null
   let n = 15

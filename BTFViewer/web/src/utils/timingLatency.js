@@ -7,6 +7,8 @@ import { taskDisplayName, taskReprGet } from './colors.js'
 import { classifyOffCpuGaps } from './statsAnalysis.js'
 import { sampleVariability } from './intervalAnalysis.js'
 import { analyzeTaskPeriods } from './uxExplore.js'
+// Python round() (half-to-even) parity with parser._activation_latency_rows et al.
+import { roundHalfEven } from './numericFormat.js'
 
 function nearestRank(sorted, p) {
   if (!sorted.length) return 0
@@ -41,7 +43,7 @@ export function activationLatencyRows(trace, events, lo = null, hi = null) {
     const period = periodByMk.get(mk)
     const anchor = starts[0]
     const errs = starts
-      .map(t => Math.abs(t - (anchor + Math.round((t - anchor) / period) * period)))
+      .map(t => Math.abs(t - (anchor + roundHalfEven((t - anchor) / period) * period)))
       .sort((a, b) => a - b)
     const n = errs.length
     const total = errs.reduce((s, e) => s + e, 0)
@@ -51,10 +53,10 @@ export function activationLatencyRows(trace, events, lo = null, hi = null) {
       name: taskDisplayName(taskReprGet(trace, mk) || mk),
       count: n,
       minNs: errs[0],
-      avgNs: Math.round(total / n),
+      avgNs: roundHalfEven(total / n),
       maxNs: errs[n - 1],
       jitterNs: jitter,
-      sigmaNs: Math.round(sigma),
+      sigmaNs: roundHalfEven(sigma),
       p50Ns: p50,
       p95Ns: nearestRank(errs, 0.95),
       p99Ns: p99,
@@ -86,7 +88,7 @@ export function readyGapRows(trace, lo = null, hi = null) {
       count: n,
       longestNs: ready[n - 1],
       totalNs: total,
-      avgNs: Math.round(total / n),
+      avgNs: roundHalfEven(total / n),
       p95Ns: nearestRank(ready, 0.95),
       preemptPct: total > 0 ? (100 * preemptSum) / total : 0,
     })
@@ -127,7 +129,7 @@ export function activationLatencyPlotPoints(trace, mk, events, lo = null, hi = n
   const anchor = starts[0]
   return starts.map(t => ({
     xNs: t,
-    yValue: Math.abs(t - (anchor + Math.round((t - anchor) / period) * period)),
+    yValue: Math.abs(t - (anchor + roundHalfEven((t - anchor) / period) * period)),
     payload: null,
   }))
 }

@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -18,7 +19,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QColor, QHoverEvent, QMouseEvent, QPainter, QPainterPath
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QGraphicsOpacityEffect, QHBoxLayout, QLabel,
-    QPushButton, QSizePolicy, QWidget,
+    QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from .config import _ui_px
@@ -871,6 +872,8 @@ class DemoStatusBanner(QWidget):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setObjectName("demo_status_banner")
+        # A QWidget subclass paints its style-sheet background only with this.
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setVisible(False)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(10, 4, 10, 4)
@@ -1288,12 +1291,26 @@ class InAppDemoRunner:
             return
         try:
             proc.terminate()
+            # A paused player only acts on the request once it runs again.
+            self._signal_audio(proc, "SIGCONT")
             proc.wait(timeout=0.4)
         except Exception:
             try:
                 proc.kill()
             except Exception:
                 pass
+
+    @staticmethod
+    def _signal_audio(proc: Optional[subprocess.Popen], name: str) -> None:
+        """Send *name* to a player process. The numbers differ between Linux
+        and macOS, and Windows has neither SIGSTOP nor SIGCONT."""
+        sig = getattr(signal, name, None)
+        if sig is None or proc is None or proc.poll() is not None:
+            return
+        try:
+            proc.send_signal(sig)
+        except OSError:
+            pass
 
     def _pause_audio(self) -> None:
         player = self._audio_player
@@ -1303,14 +1320,7 @@ class InAppDemoRunner:
             except Exception:
                 pass
             return
-        proc = self._audio_proc
-        if proc is None or proc.poll() is not None:
-            return
-        if hasattr(os, "kill") and getattr(os, "WUNTRACED", None) is not None:
-            try:
-                os.kill(proc.pid, 19)  # SIGSTOP
-            except Exception:
-                pass
+        self._signal_audio(self._audio_proc, "SIGSTOP")
 
     def _resume_audio(self) -> None:
         player = self._audio_player
@@ -1320,13 +1330,7 @@ class InAppDemoRunner:
             except Exception:
                 pass
             return
-        proc = self._audio_proc
-        if proc is None or proc.poll() is not None:
-            return
-        try:
-            os.kill(proc.pid, 18)  # SIGCONT
-        except Exception:
-            pass
+        self._signal_audio(self._audio_proc, "SIGCONT")
 
     def _play_audio(self, path: Path, block: bool) -> None:
         self._stop_audio()

@@ -214,7 +214,7 @@ class DemoInappSourceParityTests(unittest.TestCase):
         self.assertIn("tag === 'notebook' || tag === 'investigation_notebook'", js_runner)
         self.assertIn('op in ("notebook", "investigation_notebook")', mw)
         self.assertIn("def _demo_notebook", mw)
-        self.assertIn("_scaffold_from_findings()", mw)
+        self.assertIn("dlg._add_from_findings_bulk()", mw)
         self.assertIn("openNotebook: async", app)
         self.assertIn("onScaffoldNotebook()", app)
         self.assertIn('"rail_notebook": "notebook"', mw)

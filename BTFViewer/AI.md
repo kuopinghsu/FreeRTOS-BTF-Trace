@@ -144,7 +144,7 @@ the best default for a new user.
 The flow is:
 
 ```text
-Triage → Scope → Investigate → Verify → Experiment → Compare
+Triage → Scope → Investigate → Verify → Propose experiment → Compare
 ```
 
 The assistant should reuse evidence already collected instead of
@@ -152,18 +152,20 @@ repeating the same checks.
 
 **Context**
 
-The collapsed Context line summarizes the current stage, scope, focus,
-context mode, and privacy state. Expand it when you need to check
-exactly what will be sent.
+The panel header shows what the next request will use:
 
-Important items are:
+-   the provider and its sign-in state;
+-   the privacy state: 🟢 Local, 🟡 Cloud, or 🔴 Sensitive;
+-   the context mode: Compact, Balanced, or Full Evidence.
 
--   active trace;
--   full trace or C1--Cn scope;
--   task/core/migration filters;
--   selected task or finding;
--   context mode;
--   endpoint and privacy state.
+Click any of these chips to change it in **Settings → AI**. Before the
+first question, the panel also shows the active trace, the Scope (full
+trace or C1--Cn), and the task/core/migration filters.
+
+Each assistant reply has a **View request context** link that shows
+exactly what was sent with that request: context mode, language, Scope,
+Filters, Findings, trace time unit, privacy, endpoint, and template,
+plus the investigation summary when there is one.
 
 **Clear**
 
@@ -332,7 +334,7 @@ Use these workflows after selecting the task, Finding, or time window to investi
 | 3 | **Verify finding** | Decide whether the selected Finding is supported, rejected, or still inconclusive |
 | 4 | `correlate_events` + `query_raw_metric` | Combine execution, blocking, migration, synchronization, and PI evidence for the selected task |
 | 5 | `find_critical_path` / `detect_priority_inversion` | Inspect preemption, blocking, and priority-inversion paths when relevant |
-| 6 | `build_task_dependency_graph` / `analyze_temporal_causality` | Organize dependency and happens-before relationships recorded by BTF |
+| 6 | `build_task_dependency_graph` | Organize the wait, preemption, migration, and priority-inheritance relationships recorded by BTF |
 | 7 | `rank_root_causes` / `challenge_conclusion` | Rank explanations and test credible alternatives |
 | 8 | `find_related_findings` / `compare_tasks` | Check related Findings or compare suspect tasks |
 | 9 | `set_cursors` / `zoom_to_range` / `highlight_task` | Bring the strongest evidence back to the timeline |
@@ -341,10 +343,7 @@ Use these workflows after selecting the task, Finding, or time window to investi
 
 The sequence is not a requirement to run every tool. The Investigation planner should reuse existing evidence and skip steps that do not apply.
 
-
-
-The shortcuts are easier to understand when they are placed in a
-complete workflow.
+The workflows below place these shortcuts in a complete investigation.
 
 #### First investigation
 
@@ -443,7 +442,6 @@ They do **not** simulate an RTOS kernel or a deterministic scheduler. Their outp
 | --- | --- | --- |
 | Test one concrete idea | **What-if** → `what_if` | Pin a task to one core, raise a priority, reduce contention |
 | Rank several ideas | **Optimize** → `optimize_experiment` | Compare placement, contention, priority, or migration changes |
-| Get qualitative advice | `optimize` | Explain likely mitigations without a scored simulation |
 | Decide what to measure next | `recommend_experiments` | Turn the estimate into a real validation experiment |
 
 Read the result by comparing the measured **baseline** with the **simulated** estimate. Depending on the case, useful fields include migrations, blocking time, load-balance score, and experiment cost.
@@ -637,11 +635,10 @@ explanation. It is not the probability that the AI is correct.
 A high-confidence causal statement should have trace evidence and
 verification, not only a plausible narrative.
 
-#### Apply, Skip, and Undo
+#### Viewer actions and Undo
 
-Read-only evidence queries can run immediately.
-
-Actions that change the viewer may appear as action cards:
+Evidence queries and actions run as soon as the assistant asks for them.
+They are listed in the answer's **Tool Usage** card:
 
 -   **Navigation** --- move or zoom the timeline.
 -   **Scope** --- change the active analysis range.
@@ -650,9 +647,16 @@ Actions that change the viewer may appear as action cards:
 -   **Export** --- save a report or investigation package.
 -   **Calculation** --- run an evidence or estimate operation.
 
-Use **Apply** to accept a pending viewer change and **Skip** to leave
-the viewer unchanged. **Undo** restores supported viewer state such as
-zoom, cursors, highlight, Scope, and Filters.
+When an answer changed the viewer, its card has an **Undo** link. It puts
+zoom, layout, cursors, marks, highlight, Scope, and Filters back as they
+were before the answer, whatever the number of actions. An answer that
+only read evidence has nothing to undo, and the link stays with the last
+answer that changed the viewer. If you stopped an answer, use **Undo last
+actions** above the question box.
+
+Cursors and marks you added, moved, or deleted yourself since then stay as
+you left them. `Ctrl+Z` after **Undo** brings the answer's cursors and marks
+back.
 
 ------------------------------------------------------------------------
 
@@ -685,7 +689,8 @@ These are read-only evidence tools.
 
 -   `query_raw_metric` --- read scoped task metrics such as execution,
     blocking, migration, synchronization, priority inheritance,
-    activation, and ready gaps.
+    activation, and ready gaps, plus per-core/IRQ interrupt latency
+    (metric `interrupt_latency`, task `*`).
 -   `search_timeline` --- find matching timeline events and timestamps.
 -   `analyze_distribution` --- calculate percentiles, spread, CV, and
     outlier information.
@@ -699,28 +704,26 @@ These are read-only evidence tools.
 
 -   `detect_anomalies` --- rank current Analysis Findings.
 -   `cluster_findings` --- group related Findings.
--   `cluster_incidents` --- group events that occur close together.
--   `investigate` --- build an investigation graph for a Finding.
--   `plan_investigation` --- choose useful next checks.
+-   `investigate` --- build hypotheses, an evidence chain, and the next
+    useful checks for a Finding.
 -   `suggest_scope` --- suggest a focused time range.
 -   `correlate_events` --- combine execution, blocking, migration,
-    synchronization, priority, and search hits around an event.
+    synchronization, priority, and search hits for a task into one
+    time-ordered event list.
 -   `find_related_findings` --- locate Findings related to the current
     issue.
 -   `find_critical_path` --- inspect blocking, preemption, and mutex
     activity around an incident.
 -   `build_task_dependency_graph` --- show observed
     wait/preempt/migrate/priority-inheritance relationships.
--   `analyze_temporal_causality` --- build an observed happens-before
-    sequence.
 -   `build_causal_chain` --- organize causal, correlated, and temporal
     links without silently treating correlation as causation.
 -   `rank_root_causes` --- rank supported explanations.
 
 #### 4. Verify and challenge an explanation
 
--   `verify_claim` --- classify a claim as supported, partial, or
-    unsupported.
+-   `verify_claim` --- classify a claim as confirmed, rejected, or
+    inconclusive.
 -   `detect_contradictions` --- search for evidence against the current
     explanation.
 -   `challenge_conclusion` --- propose credible alternatives and missing
@@ -752,11 +755,8 @@ These are read-only evidence tools.
 These tools come after evidence gathering.
 
 -   `what_if` --- estimate one proposed change.
--   `optimize` --- suggest qualitative improvement directions.
 -   `optimize_experiment` --- rank candidate changes to test.
 -   `recommend_experiments` --- suggest validation experiments.
--   `generate_experiment_plan` --- create a concrete firmware/bench test
-    plan.
 -   `validate_experiment` --- compare a prediction with the measured
     result.
 -   `record_experiment_outcome` --- save the measured outcome for later
@@ -780,6 +780,16 @@ These tools come after evidence gathering.
 
 -   `interpret_query` --- interprets a free-form question and prepares
     the appropriate investigation request before the main run.
+
+**Compatibility aliases.** Five older tool names still run when a saved
+workflow or an older model calls them, but they are not offered to the
+model as separate tools. Each one does the job of a listed tool:
+
+-   `plan_investigation` → `investigate`
+-   `optimize` → `optimize_experiment`
+-   `generate_experiment_plan` → `recommend_experiments`
+-   `cluster_incidents` → `cluster_findings`
+-   `analyze_temporal_causality` → `correlate_events`
 
 ------------------------------------------------------------------------
 
@@ -856,6 +866,9 @@ AI settings. For AI specifically, this means:
 -   the preset list returns to the four built-ins (Custom, Ollama,
     OpenAI, Gemini);
 -   the current AI investigation/conversation is cleared;
+-   what the AI saved is cleared: saved knowledge, your investigation
+    templates, the baseline profile, recorded experiments, and the
+    investigation memory;
 -   saved API keys and tokens are cleared, for the built-in presets and
     any imported ones.
 
@@ -971,7 +984,7 @@ The case can contain:
 - hypotheses and their state:
   - `supported`
   - `possible`
-  - `need evidence`
+  - `need_evidence`
   - `rejected`
 - supporting and contradicting evidence;
 - Evidence Graph;
@@ -1087,7 +1100,7 @@ This is intended to prevent a full investigation from becoming a fixed sequence 
 
 | Tool / helper | Purpose | Result |
 | --- | --- | --- |
-| `plan_investigation` | Rank hypotheses and choose a low-cost evidence sequence from the question and Findings | Ordered investigation plan |
+| `investigate` | Build hypotheses, an evidence chain, and the suggested next checks for a Finding | Investigation plan |
 | `suggest_scope` | Suggest task, related tasks, evidence timestamps, or reuse current cursors | Candidate analysis Scope |
 | `detect_contradictions` | Test whether available evidence weakens the current explanation | `SUPPORTED`, `CONTRADICTED`, or `INSUFFICIENT` |
 | `assess_evidence_sufficiency` | Judge whether current evidence is enough | Stop, continue, or revise |
@@ -1097,7 +1110,7 @@ This is intended to prevent a full investigation from becoming a fixed sequence 
 | `find_similar_investigations` | Compare the current fingerprint with recorded experiment outcomes | Similar recorded cases |
 | `regression_localize` | Use A/B differences to locate the likely task, region, and mechanism | Regression focus |
 | `build_causal_chain` | Organize causal, correlated, and temporal edges | Evidence relationship chain |
-| `generate_experiment_plan` | Rank pinning, contention, priority, or related experiments | Candidate experiments |
+| `recommend_experiments` | Suggest pinning, contention, priority, or related validation experiments | Candidate experiments |
 | `record_experiment_outcome` | Save the measured experiment result | Reusable investigation record |
 | `score_investigation_metrics` | Host-side close-out scoring; not model-facing | Investigation quality metrics |
 
@@ -1165,13 +1178,13 @@ Some tools summarize or infer relationships from BTF evidence. Their names shoul
 
 | Engine | What it provides | Important limit |
 | --- | --- | --- |
-| `analyze_temporal_causality` | Happens-before relationships from recorded evidence and `jump:TIME` | Not kernel event replay |
+| `correlate_events` | Time-ordered list of the recorded execution, blocking, migration, synchronization, and PI events around a task | Shows order, not cause; not kernel event replay |
 | `build_task_dependency_graph` | BTF synchronization, preemption, migration, and PI edges around tasks | Not a complete ISR or kernel-object graph |
 | `decompose_response_time` | Relative contribution derived from available Finding magnitudes | Not cycle-accurate response-time reconstruction |
 | `rank_root_causes` | Ranking of hypotheses or Finding groups | The rank is not a probability |
 | `investigation_memory` | Local investigation storage and recall | Not a shared team knowledge base |
-| `cluster_incidents` | Groups incidents by time proximity | Does not prove a shared cause |
-| `analyze_distribution` | Distribution analysis from available BTF samples | Cannot create a series the trace/parser does not provide |
+| `cluster_findings` | Groups related Findings into one incident | Does not prove a shared cause |
+| `analyze_distribution` | Distribution analysis from available BTF samples | Cannot create a series the trace/parser does not provide; interrupt latency uses `query_raw_metric` instead |
 | `analyze_periodicity` | Inter-arrival period and jitter analysis | Not a kernel timer model |
 | `simulate_schedule` | Internal helper used by What-if estimation | Not an RTOS scheduler simulator or user-facing tool |
 
@@ -1189,23 +1202,21 @@ can stop at [AI tools](#ai-tools).
   ------------------------------- ------------------------------- -----------------------------------
   `add_annotation`                `analyze_distribution`          `analyze_periodicity`
 
-  `analyze_temporal_causality`    `analyze_traces`                `assess_evidence_sufficiency`
+  `analyze_traces`                `assess_evidence_sufficiency`   `baseline_score`
 
-  `baseline_score`                `bookmark_finding`              `build_causal_chain`
+  `bookmark_finding`              `build_causal_chain`            `build_task_dependency_graph`
 
-  `build_task_dependency_graph`   `challenge_conclusion`          `check_budget`
+  `challenge_conclusion`          `check_budget`                  `clear_marks`
 
-  `clear_marks`                   `close_investigation`           `cluster_findings`
+  `close_investigation`           `cluster_findings`              `compare_performance`
 
-  `cluster_incidents`             `compare_performance`           `compare_tasks`
+  `compare_tasks`                 `correlate_events`              `decompose_response_time`
 
-  `correlate_events`              `decompose_response_time`       `detect_anomalies`
+  `detect_anomalies`              `detect_contradictions`         `detect_priority_inversion`
 
-  `detect_contradictions`         `detect_priority_inversion`     `explain_finding`
+  `explain_finding`               `export_investigation`          `export_report`
 
-  `export_investigation`          `export_report`                 `find_critical_path`
-
-  `find_related_findings`         `find_similar_investigations`   `generate_experiment_plan`
+  `find_critical_path`            `find_related_findings`         `find_similar_investigations`
 
   `generate_fingerprint`          `generate_report`               `highlight_task`
 
@@ -1213,20 +1224,22 @@ can stop at [AI tools](#ai-tools).
 
   `manage_hypotheses`             `open_corridor_inspector`       `open_statistics_section`
 
-  `optimize`                      `optimize_experiment`           `plan_investigation`
+  `optimize_experiment`           `query_raw_metric`              `rank_root_causes`
 
-  `query_raw_metric`              `rank_root_causes`              `recommend_experiments`
+  `recommend_experiments`         `record_experiment_outcome`     `regression_explain`
 
-  `record_experiment_outcome`     `regression_explain`            `regression_localize`
+  `regression_localize`           `reset_view`                    `search_timeline`
 
-  `reset_view`                    `search_timeline`               `set_cursors`
+  `set_cursors`                   `set_view_mode`                 `suggest_scope`
 
-  `set_view_mode`                 `suggest_scope`                 `summarize_investigation_context`
+  `summarize_investigation_context``trigger_compare`               `validate_experiment`
 
-  `trigger_compare`               `validate_experiment`           `verify_claim`
+  `verify_claim`                  `what_if`                       `zoom_to_range`
 
-  `what_if`                       `zoom_to_range`                 
   ---------------------------------------------------------------------------------------------------
+
+The five compatibility aliases listed under [AI tools](#ai-tools) also
+still run but are not offered to the model.
 
 Models without native tool calling may use BTFViewer's fallback
 tool-call format. For investigation-heavy work, a model with reliable
@@ -1252,8 +1265,6 @@ available.
 
 ------------------------------------------------------------------------
 
-<a id="benchmark-results" name="benchmark-results"></a>
-
 <a id="benchmark-suite" name="benchmark-suite"></a>
 <a id="benchmark-results" name="benchmark-results"></a>
 
@@ -1261,7 +1272,7 @@ available.
 
 BTFViewer's benchmark suite checks whether an AI model can investigate known BTF trace problems reliably. It is designed for **BTFViewer use**, not as a general-purpose LLM ranking.
 
-The recorded results below are from **2026-09-04** using **17 test cases**. Unless noted otherwise, the model table uses **Full evidence**.
+The recorded results below are from **2026-09-04** using **17 test cases**; `qwen4:35b-a3b-nvfp4` was added on **2026-12-05**. Unless noted otherwise, the model table uses **Full evidence**.
 
 #### What the score means
 
@@ -1288,6 +1299,7 @@ The tables below use **Full Evidence**. The local Ollama runs used an Apple M5 M
 | `qwen3.5:9b` | Local / practical | 83 | 13/17 | 26.5 s | Passed 15 cases in Balanced |
 | `qwen3.6:35b-a3b` | Local / experimental | 84 | 13/17 | 24.8 s | Balanced also passed 13 cases, averaging 15.3 s |
 | `qwen3.8:27b` | Local / high latency | 88 | 15/17 | 109.0 s | Highest local Full Evidence score |
+| `qwen4:35b-a3b-nvfp4` | Local / experimental | 85 | 13/17 | 19.9 s | Highest local Balanced score: 88 (14/17) at 19.1 s |
 | `gemini-3.5-flash-lite` | Cloud / fast | 86 | 14/17 | **3.0 s** | Fastest recorded shipped cloud reference |
 | `gemini-3.7-flash` | Cloud | 86 | **15/17** | 6.1 s | Highest pass count among the shipped Gemini references |
 | `gemini-3.8-flash` | Cloud | 85 | 14/17 | 9.1 s | Good with Balanced/Full evidence; weaker recorded Compact result |
@@ -1299,6 +1311,7 @@ More detailed component scores:
 | `qwen3.5:9b` | 82 | 91 | 59 | 80 |
 | `qwen3.6:35b-a3b` | 85 | 88 | 59 | 80 |
 | `qwen3.8:27b` | 85 | **94** | 71 | 80 |
+| `qwen4:35b-a3b-nvfp4` | 85 | 88 | 65 | 80 |
 | `gemini-3.5-flash-lite` | 82 | **94** | 65 | 80 |
 | `gemini-3.7-flash` | **91** | 91 | 59 | 80 |
 | `gemini-3.8-flash` | 88 | 91 | 59 | 80 |
@@ -1314,7 +1327,7 @@ Two additional cloud models were recorded from private configurations. They are 
 
 The results show that a higher model size or a larger context does not automatically produce a better BTFViewer investigation.
 
-In Balanced, `qwen3.5:9b` passed 15 cases at 26.2 seconds per case. `qwen3.6:35b-a3b` passed 13 at 15.3 seconds per case, the lowest local latency in this mode.
+In Balanced, `qwen3.5:9b` passed 15 cases at 26.2 seconds per case. `qwen3.6:35b-a3b` passed 13 at 15.3 seconds per case, the lowest local latency in this mode. `qwen4:35b-a3b-nvfp4` had the highest local score in this mode (88) and passed 14 at 19.1 seconds per case.
 
 **For cloud use**, the Gemini models are close in overall score, but their behavior differs. `gemini-3.5-flash-lite` is the fastest recorded option, while `gemini-3.7-flash` completed the most cases successfully. This makes latency and investigation success more useful selection criteria than Overall alone.
 
@@ -1336,7 +1349,7 @@ The recorded benchmark shows:
 - Compact used fewer tokens for every tested model.
 - Fewer tokens did **not** always mean lower latency.
 - More context did **not** always improve the result.
-- The local Compact scores were 67 (6/17) for `qwen3.5:9b`, 69 (7/17) for `qwen3.6:35b-a3b`, and 77 (10/17) for `qwen3.8:27b`.
+- The local Compact scores were 67 (6/17) for `qwen3.5:9b`, 69 (7/17) for `qwen3.6:35b-a3b`, 77 (10/17) for `qwen3.8:27b`, and 82 (10/17) for `qwen4:35b-a3b-nvfp4`.
 - `gemini-3.8-flash` performed noticeably worse in Compact than in Balanced or Full evidence.
 
 The practical conclusion is to use **Balanced** for normal investigation and move to **Full evidence** when the case needs broader evidence. Compact is useful when token use matters and the question is narrow.

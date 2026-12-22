@@ -1,0 +1,1044 @@
+{
+ "prog": "btf-viewer-rs",
+ "help": "usage: btf-viewer-rs [-h] command ...\n\nBTFViewer — portable BTF trace analysis and evidence reports: interactive GUI and headless CLI, with optional AI-assisted investigation.\n\nHeadless analysis commands (no window is opened):\n\n  info         Quick trace summary on stdout (--json for scripts).\n  report       Full statistics export (Statistics panel → Export HTML).\n  compare      Two-trace diff (Trace Compare dialog → Export).\n  analyze      CI regression gate vs a baseline .btf or metrics JSON\n               (--fail-on-regression; optional --ai narrative).\n  ai-test      AI evidence/validator benchmark (tests/ai dataset).\n               Offline fixtures by default; --models runs a live endpoint.\n  migrations   Core Migrations table only (CSV).\n  snapshot     Export a PNG/SVG image (timeline, migration inspector, or a\n               statistics metric plot) without opening the GUI.\n  perfetto     Export Chrome Trace JSON for https://ui.perfetto.dev\n               (same as Export… → Perfetto).\n  slice        Export a timestamp range as a smaller .btf\n               (same as Export… → cursor-range BTF).\n  workspace    Inspect / extract a portable .btfw workspace.\n  verify       Check a trace against a JSON rule file — CI gate with stable\n               exit codes (0 pass · 1 limit failed · 2 bad input · 3 internal).\n\nTime range (--lo / --hi):\n  Values are raw trace timestamps in the file's time units (see # timeScale\n  in the .btf header: ns, us, ms, …). Both endpoints are required together;\n  hi must be greater than lo. Omit for the full trace span.\n\nOutput format (--format, report and compare only):\n  html   Styled report (default when -o has no extension or ends in .html)\n  csv    Tabular export (default when -o ends in .csv)\n  json   Machine-readable statistics snapshot (report only)\n  both   Write PATH.html and PATH.csv (or stem.html + stem.csv)\n  all    Write PATH.html + PATH.csv + PATH.json (report only)\n\n  report accepts all five; compare accepts html, csv, both.\n\noptions:\n  -h, --help    show this help message and exit\n\ncommands:\n  headless analysis (run with -h for details)\n\n  command\n    report      export full statistics report (Statistics → Export HTML)\n    compare     compare two traces side-by-side (Trace Compare → Export)\n    analyze     CI regression gate vs a baseline .btf or metrics JSON\n    info        print trace summary on stdout\n    migrations  export Core Migrations statistics table as CSV\n    snapshot    export a PNG/SVG image (timeline, migration heatmap, or a\n                metric plot)\n    perfetto    export Chrome Trace JSON for ui.perfetto.dev (File → Export\n                Perfetto…)\n    slice       export a timestamp range as a smaller .btf (File → Save\n                selection as BTF…)\n    workspace   inspect or extract a portable .btfw workspace\n    verify      check a trace against a JSON rule file (CI gate; stable exit\n                codes)\n    ai-test     AI evidence/validator benchmark (offline fixtures or live\n                --config)\n\nGUI examples:\n  btf-viewer-rs                                    restore previous session (btf_viewer.rc)\n  btf-viewer-rs tracedata/example.btf              open one trace in the interactive viewer\n  btf-viewer-rs run1.btf run2.btf                  open multiple traces (first tab active)\n\nCLI examples:\n  btf-viewer-rs info tracedata/example-4cores.btf\n  btf-viewer-rs info tracedata/example-4cores.btf --json\n  btf-viewer-rs report tracedata/example-4cores.btf -o /tmp/stats.html\n  btf-viewer-rs report tracedata/example-4cores.btf -o /tmp/stats --format both\n  btf-viewer-rs compare run1.btf run2.btf -o /tmp/compare.html --name-a baseline --name-b tuned\n  btf-viewer-rs analyze candidate.btf --baseline baseline.btf --fail-on-regression\n  btf-viewer-rs analyze candidate.btf --save-baseline /tmp/base.json\n  btf-viewer-rs verify candidate.btf --rules project-rules.json --strict\n  btf-viewer-rs compare tracedata/tickless-8cores.zip -o /tmp/tick-policy.html\n  btf-viewer-rs migrations tracedata/example-4cores.btf -o /tmp/migrations.csv\n  btf-viewer-rs snapshot tracedata/example-4cores.btf -o /tmp/timeline.png --view timeline\n  btf-viewer-rs snapshot tracedata/example-4cores.btf -o /tmp/task.png --view plot --metric exec --task \"Producer[1]\"\n  btf-viewer-rs perfetto tracedata/example-4cores.btf -o /tmp/example.json\n  btf-viewer-rs slice tracedata/example-4cores.btf -o /tmp/window.btf --lo 100000 --hi 500000\n\nRun \"btf-viewer-rs <command> -h\" for command-specific help.\n",
+ "commands": {
+  "report": {
+   "usage": "usage: btf-viewer-rs report [-h] -o PATH [--anonymize] [--format FMT] [--lo T]\n                            [--hi T] [--investigation PATH]\n                            [--save-workspace PATH] [--no-embed-trace]\n                            [--ai-package OUT.json] [--question TEXT]\n                            [--redact-names]\n                            trace.btf\n",
+   "help": "usage: btf-viewer-rs report [-h] -o PATH [--anonymize] [--format FMT] [--lo T]\n                            [--hi T] [--investigation PATH]\n                            [--save-workspace PATH] [--no-embed-trace]\n                            [--ai-package OUT.json] [--question TEXT]\n                            [--redact-names]\n                            trace.btf\n\nExport a complete statistics report for one trace.\n\nMatches Statistics → Export HTML in the GUI (per-table CSV is available inside the HTML report).\n\npositional arguments:\n  trace.btf             path to the .btf trace file to analyse\n\noptions:\n  -h, --help            show this help message and exit\n  -o, --output PATH     output path: .html / .csv / .json file, or a stem when\n                        --format both (writes stem.html and stem.csv)\n  --anonymize           replace task names with stable Task-N aliases\n                        (shareable report)\n  --format FMT          output format: html, csv, json (machine-readable\n                        snapshot), both (html+csv), or all (html+csv+json)\n                        (default: infer from -o extension, else html)\n  --lo T                range start (trace time units; must be used with --hi;\n                        see # timeScale in the .btf file)\n  --hi T                range end (trace time units; must be greater than\n                        --lo)\n  --investigation PATH  path to a saved Investigation (.json: bookmarks +\n                        evidence chain); adds an Investigation section to the\n                        HTML/JSON report\n  --save-workspace PATH\n                        also write a portable .btfw workspace (embedded trace\n                        + view state + health + findings + investigation +\n                        HTML report)\n  --no-embed-trace      with --save-workspace: reference the trace by path\n                        instead of embedding it\n  --ai-package OUT.json\n                        also write a compact AI evidence package (question +\n                        scope + health + findings + investigation + trace\n                        summary) and print a token estimate\n  --question TEXT       the question the --ai-package should answer\n  --redact-names        with --ai-package: replace task names with task_N\n                        aliases\n\nSame content as Statistics → Export in the GUI:\n\n  HTML — summary KPIs, CPU bars, and detail tables (priority episodes,\n         mutex/semaphore holds, interval instances).\n  CSV  — machine-readable tabular statistics export.\n         Per-table CSV is also available from the HTML report.\n\nexamples:\n  btf-viewer-rs report trace.btf -o statistics.html\n  btf-viewer-rs report trace.btf -o statistics.csv --format csv\n  btf-viewer-rs report trace.btf -o report --format both\n  btf-viewer-rs report trace.btf -o scoped.html --lo 1000000 --hi 5000000\n",
+   "args": [
+    {
+     "dest": "help",
+     "flags": [
+      "-h",
+      "--help"
+     ],
+     "required": false,
+     "kind": "help"
+    },
+    {
+     "dest": "trace",
+     "flags": [],
+     "required": true,
+     "kind": "str",
+     "name": "trace.btf"
+    },
+    {
+     "dest": "output",
+     "flags": [
+      "-o",
+      "--output"
+     ],
+     "required": true,
+     "kind": "str",
+     "name": "-o/--output"
+    },
+    {
+     "dest": "anonymize",
+     "flags": [
+      "--anonymize"
+     ],
+     "required": false,
+     "kind": "true"
+    },
+    {
+     "dest": "format",
+     "flags": [
+      "--format"
+     ],
+     "required": false,
+     "kind": "str",
+     "choices": [
+      "html",
+      "csv",
+      "json",
+      "both",
+      "all"
+     ],
+     "name": "--format"
+    },
+    {
+     "dest": "lo",
+     "flags": [
+      "--lo"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--lo"
+    },
+    {
+     "dest": "hi",
+     "flags": [
+      "--hi"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--hi"
+    },
+    {
+     "dest": "investigation",
+     "flags": [
+      "--investigation"
+     ],
+     "required": false,
+     "kind": "str",
+     "name": "--investigation"
+    },
+    {
+     "dest": "save_workspace",
+     "flags": [
+      "--save-workspace"
+     ],
+     "required": false,
+     "kind": "str",
+     "name": "--save-workspace"
+    },
+    {
+     "dest": "embed_trace",
+     "flags": [
+      "--no-embed-trace"
+     ],
+     "required": false,
+     "kind": "false"
+    },
+    {
+     "dest": "ai_package",
+     "flags": [
+      "--ai-package"
+     ],
+     "required": false,
+     "kind": "str",
+     "name": "--ai-package"
+    },
+    {
+     "dest": "question",
+     "flags": [
+      "--question"
+     ],
+     "required": false,
+     "kind": "str",
+     "default": "",
+     "name": "--question"
+    },
+    {
+     "dest": "redact_names",
+     "flags": [
+      "--redact-names"
+     ],
+     "required": false,
+     "kind": "true"
+    }
+   ]
+  },
+  "compare": {
+   "usage": "usage: btf-viewer-rs compare [-h] -o PATH [--format FMT] [--name-a LABEL]\n                             [--name-b LABEL] [--lo T] [--hi T] [--lo-a T]\n                             [--hi-a T] [--lo-b T] [--hi-b T]\n                             TRACE [TRACE ...]\n",
+   "help": "usage: btf-viewer-rs compare [-h] -o PATH [--format FMT] [--name-a LABEL]\n                             [--name-b LABEL] [--lo T] [--hi T] [--lo-a T]\n                             [--hi-a T] [--lo-b T] [--hi-b T]\n                             TRACE [TRACE ...]\n\nCompare two .btf traces: summary metrics, top tasks by CPU%, and core migration tables with A/B deltas.\n\nPass two .btf paths, or one .zip / .btf.zip that contains two .btf members (same multi-BTF zip the GUI opens as two tabs).\n\nMatches Trace Compare → Export HTML in the GUI (per-table CSV is available inside the HTML report).\n\npositional arguments:\n  TRACE              two .btf paths (Trace A then Trace B), or one .zip\n                     containing exactly two .btf members\n\noptions:\n  -h, --help         show this help message and exit\n  -o, --output PATH  output path (.html / .csv) or stem when --format both\n  --format FMT       output format (default: infer from -o extension, else\n                     html)\n  --name-a LABEL     display label for trace A (default: basename of Trace A)\n  --name-b LABEL     display label for trace B (default: basename of Trace B)\n  --lo T             shared range start for both traces (alternative to\n                     --lo-a/--lo-b)\n  --hi T             shared range end for both traces (alternative to\n                     --hi-a/--hi-b)\n  --lo-a T           range start for trace A only\n  --hi-a T           range end for trace A only\n  --lo-b T           range start for trace B only\n  --hi-b T           range end for trace B only\n\nSame tables as Trace Compare → Export:\n\n  Summary        span, tasks, segments, STI, context switches, core gaps,\n                 migration totals (with Δ column).\n  Top Tasks      CPU% per display name (union of top-N names; values from\n                 the full dataset).\n  Overview       Baseline A vs Candidate B, Δ formula, Notable Changes.\n  Core Migrations  per-task migr count, rate, dwell, ping-pong (A vs B + Δ).\n\nInputs:\n  Two paths     Trace A then Trace B (.btf, .btf.gz, .btf.bz2, or zip::member).\n  One .zip      Archive with exactly two .btf members (or exactly two at the\n                archive root — nested duplicates are ignored). Members are\n                ordered top-level first, then lexicographically → Trace A, B.\n\nScope:\n  Omit range flags for the full trace on each side.\n  --lo/--hi        apply the same window to both traces.\n  --lo-a/--hi-a    window for trace A only (like C1–Cn on tab A).\n  --lo-b/--hi-b    window for trace B only (like C1–Cn on tab B).\n  Do not mix shared --lo/--hi with per-trace --lo-a/--hi-a/--lo-b/--hi-b.\n\nexamples:\n  btf-viewer-rs compare before.btf after.btf -o compare.html\n  btf-viewer-rs compare a.btf b.btf -o diff.csv --format csv\n  btf-viewer-rs compare a.btf b.btf -o cmp --format both\n  btf-viewer-rs compare a.btf b.btf -o cmp.html --lo-a 0 --hi-a 100000 --lo-b 0 --hi-b 100000\n  btf-viewer-rs compare pair.zip -o compare.html\n  btf-viewer-rs compare tracedata/tickless-8cores.zip -o tick-policy.html \\\n      --name-a Tickful --name-b Tickless\n  btf-viewer-rs compare pair.zip::a.btf pair.zip::b.btf -o cmp.csv --format csv\n",
+   "args": [
+    {
+     "dest": "help",
+     "flags": [
+      "-h",
+      "--help"
+     ],
+     "required": false,
+     "kind": "help"
+    },
+    {
+     "dest": "traces",
+     "flags": [],
+     "required": true,
+     "kind": "str",
+     "nargs": "+",
+     "name": "TRACE"
+    },
+    {
+     "dest": "output",
+     "flags": [
+      "-o",
+      "--output"
+     ],
+     "required": true,
+     "kind": "str",
+     "name": "-o/--output"
+    },
+    {
+     "dest": "format",
+     "flags": [
+      "--format"
+     ],
+     "required": false,
+     "kind": "str",
+     "choices": [
+      "html",
+      "csv",
+      "both"
+     ],
+     "name": "--format"
+    },
+    {
+     "dest": "name_a",
+     "flags": [
+      "--name-a"
+     ],
+     "required": false,
+     "kind": "str",
+     "name": "--name-a"
+    },
+    {
+     "dest": "name_b",
+     "flags": [
+      "--name-b"
+     ],
+     "required": false,
+     "kind": "str",
+     "name": "--name-b"
+    },
+    {
+     "dest": "lo",
+     "flags": [
+      "--lo"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--lo"
+    },
+    {
+     "dest": "hi",
+     "flags": [
+      "--hi"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--hi"
+    },
+    {
+     "dest": "lo_a",
+     "flags": [
+      "--lo-a"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--lo-a"
+    },
+    {
+     "dest": "hi_a",
+     "flags": [
+      "--hi-a"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--hi-a"
+    },
+    {
+     "dest": "lo_b",
+     "flags": [
+      "--lo-b"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--lo-b"
+    },
+    {
+     "dest": "hi_b",
+     "flags": [
+      "--hi-b"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--hi-b"
+    }
+   ]
+  },
+  "analyze": {
+   "usage": "usage: btf-viewer-rs analyze [-h] [--baseline PATH] [--save-baseline PATH]\n                             [--fail-on-regression] [--ai] [--lo T] [--hi T]\n                             [--lo-b T] [--hi-b T]\n                             trace.btf\n",
+   "help": "usage: btf-viewer-rs analyze [-h] [--baseline PATH] [--save-baseline PATH]\n                             [--fail-on-regression] [--ai] [--lo T] [--hi T]\n                             [--lo-b T] [--hi-b T]\n                             trace.btf\n\nCompare a candidate trace against a baseline .btf (or a previously saved metrics JSON). Prints a pass/fail report. Use --fail-on-regression to exit non-zero for CI. Optional --ai asks the configured OpenAI-compatible endpoint for a short narrative (requires API settings / env keys).\n\npositional arguments:\n  trace.btf             candidate .btf to analyse\n\noptions:\n  -h, --help            show this help message and exit\n  --baseline PATH       baseline .btf or metrics JSON from a prior --save-\n                        baseline\n  --save-baseline PATH  write candidate metrics JSON for later --baseline use\n  --fail-on-regression  exit 1 when migrations / load-balance / missed-ticks\n                        regress\n  --ai                  optional LLM narrative (uses Settings → AI / env API\n                        keys)\n  --lo T                range start (trace time units; must be used with --hi;\n                        see # timeScale in the .btf file)\n  --hi T                range end (trace time units; must be greater than\n                        --lo)\n  --lo-b T              baseline range start when --baseline is a .btf\n  --hi-b T              baseline range end when --baseline is a .btf\n\nexamples:\n  btf-viewer-rs analyze run.btf --baseline base.btf --fail-on-regression\n  btf-viewer-rs analyze run.btf --save-baseline /tmp/base.json\n  btf-viewer-rs analyze run.btf --baseline /tmp/base.json --fail-on-regression\n",
+   "args": [
+    {
+     "dest": "help",
+     "flags": [
+      "-h",
+      "--help"
+     ],
+     "required": false,
+     "kind": "help"
+    },
+    {
+     "dest": "trace",
+     "flags": [],
+     "required": true,
+     "kind": "str",
+     "name": "trace.btf"
+    },
+    {
+     "dest": "baseline",
+     "flags": [
+      "--baseline"
+     ],
+     "required": false,
+     "kind": "str",
+     "name": "--baseline"
+    },
+    {
+     "dest": "save_baseline",
+     "flags": [
+      "--save-baseline"
+     ],
+     "required": false,
+     "kind": "str",
+     "name": "--save-baseline"
+    },
+    {
+     "dest": "fail_on_regression",
+     "flags": [
+      "--fail-on-regression"
+     ],
+     "required": false,
+     "kind": "true"
+    },
+    {
+     "dest": "ai",
+     "flags": [
+      "--ai"
+     ],
+     "required": false,
+     "kind": "true"
+    },
+    {
+     "dest": "lo",
+     "flags": [
+      "--lo"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--lo"
+    },
+    {
+     "dest": "hi",
+     "flags": [
+      "--hi"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--hi"
+    },
+    {
+     "dest": "lo_b",
+     "flags": [
+      "--lo-b"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--lo-b"
+    },
+    {
+     "dest": "hi_b",
+     "flags": [
+      "--hi-b"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--hi-b"
+    }
+   ]
+  },
+  "info": {
+   "usage": "usage: btf-viewer-rs info [-h] [--json] [--lo T] [--hi T] trace.btf\n",
+   "help": "usage: btf-viewer-rs info [-h] [--json] [--lo T] [--hi T] trace.btf\n\nPrint a concise summary for one trace: span, cores, counts, migrations, instrumentation, and TICK health.\n\npositional arguments:\n  trace.btf   path to the .btf trace file to summarise\n\noptions:\n  -h, --help  show this help message and exit\n  --json      emit machine-readable JSON (file path, meta, summary,\n              tick_health)\n  --lo T      range start (trace time units; must be used with --hi; see #\n              timeScale in the .btf file)\n  --hi T      range end (trace time units; must be greater than --lo)\n\nPrints span, core list, task/segment counts, context switches, migration\ntotals, instrumentation flags, and TICK health (when STI TICK events exist).\n\nexamples:\n  btf-viewer-rs info trace.btf\n  btf-viewer-rs info trace.btf --json\n  btf-viewer-rs info trace.btf --lo 200000 --hi 400000\n",
+   "args": [
+    {
+     "dest": "help",
+     "flags": [
+      "-h",
+      "--help"
+     ],
+     "required": false,
+     "kind": "help"
+    },
+    {
+     "dest": "trace",
+     "flags": [],
+     "required": true,
+     "kind": "str",
+     "name": "trace.btf"
+    },
+    {
+     "dest": "json",
+     "flags": [
+      "--json"
+     ],
+     "required": false,
+     "kind": "true"
+    },
+    {
+     "dest": "lo",
+     "flags": [
+      "--lo"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--lo"
+    },
+    {
+     "dest": "hi",
+     "flags": [
+      "--hi"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--hi"
+    }
+   ]
+  },
+  "migrations": {
+   "usage": "usage: btf-viewer-rs migrations [-h] [-o PATH] [--lo T] [--hi T] trace.btf\n",
+   "help": "usage: btf-viewer-rs migrations [-h] [-o PATH] [--lo T] [--hi T] trace.btf\n\nExport the Core Migrations table (Rate, Dwell, ping-pong, STI±, gaps, …) as CSV. Useful for scripting without the full statistics report.\n\npositional arguments:\n  trace.btf          path to the .btf trace file\n\noptions:\n  -h, --help         show this help message and exit\n  -o, --output PATH  output CSV path (default: '-' = stdout)\n  --lo T             range start (trace time units; must be used with --hi;\n                     see # timeScale in the .btf file)\n  --hi T             range end (trace time units; must be greater than --lo)\n\nColumns: Task, Migrations, Migr rate (/s and /tick), Avg dwell, Core count,\nPrimary core, Primary %, Ping-pong, STI±, Avg gap after, Avg gap other.\n\nexamples:\n  btf-viewer-rs migrations trace.btf                    # write CSV to stdout\n  btf-viewer-rs migrations trace.btf -o migrations.csv\n  btf-viewer-rs migrations trace.btf -o -               # explicit stdout\n  btf-viewer-rs migrations trace.btf -o out.csv --lo T --hi T\n",
+   "args": [
+    {
+     "dest": "help",
+     "flags": [
+      "-h",
+      "--help"
+     ],
+     "required": false,
+     "kind": "help"
+    },
+    {
+     "dest": "trace",
+     "flags": [],
+     "required": true,
+     "kind": "str",
+     "name": "trace.btf"
+    },
+    {
+     "dest": "output",
+     "flags": [
+      "-o",
+      "--output"
+     ],
+     "required": false,
+     "kind": "str",
+     "default": "-",
+     "name": "-o/--output"
+    },
+    {
+     "dest": "lo",
+     "flags": [
+      "--lo"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--lo"
+    },
+    {
+     "dest": "hi",
+     "flags": [
+      "--hi"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--hi"
+    }
+   ]
+  },
+  "snapshot": {
+   "usage": "usage: btf-viewer-rs snapshot [-h] -o PATH [--format FMT]\n                              --view {timeline,heatmap,chord,plot}\n                              [--task NAME] [--view-mode {task,core}]\n                              [--cpu-load]\n                              [--metric {tick,exec,block,inter,response,priority,preempt,interval,tag,tag_interval,mig_dwell,mig_rate,mig_gap,pair_gap,pair_rate,dispatch,switch_overhead,irq_latency,concurrency}]\n                              [--preemptor NAME] [--interval-id ID]\n                              [--channel NAME] [--from-core CORE]\n                              [--to-core CORE] [--core CORE] [--irq N]\n                              [--active-cores N] [--lo T] [--hi T]\n                              [--drill-row N] [--drill-bin N] [--width PX]\n                              [--height PX] [--theme {dark,light}]\n                              trace.btf\n",
+   "help": "usage: btf-viewer-rs snapshot [-h] -o PATH [--format FMT]\n                              --view {timeline,heatmap,chord,plot}\n                              [--task NAME] [--view-mode {task,core}]\n                              [--cpu-load]\n                              [--metric {tick,exec,block,inter,response,priority,preempt,interval,tag,tag_interval,mig_dwell,mig_rate,mig_gap,pair_gap,pair_rate,dispatch,switch_overhead,irq_latency,concurrency}]\n                              [--preemptor NAME] [--interval-id ID]\n                              [--channel NAME] [--from-core CORE]\n                              [--to-core CORE] [--core CORE] [--irq N]\n                              [--active-cores N] [--lo T] [--hi T]\n                              [--drill-row N] [--drill-bin N] [--width PX]\n                              [--height PX] [--theme {dark,light}]\n                              trace.btf\n\nExport a PNG/SVG image without opening the GUI: the main timeline view, the Migration & Corridor Inspector, or a statistics metric plot.\n\npositional arguments:\n  trace.btf             path to the .btf trace file to render\n\noptions:\n  -h, --help            show this help message and exit\n  -o, --output PATH     output image path (.png or .svg)\n  --format FMT          image format (default: infer from -o extension, else\n                        png)\n  --view {timeline,heatmap,chord,plot}\n                        which view to render\n  --task NAME           task display name (e.g. 'Producer[1]'), bare name, or\n                        merge key; required for most --metric values, optional\n                        for --view timeline (highlights + centers that task),\n                        unused for --view heatmap/chord\n  --view-mode {task,core}\n                        timeline layout: task (one row per task, default) or\n                        core (one expandable row per CPU core). With --task,\n                        lock-highlights that task and grays out others (no\n                        filter) (--view timeline only)\n  --cpu-load            include the synchronised CPU Load strip under the\n                        timeline (--view timeline only). With a locked --task,\n                        shows that task's usage on each core (one sparkline\n                        per core)\n  --metric {tick,exec,block,inter,response,priority,preempt,interval,tag,tag_interval,mig_dwell,mig_rate,mig_gap,pair_gap,pair_rate,dispatch,switch_overhead,irq_latency,concurrency}\n                        metric to plot; required when --view plot\n  --preemptor NAME      preemptor task name; required when --metric preempt\n  --interval-id ID      interval id (e.g. '0'); required when --metric\n                        interval\n  --channel NAME        tag channel (e.g. 'tag0_event') or bare index (e.g.\n                        '0'); required when --metric tag or tag_interval\n  --from-core CORE      source core (e.g. 'Core_0' or '0'); required for\n                        --metric pair_gap/pair_rate\n  --to-core CORE        destination core; required for --metric\n                        pair_gap/pair_rate\n  --core CORE           core name (e.g. 'Core_0' or '0'); required for\n                        --metric switch_overhead or irq_latency\n  --irq N               IRQ id; required for --metric irq_latency\n  --active-cores N      active-core count N; required for --metric concurrency\n  --lo T                range start (trace time units; must be used with --hi;\n                        see # timeScale in the .btf file)\n  --hi T                range end (trace time units; must be greater than\n                        --lo)\n  --drill-row N         corridor row index (0-based, top = 0) to select and\n                        expand; optional --drill-bin highlights that time bin\n                        (default: peak). --view heatmap/chord\n  --drill-bin N         time-bin column index (0-based, leftmost = 0) to\n                        highlight; requires --drill-row (--view heatmap/chord)\n  --width PX            image width in pixels (timeline default 1600, plot\n                        820, heatmap/chord inspector 1000)\n  --height PX           image height in pixels (timeline default 900, plot\n                        620, heatmap/chord inspector 680)\n  --theme {dark,light}  colour theme for the rendered image (default: dark)\n\nViews (--view):\n  timeline   Main task/timeline view (like File -> Save Image / Save SVG).\n             --task centers and highlights that task's row; --lo/--hi zoom\n             to a time range first.  --view-mode core|task selects Core View\n             or Task View (default: task).  With --task, the task is\n             lock-highlighted and other tasks remain visible but grayed out\n             (no filter).  --cpu-load appends the synchronised CPU Load strip;\n             with a locked --task it shows that task's usage on each core.\n             Without --lo/--hi the timeline fits the full trace (Fit Trace).\n  heatmap    Migration & Corridor Inspector (tree + time-bin grid; Path info\n             on the right). --task is not supported; --lo/--hi scope the\n             inspector. --drill-row selects that corridor (0 = top) and\n             expands its tasks; --drill-bin highlights that time bin\n             (default: peak bin). Requires 2+ cores.\n  chord      Same inspector with the Topology tab (mini-chord) on the right.\n             --drill-row/--drill-bin select a corridor as for heatmap;\n             --lo/--hi scope the diagram. Requires 2+ cores.\n  plot       A statistics metric scatter+histogram popup, selected with\n             --metric:\n               tick       tick-interval distribution (trace-wide, no --task)\n               exec       task execution-time distribution   (--task)\n               block      task blocking-time distribution     (--task)\n               inter      task inter-arrival-time distribution (--task)\n               priority   task priority-boost episodes         (--task)\n               preempt    victim vs. one preemptor duration     (--task + --preemptor)\n               interval   interval-id duration distribution     (--interval-id)\n               tag        tag-channel value distribution        (--channel)\n               tag_interval  time between consecutive samples on a tag channel (--channel)\n               mig_dwell  on-core dwell time per migrated run    (--task)\n               mig_rate   time between consecutive migrations    (--task)\n               mig_gap    migration gap distribution (--task)\n               pair_gap   post-migration gap for a core pair     (--from-core + --to-core)\n               pair_rate  time between migrations on a core pair (--from-core + --to-core)\n               dispatch   task dispatch/scheduling latency       (--task)\n               switch_overhead  per-core kernel switch gaps      (--core)\n               irq_latency  per-core/IRQ interrupt latency       (--core + --irq)\n               concurrency  interval dwell at N active cores     (--active-cores)\n\nSizing (--width/--height): timeline / plot / inspector dialog size\n(heatmap + chord default 1000×680).\n\nexamples:\n  btf-viewer-rs snapshot trace.btf -o timeline.png --view timeline\n  btf-viewer-rs snapshot trace.btf -o timeline.svg --view timeline --task \"Producer[1]\" --lo 0 --hi 500000\n  btf-viewer-rs snapshot trace.btf -o migrate.svg --view timeline --view-mode task --task \"CS[22]\" --lo 1805000 --hi 1865000\n  btf-viewer-rs snapshot trace.btf -o cpu-load.svg --view timeline --view-mode task --task \"CS[22]\" --cpu-load\n  btf-viewer-rs snapshot trace.btf -o heatmap.png --view heatmap\n  btf-viewer-rs snapshot trace.btf -o inspector.svg --view heatmap --drill-row 0\n  btf-viewer-rs snapshot trace.btf -o chord.png --view chord\n  btf-viewer-rs snapshot trace.btf -o chord.svg --view chord --drill-row 0\n  btf-viewer-rs snapshot trace.btf -o tick.svg --view plot --metric tick\n  btf-viewer-rs snapshot trace.btf -o exec.png --view plot --metric exec --task \"Producer[1]\"\n  btf-viewer-rs snapshot trace.btf -o preempt.png --view plot --metric preempt --task \"Producer[1]\" --preemptor \"Consumer[2]\"\n  btf-viewer-rs snapshot trace.btf -o interval.png --view plot --metric interval --interval-id 0\n  btf-viewer-rs snapshot trace.btf -o tag.png --view plot --metric tag --channel tag0_event\n  btf-viewer-rs snapshot trace.btf -o tag-interval.png --view plot --metric tag_interval --channel tag0_event\n  btf-viewer-rs snapshot trace.btf -o mig-dwell.svg --view plot --metric mig_dwell --task \"CS[22]\"\n  btf-viewer-rs snapshot trace.btf -o mig-rate.svg --view plot --metric mig_rate --task \"CS[22]\"\n  btf-viewer-rs snapshot trace.btf -o mig-gap.svg --view plot --metric mig_gap --task \"CS[22]\"\n  btf-viewer-rs snapshot trace.btf -o pair-gap.svg --view plot --metric pair_gap --from-core Core_0 --to-core Core_1\n  btf-viewer-rs snapshot trace.btf -o pair-rate.svg --view plot --metric pair_rate --from-core Core_5 --to-core Core_7\n  btf-viewer-rs snapshot trace.btf -o dispatch.svg --view plot --metric dispatch --task \"SR0[271]\"\n  btf-viewer-rs snapshot trace.btf -o switch.svg --view plot --metric switch_overhead --core Core_0\n  btf-viewer-rs snapshot trace.btf -o irq.svg --view plot --metric irq_latency --core Core_0 --irq 7\n  btf-viewer-rs snapshot trace.btf -o concurrency.svg --view plot --metric concurrency --active-cores 4\n",
+   "args": [
+    {
+     "dest": "help",
+     "flags": [
+      "-h",
+      "--help"
+     ],
+     "required": false,
+     "kind": "help"
+    },
+    {
+     "dest": "trace",
+     "flags": [],
+     "required": true,
+     "kind": "str",
+     "name": "trace.btf"
+    },
+    {
+     "dest": "output",
+     "flags": [
+      "-o",
+      "--output"
+     ],
+     "required": true,
+     "kind": "str",
+     "name": "-o/--output"
+    },
+    {
+     "dest": "format",
+     "flags": [
+      "--format"
+     ],
+     "required": false,
+     "kind": "str",
+     "choices": [
+      "png",
+      "svg"
+     ],
+     "name": "--format"
+    },
+    {
+     "dest": "view",
+     "flags": [
+      "--view"
+     ],
+     "required": true,
+     "kind": "str",
+     "choices": [
+      "timeline",
+      "heatmap",
+      "chord",
+      "plot"
+     ],
+     "name": "--view"
+    },
+    {
+     "dest": "task",
+     "flags": [
+      "--task"
+     ],
+     "required": false,
+     "kind": "str",
+     "name": "--task"
+    },
+    {
+     "dest": "view_mode",
+     "flags": [
+      "--view-mode"
+     ],
+     "required": false,
+     "kind": "str",
+     "choices": [
+      "task",
+      "core"
+     ],
+     "default": "task",
+     "name": "--view-mode"
+    },
+    {
+     "dest": "cpu_load",
+     "flags": [
+      "--cpu-load"
+     ],
+     "required": false,
+     "kind": "true"
+    },
+    {
+     "dest": "metric",
+     "flags": [
+      "--metric"
+     ],
+     "required": false,
+     "kind": "str",
+     "choices": [
+      "tick",
+      "exec",
+      "block",
+      "inter",
+      "response",
+      "priority",
+      "preempt",
+      "interval",
+      "tag",
+      "tag_interval",
+      "mig_dwell",
+      "mig_rate",
+      "mig_gap",
+      "pair_gap",
+      "pair_rate",
+      "dispatch",
+      "switch_overhead",
+      "irq_latency",
+      "concurrency"
+     ],
+     "name": "--metric"
+    },
+    {
+     "dest": "preemptor",
+     "flags": [
+      "--preemptor"
+     ],
+     "required": false,
+     "kind": "str",
+     "name": "--preemptor"
+    },
+    {
+     "dest": "interval_id",
+     "flags": [
+      "--interval-id"
+     ],
+     "required": false,
+     "kind": "str",
+     "name": "--interval-id"
+    },
+    {
+     "dest": "channel",
+     "flags": [
+      "--channel"
+     ],
+     "required": false,
+     "kind": "str",
+     "name": "--channel"
+    },
+    {
+     "dest": "from_core",
+     "flags": [
+      "--from-core"
+     ],
+     "required": false,
+     "kind": "str",
+     "name": "--from-core"
+    },
+    {
+     "dest": "to_core",
+     "flags": [
+      "--to-core"
+     ],
+     "required": false,
+     "kind": "str",
+     "name": "--to-core"
+    },
+    {
+     "dest": "core",
+     "flags": [
+      "--core"
+     ],
+     "required": false,
+     "kind": "str",
+     "name": "--core"
+    },
+    {
+     "dest": "irq",
+     "flags": [
+      "--irq"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--irq"
+    },
+    {
+     "dest": "active_cores",
+     "flags": [
+      "--active-cores"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--active-cores"
+    },
+    {
+     "dest": "lo",
+     "flags": [
+      "--lo"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--lo"
+    },
+    {
+     "dest": "hi",
+     "flags": [
+      "--hi"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--hi"
+    },
+    {
+     "dest": "drill_row",
+     "flags": [
+      "--drill-row"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--drill-row"
+    },
+    {
+     "dest": "drill_bin",
+     "flags": [
+      "--drill-bin"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--drill-bin"
+    },
+    {
+     "dest": "width",
+     "flags": [
+      "--width"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--width"
+    },
+    {
+     "dest": "height",
+     "flags": [
+      "--height"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--height"
+    },
+    {
+     "dest": "theme",
+     "flags": [
+      "--theme"
+     ],
+     "required": false,
+     "kind": "str",
+     "choices": [
+      "dark",
+      "light"
+     ],
+     "default": "dark",
+     "name": "--theme"
+    }
+   ]
+  },
+  "perfetto": {
+   "usage": "usage: btf-viewer-rs perfetto [-h] -o PATH [--lo T] [--hi T] trace.btf\n",
+   "help": "usage: btf-viewer-rs perfetto [-h] -o PATH [--lo T] [--hi T] trace.btf\n\nExport a Perfetto-compatible Chrome Trace Event JSON file.\n\nOpen the result in https://ui.perfetto.dev (Open trace file).\nMatches File → Export Perfetto… in the GUI.\n\npositional arguments:\n  trace.btf          path to the .btf trace file to export\n\noptions:\n  -h, --help         show this help message and exit\n  -o, --output PATH  output Chrome Trace JSON path (e.g. trace.json)\n  --lo T             range start (trace time units; must be used with --hi;\n                     see # timeScale in the .btf file)\n  --hi T             range end (trace time units; must be greater than --lo)\n\nWrites Chrome Trace Event Format JSON (no protobuf). Tracks:\n\n  Cores       one row per core; slices named by the running task\n  Tasks       one row per task; on-CPU run slices (core in args)\n  STI         instant events per software-trace channel (+ TICK);\n              tag and mutex/sem/queue channels are omitted when promoted below\n  Intervals   paired interval_start / interval_stop spans (when present)\n  Tags        counter tracks (ph:C) for tag0_event … tag7_event samples\n  Sync        take/give (or send/recv) hold slices per mutex/sem/queue object\n\nOptional --lo / --hi clip the export to a time window (native trace units).\n\nexamples:\n  btf-viewer-rs perfetto trace.btf -o trace.json\n  btf-viewer-rs perfetto tracedata/example-4cores.btf -o /tmp/example.json\n  btf-viewer-rs perfetto trace.btf -o scoped.json --lo 100000 --hi 500000\n",
+   "args": [
+    {
+     "dest": "help",
+     "flags": [
+      "-h",
+      "--help"
+     ],
+     "required": false,
+     "kind": "help"
+    },
+    {
+     "dest": "trace",
+     "flags": [],
+     "required": true,
+     "kind": "str",
+     "name": "trace.btf"
+    },
+    {
+     "dest": "output",
+     "flags": [
+      "-o",
+      "--output"
+     ],
+     "required": true,
+     "kind": "str",
+     "name": "-o/--output"
+    },
+    {
+     "dest": "lo",
+     "flags": [
+      "--lo"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--lo"
+    },
+    {
+     "dest": "hi",
+     "flags": [
+      "--hi"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--hi"
+    }
+   ]
+  },
+  "slice": {
+   "usage": "usage: btf-viewer-rs slice [-h] -o PATH --lo T --hi T trace.btf\n",
+   "help": "usage: btf-viewer-rs slice [-h] -o PATH --lo T --hi T trace.btf\n\nExport only the BTF events whose timestamps fall inside --lo / --hi.\n\nMatches File → Save selection as BTF… (cursor range C1–Cn).\n\npositional arguments:\n  trace.btf          path to the .btf trace file to slice\n\noptions:\n  -h, --help         show this help message and exit\n  -o, --output PATH  output .btf or .btf.gz path\n  --lo T             range start (trace time units, inclusive)\n  --hi T             range end (trace time units, inclusive; must be greater\n                     than --lo)\n\nKeep # meta lines, C (set_frequency) rows, and events whose timestamp is\ninside [--lo, --hi] (inclusive, native trace units). Matches File → Save\nselection as BTF… (earliest–latest cursor).\n\nWhen the source file cannot be re-read, a reconstructed slice is written\nfrom in-memory segments (resume/preempt + STI). Mid-segment events that\nnever appeared as BTF lines in-range are omitted.\n\nexamples:\n  btf-viewer-rs slice trace.btf -o window.btf --lo 100000 --hi 500000\n  btf-viewer-rs slice tracedata/example-4cores.btf.gz -o /tmp/slice.btf --lo 200000 --hi 400000\n  btf-viewer-rs slice window.btf.gz -o window.btf.gz --lo 0 --hi 1000000\n",
+   "args": [
+    {
+     "dest": "help",
+     "flags": [
+      "-h",
+      "--help"
+     ],
+     "required": false,
+     "kind": "help"
+    },
+    {
+     "dest": "trace",
+     "flags": [],
+     "required": true,
+     "kind": "str",
+     "name": "trace.btf"
+    },
+    {
+     "dest": "output",
+     "flags": [
+      "-o",
+      "--output"
+     ],
+     "required": true,
+     "kind": "str",
+     "name": "-o/--output"
+    },
+    {
+     "dest": "lo",
+     "flags": [
+      "--lo"
+     ],
+     "required": true,
+     "kind": "int",
+     "name": "--lo"
+    },
+    {
+     "dest": "hi",
+     "flags": [
+      "--hi"
+     ],
+     "required": true,
+     "kind": "int",
+     "name": "--hi"
+    }
+   ]
+  },
+  "workspace": {
+   "usage": "usage: btf-viewer-rs workspace [-h] [--extract DIR] [--report OUT.html]\n                               [--json]\n                               file.btfw\n",
+   "help": "usage: btf-viewer-rs workspace [-h] [--extract DIR] [--report OUT.html]\n                               [--json]\n                               file.btfw\n\nRead a .btfw workspace (a ZIP container: trace + view state + health + findings + investigation + optional report).\n\nWith no option, prints the manifest and a content inventory. The container is inspectable with any ZIP tool.\n\npositional arguments:\n  file.btfw          path to the .btfw workspace\n\noptions:\n  -h, --help         show this help message and exit\n  --extract DIR      safely extract every member under DIR (rejects path\n                     traversal)\n  --report OUT.html  write the embedded HTML report to OUT.html\n  --json             print the manifest as JSON instead of a summary\n",
+   "args": [
+    {
+     "dest": "help",
+     "flags": [
+      "-h",
+      "--help"
+     ],
+     "required": false,
+     "kind": "help"
+    },
+    {
+     "dest": "workspace",
+     "flags": [],
+     "required": true,
+     "kind": "str",
+     "name": "file.btfw"
+    },
+    {
+     "dest": "extract",
+     "flags": [
+      "--extract"
+     ],
+     "required": false,
+     "kind": "str",
+     "name": "--extract"
+    },
+    {
+     "dest": "report",
+     "flags": [
+      "--report"
+     ],
+     "required": false,
+     "kind": "str",
+     "name": "--report"
+    },
+    {
+     "dest": "json",
+     "flags": [
+      "--json"
+     ],
+     "required": false,
+     "kind": "true"
+    }
+   ]
+  },
+  "verify": {
+   "usage": "usage: btf-viewer-rs verify [-h] --rules rules.json [--lo T] [--hi T]\n                            [--strict] [--json] [--list-metrics]\n                            trace.btf\n",
+   "help": "usage: btf-viewer-rs verify [-h] --rules rules.json [--lo T] [--hi T]\n                            [--strict] [--json] [--list-metrics]\n                            trace.btf\n\nResolve each rule's metric for the trace (optionally a cursor scope), compare to its threshold, and exit:\n  0  every rule passed\n  1  one or more error-severity limits failed\n  2  invalid rule file, unknown metric, or insufficient data\n  3  internal processing error\n\nRule file: {\"schema_version\": 1, \"rules\": [ {\"metric\": ..., \"min\"|\"max\"|\"maximum_us\"|\"expect_one_of\": ..., \"severity\": \"error\"} ]}\n\npositional arguments:\n  trace.btf           path to the .btf trace\n\noptions:\n  -h, --help          show this help message and exit\n  --rules rules.json  path to the JSON rule file\n  --lo T              range start (trace time units; must be used with --hi;\n                      see # timeScale in the .btf file)\n  --hi T              range end (trace time units; must be greater than --lo)\n  --strict            treat warning-severity failures as blocking (exit 1) too\n  --json              print the result as JSON instead of a text report\n  --list-metrics      print every metric name a rule may target and exit\n",
+   "args": [
+    {
+     "dest": "help",
+     "flags": [
+      "-h",
+      "--help"
+     ],
+     "required": false,
+     "kind": "help"
+    },
+    {
+     "dest": "trace",
+     "flags": [],
+     "required": true,
+     "kind": "str",
+     "name": "trace.btf"
+    },
+    {
+     "dest": "rules",
+     "flags": [
+      "--rules"
+     ],
+     "required": true,
+     "kind": "str",
+     "name": "--rules"
+    },
+    {
+     "dest": "lo",
+     "flags": [
+      "--lo"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--lo"
+    },
+    {
+     "dest": "hi",
+     "flags": [
+      "--hi"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--hi"
+    },
+    {
+     "dest": "strict",
+     "flags": [
+      "--strict"
+     ],
+     "required": false,
+     "kind": "true"
+    },
+    {
+     "dest": "json",
+     "flags": [
+      "--json"
+     ],
+     "required": false,
+     "kind": "true"
+    },
+    {
+     "dest": "==SUPPRESS==",
+     "flags": [
+      "--list-metrics"
+     ],
+     "required": false,
+     "kind": "metrics"
+    }
+   ]
+  },
+  "ai-test": {
+   "usage": "usage: btf-viewer-rs ai-test [-h] [--dataset PATH] [--fail-under N] [-c XML]\n                             [--models IDS] [--only-cases IDS]\n                             [--base-url URL] [--insecure] [-o PATH]\n                             [--replace-report] [--context-mode MODE]\n                             [--compare-context]\n",
+   "help": "usage: btf-viewer-rs ai-test [-h] [--dataset PATH] [--fail-under N] [-c XML]\n                             [--models IDS] [--only-cases IDS]\n                             [--base-url URL] [--insecure] [-o PATH]\n                             [--replace-report] [--context-mode MODE]\n                             [--compare-context]\n\nScore expected-facts cases in a JSON dataset (file or directory).\nWithout --config, uses canned responses in dataset.json (no live model).\nWith --config, calls endpoints listed in the suite XML.\n\n  btf-viewer-rs ai-test --dataset tests/ai\n  btf-viewer-rs ai-test --dataset tests/ai --fail-under 70\n  btf-viewer-rs ai-test --config examples/ai/benchmark.xml -o AI_BENCHMARK.md\n  btf-viewer-rs ai-test --config examples/ai/benchmark.xml --compare-context\n  btf-viewer-rs ai-test --config examples/ai/benchmark.xml --insecure\n  btf-viewer-rs ai-test --config examples/ai/benchmark.xml --only-cases priority_inversion,period_jitter\n  btf-viewer-rs ai-test --config examples/ai/benchmark.xml --models gemini-3.7-flash --context-mode full -o AI_BENCHMARK.md   # merges into the existing file\n\noptions:\n  -h, --help           show this help message and exit\n  --dataset PATH       JSON file or tests/ai directory (default: tests/ai, or\n                       <dataset> in --config)\n  --fail-under N       exit 1 when any case overall score is below N (default\n                       70 offline, or <fail-under> in --config)\n  -c, --config XML     live suite XML (models, base-url, tls-verify, api-\n                       key/env). See examples/ai/benchmark.xml\n  --models IDS         comma-separated model ids to run from the suite XML\n                       (default: all <model> entries)\n  --only-cases IDS     comma-separated dataset case ids to score (default:\n                       every case). With -o pointing at an existing report,\n                       only these cases are updated (see -o); with --replace-\n                       report or a fresh file, the written report only covers\n                       these cases.\n  --base-url URL       override every model's OpenAI-compatible base URL\n  --insecure           skip TLS certificate verification (self-signed /\n                       private CA)\n  -o, --output PATH    write a markdown report (e.g. AI_BENCHMARK.md; or\n                       <output> in --config). If it already exists, this run's\n                       models/context-modes/cases are merged into it —\n                       everything else in the file is left untouched\n  --replace-report     overwrite --output instead of merging into its existing\n                       report\n  --context-mode MODE  live context packing: compact, balanced, full (default\n                       full), or compact,balanced,full\n  --compare-context    live: run Compact, Balanced, and Full evidence and\n                       compare score, tokens, latency\n",
+   "args": [
+    {
+     "dest": "help",
+     "flags": [
+      "-h",
+      "--help"
+     ],
+     "required": false,
+     "kind": "help"
+    },
+    {
+     "dest": "dataset",
+     "flags": [
+      "--dataset"
+     ],
+     "required": false,
+     "kind": "str",
+     "name": "--dataset"
+    },
+    {
+     "dest": "fail_under",
+     "flags": [
+      "--fail-under"
+     ],
+     "required": false,
+     "kind": "int",
+     "name": "--fail-under"
+    },
+    {
+     "dest": "config",
+     "flags": [
+      "-c",
+      "--config"
+     ],
+     "required": false,
+     "kind": "str",
+     "default": "",
+     "name": "-c/--config"
+    },
+    {
+     "dest": "models",
+     "flags": [
+      "--models"
+     ],
+     "required": false,
+     "kind": "str",
+     "default": "",
+     "name": "--models"
+    },
+    {
+     "dest": "only_cases",
+     "flags": [
+      "--only-cases"
+     ],
+     "required": false,
+     "kind": "str",
+     "default": "",
+     "name": "--only-cases"
+    },
+    {
+     "dest": "base_url",
+     "flags": [
+      "--base-url"
+     ],
+     "required": false,
+     "kind": "str",
+     "default": "",
+     "name": "--base-url"
+    },
+    {
+     "dest": "insecure",
+     "flags": [
+      "--insecure"
+     ],
+     "required": false,
+     "kind": "true"
+    },
+    {
+     "dest": "output",
+     "flags": [
+      "-o",
+      "--output"
+     ],
+     "required": false,
+     "kind": "str",
+     "default": "",
+     "name": "-o/--output"
+    },
+    {
+     "dest": "replace_report",
+     "flags": [
+      "--replace-report"
+     ],
+     "required": false,
+     "kind": "true"
+    },
+    {
+     "dest": "context_mode",
+     "flags": [
+      "--context-mode"
+     ],
+     "required": false,
+     "kind": "str",
+     "default": "",
+     "name": "--context-mode"
+    },
+    {
+     "dest": "compare_context",
+     "flags": [
+      "--compare-context"
+     ],
+     "required": false,
+     "kind": "true"
+    }
+   ]
+  }
+ }
+}

@@ -48,7 +48,9 @@ class TimelineScene(QGraphicsScene):
         self._trace: Optional[BtfTrace] = None
         # -- Zoom / orientation ------------------------------------------
         self._horizontal = True
-        self._timescale_per_px_default: float = _TIMESCALE_PER_PX_DEFAULT  # max zoom-in limit (ns/px)
+        # Max zoom-in limit: the setting (ns/px), and in units of the trace.
+        self._timescale_per_px_default_ns: float = _TIMESCALE_PER_PX_DEFAULT
+        self._timescale_per_px_default: float = _TIMESCALE_PER_PX_DEFAULT
         self._timescale_per_px     = self._timescale_per_px_default
         self._timescale_per_px_fit = float('inf')   # zoom-out limit: ns/px at fit-to-view
         # -- View state --------------------------------------------------
@@ -240,13 +242,11 @@ class TimelineScene(QGraphicsScene):
         avail = max(viewport_width - self._label_width, 100)
         self._timescale_per_px = time_span / avail
         self._timescale_per_px_fit = self._timescale_per_px   # record fit-to-view limit
-        # Scale the max-zoom-in limit to the trace's native time unit.
-        # _TIMESCALE_PER_PX_DEFAULT is 2 ns/px; dividing by the ns-per-trace-unit
-        # multiplier yields the equivalent limit in trace units (e.g. 0.002 us/px
-        # for a us-scale trace), ensuring zoom-in works correctly regardless of
-        # the time scale used by the BTF file.
-        _ns_mult = _NS_MULTIPLIERS.get(trace.time_scale, 1)
-        self._timescale_per_px_default = _TIMESCALE_PER_PX_DEFAULT / _ns_mult
+        # Scale the max-zoom-in limit to the trace's native time unit: 2 ns/px
+        # is 0.002 us/px in a us-scale trace.
+        self._timescale_per_px_default = (
+            self._timescale_per_px_default_ns
+            / _NS_MULTIPLIERS.get(trace.time_scale, 1))
         # Do NOT set _skip_orth_culling here: the viewport bounds are valid
         # (window is visible) and orth culling keeps the initial build to
         # O(visible_rows) instead of O(all_rows), preventing a UI freeze
@@ -667,11 +667,11 @@ class TimelineScene(QGraphicsScene):
             self.task_filter_changed.emit()
 
     def set_timescale_per_px_default(self, v: float) -> None:
-        """Change the maximum zoom-in limit (in trace-native time-units/px) and rebuild if needed."""
-        # Accept any positive value; do not apply a unit-dependent hard range here
-        # because the value is already in trace-native units (ns, us, or ms) and
-        # a limit of 0.5 makes no sense for us/ms traces (0.5 us/px = 500 ns/px).
-        self._timescale_per_px_default = max(1e-9, v)
+        """Change the maximum zoom-in limit (ns/px in every trace) and rebuild if needed."""
+        self._timescale_per_px_default_ns = max(1e-9, v)
+        mult = (_NS_MULTIPLIERS.get(self._trace.time_scale, 1)
+                if self._trace is not None else 1)
+        self._timescale_per_px_default = self._timescale_per_px_default_ns / mult
         if self._timescale_per_px < self._timescale_per_px_default:
             self._timescale_per_px = self._timescale_per_px_default
             self.rebuild()

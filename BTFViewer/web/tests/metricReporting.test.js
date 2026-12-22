@@ -49,8 +49,9 @@ describe('metric reporting: availability, percentiles, endpoints, definitions', 
     assert.equal(by['Mutex / Semaphore / Queue'].state, 'unavailable')
     assert.match(by['Mutex / Semaphore / Queue'].reason, /no mutex/)
     assert.equal(by['Trace Health (TICK)'].state, 'unavailable')
+    assert.equal(by['Interrupt Latency'].state, 'unavailable')
     const lines = metricAvailabilityLines(health)
-    assert.equal(lines.length, 2)
+    assert.equal(lines.length, 3)
     assert.ok(lines.every(l => l.includes(' — ')))
   })
 
@@ -85,7 +86,7 @@ describe('metric reporting: availability, percentiles, endpoints, definitions', 
     })
     assert.deepEqual(pkg.definitions.map(d => d.key), ['dispatch', 'percentile'])
     assert.deepEqual(new Set(pkg.trace_health.availability.map(a => a.metric)),
-      new Set(['Mutex / Semaphore / Queue', 'Trace Health (TICK)']))
+      new Set(['Interrupt Latency', 'Mutex / Semaphore / Queue', 'Trace Health (TICK)']))
     const preview = formatEvidencePackagePreview(pkg)
     assert.ok(preview.includes('Definitions (2):'))
     assert.ok(preview.includes('no TICK events'))

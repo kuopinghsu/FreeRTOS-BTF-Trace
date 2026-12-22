@@ -56,8 +56,9 @@ class MetricReportingTests(unittest.TestCase):
         self.assertEqual(by["Mutex / Semaphore / Queue"]["state"], "unavailable")
         self.assertIn("no mutex", by["Mutex / Semaphore / Queue"]["reason"])
         self.assertEqual(by["Trace Health (TICK)"]["state"], "unavailable")
+        self.assertEqual(by["Interrupt Latency"]["state"], "unavailable")
         lines = metric_availability_lines(self.health)
-        self.assertEqual(len(lines), 2)
+        self.assertEqual(len(lines), 3)
         self.assertTrue(all(" — " in ln for ln in lines))
 
     def test_health_card_lists_availability(self) -> None:
@@ -89,7 +90,7 @@ class MetricReportingTests(unittest.TestCase):
         self.assertEqual([d["key"] for d in pkg["definitions"]], ["dispatch", "percentile"])
         self.assertEqual(
             {a["metric"] for a in pkg["trace_health"]["availability"]},
-            {"Mutex / Semaphore / Queue", "Trace Health (TICK)"})
+            {"Interrupt Latency", "Mutex / Semaphore / Queue", "Trace Health (TICK)"})
         preview = format_evidence_package_preview(pkg)
         self.assertIn("Definitions (2):", preview)
         self.assertIn("no TICK events", preview)

@@ -4,50 +4,21 @@
  *
  * Show Evidence centers the Timeline, places/reuses one Evidence cursor, and
  * highlights the related Task — without silently changing Scope or Filters.
+ * It never invents a jump: a finding about the whole range has none.
  */
-import { bestFindingScope } from './uxExplore.js'
+import { findingTask, findingWorstEvent } from './incidentOverlay.js'
+import { bestFindingScope, JUMP_RE } from './uxExplore.js'
 
 export const EVIDENCE_GLYPH = '\u2197' // ↗
 
 /** Tooltip for Evidence-affordance cells (Statistics / Findings / Compare). */
 export const EVIDENCE_TOOLTIP = 'Jump to Evidence (does not change Scope or Filters)'
 
-const TIME_TOKEN_RE = /(?:jump:)?(\d+(?:\.\d+)?)\s*(ns|us|µs|μs|ms|s)?/gi
-
-const UNIT_NS = {
-  '': 1,
-  ns: 1,
-  us: 1e3,
-  'µs': 1e3,
-  'μs': 1e3,
-  ms: 1e6,
-  s: 1e9,
-}
-
+/** Timestamps written as `jump:N` (trace units) in Evidence strings. Every
+ *  other number is a duration ("Max 30.741 ms"), a count or a share. */
 export function parseEvidenceTimestamps(...texts) {
-  const out = []
-  const seen = new Set()
-  for (const text of texts) {
-    const blob = String(text || '')
-    TIME_TOKEN_RE.lastIndex = 0
-    let m
-    while ((m = TIME_TOKEN_RE.exec(blob)) !== null) {
-      const value = Number(m[1])
-      if (!Number.isFinite(value)) continue
-      const unit = String(m[2] || '').toLowerCase()
-      const raw = m[0]
-      let scale = UNIT_NS[unit] ?? 1
-      if (!unit && !/jump:/i.test(raw)) {
-        if (value < 1e6) continue
-        scale = 1
-      }
-      const ns = Math.trunc(value * scale)
-      if (ns < 0 || seen.has(ns)) continue
-      seen.add(ns)
-      out.push(ns)
-    }
-  }
-  return out
+  const found = texts.flatMap(text => [...String(text || '').matchAll(JUMP_RE)])
+  return [...new Set(found.map(m => Math.trunc(Number(m[1]))))]
 }
 
 export function resolveFindingEvidence(finding, events, timeMin, timeMax) {
@@ -80,6 +51,7 @@ export function resolveFindingEvidence(finding, events, timeMin, timeMax) {
     ),
   )
 
+  const worst = findingWorstEvent(finding, events)
   const scope = bestFindingScope(finding, events, timeMin, timeMax)
   let task = String(scope?.task || finding.task || '').trim()
   let mk = String(scope?.mk || '').trim()
@@ -92,7 +64,13 @@ export function resolveFindingEvidence(finding, events, timeMin, timeMax) {
     note = multi
       ? 'Representative (latest) Evidence among multiple samples'
       : 'Evidence timestamp from finding'
-  } else if (scope) {
+  } else if (worst) {
+    // The slice or gap the finding reports, as the timeline's incident marker.
+    ns = Math.trunc(Number(worst.jump_ns))
+    task = String(worst.task || '')
+    mk = String(worst.mk || '')
+    note = `Longest ${worst.kind === 'exec' ? 'slice' : 'off-CPU gap'} of ${task}`
+  } else if (scope && findingTask(finding)) {
     const lo = Math.trunc(scope.lo || 0)
     const hi = Math.trunc(scope.hi || lo)
     ns = Math.trunc((lo + hi) / 2)

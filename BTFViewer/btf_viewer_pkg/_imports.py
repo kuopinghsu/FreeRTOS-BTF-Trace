@@ -37,6 +37,7 @@ import configparser
 import csv
 import datetime
 import functools
+import gc
 import hashlib
 import html
 from html.parser import HTMLParser
@@ -52,6 +53,8 @@ import shutil
 import subprocess
 import tempfile
 import traceback
+import weakref
+import signal
 import zlib
 import gzip
 import bz2

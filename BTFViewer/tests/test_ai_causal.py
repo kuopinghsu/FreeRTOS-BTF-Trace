@@ -9,6 +9,11 @@ BTF_ROOT = Path(__file__).resolve().parents[1]
 if str(BTF_ROOT) not in sys.path:
     sys.path.insert(0, str(BTF_ROOT))
 
+import tests  # noqa: F401,E402 — applies QT_QPA_PLATFORM=offscreen
+from btf_viewer_pkg._bootstrap import install  # noqa: E402
+
+install()
+
 from btf_viewer_pkg.ai_causal import (  # noqa: E402
     analyze_distribution,
     analyze_periodicity,
@@ -35,6 +40,7 @@ from btf_viewer_pkg.ai_tools import (  # noqa: E402
     is_query_tool,
     validate_tool_call,
 )
+from btf_viewer_pkg.cli import _cli_load_trace  # noqa: E402
 
 
 class CausalTests(unittest.TestCase):
@@ -213,6 +219,27 @@ class CausalTests(unittest.TestCase):
         ctx = dependency_trace_context(_Trace())
         self.assertEqual(ctx["sync_holds"][0]["holder"], "A[1]")
         self.assertEqual(ctx["sync_holds"][0]["key"], "mutex:M")
+
+    def test_the_graph_finds_a_task_that_is_rarely_preempted(self) -> None:
+        path = BTF_ROOT.parent / "tracedata" / "example-4cores.btf.gz"
+        trace, error = _cli_load_trace(str(path))
+        self.assertIsNotNone(trace, error)
+        ctx = dependency_trace_context(trace)
+        weights = [p["weight"] for p in ctx["preemptions"]]
+        self.assertGreater(len(weights), 500)
+        self.assertEqual(weights, sorted(weights, reverse=True))
+        graph = build_task_dependency_graph(task="Aff[170]", **ctx)
+        kinds = {(e["from"], e["kind"]) for e in graph["edges"] if e["to"] == "Aff[170]"}
+        self.assertTrue(any(kind == "preempts" for _, kind in kinds), graph["edges"])
+        self.assertLess(len(graph["edges"]), 10, "only what is around the task")
+        self.assertEqual(len(build_task_dependency_graph(**ctx)["edges"]), 40)
+        # Its neighbours have heavier edges than its own five.
+        own = [p for p in ctx["preemptions"] if "QC[113]" in (p["preemptor"], p["victim"])]
+        graph = build_task_dependency_graph(task="QC[113]", **ctx)
+        shown = [e for e in graph["edges"] if "QC[113]" in (e["from"], e["to"])]
+        self.assertGreaterEqual(len(shown), len(own))
+        self.assertEqual(graph["edges"][:len(shown)], shown)
+        self.assertEqual(len(graph["edges"]), 40)
 
     def test_distribution_trace_context_tick_and_execution(self) -> None:
         class _Seg:

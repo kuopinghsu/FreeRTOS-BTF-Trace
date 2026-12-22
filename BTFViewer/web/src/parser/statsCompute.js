@@ -3,6 +3,7 @@
  */
 import { parseTaskName, isIdleTaskName, taskDisplayName } from '../utils/colors.js'
 import { segFullyInRange } from '../utils/statsRange.js'
+import { roundHalfEven } from '../utils/numericFormat.js'
 
 function summarizeNumeric(samples) {
   if (!samples?.length) return null
@@ -15,10 +16,10 @@ function summarizeNumeric(samples) {
   const p99Idx = Math.min(n - 1, Math.ceil(n * 0.99) - 1)
   return {
     min: values[0],
-    avg: Math.round(mean),
+    avg: roundHalfEven(mean),
     max: values[n - 1],
     jitter: values[n - 1] - values[0],
-    stddev: Math.round(Math.sqrt(
+    stddev: roundHalfEven(Math.sqrt(
       values.reduce((acc, value) => acc + ((value - mean) ** 2), 0) / n,
     )),
     p50: values[p50Idx],
@@ -171,8 +172,13 @@ export function computeStatsTables(store, {
     }
   }
 
-  const byName = (a, b) => a.name.localeCompare(b.name)
-  exec.sort((a, b) => b.runs - a.runs || byName(a, b))
+  // Plain code-point order on lowercased names, as desktop sorts by str.lower().
+  const byName = (a, b) => {
+    const x = a.name.toLowerCase()
+    const y = b.name.toLowerCase()
+    return x < y ? -1 : (x > y ? 1 : 0)
+  }
+  exec.sort((a, b) => b.cpuPct - a.cpuPct || b.runs - a.runs || byName(a, b))
   block.sort((a, b) => b.gaps - a.gaps || byName(a, b))
   inter.sort((a, b) => b.runs - a.runs || byName(a, b))
   taskCpuNs.sort((a, b) => b[1] - a[1])

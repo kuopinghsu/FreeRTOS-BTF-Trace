@@ -13,6 +13,7 @@ FreeRTOS-BTF-Trace records scheduling and synchronization events in a compact RA
 |---|---|
 | **README.md** | Build the demo, capture events, and open a trace |
 | **[PORTING.md](PORTING.md)** | Integrate the trace library with another FreeRTOS target |
+| **[INTERRUPT_LATENCY.md](INTERRUPT_LATENCY.md)** | Measure timer interrupt latency on single-core and SMP targets |
 | **[TRACE_FORMAT.md](TRACE_FORMAT.md)** | Understand the `trace.bin` layout and BTF event mapping |
 | **[BTFViewer/README.md](BTFViewer/README.md)** | Install and use BTFViewer |
 | **[BTFViewer/WORKFLOWS.md](BTFViewer/WORKFLOWS.md)** | Follow RTOS analysis procedures |

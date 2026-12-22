@@ -50,6 +50,26 @@
     #define portWORD_SIZE_LOG2   2
 #endif
 
+#if configBTF_IRQ_LATENCY
+#if __riscv_xlen != 64
+#error IRQ_LATENCY probe requires RV64
+#endif
+/* Snapshot both endpoints before re-arm. The re-arm macros preserve
+ * a5/a6; record only after re-arm so a busy trace lock cannot postpone it. */
+.macro portCAPTURE_TIMER_LATENCY
+    call    xPortCaptureTimerLatency
+    mv      a5, a0
+    mv      a6, a1
+.endm
+
+.macro portRECORD_TIMER_LATENCY
+    li      a0, 7
+    mv      a1, a5
+    mv      a2, a6
+    call    btf_trace_interrupt_latency
+.endm
+#endif
+
 /* CLINT MSIP base used by the SMP IPI-clear sequence. */
 #define portCLINT_MSIP_BASE   0x02000000
 
@@ -376,7 +396,13 @@ freertos_risc_v_trap_handler:
     addi    t1, t0, 7
     bne     a0, t1, .Lsmp_test_msip
 
+#if configBTF_IRQ_LATENCY
+    portCAPTURE_TIMER_LATENCY
+#endif
     portSMPupdateMtimerCompareRegister
+#if configBTF_IRQ_LATENCY
+    portRECORD_TIMER_LATENCY
+#endif
 
     /* Only hart 0 drives the FreeRTOS tick counter; secondaries sync via MSIP. */
     csrr    t0, mhartid
@@ -546,7 +572,13 @@ freertos_risc_v_interrupt_handler:
 .global freertos_risc_v_mtimer_interrupt_handler
 freertos_risc_v_mtimer_interrupt_handler:
     portcontextSAVE_INTERRUPT_CONTEXT
+#if configBTF_IRQ_LATENCY
+    portCAPTURE_TIMER_LATENCY
+#endif
     portUPDATE_MTIMER_COMPARE_REGISTER
+#if configBTF_IRQ_LATENCY
+    portRECORD_TIMER_LATENCY
+#endif
     call    xTaskIncrementTick
     beqz    a0, .Lsc_no_switch
     call    vTaskSwitchContext
@@ -585,7 +617,13 @@ freertos_risc_v_trap_handler:
     addi    t1, t0, 7
     bne     a0, t1, .Lsc_app_irq
 
+#if configBTF_IRQ_LATENCY
+    portCAPTURE_TIMER_LATENCY
+#endif
     portUPDATE_MTIMER_COMPARE_REGISTER
+#if configBTF_IRQ_LATENCY
+    portRECORD_TIMER_LATENCY
+#endif
     call    xTaskIncrementTick
     beqz    a0, .Lsc_done
     call    vTaskSwitchContext

@@ -9,6 +9,7 @@ import datetime
 import hashlib
 import html
 import json
+import math
 import os
 import re
 import ssl
@@ -73,6 +74,7 @@ from .ai_tools import (
     strip_parsed_tool_markup,
     format_tool_action_label,
     summarise_tool_call,
+    tool_mutates_gui,
     tool_result_message,
     tool_result_payload,
     validate_tool_call,
@@ -112,8 +114,10 @@ from .investigation_ai import (
 )
 from .ai_tool_usage import is_trace_query_tool
 from .ai_response_flow import (
+    applied_gui_tools,
     format_analysis_status,
     format_tool_usage_summary_line,
+    last_answer_batch_ids,
     plan_query_blocks,
     tool_usage_from_chat_tools,
 )
@@ -156,6 +160,9 @@ from .ai_case import (
     format_context_usage_status,
     format_cost_meter,
     format_privacy_chip,
+    format_request_context_text,
+    REQUEST_CONTEXT_LINK_LABEL,
+    REQUEST_CONTEXT_MISSING_NOTE,
     investigation_context_summary,
     normalize_ai_context_mode,
     historical_knowledge_for_finding,
@@ -188,6 +195,8 @@ from .ai_case import (
     set_hypothesis_status,
     update_case_from_tool,
     add_finding_to_case,
+    saved_knowledge_for_result,
+    without_saved_knowledge,
     empty_investigation_case,
     validate_ai_response,
     VALIDATE_EXPERIMENT_PROMPT,
@@ -202,6 +211,9 @@ class OllamaCancelled(Exception):
 
 
 AI_MCP_LOG_FILENAME = "ai_mcp_messages.log"
+# Separator between the visible question and the Notebook digest that is
+# sent to the model only (same text as web AiAssistantPanel NB_SEP).
+_NB_CONTEXT_SEP = "\n\n---\nInvestigation context (this is exactly what is shared):\n\n"
 _MCP_LOG_LOCK = threading.Lock()
 _MCP_LOG_ENABLED = False
 
@@ -302,8 +314,10 @@ class _MermaidZoomDialog(QDialog):
             links.setOpenExternalLinks(False)
             links.setOpenLinks(False)
             links.setMaximumHeight(80)
+            link_fg = "#5b9bd5" if self._is_dark else "#0066CC"
             links.setHtml(
-                f"<html><body style=\"background:{pal['bg']};color:{pal['node_text']};\">"
+                f"<html><head><style>a{{color:{link_fg};}}</style></head>"
+                f"<body style=\"background:{pal['bg']};color:{pal['node_text']};\">"
                 f"{links_html}</body></html>"
             )
             if on_link:
@@ -2030,9 +2044,13 @@ def format_jump_time_token(value: Any) -> str:
         v = float(value)
     except (TypeError, ValueError):
         return str(value)
+    if not math.isfinite(v):
+        return str(value)
     if v.is_integer():
         return str(int(v))
-    return f"{v:g}"
+    # Shortest round-trip repr (1205000.5), like JS String(); ":g" gave
+    # "1.205e+06", which extract_jump_times cannot parse back.
+    return repr(v)
 
 
 def placed_cursor_times(cursors: Optional[Sequence[Any]] = None) -> List[float]:
@@ -2240,14 +2258,14 @@ def build_ai_user_message(
         reply_language=reply_language,
     )
     if meta:
-        parts.append("- Runtime metadata: " + json.dumps(meta, separators=(",", ":"), default=str))
+        parts.append("- Runtime metadata: " + json.dumps(meta, separators=(",", ":"), default=str, ensure_ascii=False))
     parts.append("")
     parts.append("### Analysis Findings")
     parts.append((findings_text or "No findings for the current scope.").rstrip())
     parts.append("")
     if metrics:
         parts.append("### Extracted Relevant Metrics")
-        parts.append(json.dumps(metrics, indent=2, default=str))
+        parts.append(json.dumps(metrics, indent=2, default=str, ensure_ascii=False))
         parts.append("")
     parts.append("### User Question")
     parts.append(query.strip())
@@ -2261,8 +2279,12 @@ def build_ai_user_message(
 _JUMP_RE = re.compile(r"jump:([0-9]+(?:\.[0-9]+)?)")
 _RANGE_RE = re.compile(r"range:([0-9]+(?:\.[0-9]+)?)/([0-9]+(?:\.[0-9]+)?)")
 _MD_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
-_MD_BOLD_RE = re.compile(r"(\*\*|__)(.+?)\1")
-_MD_ITALIC_RE = re.compile(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)|(?<!_)_(?!_)(.+?)(?<!_)_(?!_)")
+# An underscore inside a word (Sensor_Task_A) is part of the name, not a mark.
+_MD_BOLD_RE = re.compile(
+    r"\*\*(.+?)\*\*|(?<![A-Za-z0-9_])__(.+?)__(?![A-Za-z0-9_])")
+_MD_ITALIC_RE = re.compile(
+    r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)"
+    r"|(?<![A-Za-z0-9_])_(?!_)(.+?)(?<!_)_(?![A-Za-z0-9_])")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 
 
@@ -2359,7 +2381,8 @@ def _md_inline_to_html_escaped(text: str) -> str:
             seglast = lm.end()
         buf.append(html.escape(seg[seglast:]))
         chunk = "".join(buf)
-        chunk = _MD_BOLD_RE.sub(lambda m: f"<strong>{m.group(2)}</strong>", chunk)
+        chunk = _MD_BOLD_RE.sub(
+            lambda m: f"<strong>{m.group(1) or m.group(2)}</strong>", chunk)
 
         def _ital(m: re.Match) -> str:
             body = m.group(1) if m.group(1) is not None else m.group(2)
@@ -2646,14 +2669,12 @@ def _ai_fold_toggle_html(
     level = 2 if depth >= 2 else 1
     if level <= 1:
         color = "#c5d0dc" if is_dark else "#333333"
-        size = "12px"
     else:
         color = "#a8b4c4" if is_dark else "#555555"
-        size = "11px"
     return (
         f'<p style="margin:2px 0;">'
         f'<a class="ai-fold-toggle ai-fold-toggle-l{level}" href="{_btf_fold_href(action, fold_id)}" '
-        f'style="color:{color};text-decoration:none;font-weight:600;font-size:{size};">'
+        f'style="color:{color};text-decoration:none;font-weight:600;">'
         f"{mark} {title_html}</a></p>"
     )
 
@@ -2695,6 +2716,11 @@ def parse_btf_fold_href(href: str) -> Tuple[str, str]:
     if not m:
         return "", ""
     return m.group(1).lower(), urllib.parse.unquote(m.group(2) or "")
+
+
+# The first line of a diagram; prose may begin with "Graph …" as well.
+_BARE_MERMAID_RE = re.compile(
+    r"^(?:(?:graph|flowchart)\s+(?:TB|TD|BT|RL|LR)\b|sequencediagram$)", re.I)
 
 
 def markdown_to_safe_html(
@@ -2759,7 +2785,7 @@ def markdown_to_safe_html(
             continue
 
         # Models often omit ```mermaid; bare graph/flowchart/sequenceDiagram.
-        if re.match(r"^(graph|flowchart|sequencediagram)\b", stripped, re.I):
+        if _BARE_MERMAID_RE.match(stripped):
             _flush_para(para)
             code_lines = []
             while i < n:
@@ -3035,7 +3061,7 @@ def _ai_log_style(is_dark: bool = True) -> str:
         fam = str(_get_sans_font_family() or "Arial").replace("'", "")
     except Exception:
         fam = "Arial"
-    # Font sizes use CSS keyword scales (xx-small … large), NOT px. QTextBrowser
+    # Font sizes use CSS keyword scales (small … large), NOT px. QTextBrowser
     # resolves keywords against the widget's current base font, so Ctrl+Wheel
     # zoom and the Settings UI-font size scale the whole reply — inline `code`
     # (task-name / phrase highlights), headings and fold labels included. An
@@ -3053,11 +3079,12 @@ def _ai_log_style(is_dark: bool = True) -> str:
         "p code,li code{background:rgba(127,127,127,0.18);padding:1px 4px;border-radius:3px;}"
         f"blockquote{{margin:6px 0;padding:4px 10px;border-left:3px solid {link};"
         f"color:{quote};}}"
-        f"hr{{border:none;border-top:1px solid {hr};margin:8px 0;}}"
+        # Qt draws the line in the background color, whatever the border says.
+        f"hr{{border:none;border-top:1px solid {hr};background-color:{hr};margin:8px 0;}}"
         f"a{{color:{link};}}"
         "a.ai-fold-toggle{text-decoration:none;font-weight:600;}"
-        "a.ai-fold-toggle-l1{font-size:small;}"
-        "a.ai-fold-toggle-l2{font-size:x-small;}"
+        "a.ai-fold-toggle-l1{font-size:medium;}"
+        "a.ai-fold-toggle-l2{font-size:small;}"
         "table.ai-md-table{margin:8px 0;table-layout:fixed;}"
         "table.ai-turn{table-layout:fixed;}"
         "table.ai-ev-fold-box{table-layout:fixed;}"
@@ -3066,7 +3093,8 @@ def _ai_log_style(is_dark: bool = True) -> str:
         f".ai-role-user{{color:{user};}}"
         f".ai-role-assistant{{color:{asst};}}"
         f".ai-tool-card{{color:{tool};}}"
-        "img.ai-mermaid-img{max-width:100%;height:auto;border-radius:4px;}"
+        # Qt takes the percentage of the page, not of the box around it.
+        "img.ai-mermaid-img{max-width:90%;height:auto;border-radius:4px;}"
         "a.ai-mermaid-zoom,.ai-mermaid-zoom{cursor:zoom-in;text-decoration:none;}"
         ".ai-evidence-score{font-family:Menlo,Consolas,Monaco,'Courier New',monospace;}"
     )
@@ -3162,15 +3190,46 @@ def _tool_params_text(args: Any) -> str:
     )
 
 
+def _tool_card_box(body: str, *, light: bool, page: bool, pad: int = 8) -> str:
+    """The yellow card around tool calls. *page*: for an exported page."""
+    if page:
+        return (
+            '<div class="ai-tool-card" style="margin-top:8px;padding:8px 10px;'
+            'border-left:3px solid #c9a227;background:#fff8e8;color:#6b5508;">'
+            f"{body}</div>"
+        )
+    return (
+        '<table width="100%" cellspacing="0" cellpadding="0">'
+        f'<tr><td bgcolor="{"#fff8e8" if light else "#2a2418"}" class="ai-tool-card" '
+        f'style="border-left:3px solid #c9a227;padding:{pad}px 10px;">'
+        f"{body}</td></tr></table>"
+    )
+
+
+def _tool_fold_html(summary: str, fold_id: str, rows: str, *, opened: Set[str], light: bool, page: bool) -> str:
+    """A fold of a tool card: ``<details>`` in a page; Qt has none, so the
+    chat gets a title that opens it."""
+    if page:
+        return (
+            f'<details class="ai-tool-fold"><summary>{html.escape(summary)}'
+            f"</summary>{rows}</details>"
+        )
+    is_open = fold_id in opened
+    head = _ai_fold_toggle_html(
+        html.escape(summary), fold_id, expanded=is_open, is_dark=not light)
+    return head + rows if is_open else head
+
+
 def _tool_usage_summary_fold_html(
     tools: Sequence[Dict[str, Any]],
     labels: Dict[str, str],
     *,
     is_dark: bool = True,
     open_folds: Optional[Set[str]] = None,
+    undo_batch: str = "",
 ) -> str:
     """Collapsed "Tool usage · X calls / Y tools" fold — one per query.
-    Expands to ``name ×N`` + a short brief.
+    Expands to ``name ×N`` + a short brief. ``undo_batch`` adds "Undo" below.
     Lockstep with the ``queryMeta`` tool-usage block in AiAssistantPanel.vue."""
     summary = format_tool_usage_summary_line(tools, labels)
     groups = tool_usage_from_chat_tools(tools)["groups"]
@@ -3191,33 +3250,14 @@ def _tool_usage_summary_fold_html(
         if brief:
             rows.append(
                 f'<p style="margin:1px 0 4px 0;color:{st_color};'
-                f'font-size:x-small;">{html.escape(brief)}</p>'
+                f'font-size:small;">{html.escape(brief)}</p>'
             )
     body_rows = "".join(rows)
-    if not is_dark:
-        fold = (
-            f'<details class="ai-tool-fold"><summary>{html.escape(summary)}'
-            f"</summary>{body_rows}</details>"
-        )
-    elif fold_id in opened:
-        fold = _ai_fold_toggle_html(
-            html.escape(summary), fold_id, expanded=True, is_dark=is_dark
-        ) + body_rows
-    else:
-        fold = _ai_fold_toggle_html(
-            html.escape(summary), fold_id, expanded=False, is_dark=is_dark)
-    if not is_dark:
-        return (
-            '<div class="ai-tool-card" style="margin-top:6px;padding:6px 10px;'
-            'border-left:3px solid #c9a227;background:#fff8e8;color:#6b5508;">'
-            f"{fold}</div>"
-        )
-    return (
-        '<table width="100%" cellspacing="0" cellpadding="0">'
-        '<tr><td bgcolor="#2a2418" class="ai-tool-card" '
-        'style="border-left:3px solid #c9a227;padding:6px 10px;">'
-        f"{fold}</td></tr></table>"
-    )
+    fold = _tool_fold_html(
+        summary, fold_id, body_rows, opened=opened, light=not is_dark, page=False)
+    if undo_batch:
+        fold += f'<p><a href="btfaction:undo/{html.escape(undo_batch)}">Undo</a></p>'
+    return _tool_card_box(fold, light=not is_dark, page=False, pad=6)
 
 
 def _tool_cards_html(
@@ -3225,8 +3265,10 @@ def _tool_cards_html(
     batch_id: str,
     *,
     light: bool = False,
+    page: bool = False,
     open_folds: Optional[Set[str]] = None,
 ) -> str:
+    """The tools of one turn. *page*: for an exported page, not the chat."""
     if not tools:
         return ""
     rows: List[str] = []
@@ -3236,6 +3278,8 @@ def _tool_cards_html(
             status = str(t.get("status") or status)
             break
     st_color = "#6b7280" if light else "#8b98a8"
+    # Qt does not know "x-small" and would leave the text at full size.
+    small = "x-small" if page else "small"
     tool_list = [t for t in tools if isinstance(t, dict)]
     for t in tool_list:
         name = str(t.get("name") or "")
@@ -3250,14 +3294,14 @@ def _tool_cards_html(
         if params:
             rows.append(
                 f"<p style=\"margin:2px 0 4px 1.4em;color:{st_color};"
-                f"font-size:x-small;\">{html.escape(params)}</p>"
+                f"font-size:{small};\">{html.escape(params)}</p>"
             )
         if st_raw == "failed":
             detail = str(t.get("result") or t.get("error") or "").strip()
             if detail:
                 rows.append(
                     f"<p style=\"margin:2px 0 6px 1.2em;color:{st_color};"
-                    f"font-size:x-small;\">{html.escape(detail)}</p>"
+                    f"font-size:{small};\">{html.escape(detail)}</p>"
                 )
 
     # One batch-level action (Apply the whole batch once — not per tool),
@@ -3297,85 +3341,26 @@ def _tool_cards_html(
             if failed and detail:
                 fail_parts.append(
                     f'<p style="margin:2px 0 6px 1.2em;color:{st_color};'
-                    f'font-size:x-small;">{html.escape(detail)}</p>'
+                    f'font-size:{small};">{html.escape(detail)}</p>'
                 )
         name_rows = "".join(name_parts)
         # Failure reasons stay visible even when the fold is collapsed.
         fail_rows = "".join(fail_parts)
-        if light:
-            fold = (
-                f'<details class="ai-tool-fold">'
-                f"<summary>{html.escape(summary)}</summary>{name_rows}</details>"
-            )
-        elif fold_id in opened:
-            fold = _ai_fold_toggle_html(
-                html.escape(summary), fold_id, expanded=True, is_dark=not light
-            ) + name_rows
-        else:
-            fold = _ai_fold_toggle_html(
-                html.escape(summary), fold_id, expanded=False, is_dark=not light)
-        body = fold + fail_rows + actions
-        if light:
-            return (
-                '<div class="ai-tool-card" style="margin-top:8px;padding:8px 10px;'
-                'border-left:3px solid #c9a227;background:#fff8e8;color:#6b5508;">'
-                f"{body}</div>"
-            )
-        return (
-            '<table width="100%" cellspacing="0" cellpadding="0">'
-            '<tr><td bgcolor="#2a2418" class="ai-tool-card" '
-            'style="border-left:3px solid #c9a227;padding:8px 10px;">'
-            f"{body}</td></tr></table>"
-        )
+        fold = _tool_fold_html(
+            summary, fold_id, name_rows, opened=opened, light=light, page=page)
+        return _tool_card_box(fold + fail_rows + actions, light=light, page=page)
 
     # Pending batch still awaiting Apply/Skip: 2+ tools collapse into a fold
     # that is closed by default; a lone tool renders inline.
     if len(tool_list) < 2:
-        body = "".join(rows) + actions
-        if light:
-            return (
-                '<div class="ai-tool-card" style="margin-top:8px;padding:8px 10px;'
-                'border-left:3px solid #c9a227;background:#fff8e8;color:#6b5508;">'
-                f"{body}</div>"
-            )
-        return (
-            '<table width="100%" cellspacing="0" cellpadding="0">'
-            '<tr><td bgcolor="#2a2418" class="ai-tool-card" '
-            'style="border-left:3px solid #c9a227;padding:8px 10px;">'
-            f"{body}</td></tr></table>"
-        )
+        return _tool_card_box("".join(rows) + actions, light=light, page=page)
 
     summary = _tool_batch_summary(tools, batch_id)
     fold_id = _ev_fold_id(summary, batch_id or summary)
     opened = open_folds if isinstance(open_folds, set) else set()
-    if light:
-        fold = (
-            f'<details class="ai-tool-fold">'
-            f"<summary>{html.escape(summary)}</summary>"
-            f"{''.join(rows)}</details>"
-        )
-    elif fold_id in opened:
-        fold = (
-            _ai_fold_toggle_html(
-                html.escape(summary), fold_id, expanded=True, is_dark=not light)
-            + "".join(rows)
-        )
-    else:
-        fold = _ai_fold_toggle_html(
-            html.escape(summary), fold_id, expanded=False, is_dark=not light)
-    body = fold + actions
-    if light:
-        return (
-            '<div class="ai-tool-card" style="margin-top:8px;padding:8px 10px;'
-            'border-left:3px solid #c9a227;background:#fff8e8;color:#6b5508;">'
-            f"{body}</div>"
-        )
-    return (
-        '<table width="100%" cellspacing="0" cellpadding="0">'
-        '<tr><td bgcolor="#2a2418" class="ai-tool-card" '
-        'style="border-left:3px solid #c9a227;padding:8px 10px;">'
-        f"{body}</td></tr></table>"
-    )
+    fold = _tool_fold_html(
+        summary, fold_id, "".join(rows), opened=opened, light=light, page=page)
+    return _tool_card_box(fold + actions, light=light, page=page)
 
 
 # Visible role labels (panel + Save As). Keep in sync with aiMarkdown.js.
@@ -3448,8 +3433,13 @@ def _format_ai_log_html(
     embed_ev_toggle: bool = False,
     analysis_line: str = "",
     tool_usage_tools: Optional[Sequence[Dict[str, Any]]] = None,
+    undo_batch: str = "",
+    request_context_href: str = "",
 ) -> str:
     """One conversation turn as a self-contained table (Qt will not merge these).
+
+    ``request_context_href`` adds the "View request context" link under an
+    assistant reply (web ``.ai-view-context``).
 
     ``embed_ev_toggle`` is False for the live chat log: Expand/Collapse is a
     viewport-fixed QToolButton so wide Expand-all tables cannot push it aside.
@@ -3528,7 +3518,7 @@ def _format_ai_log_html(
         usage_html = _tool_usage_summary_fold_html(
             tool_usage_tools or [],
             evidence_panel_labels(response_language),
-            is_dark=is_dark, open_folds=open_folds,
+            is_dark=is_dark, open_folds=open_folds, undo_batch=undo_batch,
         )
         if usage_html:
             rows += (
@@ -3540,10 +3530,13 @@ def _format_ai_log_html(
     # cards look like the last line of the assistant answer.
     if body and is_user:
         # "Your prompt" hugs the right; "AI Assistant" stays left (web parity).
+        # Qt ignores the width of a table inside a table, so an empty column
+        # takes the rest.
         rows += (
-            '<tr><td style="padding:0;"><table align="right" width="82%" '
+            '<tr><td style="padding:0;"><table width="100%" '
             'cellspacing="0" cellpadding="0" style="table-layout:fixed;"><tr>'
-            f'<td class="ai-bubble" bgcolor="{bg}" '
+            '<td width="18%"></td>'
+            f'<td class="ai-bubble" width="82%" bgcolor="{bg}" '
             f'style="border:1px solid {bar};padding:8px 10px;color:{fg};">'
             f"{body}</td></tr></table></td></tr>"
         )
@@ -3557,6 +3550,12 @@ def _format_ai_log_html(
         rows += (
             f'<tr><td class="ai-tool-cards" style="padding:8px 0 0 0;">'
             f"{cards}</td></tr>"
+        )
+    if request_context_href and role == "assistant":
+        rows += (
+            f'<tr><td class="ai-view-context" style="padding:4px 0 0 0;'
+            f'font-size:small;"><a href="{html.escape(request_context_href)}">'
+            f"{html.escape(REQUEST_CONTEXT_LINK_LABEL)}</a></td></tr>"
         )
     return (
         f'<table class="ai-turn" width="100%" cellspacing="0" cellpadding="0" '
@@ -3573,8 +3572,10 @@ def _ai_log_document_html(
     is_dark: bool = True,
     open_folds: Optional[Set[str]] = None,
     closed_folds: Optional[Set[str]] = None,
+    undo_batch: str = "",
 ) -> str:
-    """Full conversation document for QTextBrowser.setHtml (avoids append merge)."""
+    """Full conversation document for QTextBrowser.setHtml (avoids append merge).
+    ``undo_batch``: a batch of the answer that "Undo" takes back."""
     if not entries:
         return ""
     # Once a query completes, collapse its turns to user -> "Analysis
@@ -3588,6 +3589,11 @@ def _ai_log_document_html(
             continue
         if parts:
             parts.append('<hr class="ai-turn-sep">')
+        ctx_href = (
+            request_context_href(idx)
+            if isinstance(entry, dict) and isinstance(entry.get("request_context"), dict)
+            else ""
+        )
         m = meta.get(idx)
         if m:
             parts.append(_format_ai_log_html(
@@ -3601,6 +3607,8 @@ def _ai_log_document_html(
                 closed_folds=closed_folds,
                 analysis_line=format_analysis_status(m["elapsed_s"], labels),
                 tool_usage_tools=m["tools"],
+                undo_batch=undo_batch if undo_batch in m["batch_ids"] else "",
+                request_context_href=ctx_href,
             ))
             continue
         # No per-round tool cards in the chat — only the consolidated
@@ -3614,8 +3622,23 @@ def _ai_log_document_html(
             is_dark=is_dark,
             open_folds=open_folds,
             closed_folds=closed_folds,
+            request_context_href=ctx_href,
         ))
     return f"<html><body>{''.join(parts)}</body></html>"
+
+
+_REQUEST_CONTEXT_HREF_RE = re.compile(r"btfctx:(?://)?view[/:](\d+)", re.IGNORECASE)
+
+
+def request_context_href(entry_index: int) -> str:
+    """Chat-log link that opens the request context of entry ``entry_index``."""
+    return f"btfctx:view/{int(entry_index)}"
+
+
+def parse_request_context_href(href: str) -> Optional[int]:
+    """Entry index from a ``btfctx:view/N`` link, or None."""
+    m = _REQUEST_CONTEXT_HREF_RE.search(str(href or ""))
+    return int(m.group(1)) if m else None
 
 
 def _ai_file_stamp() -> str:
@@ -3742,7 +3765,7 @@ def format_ai_conversation_html_body(
         cls = "user" if role == "user" else (
             "evidence" if role == "evidence" else "assistant")
         body = _ai_message_body_html(role, text, as_img=False, is_dark=False) if (text or "").strip() else ""
-        cards = _tool_cards_html(ai_entry_tools(entry), "", light=True)
+        cards = _tool_cards_html(ai_entry_tools(entry), "", light=True, page=True)
         label = ai_role_label(role, response_language)
         if role == "evidence":
             has_evidence = True
@@ -4877,8 +4900,14 @@ class _FlowLayout(QLayout):
 class _FlowChips(QWidget):
     """Chip row with height-for-width so wraps are not clipped in the AI dock."""
 
-    def __init__(self, parent: Optional[QWidget] = None, spacing: int = 4) -> None:
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        spacing: int = 4,
+        min_height: Optional[int] = None,
+    ) -> None:
         super().__init__(parent)
+        self._min_height = min_height
         self._flow = _FlowLayout(self, spacing=spacing)
         self.setSizePolicy(
             QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
@@ -4896,7 +4925,8 @@ class _FlowChips(QWidget):
     def minimumSizeHint(self) -> QSize:  # noqa: N802
         # Widest chip only — do not pin dock width to current wrap width.
         m = self._flow.minimumSize()
-        return QSize(max(64, m.width()), max(_AI_CHIP_MIN_HEIGHT, m.height()))
+        low = _AI_CHIP_MIN_HEIGHT if self._min_height is None else self._min_height
+        return QSize(max(64, m.width()), max(low, m.height()))
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -5212,20 +5242,24 @@ def _ai_log_frame_style(is_dark: bool = True) -> str:
         f"  border: 1px solid {c['border']};"
         "  border-radius: 9px;"
         "}"
+        # What is inside lets the frame's color through, so that it does not
+        # cover the rounded corners.
         "QScrollArea#aiIntentScroll {"
-        f"  background-color: {c['panel']};"
+        "  background: transparent;"
         "  border: none;"
         "}"
+        "QStackedWidget#aiLogStack,"
+        "QScrollArea#aiIntentScroll > QWidget,"
         "QScrollArea#aiIntentScroll > QWidget > QWidget {"
-        f"  background-color: {c['panel']};"
+        "  background: transparent;"
         "}"
         "QTextBrowser#aiLog {"
-        f"  background-color: {c['panel']};"
+        "  background: transparent;"
         f"  color: {c['text']};"
         "  border: none;"
         "}"
         "QWidget#aiIntentEmpty {"
-        f"  background-color: {c['panel']};"
+        "  background: transparent;"
         "}"
     )
 
@@ -5287,6 +5321,7 @@ def create_ai_assistant_panel(
     on_highlight: Optional[Callable[[str], None]] = None,
     on_open_stats: Optional[Callable[[str], None]] = None,
     on_execute_tools: Optional[Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]]] = None,
+    on_keep_undo: Optional[Callable[[bool], None]] = None,
     on_undo_tools: Optional[Callable[[], None]] = None,
     on_gui_state: Optional[Callable[[], Dict[str, Any]]] = None,
     get_loaded_tabs: Optional[Callable[[], List[Dict[str, Any]]]] = None,
@@ -5299,6 +5334,9 @@ def create_ai_assistant_panel(
     *get_loaded_tabs*: ``[{"index": int, "name": str}, ...]`` for Trace Compare.
     *build_compare_context*: ``(idx_a, idx_b) ->`` context dict like *get_context*
     with Trace Compare CSV in ``findings_text``.
+    *on_keep_undo*: called before a batch that changes the window, with whether
+    it belongs to the same answer as the last one; *on_undo_tools* puts the
+    window back as it was before that answer.
     """
 
     class _AiLanguageDialog(QDialog):
@@ -5454,6 +5492,9 @@ def create_ai_assistant_panel(
             self._tool_round = 0
             self._last_analysis_findings: List[Dict[str, Any]] = []
             self._pending_batches: Dict[str, Dict[str, Any]] = {}
+            # The batches "Undo" takes back: those of the last answer that did
+            # something to the window.
+            self._undo_batches: List[str] = []
             self._batch_seq = 0
             self._cost_meter: Dict[str, Any] = empty_cost_meter()
             self._cost_started = 0.0
@@ -5638,6 +5679,7 @@ def create_ai_assistant_panel(
             self._intent_context.setStyleSheet(
                 f"QLabel {{ color:#8a96a8; font-size:{_ui_px(11)}; padding:2px 0; }}")
             self._intent_prompt = QLabel(empty_state_message("no_ai"))
+            self._intent_prompt.setWordWrap(True)
             self._intent_prompt.setStyleSheet(
                 f"QLabel {{ color:#dbe2ea; font-size:{_ui_px(12)}; font-weight:600; padding:2px 0; }}")
             # Intent chip groups live inside the empty log (Web `.ai-log > .ai-empty`).
@@ -5692,6 +5734,7 @@ def create_ai_assistant_panel(
             self._log.horizontalScrollBar().valueChanged.connect(
                 lambda _v: self._sync_evidence_expand_btn())
             self._log_stack = QStackedWidget()
+            self._log_stack.setObjectName("aiLogStack")
             self._log_stack.setSizePolicy(
                 QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
             intent_scroll = QScrollArea()
@@ -5822,7 +5865,14 @@ def create_ai_assistant_panel(
             _nbc_clear.setCursor(Qt.CursorShape.PointingHandCursor)
             _nbc_clear.setToolTip("Stop sending Notebook context with new questions")
             _nbc_clear.clicked.connect(self.clear_notebook_collab)
-            _nbc_row.addWidget(self._nb_collab_lbl, 1)
+            # Real labels: a rich-text QLabel ignores the border, padding and
+            # margin of a <span>, so chips written as HTML ran into each other.
+            self._nb_collab_chips = _FlowChips(spacing=4, min_height=0)
+            _nbc_text = QVBoxLayout()
+            _nbc_text.setSpacing(4)
+            _nbc_text.addWidget(self._nb_collab_lbl)
+            _nbc_text.addWidget(self._nb_collab_chips)
+            _nbc_row.addLayout(_nbc_text, 1)
             _nbc_row.addWidget(_nbc_clear, 0, Qt.AlignmentFlag.AlignTop)
             _nbc_col.addLayout(_nbc_row)
             self._nb_collab_toggle = QToolButton()
@@ -5981,6 +6031,7 @@ def create_ai_assistant_panel(
             self._refresh_intent_landing()
 
             self._tool_bar = QWidget()
+            self._tool_bar.setObjectName("aiToolActions")
             tool_row = QHBoxLayout(self._tool_bar)
             tool_row.setContentsMargins(0, 0, 0, 0)
             tool_row.setSpacing(6)
@@ -6420,12 +6471,15 @@ def create_ai_assistant_panel(
             return True
 
         def _mermaid_img_local_pos(self, view_pos) -> Optional[Tuple[float, float]]:
+            """*view_pos* in the units of the diagram under it (drawn smaller
+            when it is wider than the chat)."""
             log = self._log
             cur = log.cursorForPosition(view_pos)
             block = cur.block()
             br = log.document().documentLayout().blockBoundingRect(block)
             it = block.begin()
             img_rect = None
+            scale = 1.0
             while not it.atEnd():
                 frag = it.fragment()
                 fmt = frag.charFormat()
@@ -6434,17 +6488,18 @@ def create_ai_assistant_panel(
                     tl = block.layout()
                     imgf = fmt.toImageFormat()
                     w = float(imgf.width() or 0)
-                    h = float(imgf.height() or 0)
-                    if w > 0 and h > 0 and tl is not None:
+                    if w > 0 and tl is not None:
                         for li in range(tl.lineCount()):
                             line = tl.lineAt(li)
                             if line.textStart() <= rel < line.textStart() + max(line.textLength(), 1):
                                 x1 = _qtextline_cursor_x(line, rel)
+                                shown = _qtextline_cursor_x(line, rel + 1) - x1
+                                scale = min(shown / w, 1.0) if shown > 0 else 1.0
                                 img_rect = QRectF(
                                     br.x() + line.x() + x1,
                                     br.y() + line.y(),
-                                    w,
-                                    h,
+                                    w * scale,
+                                    line.height(),
                                 )
                                 break
                     if img_rect is not None:
@@ -6457,16 +6512,17 @@ def create_ai_assistant_panel(
             if not img_rect.contains(doc_x, doc_y):
                 if img_rect.contains(float(view_pos.x()), float(view_pos.y())):
                     return (
-                        float(view_pos.x()) - img_rect.x(),
-                        float(view_pos.y()) - img_rect.y(),
+                        (float(view_pos.x()) - img_rect.x()) / scale,
+                        (float(view_pos.y()) - img_rect.y()) / scale,
                     )
                 return None
-            return doc_x - img_rect.x(), doc_y - img_rect.y()
+            return (doc_x - img_rect.x()) / scale, (doc_y - img_rect.y()) / scale
 
         def _active_ai_settings(self) -> Dict[str, str]:
             return resolve_ai_settings(self._settings_dict())
 
-        def _refresh_auth_chip(self) -> None:
+        def _auth_and_privacy_state(self) -> Tuple[Dict[str, str], str, Dict[str, Any], Dict[str, Any]]:
+            """(active settings, auth-chip text, auth status, privacy state)."""
             active = self._active_ai_settings()
             _id, label, _b, _m = ai_preset_info(active["preset"])
             st = ai_auth_status(
@@ -6476,7 +6532,6 @@ def create_ai_assistant_panel(
                 preset_id=active["preset"],
                 api_key_env=active.get("api_key_env", ""),
             )
-            self._auth_chip.setText(f"{label} · {st['label']}")
             cfg = self._settings_dict()
             priv = classify_trace_privacy(
                 endpoint_is_local=is_local_ai_host(active.get("base_url", "")),
@@ -6485,6 +6540,11 @@ def create_ai_assistant_panel(
                 sensitive=str(cfg.get("trace_sensitive", "")).lower()
                 in ("1", "true", "yes", "on"),
             )
+            return active, f"{label} · {st['label']}", st, priv
+
+        def _refresh_auth_chip(self) -> None:
+            active, auth_text, st, priv = self._auth_and_privacy_state()
+            self._auth_chip.setText(auth_text)
             self._privacy_chip.setText(format_privacy_chip(priv))
             self._privacy_chip.setToolTip(qt_wrap_tooltip(str(priv.get("note") or "")))
             needs = bool(st["needs_auth"]) or bool(getattr(self, "_auth_forced", False))
@@ -6720,6 +6780,11 @@ def create_ai_assistant_panel(
                 if m:
                     self._on_tool_action(m.group(1).lower(), urllib.parse.unquote(m.group(2)))
                 return
+            if scheme == "btfctx":
+                idx = parse_request_context_href(url.toString())
+                if idx is not None:
+                    self._show_request_context(idx)
+                return
             if scheme == "btfhyp":
                 action, hyp_id = parse_btf_hyp_href(url.toString())
                 if action:
@@ -6780,6 +6845,21 @@ def create_ai_assistant_panel(
                 return
             on_jump(value)
 
+        def _request_context_extra(self) -> Dict[str, Any]:
+            ctx = getattr(self, "_last_request_context", None)
+            return {"request_context": dict(ctx)} if isinstance(ctx, dict) else {}
+
+        def _show_request_context(self, entry_index: int) -> None:
+            """Web ``showRequestContext``: what the request behind this reply sent."""
+            entries = list(getattr(self, "_entries", None) or [])
+            entry = entries[entry_index] if 0 <= entry_index < len(entries) else None
+            ctx = entry.get("request_context") if isinstance(entry, dict) else None
+            if not isinstance(ctx, dict):
+                self._set_status(REQUEST_CONTEXT_MISSING_NOTE)
+                return
+            QMessageBox.information(
+                self, REQUEST_CONTEXT_LINK_LABEL, format_request_context_text(ctx))
+
         def _open_mermaid_zoom(self, source: str) -> None:
             dlg = _MermaidZoomDialog(
                 source, self, on_link=self._on_jump_link,
@@ -6793,27 +6873,27 @@ def create_ai_assistant_panel(
                     return str(bid)
             return ""
 
-        def _applied_batch_id(self) -> str:
-            for bid, batch in reversed(list(self._pending_batches.items())):
-                tools = batch.get("tools") or []
-                if any(str(t.get("status") or "") == "applied" for t in tools if isinstance(t, dict)):
-                    return str(bid)
-            return ""
+        def _undoable_batch_id(self) -> str:
+            batches = self._undo_batches
+            return batches[0] if applied_gui_tools(self._entries, batches) else ""
 
         def _refresh_tool_bar(self) -> None:
             bar = getattr(self, "_tool_bar", None)
             if bar is None:
                 return
             pending = self._pending_batch_id()
-            applied = self._applied_batch_id()
             has_cards = any(ai_entry_tools(e) for e in self._entries)
-            # In-log Apply/Skip/Undo cards are the primary chrome; keep this
-            # bar only as a fallback when a batch exists without a card.
-            show = bool(pending or applied) and not has_cards
-            self._apply_tools_btn.setVisible(bool(pending))
-            self._skip_tools_btn.setVisible(bool(pending))
-            self._undo_tools_btn.setVisible(bool(applied) and not pending)
-            bar.setVisible(show)
+            # "Undo" is in the answer's Tool Usage card; an answer that was
+            # stopped has no card, so it is offered here.
+            undo = self._undoable_batch_id()
+            _hidden, meta = plan_query_blocks(self._entries)
+            in_card = any(undo in m["batch_ids"] for m in meta.values())
+            show_undo = bool(undo) and not in_card and not self._busy
+            show_pending = bool(pending) and not has_cards
+            self._apply_tools_btn.setVisible(show_pending)
+            self._skip_tools_btn.setVisible(show_pending)
+            self._undo_tools_btn.setVisible(show_undo)
+            bar.setVisible(show_pending or show_undo)
 
         def _apply_pending_tools(self) -> None:
             bid = self._pending_batch_id()
@@ -6826,9 +6906,15 @@ def create_ai_assistant_panel(
                 self._on_tool_action("skip", bid)
 
         def _undo_last_tools(self) -> None:
-            bid = self._applied_batch_id()
+            bid = self._undoable_batch_id()
             if bid:
                 self._on_tool_action("undo", bid)
+
+        def drop_undo(self) -> None:
+            """The trace of the last actions was closed: nothing to undo."""
+            if self._undo_batches:
+                self._undo_batches = []
+                self._refresh_log(stick_bottom=False)
 
         def _reply_language(self) -> str:
             return str(self._settings_dict().get(
@@ -7005,6 +7091,7 @@ def create_ai_assistant_panel(
                 is_dark=bool(getattr(self, "_is_dark", True)),
                 open_folds=folds,
                 closed_folds=closed,
+                undo_batch=self._undoable_batch_id(),
             ))
             self._constrain_log_text_width()
             rid = int(getattr(self, "_log_scroll_restore_id", 0) or 0) + 1
@@ -7043,8 +7130,10 @@ def create_ai_assistant_panel(
             self._entries.clear()
             self._open_ev_folds = set()
             self._closed_ev_folds = set()
+            self._last_request_context = None
             self._chat_messages = []
             self._pending_batches.clear()
+            self._undo_batches = []
             self._tool_round = 0
             self._last_analysis_findings = []
             self._log.clear()
@@ -7183,6 +7272,7 @@ def create_ai_assistant_panel(
             by_id = {tid: (lab, prompt) for tid, lab, prompt in AI_TEMPLATE_QUESTIONS}
             for group_label, ids in AI_TEMPLATE_INTENT_GROUPS:
                 title = QLabel(group_label)
+                title.setObjectName("aiIntentTitle")
                 title.setStyleSheet(
                     f"QLabel {{ color:{c['muted']}; font-size:{_ui_px(11)}; "
                     f"padding:0 0 4px; }}")  # web `.ai-intent-group-label`
@@ -7327,8 +7417,17 @@ def create_ai_assistant_panel(
                     f"padding:8px 0 0; }}")
             groups = getattr(self, "_intent_groups", None)
             if groups is not None:
-                groups.setStyleSheet(_ai_intent_chip_style(dark))
-                # Style via host only; re-pin fixed chip sizes after QSS polish.
+                chip_ss = _ai_intent_chip_style(dark)
+                groups.setStyleSheet(chip_ss)
+                # The titles and rows were styled for the theme they were
+                # built in; the buttons get theirs from the rows. Re-pin the
+                # fixed chip sizes after QSS polish.
+                for title in groups.findChildren(QLabel, "aiIntentTitle"):
+                    title.setStyleSheet(
+                        f"QLabel {{ color:{c['muted']}; font-size:{_ui_px(11)}; "
+                        f"padding:0 0 4px; }}")
+                for row in groups.findChildren(QWidget, "aiIntentChipRow"):
+                    row.setStyleSheet(chip_ss)
                 for btn in groups.findChildren(QPushButton):
                     if btn.objectName() != "aiIntentChip":
                         continue
@@ -7689,6 +7788,7 @@ def create_ai_assistant_panel(
             if know_act is not None:
                 know_act.setEnabled(not busy)
             self.refresh_template_availability()
+            self._refresh_tool_bar()
             try:
                 self.busy_changed.emit(bool(busy))
             except RuntimeError:
@@ -7873,6 +7973,16 @@ def create_ai_assistant_panel(
                 return
             self._use_template("", prompt)
 
+        def ask_notebook(self, prompt: str, context_text: str = "") -> None:
+            """Web ``askNotebook``: ask ``prompt`` with the Notebook digest
+            folded into the *sent* message only — never the input box or the
+            user bubble — and redacted together with the query."""
+            prompt = str(prompt or "").strip()
+            if not prompt or self._busy:
+                return
+            self._pending_nb_context = str(context_text or "")
+            self.ask(prompt)
+
         # ---- §9/§10 Investigation Notebook collaboration --------------------
         def set_notebook_collab(
             self, header: Optional[Dict[str, Any]], *, digest: str = "",
@@ -7890,8 +8000,8 @@ def create_ai_assistant_panel(
             title = html.escape(str(h.get("investigation_title") or "Untitled"))
             chips = [str(h.get("status_label") or "")]
             if h.get("trace"):
-                chips.append(html.escape(str(h["trace"])))
-            chips.append(f"Scope: {html.escape(str(h.get('scope') or ''))}")
+                chips.append(str(h["trace"]))
+            chips.append(f"Scope: {h.get('scope') or ''}")
             ev = f"{int(h.get('evidence_count') or 0)} evidence"
             if h.get("selected_count"):
                 ev += f" · {int(h['selected_count'])} selected"
@@ -7907,26 +8017,41 @@ def create_ai_assistant_panel(
             _c = _ai_chrome_colors(self._is_dark)
             dim = _c["muted"]
             text_c = _c["text"]
-            chip_html = "".join(
-                f"<span style='border:1px solid {dim};border-radius:9px;"
-                f"padding:0 8px;color:{dim};margin-right:4px;'>" + html.escape(c)
-                + "</span>"
-                for c in chips if c)
+            _clear_layout(self._nb_collab_chips.layout())
+            for text in chips:
+                if text:
+                    self._add_nb_collab_chip(text, dim, dim)
             if h.get("stale_warning"):
-                chip_html += (
-                    "<span style='border:1px solid #c9a227;border-radius:9px;"
-                    "padding:0 8px;color:#e0a030;font-weight:600;'>&#9888; "
-                    + html.escape(str(h["stale_warning"])) + "</span>")
+                self._add_nb_collab_chip(
+                    f"\u26a0 {h['stale_warning']}", "#c9a227", "#e0a030", bold=True)
             self._nb_collab_lbl.setText(
                 f"<div style='font-size:{_ui_px(10)};letter-spacing:.05em;color:{dim};"
                 "text-transform:uppercase;'>Collaborating on</div>"
-                f"<div style='font-weight:650;font-size:{_ui_px(12)};margin:1px 0 4px;"
-                f"color:{text_c};'>{title}</div>"
-                f"<div>{chip_html}</div>")
+                f"<div style='font-weight:650;font-size:{_ui_px(12)};margin:1px 0 0;"
+                f"color:{text_c};'>{title}</div>")
             self._nb_collab_toggle.setVisible(bool(self._nb_collab_digest))
             self._nb_collab_digest_lbl.setVisible(False)
             self._nb_collab_toggle.setText("▸ What the AI receives")
             self._nb_collab_banner.show()
+
+        def _add_nb_collab_chip(
+            self, text: str, border: str, color: str, *, bold: bool = False,
+        ) -> None:
+            chip = QLabel()
+            chip.setObjectName("aiNbChip")
+            chip.setTextFormat(Qt.TextFormat.PlainText)
+            chip.setStyleSheet(
+                f"QLabel#aiNbChip{{border:1px solid {border};border-radius:9px;"
+                f"padding:1px 6px;color:{color};font-size:{_ui_px(11)};"
+                f"font-weight:{600 if bold else 400};}}")
+            chip.ensurePolished()
+            # A long file name must not widen the dock.
+            shown = chip.fontMetrics().elidedText(
+                text, Qt.TextElideMode.ElideMiddle, 240)
+            chip.setText(shown)
+            if shown != text:
+                chip.setToolTip(qt_wrap_tooltip(text))
+            self._nb_collab_chips.layout().addWidget(chip)
 
         def _toggle_notebook_collab_digest(self) -> None:
             show = not self._nb_collab_digest_lbl.isVisible()
@@ -8311,7 +8436,7 @@ def create_ai_assistant_panel(
                         name = str(h.get("hypothesis") or hid)
                         break
                 prompt = (
-                    f"Test hypothesis {name!r} (id={hid}). "
+                    f"Test hypothesis {json.dumps(name, ensure_ascii=False)} (id={hid}). "
                     "Preferred tools: investigate; correlate_events or "
                     "query_raw_metric for missing links; find_critical_path; "
                     "verify_claim; challenge_conclusion. Continue only if "
@@ -8494,9 +8619,19 @@ def create_ai_assistant_panel(
             self._log.setExtraSelections([sel])
             QTimer.singleShot(1400, lambda: self._log.setExtraSelections([]))
 
-        def _investigation_session_blob(self) -> str:
+        def _investigation_session_blob(self, *, saved_knowledge: bool = True) -> str:
+            payload = self._evidence_payload
+            entries = self._entries
+            if not saved_knowledge:
+                payload = without_saved_knowledge(payload)
+                if payload is not self._evidence_payload:
+                    text = format_evidence_panel_markdown(payload, self._reply_language())
+                    entries = [
+                        ("evidence", text) if ai_entry_role(e) == "evidence" else e
+                        for e in entries
+                    ]
             msgs = []
-            for e in self._entries:
+            for e in entries:
                 if isinstance(e, dict):
                     msg: Dict[str, Any] = {
                         "role": str(e.get("role") or ""),
@@ -8511,7 +8646,7 @@ def create_ai_assistant_panel(
                 elif isinstance(e, (list, tuple)) and len(e) >= 2:
                     msgs.append({"role": str(e[0] or ""), "content": str(e[1] or "")})
             return dump_investigation_session(
-                payload=self._evidence_payload,
+                payload=payload,
                 plan=self._investigation_plan,
                 messages=msgs,
             )
@@ -8547,6 +8682,7 @@ def create_ai_assistant_panel(
             if msgs and (replace or not self._entries):
                 if replace:
                     self._entries.clear()
+                    self._undo_batches = []
                 for m in msgs:
                     role = str(m.get("role") or "")
                     text = str(m.get("content") or "")
@@ -8582,11 +8718,12 @@ def create_ai_assistant_panel(
             self._apply_investigation_session(
                 parse_investigation_session(cfg.get("investigation_session")))
 
-        def workspace_ai_case(self) -> Optional[Dict[str, Any]]:
+        def workspace_ai_case(self, *, anonymize: bool = False) -> Optional[Dict[str, Any]]:
             """The AI investigation session as a JSON-serialisable dict for a
-            ``.btfw`` workspace, or None when there is no chat yet."""
+            ``.btfw`` workspace, or None when there is no chat yet.
+            ``anonymize`` leaves out what came from saved knowledge."""
             try:
-                blob = self._investigation_session_blob()
+                blob = self._investigation_session_blob(saved_knowledge=not anonymize)
                 parsed = parse_investigation_session(blob)
                 if not investigation_session_has_chat(parsed.get("messages") or []):
                     return None
@@ -8807,6 +8944,10 @@ def create_ai_assistant_panel(
                     current=finding,
                     user_catalog=self._user_historical_knowledge(),
                 )
+            saved = saved_knowledge_for_result(
+                res, prev, self._user_historical_knowledge())
+            if saved:
+                payload["historical_knowledge"] = saved
             payload = refresh_evidence_panel_next_steps(
                 payload,
                 loaded_tab_count=len(self._loaded_tabs() or []),
@@ -9074,7 +9215,7 @@ def create_ai_assistant_panel(
                     body = self._finalize_assistant_text(source)
                 except Exception:
                     body = source
-                self._append("assistant", body)
+                self._append("assistant", body, **self._request_context_extra())
             self._finish_investigation_plan()
             self._attach_response_validation(source)
             self._pin_evidence_log_entry()
@@ -9147,6 +9288,7 @@ def create_ai_assistant_panel(
                     self._maybe_linkify_assistant_text(text) if text else text,
                     tools=tools_norm,
                     batch_id=batch_id,
+                    **self._request_context_extra(),
                 )
                 if auto:
                     self._cleanup_worker()
@@ -9167,17 +9309,13 @@ def create_ai_assistant_panel(
                 self._apply_tool_batch(batch_id, skipped=False)
             elif action == "skip":
                 self._apply_tool_batch(batch_id, skipped=True)
-            elif action == "undo":
+            elif action == "undo" and batch_id in self._undo_batches:
                 if on_undo_tools:
                     on_undo_tools()
-                batch = self._pending_batches.get(batch_id)
-                if batch:
-                    for t in batch.get("tools") or []:
-                        t["status"] = "undone"
-                    idx = int(batch.get("entry_index", -1))
-                    if 0 <= idx < len(self._entries) and isinstance(self._entries[idx], dict):
-                        self._entries[idx]["tools"] = batch["tools"]
-                    self._refresh_log()
+                for t in applied_gui_tools(self._entries, self._undo_batches):
+                    t["status"] = "undone"
+                self._undo_batches = []
+                self._refresh_log(stick_bottom=False)
                 self._set_status("Reverted last AI GUI actions.")
 
         def _apply_tool_batch(self, batch_id: str, *, skipped: bool) -> None:
@@ -9193,6 +9331,15 @@ def create_ai_assistant_panel(
             elif on_execute_tools or any(is_export_tool(str(t.get("name") or "")) for t in tools):
                 host_tools = [t for t in tools if not is_export_tool(str(t.get("name") or ""))]
                 host_results: List[Dict[str, Any]] = []
+                if on_execute_tools and any(
+                    not t.get("error") and tool_mutates_gui(str(t.get("name") or ""))
+                    for t in host_tools
+                ):
+                    answer = last_answer_batch_ids(self._entries)
+                    same = any(b in answer for b in self._undo_batches)
+                    self._undo_batches = [*(self._undo_batches if same else []), batch_id]
+                    if on_keep_undo:
+                        on_keep_undo(same)
                 if host_tools and on_execute_tools:
                     try:
                         host_results = list(on_execute_tools(host_tools) or [])
@@ -9391,9 +9538,12 @@ def create_ai_assistant_panel(
 
             ctx = normalize_ai_context(ctx)
             active = resolve_ai_settings(cfg)
+            # §9 — fold the Notebook digest in before cloud privacy (web parity).
+            nb_context = str(getattr(self, "_pending_nb_context", "") or "")
+            full_query = f"{query}{_NB_CONTEXT_SEP}{nb_context}" if nb_context else query
             privacy = apply_cloud_privacy(
                 ctx.get("findings_text", ""),
-                query,
+                full_query,
                 endpoint_is_local=is_local_ai_host(active.get("base_url", "")),
                 redact_task_names=str(cfg.get("redact_task_names", "")).lower()
                 in ("1", "true", "yes", "on"),
@@ -9401,17 +9551,43 @@ def create_ai_assistant_panel(
                 in ("1", "true", "yes", "on"),
             )
             if privacy.get("blocked"):
+                self._pending_nb_context = ""
                 self._set_status(str(privacy.get("note") or "Cloud AI disabled."))
                 return
             ctx["findings_text"] = privacy.get("findings_text") or ctx.get("findings_text", "")
-            query = str(privacy.get("query") or query)
+            self._pending_nb_context = ""
+            sent_query = str(privacy.get("query") or full_query)
+            if nb_context:
+                cut = sent_query.find(_NB_CONTEXT_SEP)
+                shown = sent_query[:cut] if cut >= 0 else query
+            else:
+                shown = sent_query
+            query = sent_query
             self._last_failed_query = query
-            self._append("user", query)
+            self._append("user", shown)
             self._tool_round = 0
             self._last_analysis_findings = [
                 f for f in (ctx.get("findings") or []) if isinstance(f, dict)
             ]
             mode = self._context_mode()
+            inv_summary = investigation_context_summary(
+                getattr(self, "_evidence_payload", None))
+            _active, auth_text, _st, priv_state = self._auth_and_privacy_state()
+            findings_list = ctx.get("findings")
+            self._last_request_context = {
+                "mode": ai_context_mode_label(mode),
+                "language": str(cfg.get(
+                    "response_language", DEFAULT_AI_RESPONSE_LANGUAGE) or "English"),
+                "scope": str(ctx.get("scope") or "Full Trace"),
+                "filters": [str(f) for f in (ctx.get("filters") or []) if f],
+                "finding_count": (
+                    len(findings_list) if isinstance(findings_list, list) else 0),
+                "trace_time_unit": str(ctx.get("trace_time_unit") or ""),
+                "privacy": format_privacy_chip(priv_state),
+                "endpoint": auth_text,
+                "template": str(getattr(self, "_active_template_id", "") or ""),
+                "summary": inv_summary or "",
+            }
             prior = list(self._chat_messages)
             self._chat_messages = _build_chat_messages(
                 query,
@@ -9427,8 +9603,7 @@ def create_ai_assistant_panel(
                 ),
                 history=prior,
                 context_mode=mode,
-                investigation_summary=investigation_context_summary(
-                    getattr(self, "_evidence_payload", None)),
+                investigation_summary=inv_summary,
                 trace_time_unit=str(ctx.get("trace_time_unit") or ""),
             )
             self._set_busy(True)

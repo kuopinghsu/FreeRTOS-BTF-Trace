@@ -5,12 +5,16 @@
 
 import { btfHighlightHref, btfJumpHref } from './aiTools.js'
 
-const PARTICIPANT_RE = /^participant\s+(\S+)(?:\s+as\s+(.+))?$/i
-const ARROW_RE = /^(\S+)\s*(-->>|->>|->|--x|-x|-->)\s*(\S+)\s*:\s*(.*)$/
+const PARTICIPANT_RE = /^(?:participant|actor)\s+(\S+)(?:\s+as\s+(.+))?$/i
+// The sender is the shortest match, so the arrow of `H-->>L` keeps its dashes;
+// `+` / `-` before the receiver (activation marks) are not part of its name.
+const ARROW_RE = /^(\S+?)\s*(-->>|->>|->|--x|-x|-->)\s*[+-]?([^\s+\->:]\S*)\s*:\s*(.*)$/
 const NOTE_RE = /^Note\s+(?:over|left of|right of)\s+([^:]+):\s*(.*)$/i
-const NODE_RE = /^([A-Za-z0-9_]+)\s*(?:\[([^\]]+)\]|\(([^)]+)\)|\{\{([^}]+)\}\}|\{([^}]+)\})?\s*$/
+// A flowchart line is `node (link node)*`. A label may be quoted
+// (`A["SM[46]"]`) and a square one may hold a task id (`A[SM[46]]`).
+const NODE_RE = /([A-Za-z0-9_]+)\s*(?:\[("[^"]*"|(?:[^[\]]|\[[^[\]]*\])+|[^\]]+)\]|\(("[^"]*"|[^)]+)\)|\{\{("[^"]*"|[^}]+)\}\}|\{("[^"]*"|[^}]+)\})?\s*/y
 // Supports A --> B, A -->|lab| B, and A -- lab --> B (models often emit the last).
-const EDGE_RE = /^([A-Za-z0-9_]+)\s*(?:\[([^\]]+)\]|\(([^)]+)\))?\s*(?:-->\|([^|]+)\||--\s+(.+?)\s+-->|-->)\s*([A-Za-z0-9_]+)\s*(?:\[([^\]]+)\]|\(([^)]+)\))?\s*$/
+const LINK_RE = /(?:(?:-->|-\.->|==>|---)(?:\s*\|([^|]+)\|)?|--\s+(.+?)\s+-->)\s*/y
 
 const JUMP_RE = /jump:([0-9]+(?:\.[0-9]+)?)/g
 const GRAPH_NODE_ID_RE = /^[A-Za-z]\d{0,3}$/
@@ -70,6 +74,37 @@ function esc(text) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
+}
+
+/** A label without its quotes and line-break tags. */
+function plainLabel(text) {
+  let s = String(text || '').trim()
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) s = s.slice(1, -1)
+  return s.replace(/<br\s*\/?>/gi, ' ').trim()
+}
+
+/** `{ nodes: [{ id, label }], links: [label] }` of one flowchart line; both
+ *  empty when the line is neither a node nor a chain of links. */
+function flowLine(line) {
+  const none = { nodes: [], links: [] }
+  const nodes = []
+  const links = []
+  let pos = 0
+  for (;;) {
+    NODE_RE.lastIndex = pos
+    const nm = NODE_RE.exec(line)
+    if (!nm) return none
+    nodes.push({ id: nm[1], label: plainLabel(nm[2] || nm[3] || nm[4] || nm[5]) })
+    pos = NODE_RE.lastIndex
+    if (pos >= line.length) break
+    LINK_RE.lastIndex = pos
+    const lm = LINK_RE.exec(line)
+    if (!lm) return none
+    links.push(plainLabel(lm[1] || lm[2]))
+    pos = LINK_RE.lastIndex
+  }
+  if (!links.length && nodes[0].id === 'end' && !nodes[0].label) return none // closes a subgraph
+  return { nodes, links }
 }
 
 function noteBoxW(note) {
@@ -188,17 +223,10 @@ export function mermaidLinkTargets(source) {
       || low.startsWith('sequencediagram') || s.startsWith('%%')) continue
     const pm = PARTICIPANT_RE.exec(s)
     if (pm) {
-      addHl(pm[2] || pm[1] || '')
+      addHl(plainLabel(pm[2]) || pm[1] || '')
       continue
     }
-    const em = EDGE_RE.exec(s)
-    if (em) {
-      addHl(em[2] || em[3] || '')
-      addHl(em[7] || em[8] || '')
-      continue
-    }
-    const nm = NODE_RE.exec(s)
-    if (nm) addHl(nm[2] || nm[3] || nm[4] || nm[5] || '')
+    for (const n of flowLine(s).nodes) addHl(n.label)
   }
   return found
 }
@@ -330,21 +358,22 @@ function parseSequence(source) {
     if (line.toLowerCase().startsWith('title ')) continue
     const pm = PARTICIPANT_RE.exec(line)
     if (pm) {
-      ensure(pm[1], pm[2])
+      ensure(pm[1], plainLabel(pm[2]))
       continue
     }
     const am = ARROW_RE.exec(line)
     if (am) {
       ensure(am[1])
       ensure(am[3])
-      rows.push({ kind: 'arrow', src: am[1], dst: am[3], arrow: am[2], msg: am[4].trim() })
+      rows.push({ kind: 'arrow', src: am[1], dst: am[3], arrow: am[2], msg: plainLabel(am[4]) })
       continue
     }
     const nm = NOTE_RE.exec(line)
     if (nm) {
       const who = nm[1].split(',')[0].trim()
+      if (!who) continue
       ensure(who)
-      rows.push({ kind: 'note', who, note: nm[2].trim() })
+      rows.push({ kind: 'note', who, note: plainLabel(nm[2]) })
     }
   }
   return { participants, index, rows }
@@ -443,15 +472,11 @@ function parseFlowchart(source) {
     const line = raw.trim().replace(/;$/, '')
     if (!line || line.toLowerCase().startsWith('graph ') || line.toLowerCase().startsWith('flowchart ')) continue
     if (line.startsWith('%%') || line.toLowerCase().startsWith('style ')) continue
-    const em = EDGE_RE.exec(line)
-    if (em) {
-      addNode(em[1], em[2] || em[3])
-      addNode(em[6], em[7] || em[8])
-      edges.push({ src: em[1], dst: em[6], label: String(em[4] || em[5] || '').trim() })
-      continue
-    }
-    const nm = NODE_RE.exec(line)
-    if (nm) addNode(nm[1], nm[2] || nm[3] || nm[4] || nm[5])
+    const { nodes: found, links } = flowLine(line)
+    for (const n of found) addNode(n.id, n.label)
+    links.forEach((label, i) => {
+      edges.push({ src: found[i].id, dst: found[i + 1].id, label })
+    })
   }
   return { nodes, order, edges }
 }

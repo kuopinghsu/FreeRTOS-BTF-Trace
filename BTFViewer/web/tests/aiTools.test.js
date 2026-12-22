@@ -24,6 +24,7 @@ import {
   mergeToolCalls,
   needsGeminiThoughtSignatures,
   canonicalAssistantToolMessage,
+  normalizeDistributionMetric,
   normalizeRawMetric,
   normalizeToolChatMessages,
   parseAiAutoApply,
@@ -161,6 +162,16 @@ describe('aiTools', () => {
     assert.equal(normalizeRawMetric('ready-gap'), 'ready_gap')
     assert.equal(normalizeRawMetric('switch reason'), 'switch_reason')
     assert.equal(normalizeRawMetric('voluntary'), 'switch_reason')
+    assert.equal(normalizeRawMetric('interrupt_latency'), 'interrupt_latency')
+    assert.equal(normalizeRawMetric('irq latency'), 'interrupt_latency')
+    assert.equal(normalizeRawMetric('latency'), '')
+    assert.equal(normalizeRawMetric('blocking'), 'blocking')
+    assert.equal(normalizeDistributionMetric('latency'), '')
+    assert.equal(normalizeDistributionMetric('blocking'), 'blocking')
+    assert.match(
+      validateToolCall('analyze_distribution', { metric: 'latency', task: 'Low[266]' }).error,
+      /interrupt latency/,
+    )
   })
 
   it('validates clear_marks, reset_view, search_timeline, trigger_compare', () => {
@@ -331,6 +342,43 @@ describe('aiTools', () => {
     assert.deepEqual(execs.values, [10, 20])
     const gaps = distributionTraceContext(trace, 'CS[22]', 'blocking')
     assert.deepEqual(gaps.values, [10])
+  })
+
+  it('gives each finding one row in the report', () => {
+    const findings = [
+      'Analysis Findings (full trace)',
+      '',
+      'Heuristic summary of load balance and high load.',
+      '',
+      '1. [INFO] id=top_cpu Highest CPU consumers',
+      '   High CPU share: Med[151] (13.8%).',
+      '',
+      '2. [WARNING] id=pi Priority inversion suspected',
+      '   Low[150] is slow; High[268] waits.',
+      '   evidence: boost jump:1234',
+      '',
+      '3. [ERROR] Deadline miss',
+      '',
+      'Dismissed:',
+      '  - Tick jitter (id=tick): known',
+    ].join('\n')
+    let html = buildAiReportHtml({ findings })
+    const table = html.split('Ranked findings</h2>')[1].split('</table>')[0]
+    const rows = [...table.matchAll(/<tr><td>(.*?)<\/td><td>(.*?)<\/td><td>(.*?)<\/td>/g)].map(m => m.slice(1))
+    assert.deepEqual(rows, [
+      ['High', 'Deadline miss', '—'],
+      ['Medium', 'Priority inversion suspected — Low[150] is slow; High[268] waits.', 'Low[150]'],
+      ['Info', 'Highest CPU consumers — High CPU share: Med[151] (13.8%).', 'Med[151]'],
+    ])
+    // The executive summary names the worst finding, not the heading.
+    assert.match(html.split('Executive summary</h2>')[1].split('</details>')[0], /<p>Deadline miss<\/p>/)
+
+    html = buildAiReportHtml({
+      findings: 'Analysis Findings\n\nHeuristic summary.\n\nNo findings under the current rules\n',
+    })
+    assert.match(html, /<p>No ranked findings\.<\/p>/)
+    assert.match(html, /<p>No consolidated finding yet\.<\/p>/)
+    assert.match(html, />Insufficient data<\/span>/)
   })
 
   it('builds AI report CSV and HTML', () => {

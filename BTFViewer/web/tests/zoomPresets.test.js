@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { describe, it } from 'node:test'
 
 import {
   ZOOM_PRESET_PERCENTAGES,
   buildZoomPresetOptions,
   matchZoomPresetValue,
+  oneToOneTpp,
+  wheelZoomFactor,
 } from '../src/utils/zoomPresets.js'
 
 describe('zoomPresets', () => {
@@ -30,5 +33,29 @@ describe('zoomPresets', () => {
     assert.equal(
       matchZoomPresetValue(1.43, opts), 'fit',
       'at or past Fit (span >= full trace) selects Fit so Zoom Out stays grayed')
+  })
+
+  it('zooms a notch of the wheel by 15 %, and a pinch as far as the fingers move', () => {
+    const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} ${b}`)
+    near(wheelZoomFactor({ deltaY: -120, deltaMode: 0 }), 1.15)
+    near(wheelZoomFactor({ deltaY: 100, deltaMode: 0 }), 1 / 1.15)
+    near(wheelZoomFactor({ deltaY: -3, deltaMode: 1 }), 1.15)
+    near(wheelZoomFactor({ deltaY: 0, deltaMode: 0 }), 1)
+    // Ten steps of a pinch to twice the size.
+    near(wheelZoomFactor({ deltaY: -10 * Math.log(2), deltaMode: 0 }) ** 10, 2)
+  })
+
+  it('takes the 1:1 zoom level in ns/px in every trace, as the desktop', () => {
+    assert.equal(oneToOneTpp(2, 'ns'), 2)
+    assert.equal(oneToOneTpp(2, 'us'), 0.002)
+    assert.equal(oneToOneTpp(2, 'ms'), 0.000002)
+    assert.equal(oneToOneTpp(2), 2)
+    const src = (f) => readFileSync(new URL(`../src/components/${f}.vue`, import.meta.url), 'utf8')
+    // No use of the setting without the conversion.
+    assert.equal(
+      src('TimelinePanel').match(/timescalePerPxDefault/g).length,
+      src('TimelinePanel').match(/oneToOneTpp\(layout\(\)\.timescalePerPxDefault, props\.trace\.timeScale\)/g).length)
+    assert.match(src('Toolbar'), /formatTimescalePerPx\(tspx, 'ns'\)/)
+    assert.match(src('SettingsDialog'), />ns\/px</)
   })
 })

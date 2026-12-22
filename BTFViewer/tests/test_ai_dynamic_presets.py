@@ -127,7 +127,7 @@ class AiDynamicPresetTests(unittest.TestCase):
         kwargs = dict(
             parent=None, font_size=10, ui_font_size=11, max_cursors=2,
             show_sti=True, show_grid=True, show_legend=True, show_stats=True,
-            show_marks=True, show_hover_highlight=True, zoom_unit="us",
+            show_marks=True, show_hover_highlight=True,
             label_width=120, row_height=18, row_gap=2, sti_row_h=14,
             sti_waveform_h=24, sti_line_style="solid",
             timescale_per_px_default=1.0, is_dark=True, initial_page="AI",
@@ -178,6 +178,53 @@ class AiDynamicPresetTests(unittest.TestCase):
         cfg = host2._ai_read_settings()
         self.assertEqual(cfg["preset"], "openai")
         self.assertEqual(cfg.get("baseline_profile"), profile)
+
+    def test_recorded_experiments_and_memory_survive_settings_changes(self) -> None:
+        import json
+
+        host = self._host()
+        saved = {
+            "experiment_outcomes": json.dumps([{"id": "E1", "change": "pin CS[28]"}]),
+            "investigation_memory": json.dumps([{"note": "bus lock"}]),
+        }
+        host._settings.set_many("ai", saved)
+
+        dlg = self._dlg(**host.dialog_kwargs())
+        dlg.apply_ai_settings_patch({"response_language": "Spanish"})
+        host.save_dialog_result(dlg)
+
+        cfg = self._host()._ai_read_settings()
+        self.assertEqual(cfg["response_language"], "Spanish")
+        for key, value in saved.items():
+            self.assertEqual(cfg.get(key), value)
+
+    def test_recording_after_a_restart_keeps_the_saved_experiments(self) -> None:
+        import json
+        from unittest.mock import MagicMock
+        from btf_viewer_pkg.ai_planner import set_experiment_outcomes
+
+        self.addCleanup(set_experiment_outcomes, [])
+
+        def run(name: str, **args) -> dict:
+            set_experiment_outcomes([])  # a new process starts with none
+            window = MagicMock()
+            window._settings = _stats._RcSettings()
+            window._view._scene.cursor_times.return_value = []
+            window._stats_panel.build_analysis_findings.return_value = (
+                [{"id": "m", "title": "Migration thrash", "text": "CS[28]"}], "")
+            result = MainWindow._ai_dispatch_one(window, name, args)
+            window._settings.flush()
+            return result
+
+        run("record_experiment_outcome", change="pin CS[28] to core 1")
+        run("record_experiment_outcome", change="raise MX[16]")
+        similar = run("find_similar_investigations")
+        self.assertEqual(
+            [m["id"] for m in similar["data"]["matches"]], ["E1", "E2"])
+        rows = json.loads(_stats._RcSettings().get("ai", "experiment_outcomes", ""))
+        self.assertEqual(
+            [(r["id"], r["change"]) for r in rows],
+            [("E1", "pin CS[28] to core 1"), ("E2", "raise MX[16]")])
 
     def test_imported_preset_survives_unrelated_settings_change(self) -> None:
         host = self._host()

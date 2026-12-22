@@ -70,6 +70,7 @@ static TRACE trace_data;
 static int trace_wrap_warned;
 static volatile uint32_t trace_task_table_overflow;
 static volatile uint32_t trace_stopped_cleanly;
+static volatile uint32_t trace_irq_latency_dropped;
 
 static uint32_t last_timestamp;
 static uint64_t cyc_to_time_acc;
@@ -96,6 +97,7 @@ void btf_traceSTART(void) {
     trace_wrap_warned = 0;
     trace_task_table_overflow = 0;
     trace_stopped_cleanly = 0;
+    trace_irq_latency_dropped = 0;
 }
 
 void btf_traceEND(void) {
@@ -115,6 +117,11 @@ void btf_traceEND(void) {
     btf_dump();
 #endif
 
+    if (trace_irq_latency_dropped) {
+        printf("Warning: %" PRIu32 " interrupt latency sample(s) dropped"
+               " (inverted or longer than 2^31-1 ticks).\n",
+               trace_irq_latency_dropped);
+    }
     printf("%" PRIu32 " events generated.\n", trace_data.h.event_count);
 }
 
@@ -219,6 +226,29 @@ void btf_trace_add_event (
     if (trace_data.h.event_count < configMAX_TRACE_EVENTS) {
         trace_data.h.event_count++;
     }
+}
+
+void btf_trace_interrupt_latency(uint32_t irq, uint32_t request_ticks,
+                                 uint32_t entry_ticks)
+{
+    UBaseType_t saved;
+    uint32_t elapsed_ticks;
+
+    if (!trace_en) {
+        return;
+    }
+    /* Unsigned 32-bit subtraction keeps a wrap correct. A delta above
+     * 2^31-1 ticks is treated as an inverted sample and dropped. */
+    elapsed_ticks = entry_ticks - request_ticks;
+    if (elapsed_ticks > (UINT32_MAX / 2U)) {
+        saved = taskENTER_CRITICAL_FROM_ISR();
+        trace_irq_latency_dropped++;
+        taskEXIT_CRITICAL_FROM_ISR(saved);
+        return;
+    }
+    saved = taskENTER_CRITICAL_FROM_ISR();
+    btf_trace_add_event(irq, elapsed_ticks, TRACE_EVENT_INTERRUPT_LATENCY);
+    taskEXIT_CRITICAL_FROM_ISR(saved);
 }
 
 void btf_trace_increment_tick( uint32_t xTickCount )
@@ -588,6 +618,11 @@ void btf_dump(
                         "TICK",
                         "trigger",
                         event->param1);
+                break;
+            case TRACE_EVENT_INTERRUPT_LATENCY:
+                printf( "%" PRIu64 ",Core_%d,0,STI,interrupt_latency,0,trigger,irq:%" PRIu32 " ticks:%" PRIu32 " hz:%" PRIu32 "\n",
+                        current_time, coreid, event->param1, event->param2,
+                        trace_data.h.core_clock);
                 break;
             case TRACE_EVENT_INTERVAL_START:
                 printf( "%" PRIu64 ",Core_%d,0,STI,%s,0,%s,%" PRIu32 " tid:%" PRIu32 "\n",

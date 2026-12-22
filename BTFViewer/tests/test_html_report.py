@@ -69,6 +69,22 @@ class HtmlReportTocTests(unittest.TestCase):
         self.assertIn("Core Migrations", html)
         self.assertNotIn(f'id="sec-{html_section_slug("Core Migrations")}" open', html)
 
+    def test_a_card_ends_at_its_own_closing_tag(self):
+        chat = "".join(
+            f'<section class="msg user">m{i}</section>' for i in range(3))
+        html = html_apply_collapsible_toc(
+            "<!--TOC-->"
+            f'<section class="report-card"><h2>Appendix</h2>{chat}<p>note</p></section>'
+            '<section class="report-card"><h2>Last</h2><p>z</p></section>')
+        self.assertIn(
+            f"<summary><h2>Appendix</h2></summary>{chat}<p>note</p></details>"
+            '<details class="report-card" id="sec-last">', html)
+        self.assertIn("2 sections", html)
+        self.assertEqual(html.count("</section>"), 3)
+        # A card that is never closed stays as it is.
+        broken = '<section class="report-card"><h2>A</h2><section>x</section>'
+        self.assertEqual(html_apply_collapsible_toc(broken), broken)
+
     def test_grouped_toc_uses_stable_slugs(self):
         body = (
             "<!--TOC-->\n"

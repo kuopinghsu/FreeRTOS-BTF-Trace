@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { computeDeadlineViolations, deadlineSliceAnnotationNote } from '../src/utils/deadlineAnalysis.js'
+import { taskDisplayName, taskMergeKey } from '../src/utils/colors.js'
+import { computeDeadlineViolations, deadlineLimitNs, deadlineSliceAnnotationNote } from '../src/utils/deadlineAnalysis.js'
 import { formatTimeFixed, nsToTraceUnits } from '../src/utils/timeFormat.js'
 
 describe('nsToTraceUnits', () => {
@@ -13,6 +14,16 @@ describe('nsToTraceUnits', () => {
   it('keeps nanoseconds unchanged on ns-scale traces', () => {
     assert.equal(nsToTraceUnits(1000, 'ns'), 1000)
     assert.equal(formatTimeFixed(nsToTraceUnits(1000, 'ns'), 'ns'), '1.000 µs')
+  })
+})
+
+describe('deadlineLimitNs', () => {
+  it('takes a deadline by ID before one by name', () => {
+    const limits = { Runner: 50, 'Runner[1]': 20, 'Hex[0x8]': 7, Plain: 9 }
+    for (const [raw, want] of [['[0/1]Runner', 20], ['Runner[2]', 50], ['Runner', 50], ['[1/0x8]Hex', 7],
+      ['Plain(3)', 9], ['Runner2[1]', 0], ['Hex[9]', 0], ['constructor', 0]]) {
+      assert.equal(deadlineLimitNs(limits, taskMergeKey(raw), taskDisplayName(raw)), want, raw)
+    }
   })
 })
 

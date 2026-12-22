@@ -111,6 +111,10 @@ def _play_pygame(path: Path) -> None:
 
 
 def _play_external(path: Path, cmd: list[str]) -> None:
+    if os.name == "posix":
+        # Become the player: the viewer pauses and stops the process it
+        # started, and a child of ours would play on.
+        os.execvp(cmd[0], cmd)
     proc = subprocess.Popen(cmd)
     try:
         proc.wait()

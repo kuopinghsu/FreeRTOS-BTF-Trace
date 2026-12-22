@@ -15,7 +15,20 @@ export const PERCENTILE_DECIMALS = 3
  * @param {string} scale  Trace timeScale.
  * @param {string} [kind] p50 | p95 | p99 | max | avg
  */
+/**
+ * Python round(): exact halves go to the nearest even integer (desktop parity
+ * for integer-rounded statistics such as avg, stddev, tick counts).
+ */
+export function roundHalfEven(x) {
+  const v = Number(x)
+  if (!Number.isFinite(v)) return v
+  const f = Math.floor(v)
+  if (v - f === 0.5) return f % 2 === 0 ? f : f + 1
+  return Math.round(v)
+}
+
 export function formatPercentile(value, scale, kind = '') {
+  if (value == null) return '—'
   const v = Number(value)
   if (!Number.isFinite(v)) return '—'
   const k = String(kind || '').toLowerCase()
@@ -28,6 +41,7 @@ export const NUMERIC_CELL_CLASS = 'num-cell'
 
 /** Format a plain ratio as percentage with one decimal. */
 export function formatRatioPct(ratio) {
+  if (ratio == null) return '—'
   const v = Number(ratio)
   if (!Number.isFinite(v)) return '—'
   return `${(v * 100).toFixed(1)}%`
@@ -35,6 +49,7 @@ export function formatRatioPct(ratio) {
 
 /** Format CPU utilisation 0–100 with consistent precision. */
 export function formatCpuPct(pct) {
+  if (pct == null) return '—'
   const v = Number(pct)
   if (!Number.isFinite(v)) return '—'
   if (v >= 99.95) return '100%'

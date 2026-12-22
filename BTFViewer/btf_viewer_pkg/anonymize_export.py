@@ -18,14 +18,46 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, Iterable
 
+from .parser import _is_idle_task_name, _parse_task_name, _unscheduled_task_reprs
+
 ANON_PREFIX = "Task-"
 
 
-def build_task_alias_map(names: Iterable[str]) -> Dict[str, str]:
-    """``{real_name: "Task-N"}`` for the unique, sorted, non-empty *names*."""
-    uniq = sorted({str(n).strip() for n in (names or [])
-                   if n is not None and str(n).strip()})
-    return {n: f"{ANON_PREFIX}{i}" for i, n in enumerate(uniq, 1)}
+def build_task_alias_map(names: Iterable[str],
+                         unscheduled: Iterable[str] = ()) -> Dict[str, str]:
+    """``{real_name: "Task-N"}`` for the unique, sorted, non-empty *names*.
+
+    *unscheduled* names (tasks that never ran) are numbered after them, so they
+    do not shift the aliases of the tasks on the timeline.
+    """
+    def _clean(items) -> set:
+        return {str(n).strip() for n in (items or [])
+                if n is not None and str(n).strip()}
+
+    uniq = _clean(names)
+    ordered = sorted(uniq) + sorted(_clean(unscheduled) - uniq)
+    return {n: f"{ANON_PREFIX}{i}" for i, n in enumerate(ordered, 1)}
+
+
+def trace_task_alias_map(trace: Any) -> Dict[str, str]:
+    """The alias map of a loaded trace, without IDLE / TICK.
+
+    Keyed on the **bare** task name (``Runner``, not ``Runner[1]``) — that is
+    the token that actually appears in the raw BTF text (``[0/0001]Runner``,
+    ``Runner[1]``, ``Runner(1)`` all contain it as a whole token), so an
+    embedded or sliced trace really gets rewritten.
+    """
+    def _bare_names(reprs) -> set:
+        names = set()
+        for raw in reprs:
+            nm = str(_parse_task_name(str(raw))[2] or "").strip()
+            if nm and not _is_idle_task_name(nm) and nm != "TICK":
+                names.add(nm)
+        return names
+
+    return build_task_alias_map(
+        _bare_names(getattr(trace, "task_repr", {}).values()),
+        _bare_names(_unscheduled_task_reprs(trace)))
 
 
 def _alias_regex(names: Iterable[str]):

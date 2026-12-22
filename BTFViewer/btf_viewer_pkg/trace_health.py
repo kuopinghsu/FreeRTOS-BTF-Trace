@@ -214,10 +214,12 @@ def _check_core_overlap(
     rng = None
     if rng_lo is not None and rng_hi is not None:
         rng = {"start": int(rng_lo), "end": int(rng_hi)}
+    # Half-up on the exact value, like web toFixed().
+    from .parser import _round_half_up
     return _check(
         CHECK_CORE_INTERVAL_OVERLAP, severity,
         f"{overlaps:,} task slice(s) overlap in time on the same core "
-        f"({ratio * 100:.1f}% of slices on {len(cores)} core(s)). Two tasks "
+        f"({_round_half_up(ratio * 100, 1)}% of slices on {len(cores)} core(s)). Two tasks "
         "cannot run at once on one core, so the reconstructed schedule is "
         "inconsistent here.",
         affected_range=rng,
@@ -370,7 +372,7 @@ def _check_long_gap(
     return _check(
         CHECK_LONG_GAP, "info",
         f"No task was scheduled for {_fmt(format_ns, gap)} "
-        f"({gap / span * 100:.0f}% of the analysed span). This may be genuine "
+        f"({math.floor(gap / span * 100 + 0.5)}% of the analysed span). This may be genuine "
         "idle time or a gap in the capture; rates and utilization include it "
         "in the denominator.",
         affected_range={"start": int(gap_lo), "end": int(gap_hi)},
@@ -461,6 +463,21 @@ def _metric_availability(
             "create→first run only; no named resume events")
     else:
         add("Dispatch / Scheduling Latency", AVAILABILITY_AVAILABLE)
+    from .parser import interrupt_latency_rejected_count, interrupt_latency_rows
+
+    irq_rows = interrupt_latency_rows(trace, lo, hi)
+    irq_rejected = interrupt_latency_rejected_count(trace, lo, hi)
+    if not irq_rows and not irq_rejected:
+        add("Interrupt Latency", AVAILABILITY_UNAVAILABLE,
+            "no interrupt_latency STI samples")
+    elif not irq_rows:
+        add("Interrupt Latency", AVAILABILITY_UNAVAILABLE,
+            "interrupt_latency STI notes are malformed")
+    elif irq_rejected:
+        add("Interrupt Latency", AVAILABILITY_LIMITED,
+            f"{irq_rejected} malformed interrupt_latency note(s) excluded")
+    else:
+        add("Interrupt Latency", AVAILABILITY_AVAILABLE)
     if len(cores) < 2:
         add("Core Migrations", AVAILABILITY_UNAVAILABLE, "single core in scope")
     else:

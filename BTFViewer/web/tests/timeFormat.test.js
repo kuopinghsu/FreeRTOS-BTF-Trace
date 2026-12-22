@@ -14,8 +14,9 @@ describe('formatTime', () => {
     assert.match(formatTime(1_500_000, 'ns'), /ms/)
   })
 
-  it('keeps sub-microsecond values in ns', () => {
-    assert.equal(formatTime(42, 'ns'), '42 ns')
+  it('keeps sub-microsecond values in ns, padded like desktop _format_time', () => {
+    assert.equal(formatTime(42, 'ns'), '42.000 ns')
+    assert.equal(formatTime(480, 'us'), '480.000 µs')
   })
 
   it('formats microsecond trace scale', () => {
@@ -26,7 +27,8 @@ describe('formatTime', () => {
     // Desktop `_format_time` always formats via a fixed-decimals string, so a
     // fractional native-unit value (e.g. from a pixel-to-time hover conversion)
     // never shows raw binary-fp residue like JS's default `0.1 + 0.2` would.
-    assert.equal(formatTime(0.1 + 0.2, 'us'), '0.300 µs')
+    // A sub-unit value is shown in the next tier down, as desktop does.
+    assert.equal(formatTime(0.1 + 0.2, 'us'), '300.000 ns')
     assert.equal(formatTime(500.7, 'us'), '500.700 µs')
     assert.equal(formatTime(42.5, 'ns', 1), '42.5 ns')
   })
@@ -77,6 +79,6 @@ describe('formatMigrationGapTime', () => {
 
   it('truncates (does not round) native-unit gaps, matching desktop parity', () => {
     // Desktop: `_format_time(int(avg), scale)` truncates before formatting.
-    assert.equal(formatMigrationGapTime(4.6, 'us'), '4 µs')
+    assert.equal(formatMigrationGapTime(4.6, 'us'), '4.000 µs')
   })
 })

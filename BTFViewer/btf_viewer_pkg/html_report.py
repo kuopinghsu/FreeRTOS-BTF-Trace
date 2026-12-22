@@ -1815,6 +1815,37 @@ def html_toc_nav(entries, groups=None) -> str:
     )
 
 
+_REPORT_CARD_RE = re.compile(r'<section class="(report-card[^"]*)"([^>]*)>')
+_SECTION_TAG_RE = re.compile(r"<section\b[^>]*>|</section>")
+
+
+def _replace_report_cards(doc_html: str, wrap) -> str:
+    """Replace each report card with ``wrap(classes, attrs, inner_html)``.
+
+    A card can hold ``<section>`` elements of its own (every chat message in
+    an AI report is one), so it ends at its own closing tag, not the first.
+    """
+    out: list = []
+    pos = 0
+    while True:
+        card = _REPORT_CARD_RE.search(doc_html, pos)
+        if card is None:
+            break
+        depth, end = 1, None
+        for tag in _SECTION_TAG_RE.finditer(doc_html, card.end()):
+            depth += -1 if tag.group().startswith("</") else 1
+            if depth == 0:
+                end = tag
+                break
+        if end is None:
+            break
+        out.append(doc_html[pos:card.start()])
+        out.append(wrap(card.group(1), card.group(2), doc_html[card.end():end.start()]))
+        pos = end.end()
+    out.append(doc_html[pos:])
+    return "".join(out)
+
+
 def html_make_collapsible_sections(
     doc_html: str,
     default_expanded: tuple = (),
@@ -1830,9 +1861,8 @@ def html_make_collapsible_sections(
     used_ids: set = set()
     counter = 0
 
-    def _wrap(m: "re.Match") -> str:
+    def _wrap(classes: str, attrs: str, inner: str) -> str:
         nonlocal counter
-        classes, attrs, inner = m.group(1), m.group(2) or "", m.group(3)
         h2_m = re.search(r"<h2[^>]*>.*?</h2>", inner, re.S)
         if h2_m:
             title_html = h2_m.group(0)
@@ -1861,10 +1891,7 @@ def html_make_collapsible_sections(
             f"<summary>{title_html}</summary>{rest}</details>"
         )
 
-    new_doc = re.sub(
-        r'<section class="(report-card[^"]*)"([^>]*)>(.*?)</section>',
-        _wrap, doc_html, flags=re.S,
-    )
+    new_doc = _replace_report_cards(doc_html, _wrap)
     if not toc_entries:
         return "", new_doc
     return html_toc_nav(toc_entries, groups=toc_groups), new_doc

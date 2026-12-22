@@ -24,9 +24,11 @@ describe('mutex/queue export parity with desktop', () => {
   it('Export HTML offers an Anonymize toggle (desktop `report --anonymize` parity)', () => {
     assert.match(stats, /const exportAnon = ref\(/)
     assert.match(stats, /aiRedactTaskNames/)
-    assert.match(stats, /function buildExportAnonymizer\(/)
-    assert.match(stats, /Task-\$\{i \+ 1\}/)
-    assert.match(stats, /_exportAnonFn = buildExportAnonymizer\(tr, anonymize \|\| exportAnon\.value\)/)
+    // The panel's check box and the Export dialog's both cover the whole report.
+    assert.match(stats, /const anon = anonymize \|\| exportAnon\.value\n/)
+    assert.match(stats, /setReportTaskNameReplacer\(anon \? reportTextAnonymizer\(traceTaskAliasMap\(props\.trace\)\) : null\)/)
+    assert.match(stats, /finally \{\s*setReportTaskNameReplacer\(null\)/)
+    assert.equal(stats.match(/exportAnon\.value/g).length, 1)
     assert.match(stats, /class="stats-export-anon"/)
   })
 

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="759" height="118" viewBox="0 0 759 118">
+<title>Interrupt Latency — 2-core IRQ_LATENCY capture</title>
+<rect width="759" height="118" fill="#1e1e1e"/>
+<text x="10" y="22" fill="#cccccc" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13">Interrupt Latency — 2-core IRQ_LATENCY capture</text>
+<rect x="0" y="36" width="759" height="26" fill="#252526"/>
+<text x="10" y="54" fill="#9cdcfe" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Core</text>
+<text x="82" y="54" fill="#9cdcfe" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">IRQ</text>
+<text x="154" y="54" fill="#9cdcfe" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Count</text>
+<text x="226" y="54" fill="#9cdcfe" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Min</text>
+<text x="298" y="54" fill="#9cdcfe" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Avg</text>
+<text x="375" y="54" fill="#9cdcfe" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">p50</text>
+<text x="447" y="54" fill="#9cdcfe" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">p95</text>
+<text x="524" y="54" fill="#9cdcfe" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">p99</text>
+<text x="601" y="54" fill="#9cdcfe" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Max</text>
+<text x="685" y="54" fill="#9cdcfe" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Jitter</text>
+<line x1="0" y1="84" x2="759" y2="84" stroke="#3c3c3c" stroke-width="1"/>
+<text x="10" y="78" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Core_0</text>
+<text x="82" y="78" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">7</text>
+<text x="154" y="78" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">302</text>
+<text x="226" y="78" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">2.95 us</text>
+<text x="298" y="78" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">11.57 us</text>
+<text x="375" y="78" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">4.75 us</text>
+<text x="447" y="78" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">34.20 us</text>
+<text x="524" y="78" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">79.75 us</text>
+<text x="601" y="78" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">108.15 us</text>
+<text x="685" y="78" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">105.20 us</text>
+<rect x="0" y="84" width="759" height="22" fill="#252526"/>
+<line x1="0" y1="106" x2="759" y2="106" stroke="#3c3c3c" stroke-width="1"/>
+<text x="10" y="100" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Core_1</text>
+<text x="82" y="100" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">7</text>
+<text x="154" y="100" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">302</text>
+<text x="226" y="100" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">2.95 us</text>
+<text x="298" y="100" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">11.68 us</text>
+<text x="375" y="100" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">2.95 us</text>
+<text x="447" y="100" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">41.00 us</text>
+<text x="524" y="100" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">64.65 us</text>
+<text x="601" y="100" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">129.90 us</text>
+<text x="685" y="100" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">126.95 us</text>
+</svg>

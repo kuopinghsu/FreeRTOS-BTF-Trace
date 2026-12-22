@@ -33,8 +33,10 @@ from .ai_investigation import (
 )
 from .demo_api import ignore_sigint_for_demo
 from .ai_assistant import (
+    DEFAULT_AI_RESPONSE_LANGUAGE,
     ai_chat_completion,
     parse_ai_mcp_log,
+    parse_ai_tls_verify,
     resolve_ai_settings,
 )
 
@@ -425,6 +427,7 @@ Views (--view):
                pair_rate  time between migrations on a core pair (--from-core + --to-core)
                dispatch   task dispatch/scheduling latency       (--task)
                switch_overhead  per-core kernel switch gaps      (--core)
+               irq_latency  per-core/IRQ interrupt latency       (--core + --irq)
                concurrency  interval dwell at N active cores     (--active-cores)
 
 Sizing (--width/--height): timeline / plot / inspector dialog size
@@ -452,8 +455,21 @@ examples:
   %(prog)s trace.btf -o pair-rate.svg --view plot --metric pair_rate --from-core Core_5 --to-core Core_7
   %(prog)s trace.btf -o dispatch.svg --view plot --metric dispatch --task "SR0[271]"
   %(prog)s trace.btf -o switch.svg --view plot --metric switch_overhead --core Core_0
+  %(prog)s trace.btf -o irq.svg --view plot --metric irq_latency --core Core_0 --irq 7
   %(prog)s trace.btf -o concurrency.svg --view plot --metric concurrency --active-cores 4
 """
+
+class _ListMetricsAction(argparse.Action):
+    """``verify --list-metrics``: like ``--help``, needs no trace or rule file."""
+
+    def __init__(self, option_strings, dest=argparse.SUPPRESS, help=None):
+        super().__init__(option_strings, dest=argparse.SUPPRESS, nargs=0, help=help)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        from .verify_rules import supported_metrics
+        print("\n".join(supported_metrics()))
+        parser.exit(0)
+
 
 def _make_arg_parser() -> Tuple[argparse.ArgumentParser, Dict[str, argparse.ArgumentParser]]:
     """Return (top-level parser, subcommand parsers keyed by name)."""
@@ -551,7 +567,7 @@ def _make_arg_parser() -> Tuple[argparse.ArgumentParser, Dict[str, argparse.Argu
         "compare",
         help="compare two traces side-by-side (Trace Compare → Export)",
         description=(
-            "Compare two .btf traces: summary metrics, top tasks by CPU%%, and "
+            "Compare two .btf traces: summary metrics, top tasks by CPU%, and "
             "core migration tables with A/B deltas.\n\n"
             "Pass two .btf paths, or one .zip / .btf.zip that contains two "
             ".btf members (same multi-BTF zip the GUI opens as two tabs).\n\n"
@@ -623,9 +639,9 @@ def _make_arg_parser() -> Tuple[argparse.ArgumentParser, Dict[str, argparse.Argu
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "examples:\n"
-            "  %(prog)s analyze run.btf --baseline base.btf --fail-on-regression\n"
-            "  %(prog)s analyze run.btf --save-baseline /tmp/base.json\n"
-            "  %(prog)s analyze run.btf --baseline /tmp/base.json --fail-on-regression\n"
+            "  %(prog)s run.btf --baseline base.btf --fail-on-regression\n"
+            "  %(prog)s run.btf --save-baseline /tmp/base.json\n"
+            "  %(prog)s run.btf --baseline /tmp/base.json --fail-on-regression\n"
         ),
     )
     analyze.add_argument(
@@ -757,7 +773,7 @@ def _make_arg_parser() -> Tuple[argparse.ArgumentParser, Dict[str, argparse.Argu
         "--metric",
         choices=("tick", "exec", "block", "inter", "response", "priority", "preempt", "interval", "tag",
                 "tag_interval", "mig_dwell", "mig_rate", "mig_gap", "pair_gap", "pair_rate",
-                "dispatch", "switch_overhead", "concurrency"),
+                "dispatch", "switch_overhead", "irq_latency", "concurrency"),
         default=None,
         help="metric to plot; required when --view plot",
     )
@@ -786,7 +802,11 @@ def _make_arg_parser() -> Tuple[argparse.ArgumentParser, Dict[str, argparse.Argu
     )
     snapshot.add_argument(
         "--core", default=None, metavar="CORE",
-        help="core name (e.g. 'Core_0' or '0'); required for --metric switch_overhead",
+        help="core name (e.g. 'Core_0' or '0'); required for --metric switch_overhead or irq_latency",
+    )
+    snapshot.add_argument(
+        "--irq", default=None, type=int, metavar="N",
+        help="IRQ id; required for --metric irq_latency",
     )
     snapshot.add_argument(
         "--active-cores", default=None, type=int, metavar="N", dest="active_cores",
@@ -937,7 +957,7 @@ def _make_arg_parser() -> Tuple[argparse.ArgumentParser, Dict[str, argparse.Argu
         help="print the result as JSON instead of a text report",
     )
     verify_p.add_argument(
-        "--list-metrics", action="store_true",
+        "--list-metrics", action=_ListMetricsAction,
         help="print every metric name a rule may target and exit",
     )
 
@@ -948,14 +968,14 @@ def _make_arg_parser() -> Tuple[argparse.ArgumentParser, Dict[str, argparse.Argu
             "Score expected-facts cases in a JSON dataset (file or directory).\n"
             "Without --config, uses canned responses in dataset.json (no live model).\n"
             "With --config, calls endpoints listed in the suite XML.\n\n"
-            "  %(prog)s ai-test --dataset tests/ai\n"
-            "  %(prog)s ai-test --dataset tests/ai --fail-under 70\n"
-            "  %(prog)s ai-test --config examples/ai/benchmark.xml -o AI_BENCHMARK.md\n"
-            "  %(prog)s ai-test --config examples/ai/benchmark.xml --compare-context\n"
-            "  %(prog)s ai-test --config examples/ai/benchmark.xml --insecure\n"
-            "  %(prog)s ai-test --config examples/ai/benchmark.xml "
+            "  %(prog)s --dataset tests/ai\n"
+            "  %(prog)s --dataset tests/ai --fail-under 70\n"
+            "  %(prog)s --config examples/ai/benchmark.xml -o AI_BENCHMARK.md\n"
+            "  %(prog)s --config examples/ai/benchmark.xml --compare-context\n"
+            "  %(prog)s --config examples/ai/benchmark.xml --insecure\n"
+            "  %(prog)s --config examples/ai/benchmark.xml "
             "--only-cases priority_inversion,period_jitter\n"
-            "  %(prog)s ai-test --config examples/ai/benchmark.xml --models gemini-3.7-flash "
+            "  %(prog)s --config examples/ai/benchmark.xml --models gemini-3.7-flash "
             "--context-mode full -o AI_BENCHMARK.md   # merges into the existing file\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1135,7 +1155,17 @@ def _cli_report_run(args: argparse.Namespace) -> int:
     if getattr(args, "save_workspace", None):
         from .workspace import save_workspace
         from . import config as _cfg
+        from .anonymize_export import (
+            anonymize_btf_text, anonymize_json_strings, anonymize_with_map,
+            trace_task_alias_map,
+        )
         embed = bool(getattr(args, "embed_trace", True))
+        # Same map for every member, so each Task-N in the .btfw lines up.
+        amap = trace_task_alias_map(trace) if panel._export_anonymize else {}
+
+        def _anon(obj):
+            return anonymize_json_strings(obj, amap) if amap else obj
+
         html_for_ws = None
         if fmt in ("html", "both", "all"):
             try:
@@ -1143,9 +1173,24 @@ def _cli_report_run(args: argparse.Namespace) -> int:
                     html_for_ws = fh.read()
             except OSError:
                 html_for_ws = None
+            if amap:
+                # The report written above numbers its aliases on "Name[id]";
+                # build this one with real names and the workspace's own map.
+                panel._export_anonymize = False
+                try:
+                    html_for_ws = anonymize_with_map(
+                        panel.build_statistics_html(full_labels=True), amap)
+                finally:
+                    panel._export_anonymize = True
+        trace_name = os.path.basename(trace_path)
         try:
-            with open(trace_path, "rb") as fh:
-                trace_raw = fh.read()
+            if embed and amap:
+                with _open_btf_text(trace_path) as fh:
+                    trace_raw = anonymize_btf_text(fh.read(), amap).encode("utf-8")
+                trace_name = "trace.btf"
+            else:
+                with open(trace_path, "rb") as fh:
+                    trace_raw = fh.read()
         except OSError as exc:
             print(f"error: cannot read trace for workspace: {exc}", file=sys.stderr)
             return 1
@@ -1153,12 +1198,13 @@ def _cli_report_run(args: argparse.Namespace) -> int:
         try:
             _f, _ = panel.build_analysis_findings()
             from .investigation_findings import build_investigation_findings, investigation_finding_export
-            findings = [investigation_finding_export(x) for x in build_investigation_findings(_f)]
+            findings = [_anon(investigation_finding_export(x))
+                        for x in build_investigation_findings(_f)]
         except Exception:
             findings = None
         try:
             from .trace_health import build_trace_health_result
-            health = build_trace_health_result(trace)
+            health = _anon(build_trace_health_result(trace))
         except Exception:
             health = None
         try:
@@ -1166,13 +1212,14 @@ def _cli_report_run(args: argparse.Namespace) -> int:
                 args.save_workspace,
                 trace_bytes=trace_raw if embed else None,
                 trace_ref="" if embed else trace_path,
-                trace_name=os.path.basename(trace_path),
+                trace_name=trace_name,
                 trace_size=len(trace_raw),
                 embed_trace=embed,
                 health=health,
                 findings=findings,
-                investigation=panel._export_investigation,
+                investigation=_anon(panel._export_investigation),
                 report_html=html_for_ws,
+                analysis_settings={"anonymized": True} if amap else None,
                 locale=str(getattr(_cfg, "APP_LOCALE", "") or ""),
                 btfviewer_version=str(getattr(_cfg, "_APP_VERSION", "") or ""),
             )
@@ -1318,13 +1365,8 @@ def _cli_workspace_main(argv: List[str]) -> int:
 def _cli_verify_run(args: argparse.Namespace) -> int:
     from .verify_rules import (
         EXIT_INPUT, EXIT_INTERNAL, format_verification_report, load_rule_file,
-        run_verification, supported_metrics,
+        run_verification, snapshot_in_ns,
     )
-
-    if getattr(args, "list_metrics", False):
-        for m in supported_metrics():
-            print(m)
-        return 0
 
     err = _cli_validate_range_pair(args.lo, args.hi, "range")
     if err:
@@ -1344,7 +1386,8 @@ def _cli_verify_run(args: argparse.Namespace) -> int:
     assert trace is not None
 
     try:
-        snapshot = _trace_summary_snapshot(trace, args.lo, args.hi)
+        snapshot = snapshot_in_ns(
+            _trace_summary_snapshot(trace, args.lo, args.hi), trace.time_scale)
         health = None
         try:
             from .trace_health import build_trace_health_result
@@ -1513,6 +1556,9 @@ def _cli_analyze_run(args: argparse.Namespace) -> int:
                 api_key=active.get("api_key", ""),
                 api_key_env=active.get("api_key_env", ""),
                 preset=active.get("preset", ""),
+                response_language=(
+                    cfg.get("response_language") or DEFAULT_AI_RESPONSE_LANGUAGE),
+                tls_verify=parse_ai_tls_verify(active.get("tls_verify")),
                 log_mcp=parse_ai_mcp_log(cfg.get("mcp_log")),
             )
             content = ""
@@ -1715,13 +1761,7 @@ def _cli_save_widget_png(widget: "QWidget", path: str) -> bool:
 
 def _cli_save_widget_svg(widget: "QWidget", path: str, title: str) -> None:
     """Render *widget* to an SVG file (bypasses QFileDialog)."""
-    sz = widget.size()
-    gen = QSvgGenerator()
-    gen.setFileName(path)
-    gen.setSize(sz)
-    gen.setViewBox(QRectF(0, 0, sz.width(), sz.height()))
-    gen.setTitle(title)
-    gen.setDescription("Generated by BTFViewer")
+    gen = _svg_file(path, widget.size(), title)
     with _svg_safe_app_style():
         painter = QPainter(gen)
         try:
@@ -1745,12 +1785,7 @@ def _cli_save_timeline_svg(view: "TimelineView", path: str,
     # light page backgrounds (GitHub README light mode, etc.).
     canvas = (QColor("#1E1E1E") if getattr(scene, "_is_dark_ui", True)
               else QColor("#FFFFFF"))
-    gen = QSvgGenerator()
-    gen.setFileName(path)
-    gen.setSize(QSize(int(w), int(total_h)))
-    gen.setViewBox(QRectF(0, 0, w, total_h))
-    gen.setTitle("BTF Timeline")
-    gen.setDescription("Generated by BTFViewer")
+    gen = _svg_file(path, QSize(int(w), int(total_h)), "BTF Timeline")
     with _svg_safe_app_style():
         painter = QPainter(gen)
         try:
@@ -1805,14 +1840,14 @@ def _cli_scroll_view_to_task(view: "TimelineView", task_mk: str) -> None:
         vp_hi = view.mapToScene(vp.bottomLeft()).y()
         if row_lo >= vp_lo and row_hi <= vp_hi:
             return
-        cur = view.mapToScene(vp.center())
+        cur = view.mapToScene(view.time_area_center())
         view.centerOn(cur.x(), orth)
     else:
         vp_lo = view.mapToScene(vp.topLeft()).x()
         vp_hi = view.mapToScene(vp.topRight()).x()
         if row_lo >= vp_lo and row_hi <= vp_hi:
             return
-        cur = view.mapToScene(vp.center())
+        cur = view.mapToScene(view.time_area_center())
         view.centerOn(orth, cur.y())
 
 def _cli_snapshot_timeline(trace: "BtfTrace",
@@ -1832,11 +1867,17 @@ def _cli_snapshot_timeline(trace: "BtfTrace",
             return None, err, None
 
     view = TimelineView()
+    # The picture is --width x --height, not that less frame and scroll bars.
+    view.setFrameStyle(0)
+    view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     # Core View with a filtered task needs vertical room for one sub-row per core.
     default_h = 1100 if view_mode == "core" else 900
     view.resize(args.width or 1600, args.height or default_h)
     if args.theme == "light":
         view._scene.set_theme(False, rebuild=False)
+        # Between the rows, as in the window (_sync_timeline_view_theme).
+        view.setBackgroundBrush(QColor(MainWindow._theme_tokens(False)["win_bg"]))
     view.load_trace(trace)
     # Keep fit_mode off before show() so the debounced resize-to-fit handler
     # (triggered by show) cannot discard an upcoming --lo/--hi zoom.
@@ -1965,11 +2006,7 @@ def _cli_snapshot_inspector(
     dlg = _CorridorInspectorDialog(trace, parent=None, initial_mode=initial_mode)
     dlg.resize(int(args.width or 1000), int(args.height or 680))
     if args.lo is not None and args.hi is not None:
-        dlg._scope_lo, dlg._scope_hi = int(args.lo), int(args.hi)
-        dlg._scope_suffix = (
-            f"  ({_format_time(args.lo, trace.time_scale)} \u2026 "
-            f"{_format_time(args.hi, trace.time_scale)})")
-        dlg._rebuild()
+        dlg.show_range(int(args.lo), int(args.hi))
     if not (dlg._model or {}).get("has_data"):
         return None, "error: no migrations in scope for --view heatmap/chord"
     if args.drill_row is not None:
@@ -1986,9 +2023,10 @@ def _cli_snapshot_inspector(
             bi = c.get("peak_bin", 0)
         elif int(bi) < 0 or int(bi) >= bins:
             return None, f"error: --drill-bin {bi} out of range (0..{bins - 1})"
-        dlg._expanded_corridors.add(dlg._corridor_key(c))
-        dlg._populate_tree()
         dlg._select_corridor(c, int(bi) if bi is not None else None)
+        item = dlg._find_corridor_item(c)
+        if item is not None:
+            item.setExpanded(True)
     dlg.show()
     _process_ui_events_safely()
     # Three-column inspector (tree | heatmap | Topology/Path info). Chord
@@ -2056,6 +2094,16 @@ def _cli_snapshot_plot(trace: "BtfTrace",
         if args.task:
             print("warning: --task is not used with --metric switch_overhead "
                   "(use --core)", file=sys.stderr)
+    elif metric == "irq_latency":
+        if not args.core or args.irq is None:
+            return None, "error: --core and --irq are required for --metric irq_latency"
+        core, err = _cli_resolve_core(trace, args.core)
+        if err:
+            return None, err
+        mk = irq_latency_plot_key(core, int(args.irq))
+        if args.task:
+            print("warning: --task is not used with --metric irq_latency "
+                  "(use --core and --irq)", file=sys.stderr)
     elif metric == "concurrency":
         if args.active_cores is None:
             return None, "error: --active-cores is required for --metric concurrency"
@@ -2083,8 +2131,11 @@ def _cli_snapshot_plot(trace: "BtfTrace",
         if args.from_core or args.to_core:
             print("warning: --from-core/--to-core are only used with "
                   "--metric pair_gap/pair_rate", file=sys.stderr)
-    if metric != "switch_overhead" and args.core:
-        print("warning: --core is only used with --metric switch_overhead",
+    if metric not in ("switch_overhead", "irq_latency") and args.core:
+        print("warning: --core is only used with --metric switch_overhead or irq_latency",
+              file=sys.stderr)
+    if metric != "irq_latency" and args.irq is not None:
+        print("warning: --irq is only used with --metric irq_latency",
               file=sys.stderr)
     if metric != "concurrency" and args.active_cores is not None:
         print("warning: --active-cores is only used with --metric concurrency",
@@ -2120,6 +2171,8 @@ def _cli_snapshot_plot(trace: "BtfTrace",
     if built is None or not built[1]:
         if metric == "switch_overhead":
             detail = args.core or "n/a"
+        elif metric == "irq_latency":
+            detail = f"{args.core or 'n/a'} irq={args.irq}"
         elif metric == "concurrency":
             detail = f"active-cores={args.active_cores}"
         elif metric.startswith("pair_"):
@@ -2139,18 +2192,27 @@ def _cli_snapshot_plot(trace: "BtfTrace",
         scope_detail=detail,
         y_as_time=y_as_time,
         show_variability=metric in (
-            "exec", "block", "inter", "response", "dispatch", "switch_overhead"),
+            "exec", "block", "inter", "response", "dispatch", "switch_overhead",
+            "irq_latency"),
         parent=None,
     )
-    if args.width or args.height:
-        dlg.resize(args.width or dlg.width(), args.height or dlg.height())
+    want = QSize(args.width or dlg.width(), args.height or dlg.height())
+    dlg.resize(want)
     dlg.show()
     _process_ui_events_safely()
+    if dlg.size() != want:
+        # showEvent fits the dialog to the screen; the off-screen one is only
+        # 800 pixels wide, which would cut the picture.
+        dlg.resize(want)
+        _process_ui_events_safely()
+        dlg.share_plot_panes()
     _process_ui_events_safely()
     return dlg, None
 
 def _cli_snapshot_run(args: argparse.Namespace) -> int:
     err = _cli_validate_range_pair(args.lo, args.hi, "range")
+    if not err and min(args.width or 0, args.height or 0) < 0:
+        err = "error: --width and --height must be positive"
     if err:
         print(err, file=sys.stderr)
         return 1
@@ -2277,7 +2339,7 @@ def _cli_slice_run(args: argparse.Namespace) -> int:
                 return 1
             text, _kept = reconstruct_btf_slice(trace, int(args.lo), int(args.hi))
         write_btf_text(text, out)
-    except (OSError, TypeError, ValueError, AttributeError, RuntimeError) as exc:
+    except Exception as exc:  # also damaged .gz, .bz2 and .zip files
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(out)
@@ -2321,7 +2383,8 @@ def _cli_ai_test_run(args: argparse.Namespace) -> int:
         return 1
     fail_under = getattr(args, "fail_under", None)
     if fail_under is None:
-        fail_under = int((suite or {}).get("fail_under") or 70)
+        fail_under = (suite or {}).get("fail_under")
+        fail_under = 70 if fail_under is None else int(fail_under)
     else:
         fail_under = int(fail_under)
     if not out_path and suite:
@@ -2469,6 +2532,9 @@ def _cli_ai_test_run(args: argparse.Namespace) -> int:
                     prior_text = fh.read()
             except OSError:
                 prior_text = ""
+            except UnicodeDecodeError as exc:
+                print(f"error: cannot read {out_path}: {exc}", file=sys.stderr)
+                return 1
             if prior_text.strip():
                 merge_offline, merge_live = merge_benchmark_report(
                     prior_text, offline=offline, live=live)
@@ -2499,7 +2565,8 @@ def _cli_ai_test_run(args: argparse.Namespace) -> int:
         if fail_under:
             return 0 if live.get("ok") else 1
         had_error = any(
-            m.get("error") for m in (live.get("models") or [])
+            r.get("error") for m in (live.get("models") or [])
+            for r in [m, *m["rows"]]
         )
         return 1 if had_error else 0
     return 0 if (offline or {}).get("ok") else 1

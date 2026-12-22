@@ -1,6 +1,7 @@
 """BTF Viewer — stats module (source). Do not edit btf_viewer.py; run make bundle."""
 from __future__ import annotations
 
+from .anonymize_export import anonymize_json_strings
 from .compare_evidence import COMPARE_EVIDENCE, format_evidence_cell
 from ._imports import *  # noqa: F403,F401
 from .config import *  # noqa: F403,F401
@@ -28,6 +29,7 @@ from .config import (  # private symbols are not pulled in by import *
     _application_ui_font,
     _pixmap_from_embedded_app_icon,
     _stats_chevron_icon,
+    _screen_raster_ratio,
     _svg_icon,
     _svg_icon_checked,
     _svg_icon_markup,
@@ -131,6 +133,7 @@ from .ux_explore import (
     harvest_mutex_holds,
     harvest_ux_events,
     health_inputs_from_events,
+    incident_overlay_times,
     mutex_blocking_table,
     pair_mutex_waits,
     preemption_matrix,
@@ -145,6 +148,8 @@ from .ux_explore import (
 )
 from .parser import *  # noqa: F403,F401
 from .parser import (  # private symbols are not pulled in by import *
+    _MIGRATION_PING_PONG_WINDOW,
+    _MIGRATION_STI_WINDOW,
     _TAG_REPRESENTATIONS,
     _TAG_REPRESENTATION_LABELS,
     _recommend_tag_representation,
@@ -237,14 +242,16 @@ from .parser import (  # private symbols are not pulled in by import *
 )
 from .timeline_util import *  # noqa: F403,F401
 from .timeline_util import (  # noqa: F401 — star-import skips leading _
-    _copy_pixmap_to_clipboard, _format_time, _format_time_trim,
+    _copy_pixmap_to_clipboard, _cursor_delta_frequency, _format_time, _format_time_trim,
     _get_fixed_font_family, _get_sans_font_family, _monospace_font,
     _normalize_grab_pixmap, _save_snapshot_png, _time_label_sort_key,
 )
 from .graphics_items import *  # noqa: F403,F401
 from .scene import *  # noqa: F403,F401
 from .view import *  # noqa: F403,F401
-from .view import _ResizeSplitter  # underscore name: not re-exported by ``*``
+from .view import (  # underscore names: not re-exported by ``*``
+    _ResizeSplitter, _is_zoom_native_gesture, _native_gesture_zoom_factor,
+)
 from .ai_case import (
     anonymize_text,
     AI_CONTEXT_MODE_LABELS,
@@ -433,7 +440,14 @@ class _LoadProgressBridge(QObject):
 # ---------------------------------------------------------------------------
 
 class _ParseThread(QThread):
-    """Parses a BTF file in a background thread, emitting progress updates."""
+    """Parses a BTF file in a background thread, emitting progress updates.
+
+    Python's garbage collector stays off while it runs. PySide lets other
+    threads run while it is halfway through replacing an object that a widget
+    holds (``setStyle`` in the start-up theme pass, for one); a collection on
+    this thread then reads the freed reference and crashes the app. The
+    collector goes back on in the main thread, never in this one.
+    """
     done     = Signal(object)   # BtfTrace
     errored  = Signal(str)
     cancelled = Signal()
@@ -442,6 +456,31 @@ class _ParseThread(QThread):
     def __init__(self, path: str, parent: Optional[QObject] = None):
         super().__init__(parent)
         self._path = path
+        self._holds_gc = False
+
+    # Main thread only: parsers that keep the collector off, and whether it
+    # was on before the first of them.
+    _gc_holders = 0
+    _gc_was_on = False
+
+    def start(self, *args) -> None:
+        if not self._holds_gc:
+            self._holds_gc = True
+            if _ParseThread._gc_holders == 0:
+                _ParseThread._gc_was_on = gc.isenabled()
+                gc.disable()
+            _ParseThread._gc_holders += 1
+            self.finished.connect(self.release_gc)
+        super().start(*args)
+
+    def release_gc(self) -> None:
+        """Let the garbage collector run again (main thread, parser finished)."""
+        if not self._holds_gc or self.isRunning():
+            return
+        self._holds_gc = False
+        _ParseThread._gc_holders -= 1
+        if _ParseThread._gc_holders == 0 and _ParseThread._gc_was_on:
+            gc.enable()
 
     def run(self):
         try:
@@ -490,6 +529,12 @@ class _CursorButton(QPushButton):
             f"QPushButton:pressed {{ background: {pressed}; }}"
         )
 
+    def set_color(self, color: str) -> None:
+        """The colour goes with the cursor's number, which can move to another pill."""
+        if color != self._color:
+            self._color = color
+            self.update_style(self._is_dark)
+
     def update_style(self, is_dark: bool,
                      ui_font_size: int | None = None) -> None:
         self._is_dark = is_dark
@@ -530,6 +575,12 @@ class _CursorDeleteButton(QPushButton):
             f"QPushButton:pressed {{ background: {pressed}; }}"
         )
 
+    def set_color(self, color: str) -> None:
+        """The colour goes with the cursor's number, which can move to another pill."""
+        if color != self._color:
+            self._color = color
+            self.update_style(self._is_dark)
+
     def update_style(self, is_dark: bool,
                      ui_font_size: int | None = None) -> None:
         self._is_dark = is_dark
@@ -538,6 +589,46 @@ class _CursorDeleteButton(QPushButton):
         self.setStyleSheet(self._make_style(self._color, is_dark=is_dark,
                                             ui_font_size=self._ui_font_size))
 
+class _ElidedLabel(QLabel):
+    """A status bar text that ends in "…" when it gets less room than it wants."""
+
+    LEAST_W = 120   # cut to this before the cursor times are
+
+    def __init__(self, text: str = "", parent: Optional[QWidget] = None) -> None:
+        super().__init__(text, parent)
+        self._cap: Optional[int] = None
+
+    def set_width_cap(self, cap: Optional[int]) -> None:
+        if cap != self._cap:
+            self._cap = cap
+            self.updateGeometry()
+
+    def sizeHint(self) -> QSize:
+        hint = super().sizeHint()
+        return hint if self._cap is None else QSize(min(hint.width(), self._cap), hint.height())
+
+    def minimumSizeHint(self) -> QSize:
+        hint = self.sizeHint()
+        return QSize(min(hint.width(), self.LEAST_W), hint.height())
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        room = self.contentsRect()
+        shown = self.fontMetrics().elidedText(
+            self.text(), Qt.TextElideMode.ElideRight, room.width())
+        self.style().drawItemText(
+            painter, room, int(self.alignment()), self.palette(),
+            self.isEnabled(), shown, self.foregroundRole())
+
+
+def _capped_width(wants: Sequence[int], room: int) -> int:
+    """The one width the longest *wants* are cut to, so that all fit in *room*."""
+    left = sorted(wants)
+    while left and left[0] * len(left) <= room:
+        room -= left.pop(0)
+    return max(0, room // len(left)) if left else max(wants, default=0)
+
+
 class _CursorBarWidget(QWidget):
     """A row of per-cursor badge+delete pills in the status bar."""
     jump_requested          = Signal(int)   # ns - scroll timeline
@@ -545,20 +636,27 @@ class _CursorBarWidget(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._layout = QHBoxLayout(self)
-        self._layout.setContentsMargins(2, 0, 2, 0)
-        self._layout.setSpacing(4)
         # Each entry: (badge _CursorButton, del _CursorDeleteButton)
         self._pills: list = []
         self._delta_label: Optional[QLabel] = None
+        self._more_label: Optional[QLabel] = None
+        self._deltas: str = ""
+        self._times: List[str] = []   # "C1: 1.234 ms", in the order of _pills
         self._is_dark: bool = True
         self._ui_font_size: int = UI_FONT_SIZE
         self._time_decimals: int = 3
+        self._cap: Optional[int] = None
+
+    def set_width_cap(self, cap: Optional[int]) -> None:
+        """Give way to a status message: want no more than *cap* pixels."""
+        if cap != self._cap:
+            self._cap = cap
+            self.updateGeometry()
 
     def _delta_label_style(self) -> str:
         return (
             f"font-size:{_ui_font_stylesheet_size(self._ui_font_size)};"
-            f" font-family:\"{_get_fixed_font_family()}\"; padding:0 4px;"
+            f" font-family:\"{_get_fixed_font_family()}\"; padding:0;"
         )
 
     def update_theme(self, is_dark: bool,
@@ -569,38 +667,116 @@ class _CursorBarWidget(QWidget):
         for badge, del_btn in self._pills:
             badge.update_style(is_dark, self._ui_font_size)
             del_btn.update_style(is_dark, self._ui_font_size)
-        if self._delta_label is not None:
-            self._delta_label.setStyleSheet(self._delta_label_style())
+        for label in (self._delta_label, self._more_label):
+            if label is not None:
+                label.setStyleSheet(self._delta_label_style())
+        self._fit()
+
+    # ------------------------------------------------------------------
+    # Fitting: the status bar gives this widget less than it wants when the
+    # window is narrow.  The times stay readable as long as there is room (the
+    # distances are cut first), then only the names are left, then "…".
+    # ------------------------------------------------------------------
+
+    _DELETE_W = 18   # _CursorDeleteButton
+
+    def _text_w(self, text: str) -> int:
+        """Width of *text* in the fixed font of the pills."""
+        font = QFont(_get_fixed_font_family())
+        font.setPixelSize(max(1, int(self._ui_font_size)))
+        if self._pills:
+            self._pills[0][0].ensurePolished()
+            font = self._pills[0][0].font()
+        return QFontMetrics(font).horizontalAdvance(text)
+
+    def _badge_w(self, text: str) -> int:
+        return self._text_w(text) + 18   # padding 8 px, border 1 px
+
+    def _pills_w(self, texts: Sequence[str]) -> int:
+        return (sum(self._badge_w(t) + self._DELETE_W for t in texts)
+                + self._PILL_GAP * max(0, len(texts) - 1))
+
+    _PILL_GAP = 4
+    _DELTA_GAP = 14
+    _DELTA_MIN = 40
+
+    def sizeHint(self) -> QSize:
+        w = 0
+        if self._pills:
+            w = 4 + self._pills_w(self._times)
+            if self._deltas:
+                w += self._DELTA_GAP + self._text_w(self._deltas) + 1
+        if self._cap is not None:
+            w = min(w, max(self._cap, 0))
+        return QSize(w, super().sizeHint().height())
+
+    def times_width(self) -> int:
+        """What the pills need to show every time."""
+        return 4 + self._pills_w(self._times) if self._pills else 0
+
+    def minimumSizeHint(self) -> QSize:
+        hint = self.sizeHint()
+        return QSize(min(hint.width(), self.times_width()), hint.height())
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._fit()
+
+    def _fit(self) -> None:
+        """Lay the pills out in the width there is."""
+        if not self._pills:
+            return
+        right = self.width() - 2
+        h, top = 20, max(0, (self.height() - 20) // 2)
+        short = self._pills_w(self._times) > right - 2
+        names = [t.split(":", 1)[0] for t in self._times]
+        x, hidden = 2, []
+        for i, (badge, del_btn) in enumerate(self._pills):
+            text = names[i] if short else self._times[i]
+            w = self._badge_w(text)
+            more = (self._PILL_GAP + self._text_w("…")) if i < len(self._pills) - 1 else 0
+            fits = not hidden and (not short or x + w + self._DELETE_W + more <= right)
+            badge.setVisible(fits)
+            del_btn.setVisible(fits)
+            if not fits:
+                hidden.append(self._times[i])
+                continue
+            badge.setText(text)
+            badge.setToolTip(f"{self._times[i]} — click to jump to this cursor" if short
+                             else f"{names[i]}: click to jump to this cursor")
+            badge.setGeometry(x, top, w, h)
+            del_btn.setGeometry(x + w, top, self._DELETE_W, h)
+            x += w + self._DELETE_W + self._PILL_GAP
+        self._more_label.setVisible(bool(hidden))
+        if hidden:
+            self._more_label.setToolTip("\n".join(hidden))
+            self._more_label.setGeometry(x, 0, max(0, right - x), self.height())
+        x += self._DELTA_GAP - self._PILL_GAP
+        room = right - x
+        shown = bool(self._deltas) and not short and room >= self._DELTA_MIN
+        self._delta_label.setVisible(shown)
+        if shown:
+            self._delta_label.setText(self._delta_label.fontMetrics().elidedText(
+                self._deltas, Qt.TextElideMode.ElideRight, room))
+            self._delta_label.setToolTip(self._deltas.replace("   ", "\n"))
+            self._delta_label.setGeometry(x, 0, room, self.height())
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _clear_layout(self) -> None:
-        while self._layout.count():
-            item = self._layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+    def _clear(self) -> None:
+        for badge, del_btn in self._pills:
+            badge.hide()
+            del_btn.hide()
+            badge.deleteLater()
+            del_btn.deleteLater()
         self._pills.clear()
-        self._delta_label = None
-
-    def _make_pill(self, orig_idx: int, t: int, color: str) -> None:
-        """Create one badge+x pill and append to layout / _pills."""
-        badge = _CursorButton(f"C{orig_idx + 1}", color, is_dark=self._is_dark,
-                              ui_font_size=self._ui_font_size)
-        badge.setToolTip(f"C{orig_idx + 1}: click to jump to this cursor")
-        del_btn = _CursorDeleteButton(color, is_dark=self._is_dark,
-                                      ui_font_size=self._ui_font_size)
-        # Wire up signals (ns captured per pill)
-        ns_cap = t
-        badge.clicked.connect(
-            lambda checked=False, ns=ns_cap: self.jump_requested.emit(ns))
-        del_btn.clicked.connect(
-            lambda checked=False, ns=ns_cap: self.cursor_delete_requested.emit(ns))
-        self._layout.addWidget(badge)
-        self._layout.addWidget(del_btn)
-        self._layout.setSpacing(0)   # badge and x are flush; space injected via margin
-        self._pills.append((badge, del_btn))
+        self._times = []
+        self._deltas = ""
+        for label in (self._delta_label, self._more_label):
+            if label is not None:
+                label.hide()
 
     # ------------------------------------------------------------------
 
@@ -608,72 +784,47 @@ class _CursorBarWidget(QWidget):
         if time_decimals is not None:
             self._time_decimals = time_decimals
         if not times or trace is None:
-            if self._pills or self._delta_label is not None:
-                self._clear_layout()
+            if self._pills:
+                self._clear()
+                self.updateGeometry()
             return
 
         ts     = trace.time_scale
         colors = _cursor_colors(self._is_dark)
         sorted_pairs = sorted(enumerate(times), key=lambda x: x[1])
 
+        if self._delta_label is None:
+            self._delta_label = QLabel(self)
+            self._more_label = QLabel("…", self)
+            for label in (self._delta_label, self._more_label):
+                label.setStyleSheet(self._delta_label_style())
+
         if len(sorted_pairs) != len(self._pills):
-            # Cursor count changed - full rebuild.
-            self._clear_layout()
-            for i, (orig_idx, t) in enumerate(sorted_pairs):
+            self._clear()
+            for orig_idx, _t in sorted_pairs:
                 color = colors[orig_idx % len(colors)]
-                badge = _CursorButton(
-                    f"C{orig_idx + 1}: {_format_time(t, ts, decimals=self._time_decimals)}", color,
-                    is_dark=self._is_dark, ui_font_size=self._ui_font_size)
-                badge.setToolTip(f"C{orig_idx + 1}: click to jump to this cursor")
+                badge = _CursorButton("", color, is_dark=self._is_dark,
+                                      ui_font_size=self._ui_font_size, parent=self)
                 del_btn = _CursorDeleteButton(color, is_dark=self._is_dark,
-                                              ui_font_size=self._ui_font_size)
-                ns_cap = t
+                                              ui_font_size=self._ui_font_size, parent=self)
                 badge.clicked.connect(
-                    lambda checked=False, ns=ns_cap: self.jump_requested.emit(ns))
+                    lambda _=False, b=badge: self.jump_requested.emit(b.ns))
                 del_btn.clicked.connect(
-                    lambda checked=False, ns=ns_cap: self.cursor_delete_requested.emit(ns))
-                self._layout.addWidget(badge)
-                self._layout.addWidget(del_btn)
-                if i < len(sorted_pairs) - 1:
-                    spacer = QWidget()
-                    spacer.setFixedWidth(4)
-                    self._layout.addWidget(spacer)
+                    lambda _=False, b=del_btn: self.cursor_delete_requested.emit(b.ns))
                 self._pills.append((badge, del_btn))
-
-            if len(sorted_pairs) >= 2:
-                delta_parts = []
-                for i in range(1, len(sorted_pairs)):
-                    d = sorted_pairs[i][1] - sorted_pairs[i - 1][1]
-                    freq_str = f"{1e9 / d:.1f} Hz" if d > 0 else "\u221e Hz"
-                    delta_parts.append(f"\u0394{i}={_format_time(d, ts, decimals=self._time_decimals)} ({freq_str})")
-                dlbl = QLabel("   " + "   ".join(delta_parts))
-                dlbl.setStyleSheet(self._delta_label_style())
-                self._layout.addWidget(dlbl)
-                self._delta_label = dlbl
-        else:
-            # Same count - update text in-place (no widget churn).
-            for order, (orig_idx, t) in enumerate(sorted_pairs):
-                badge, del_btn = self._pills[order]
-                badge.setText(f"C{orig_idx + 1}: {_format_time(t, ts, decimals=self._time_decimals)}")
-                badge.setToolTip(f"C{orig_idx + 1}: click to jump to this cursor")
-                try:
-                    badge.clicked.disconnect()
-                    del_btn.clicked.disconnect()
-                except RuntimeError:
-                    pass
-                ns_cap = t
-                badge.clicked.connect(
-                    lambda checked=False, ns=ns_cap: self.jump_requested.emit(ns))
-                del_btn.clicked.connect(
-                    lambda checked=False, ns=ns_cap: self.cursor_delete_requested.emit(ns))
-
-            if self._delta_label is not None and len(sorted_pairs) >= 2:
-                delta_parts = []
-                for i in range(1, len(sorted_pairs)):
-                    d = sorted_pairs[i][1] - sorted_pairs[i - 1][1]
-                    freq_str = f"{1e9 / d:.1f} Hz" if d > 0 else "\u221e Hz"
-                    delta_parts.append(f"\u0394{i}={_format_time(d, ts, decimals=self._time_decimals)} ({freq_str})")
-                self._delta_label.setText("   " + "   ".join(delta_parts))
+        self._times = [
+            f"C{orig_idx + 1}: {_format_time(t, ts, decimals=self._time_decimals)}"
+            for orig_idx, t in sorted_pairs]
+        for (orig_idx, t), pill in zip(sorted_pairs, self._pills):
+            for button in pill:
+                button.ns = t
+                button.set_color(colors[orig_idx % len(colors)])
+        self._deltas = "   ".join(
+            f"\u0394{i}={_format_time(b - a, ts, decimals=self._time_decimals)}"
+            f" ({_cursor_delta_frequency(b - a, ts)})"
+            for i, ((_, a), (_, b)) in enumerate(zip(sorted_pairs, sorted_pairs[1:]), 1))
+        self.updateGeometry()
+        self._fit()
 
 # ---------------------------------------------------------------------------
 # Legend widget
@@ -1082,7 +1233,10 @@ class _LegendWidget(QWidget):
 
     @staticmethod
     def _swatch_icon(color: QColor, is_dark: bool) -> QIcon:
-        pix = QPixmap(14, 14)
+        ratio = _screen_raster_ratio()
+        side = max(1, int(round(14 * ratio)))
+        pix = QPixmap(side, side)
+        pix.setDevicePixelRatio(ratio)
         pix.fill(Qt.GlobalColor.transparent)
         p = QPainter(pix)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -1502,7 +1656,7 @@ class _ScatterWidget(QWidget):
         x0, x1 = min(xs), max(xs)
         y0, y1 = self._y_axis_bounds(ys)
         xspan = max(x1 - x0, 1)
-        yspan = max(y1 - y0, 1) if self._y_as_time else (self._chart_y(y1) - self._chart_y(y0))
+        yspan = (y1 - y0 if y1 > y0 else 1) if self._y_as_time else (self._chart_y(y1) - self._chart_y(y0))
         pw = w - ml - mr
         ph = h - mt - mb
         sx = [ml + int((x - x0) / xspan * pw) for x in xs]
@@ -1539,7 +1693,7 @@ class _ScatterWidget(QWidget):
         x0, x1 = min(xs), max(xs)
         y0, y1 = self._y_axis_bounds(ys)
         xspan = max(x1 - x0, 1)
-        yspan = max(y1 - y0, 1) if self._y_as_time else (self._chart_y(y1) - self._chart_y(y0))
+        yspan = (y1 - y0 if y1 > y0 else 1) if self._y_as_time else (self._chart_y(y1) - self._chart_y(y0))
 
         def sx(x): return ML + int((x - x0) / xspan * pw)
         def sy(y): return MT + ph - int((self._chart_y(y) - self._chart_y(y0)) / yspan * ph)
@@ -1573,7 +1727,7 @@ class _ScatterWidget(QWidget):
             val = self._chart_y_inverse(self._chart_y(y0) + (self._chart_y(y1) - self._chart_y(y0)) * fi / 4)
             gy  = MT + ph - int(fi / 4 * ph)
             if self._y_as_time:
-                lbl = _format_time(int(val), self._time_scale, decimals=1)
+                lbl = _format_time(_axis_time_value(val), self._time_scale, decimals=1)
             else:
                 lbl = _format_tag_value(val)
             p.drawText(QRect(0, gy - 8, ML - 4, 16), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, lbl)
@@ -1720,7 +1874,7 @@ class _ScatterWidget(QWidget):
         x0, x1 = min(xs), max(xs)
         y0, y1 = self._y_axis_bounds(ys)
         xspan = max(x1 - x0, 1)
-        yspan = max(y1 - y0, 1) if self._y_as_time else (self._chart_y(y1) - self._chart_y(y0))
+        yspan = (y1 - y0 if y1 > y0 else 1) if self._y_as_time else (self._chart_y(y1) - self._chart_y(y0))
 
         def sx(x): return ml + int((x - x0) / xspan * pw)
         def sy(y): return mt + ph - int((self._chart_y(y) - self._chart_y(y0)) / yspan * ph)
@@ -2043,13 +2197,20 @@ def _hist_build_caption(scale_mode: str, summary: dict, bin_spec: dict,
         parts.append("linear scale")
     if log_y:
         parts.append("log-scaled counts")
-    fmt = (lambda v: _format_time(int(v), time_scale, decimals=1)) if value_as_time else _format_tag_value
+    fmt = (lambda v: _format_time(_axis_time_value(v), time_scale, decimals=1)) if value_as_time else _format_tag_value
     parts.append(f"full range {fmt(summary['min'])}–{fmt(summary['max'])}")
     return " · ".join(parts)
 
+def _axis_time_value(val: float):
+    """Axis value in trace units: whole units, except sub-10-unit values keep
+    their fraction (e.g. interrupt latency in a us-scale trace) so ticks
+    do not all read 0."""
+    return val if abs(val) < 10 else int(val)
+
+
 def _hist_format_axis_value(val: float, time_scale: str, *, value_as_time: bool) -> str:
     if value_as_time:
-        return _format_time(int(val), time_scale, decimals=1)
+        return _format_time(_axis_time_value(val), time_scale, decimals=1)
     return _format_tag_value(val)
 
 def _hist_build_model(values: list, time_scale: str, scale_mode: str = "auto",
@@ -2693,6 +2854,10 @@ class _MetricsPlotDialog(QDialog):
             h = min(max(self.height(), 480), max_h)
             if w != self.width() or h != self.height():
                 self.resize(w, h)
+        self.share_plot_panes()
+
+    def share_plot_panes(self) -> None:
+        """Give the histogram 42 % of the height, at least 180 pixels."""
         spl = getattr(self, "_splitter", None)
         if spl is None:
             return
@@ -2731,13 +2896,7 @@ class _MetricsPlotDialog(QDialog):
         if not path:
             return
         try:
-            sz  = self._content.size()
-            gen = QSvgGenerator()
-            gen.setFileName(path)
-            gen.setSize(sz)
-            gen.setViewBox(QRectF(0, 0, sz.width(), sz.height()))
-            gen.setTitle(self._title)
-            gen.setDescription("Generated by BTFViewer")
+            gen = _svg_file(path, self._content.size(), self._title)
             with _svg_safe_app_style():
                 painter = QPainter(gen)
                 try:
@@ -3281,6 +3440,15 @@ class _StatsSortItem(QTableWidgetItem):
                 return a < b
             return str(a).lower() < str(b).lower()
         return super().__lt__(other)
+
+def _enable_stats_sorting(table: QTableWidget) -> None:
+    """Let header clicks sort *table*, which opens in the order it was filled.
+
+    Turning sorting on sorts at once by the column the header marks. That is
+    the first one, Z to A, unless it is told to mark none.
+    """
+    table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+    table.setSortingEnabled(True)
 
 class _StatsSectionGrip(QWidget):
     """Horizontal drag handle below a stats table to adjust its max height."""
@@ -3909,7 +4077,7 @@ class _TraceCompareDialog(QDialog):
             hdr = tbl.horizontalHeader()
             hdr.setSectionsClickable(True)
             hdr.setSortIndicatorShown(True)
-            tbl.setSortingEnabled(True)
+            _enable_stats_sorting(tbl)
             tbl.setWordWrap(False)
             if tbl is self._mig_table:
                 # Up to 16 columns — size to content and scroll horizontally.
@@ -4333,13 +4501,12 @@ class _TraceCompareDialog(QDialog):
             chart.set_rows(_paired_bar_items(tables.get('evidence', {}).get('_charts', {}).get(key, tables.get(key, [])), **options))
         for key, table in self._evidence_tables.items():
             rows = [[format_evidence_cell(key, v, i) for i, v in enumerate(row)] for row in tables.get('evidence', {}).get(key, [])]
-            table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
             self._fill_table(table, rows, fit_embedded=True)
             table.setSortingEnabled(False)
             for ri, raw in enumerate(tables.get('evidence', {}).get(key, [])):
                 for ci, value in enumerate(raw):
                     table.setItem(ri, ci, _StatsSortItem(rows[ri][ci], compare_cell_sort_key(value)))
-            table.setSortingEnabled(True)
+            _enable_stats_sorting(table)
         self._update_compare_strip(tables)
         if self._on_compare is not None:
             try:
@@ -5896,7 +6063,7 @@ def _apply_scope_banner(label: "QLabel", scoped: bool, badge: str, detail: str,
     label.setText(
         f'<span style="background:{badge_bg}; color:{badge_fg}; font-weight:700; '
         f'padding:2px 8px; border-radius:3px; letter-spacing:0.5px;">'
-        f'{badge.upper()}</span>&nbsp;&nbsp;'
+        f'&nbsp;{badge.upper()}&nbsp;</span>&nbsp;&nbsp;'
         f'<span style="color:{detail_fg};">{detail}</span>')
     margin = " margin-top: 2px;" if label.objectName() == "ciScopeBanner" else ""
     label.setStyleSheet(
@@ -6157,6 +6324,15 @@ class _CiComboBox(QComboBox):
         super().__init__(parent)
         self._popup_menu = None
 
+    def paintEvent(self, event):  # noqa: N802
+        """Qt draws no arrow in a ``::drop-down`` that has a style of its own."""
+        super().paintEvent(event)
+        text = QColor(_ci_chrome_colors(self)["text"] if self.isEnabled() else "#888888")
+        p = QPainter(self)
+        # The middle of the 16 px between the line and the border.
+        _paint_chevron(p, QPointF(self.width() - 9, self.height() / 2), "down", text)
+        p.end()
+
     def showPopup(self):  # noqa: N802
         self.hidePopup()
         menu = _ci_make_popup_menu(self)
@@ -6203,6 +6379,35 @@ class _CiComboBox(QComboBox):
 
     def _clear_popup_menu(self) -> None:
         self._popup_menu = None
+
+
+def _paint_chevron(p: QPainter, c: QPointF, way: str, color: QColor) -> None:
+    """A small arrow around *c* that points "down" or "right"."""
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(QPen(color, 1.5, Qt.PenStyle.SolidLine,
+                  Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    pts = ((-3.5, -1.75), (0.0, 1.75), (3.5, -1.75))
+    if way == "right":
+        pts = tuple((y, x) for x, y in pts)
+    p.drawPolyline(QPolygonF([QPointF(c.x() + x, c.y() + y) for x, y in pts]))
+    p.restore()
+
+
+class _CiTree(QTreeWidget):
+    """Draws its expand arrows itself: the native ones follow the look of the
+    system, so a light theme on a dark system had white ones on white."""
+
+    def drawBranches(self, painter, rect, index):  # noqa: N802
+        if not self.model().hasChildren(index):
+            return
+        c = _ci_chrome_colors(self)
+        selected = self.selectionModel().isSelected(index)
+        _paint_chevron(
+            painter,
+            QPointF(rect.right() + 1 - self.indentation() / 2, rect.center().y() + 0.5),
+            "down" if self.isExpanded(index) else "right",
+            QColor("#FFFFFF" if selected else c["dim"]))
 
 
 class _CiElideLabel(QLabel):
@@ -6280,8 +6485,8 @@ class _CorridorInspectorDialog(QDialog):
         self._sort_desc = True
         self._analysis_mode = "auto"
         self._scope_lo = self._scope_hi = None
-        self._scope_suffix = ""
-        self._scope_fit = False
+        # (lo, hi) of `show_range`, for an inspector without a timeline.
+        self._fixed_range: Optional[Tuple[int, int]] = None
         self._owner_tab_path: Optional[str] = None
         self._model: dict = {}
         self._selected = None
@@ -6359,6 +6564,7 @@ class _CorridorInspectorDialog(QDialog):
                    self._dir_combo, self._task_edit, self._bounce_btn):
             self._style_inspector_field(_w)
         self._pin_inspector_combo(self._scope_combo, 128)
+        self._pin_inspector_combo(self._top_combo, 108)
         self._pin_inspector_combo(self._dir_combo, 108)
         self._pin_inspector_bounce(self._bounce_btn)
         for _lbl in (scope_lbl, top_lbl, dir_lbl, task_lbl):
@@ -6487,7 +6693,7 @@ class _CorridorInspectorDialog(QDialog):
         fb.addStretch(1)
         lay.addWidget(self._filter_bar)
 
-        self._tree = QTreeWidget()
+        self._tree = _CiTree()
         self._tree.setObjectName("corridorInspectorTree")
         self._tree.setHeaderLabels([lab for _k, lab in _CORRIDOR_TREE_COLS])
         hdr_item = self._tree.headerItem()
@@ -6632,8 +6838,7 @@ class _CorridorInspectorDialog(QDialog):
             "Select a core path to inspect ping-pong, dwell, and handoff suspects.")
         self._card_empty.setWordWrap(True)
         self._card_empty.setStyleSheet(f"color:{_dim_css_color(self)};")
-        ev_btns = QHBoxLayout()
-        ev_btns.setContentsMargins(0, 4, 0, 0)
+        ev_btns = _FlowLayout(spacing=6)
         self._show_tl_btn = QPushButton("Focus this window")
         self._show_tl_btn.setToolTip(_CI_FOCUS_WINDOW_TIP)
         self._show_tl_btn.clicked.connect(self._on_show_events)
@@ -6644,7 +6849,6 @@ class _CorridorInspectorDialog(QDialog):
         ev_btns.addWidget(self._show_tl_btn)
         ev_btns.addWidget(self._inspect_ev_btn)
         ev_btns.addWidget(self._ask_ai_ev_btn)
-        ev_btns.addStretch(1)
         self._evidence_btns = QWidget()
         self._evidence_btns.setLayout(ev_btns)
         card_body = QWidget()
@@ -6674,6 +6878,14 @@ class _CorridorInspectorDialog(QDialog):
         info_lay.setSpacing(4)
         info_lay.addWidget(self._actions_wrap)
         info_lay.addWidget(self._card_panel, 1)
+        # With a large font or a small window, the page is taller than its pane.
+        self._info_scroll = QScrollArea()
+        self._info_scroll.setObjectName("ciInfoScroll")
+        self._info_scroll.setWidgetResizable(True)
+        self._info_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._info_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._info_scroll.setWidget(self._info_page)
 
         self._right_wrap = QWidget()
         self._right_wrap.setObjectName("ciRightPane")
@@ -6699,7 +6911,7 @@ class _CorridorInspectorDialog(QDialog):
         rv.addLayout(right_tabs)
         self._right_stack = QStackedWidget()
         self._right_stack.addWidget(self._chord)
-        self._right_stack.addWidget(self._info_page)
+        self._right_stack.addWidget(self._info_scroll)
         rv.addWidget(self._right_stack, 1)
         self._right_wrap.setMinimumWidth(_CI_SPLIT_PANE_MIN)
 
@@ -6947,7 +7159,7 @@ class _CorridorInspectorDialog(QDialog):
         if stack is None:
             return
         if self._right_pane == "info":
-            stack.setCurrentWidget(self._info_page)
+            stack.setCurrentWidget(self._info_scroll)
         else:
             stack.setCurrentWidget(self._chord)
 
@@ -7404,12 +7616,13 @@ class _CorridorInspectorDialog(QDialog):
                 gitem.setData(0, Qt.ItemDataRole.UserRole, _CiRef({"group": g["source"]}))
                 for col in range(1, len(_CORRIDOR_TREE_COLS)):
                     gitem.setTextAlignment(col, num_align)
+                # First: an item outside of the tree cannot be expanded.
+                self._tree.addTopLevelItem(gitem)
                 for c in g.get("corridors") or []:
                     child = self._make_corridor_item(c)
                     gitem.addChild(child)
                     if self._corridor_key(c) in self._expanded_corridors:
                         child.setExpanded(True)
-                self._tree.addTopLevelItem(gitem)
                 if g["source"] in self._expanded_groups:
                     gitem.setExpanded(True)
         else:
@@ -7787,6 +8000,8 @@ class _CorridorInspectorDialog(QDialog):
 
     def _visible_viewport_range(self):
         """Visible timeline window as (lo, hi, fit_mode)."""
+        if self._fixed_range is not None:
+            return (*self._fixed_range, False)
         wnd = self.parent()
         tab = getattr(wnd, "_active_tab", None) if wnd is not None else None
         view = getattr(tab, "view", None) if tab is not None else None
@@ -7800,6 +8015,11 @@ class _CorridorInspectorDialog(QDialog):
             except Exception:
                 pass
         return None, None, False
+
+    def show_range(self, lo: int, hi: int) -> None:
+        """Show ``lo … hi`` as if the timeline were zoomed there (snapshot)."""
+        self._fixed_range = (lo, hi)
+        self.refresh_scope()
 
     def _current_inspector_scope(self, mode: Optional[str] = None) -> dict:
         mode = mode or getattr(self, "_analysis_mode", "auto")
@@ -7855,8 +8075,6 @@ class _CorridorInspectorDialog(QDialog):
             self._refresh_scope_banner(scope)
             return
         self._scope_lo, self._scope_hi = lo, hi
-        self._scope_fit = False
-        self._scope_suffix = ""
         self._refresh_scope_banner(scope)
         self._rebuild()
 
@@ -8401,6 +8619,8 @@ def _build_workflow_analysis_findings(
     tick: dict,
     deadline_viols: Optional[dict] = None,
     time_scale: str = "ns",
+    irq_latency_rows: Optional[list] = None,
+    irq_latency_rejected: int = 0,
 ) -> List[dict]:
     """Return interpretive findings for the Statistics HTML report.
 
@@ -8642,6 +8862,68 @@ def _build_workflow_analysis_findings(
                 "See Trace Health (TICK) large-gap table.",
                 fid="missed_ticks",
             ))
+
+    # Interrupt latency (deadline-to-handler samples)
+    irq_summary = interrupt_latency_summary(list(irq_latency_rows or []))
+    irq_rejected = int(irq_latency_rejected or 0)
+    irq_rejected_note = format_interrupt_latency_rejected(irq_rejected)
+    if irq_summary:
+        worst_max = float(irq_summary["worst_max_ns"])
+        worst_p99 = float(irq_summary["worst_p99_ns"])
+        tail = worst_max >= 1_000_000.0 or worst_p99 >= 100_000.0
+        irq_text = (
+            f"{irq_summary['samples']} sample(s) across {irq_summary['groups']} "
+            f"core/IRQ group(s). Worst is {irq_summary['worst_core']} IRQ "
+            f"{irq_summary['worst_irq']}: p99="
+            f"{format_interrupt_latency_ns(worst_p99)}, max="
+            f"{format_interrupt_latency_ns(worst_max)}, jitter="
+            f"{format_interrupt_latency_ns(float(irq_summary['worst_jitter_ns']))}. "
+            "This is deadline-to-handler lateness, including interrupt masking. "
+            "The STI marker is the later trace-write time. See Interrupt Latency."
+        )
+        if irq_rejected_note:
+            irq_text = f"{irq_text} {irq_rejected_note}"
+        irq_limits = [
+            "Marker time is the trace-write time, not the interrupt entry.",
+            "A maximum is an observed maximum, not a guaranteed bound.",
+        ]
+        if irq_rejected_note:
+            irq_limits.append(irq_rejected_note)
+        findings.append(_finding(
+            "warning" if tail or irq_rejected else "info",
+            "Interrupt latency tail" if tail else "Interrupt latency samples",
+            irq_text,
+            fid="irq_latency",
+            inspect="Interrupt Latency",
+            confidence=(
+                "Medium — some interrupt_latency notes were excluded"
+                if irq_rejected else
+                "High — measured from interrupt_latency STI notes"
+            ),
+            comparison_basis=(
+                "observed p99/max vs 100 us / 1 ms heuristic; "
+                "not a guaranteed interrupt-latency bound"
+            ),
+            measured_values=[
+                {"name": "samples", "value": int(irq_summary["samples"]), "unit": ""},
+                {"name": "rejected", "value": irq_rejected, "unit": ""},
+                {"name": "p99", "value": interrupt_latency_round1(worst_p99), "unit": "ns"},
+                {"name": "max", "value": interrupt_latency_round1(worst_max), "unit": "ns",
+                 "sample_count": int(irq_summary["samples"])},
+            ],
+            limitations=irq_limits,
+        ))
+    elif irq_rejected_note:
+        findings.append(_finding(
+            "warning",
+            "Interrupt latency notes excluded",
+            f"{irq_rejected_note} No usable interrupt_latency samples remain. "
+            "See Interrupt Latency.",
+            fid="irq_latency",
+            inspect="Interrupt Latency",
+            confidence="Low — no parseable interrupt_latency notes",
+            limitations=[irq_rejected_note],
+        ))
 
     # Sync / mutex bounces
     bounce_objs = 0
@@ -10235,6 +10517,7 @@ class _StatsPanel(QWidget):
     section_collapsed_changed = Signal(dict)
     query_ai_requested = Signal(str, str)  # template_id, extra prompt text
     tag_representation_changed = Signal(str, str)  # channel, representation
+    rebuilt = Signal()  # new trace, scope or analysis settings
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -11998,6 +12281,16 @@ class _StatsPanel(QWidget):
                 return None
             title = f"{mk} — Kernel Switch Overhead{scope}"
             return title, pts, QColor(_core_color(mk))
+        if kind == "irq_latency":
+            parsed = parse_irq_latency_plot_key(mk)
+            if parsed is None:
+                return None
+            core, irq = parsed
+            pts = interrupt_latency_plot_points(trace, core, irq, lo, hi)
+            if not pts:
+                return None
+            title = f"{core} IRQ {irq} — Interrupt Latency{scope}"
+            return title, pts, QColor(_core_color(core))
         if kind == "concurrency":
             try:
                 n_active = int(mk)
@@ -12041,7 +12334,7 @@ class _StatsPanel(QWidget):
             return title, pts, color
         if kind == "mutex_wait":
             obj = self._plot_mutex_object or ""
-            waits = pair_mutex_waits(harvest_mutex_holds(trace, lo, hi))
+            waits = pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale)
             pts = _mutex_wait_plot_points(waits, mk, obj)
             if not pts:
                 return None
@@ -12317,8 +12610,8 @@ class _StatsPanel(QWidget):
         y_as_time = kind not in ("tag",)
         show_variability = kind in (
             "exec", "block", "inter", "response", "dispatch", "switch_overhead",
-            "activation", "ready_gap", "idle", "sync_hold", "mutex_wait",
-            "concurrency")
+            "irq_latency", "activation", "ready_gap", "idle", "sync_hold",
+            "mutex_wait", "concurrency")
         _on_click = self._on_plot_scatter_click
         if self._plot_dlg is not None:
             try:
@@ -12472,10 +12765,7 @@ class _StatsPanel(QWidget):
             dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
         except Exception:
             dpr = 1.0
-        px = max(1, int(round(10 * dpr)))
-        pm = _stats_chevron_icon(collapsed, self._is_dark).pixmap(px, px)
-        pm.setDevicePixelRatio(dpr)
-        return pm
+        return _stats_chevron_icon(collapsed, self._is_dark).pixmap(QSize(10, 10), dpr)
 
     def _update_section_header_icon(self, section_id: str) -> None:
         chev = self._section_chevrons.get(section_id)
@@ -13386,6 +13676,8 @@ class _StatsPanel(QWidget):
                        else ["Task", count_header, "Min", "Avg", "Max", "p95"])
         table = QTableWidget(len(rows), cols)
         if migrations:
+            # Both windows are in trace units, so their length depends on the trace.
+            scale = self._trace.time_scale
             _mig_header_tips = [
                 "Task display name",
                 "Migration count in the current statistics scope",
@@ -13393,8 +13685,10 @@ class _StatsPanel(QWidget):
                 "Average on-CPU slice duration before block, yield, or migration",
                 "Distinct cores used in scope",
                 "Core with the most active time in scope (share %)",
-                "Ping-pong migrations (A→B→A within 1 µs)",
-                "Migrations with an STI event within ±500 ns",
+                "Ping-pong migrations (A→B→A within "
+                f"{_format_time_trim(_MIGRATION_PING_PONG_WINDOW, scale)})",
+                "Migrations with an STI event within "
+                f"±{_format_time_trim(_MIGRATION_STI_WINDOW, scale)}",
                 "Average gap between leaving one core and running on the next (zero gaps excluded)",
                 "Average off-CPU gap across all of this task's slices, migrations included",
             ]
@@ -13650,7 +13944,7 @@ class _StatsPanel(QWidget):
 
         table.setWordWrap(False)
 
-        table.setSortingEnabled(True)
+        _enable_stats_sorting(table)
         if not migrations:
             for ci, h in enumerate(headers):
                 if h in ("p50", "p95", "p99"):
@@ -13721,7 +14015,7 @@ class _StatsPanel(QWidget):
         self._wire_stats_table_click_cursor(table)
         self._wire_stats_table_row_hover(table)
         table.resizeColumnsToContents()
-        table.setSortingEnabled(True)
+        _enable_stats_sorting(table)
         self._wrap_table_with_resizer(lay, table, section_id)
         return host
 
@@ -13868,7 +14162,7 @@ class _StatsPanel(QWidget):
         self._wire_stats_table_click_cursor(table)
         self._wire_stats_table_row_hover(table)
         table.resizeColumnsToContents()
-        table.setSortingEnabled(True)
+        _enable_stats_sorting(table)
         self._wrap_table_with_resizer(lay, table, section_id)
         return host
 
@@ -13950,7 +14244,7 @@ class _StatsPanel(QWidget):
         self._wire_stats_table_click_cursor(table)
         self._wire_stats_table_row_hover(table)
         table.resizeColumnsToContents()
-        table.setSortingEnabled(True)
+        _enable_stats_sorting(table)
         self._wrap_table_with_resizer(lay, table, "period")
         return host
 
@@ -13985,6 +14279,8 @@ class _StatsPanel(QWidget):
         def _set_selection(payload: dict) -> None:
             selected.clear()
             selected.update(payload or {})
+            # Showing a cell redraws the panel, so the choice outlives this table.
+            self._task_core_selection = (trace, dict(selected))
             mk = str(selected.get("mk") or "")
             task = str(selected.get("task") or mk)
             core = str(selected.get("core") or "")
@@ -14022,6 +14318,9 @@ class _StatsPanel(QWidget):
         btn_hl.clicked.connect(_on_highlight)
         btn_ft.clicked.connect(_on_filter)
         btn_mig.clicked.connect(_on_migrations)
+        kept_trace, kept = getattr(self, "_task_core_selection", (None, {}))
+        if kept_trace is trace and any(r.get("mk") == kept.get("mk") for r in rows):
+            _set_selection(kept)
 
         headers = ["Task"] + cores
         table = self._make_plain_stats_table(headers, ui_fs)
@@ -14085,7 +14384,7 @@ class _StatsPanel(QWidget):
         self._wire_stats_table_click_cursor(table)
         self._wire_stats_table_row_hover(table)
         table.resizeColumnsToContents()
-        table.setSortingEnabled(True)
+        _enable_stats_sorting(table)
         self._wrap_table_with_resizer(lay, table, "task_core")
         return host
 
@@ -14138,7 +14437,7 @@ class _StatsPanel(QWidget):
         self._wire_stats_table_click_cursor(table)
         self._wire_stats_table_row_hover(table)
         table.resizeColumnsToContents()
-        table.setSortingEnabled(True)
+        _enable_stats_sorting(table)
         self._wrap_table_with_resizer(lay, table, "wait_owner")
         return host
 
@@ -14199,7 +14498,7 @@ class _StatsPanel(QWidget):
         self._wire_stats_table_click_cursor(table)
         self._wire_stats_table_row_hover(table)
         table.resizeColumnsToContents()
-        table.setSortingEnabled(True)
+        _enable_stats_sorting(table)
         self._wrap_table_with_resizer(lay, table, "task_health")
         return host
 
@@ -14367,7 +14666,7 @@ class _StatsPanel(QWidget):
 
         table.setAlternatingRowColors(False)
         table.setWordWrap(False)
-        table.setSortingEnabled(True)
+        _enable_stats_sorting(table)
 
         table.setMouseTracking(True)
         table.viewport().setMouseTracking(True)
@@ -14457,27 +14756,67 @@ class _StatsPanel(QWidget):
             tick=tick,
             deadline_viols=dl_viols,
             time_scale=trace.time_scale,
+            irq_latency_rows=interrupt_latency_rows(trace, lo, hi),
+            irq_latency_rejected=interrupt_latency_rejected_count(trace, lo, hi),
         )
         findings = self._append_exec_anomaly_findings(findings, trace, lo, hi)
         return findings, scope_title
+
+    def incident_times(self) -> List[float]:
+        """Times of this scope's findings and anomalies, for the timeline markers."""
+        if self._trace is None:
+            return []
+        lo, hi = (self._stats_range() or (None, None))[:2]
+        findings, _scope = self.build_analysis_findings()
+        return incident_overlay_times(
+            findings,
+            self._ux_events(self._trace, lo, hi),
+            pair_mutex_waits(harvest_mutex_holds(self._trace, lo, hi), time_scale=self._trace.time_scale),
+            self._task_deadlines_ns,
+            self._trace.time_scale)
 
     def _on_export_anonymize_toggled(self, on: bool) -> None:
         """Footer 'Anonymize' check box → per-export task-name redaction."""
         self._export_anonymize = bool(on)
 
-    def _make_export_anonymizer(self):
-        """Return ``(fn, active)`` — ``fn`` maps task names to stable Task-N
-        aliases when ``report --anonymize`` is set, else identity."""
+    def _export_alias_map(self) -> dict:
+        """``{"Name[id]": "Task-N"}`` when anonymizing, else empty."""
         trace = self._trace
         if not getattr(self, "_export_anonymize", False) or trace is None:
-            return (lambda v: v), False
+            return {}
         names = set()
         for raw in getattr(trace, "task_repr", {}).values():
             nm = _task_display_name(str(raw))
             if nm and not _is_idle_task_name(nm) and nm != "TICK":
                 names.add(nm)
-        amap = {nm: f"Task-{i}" for i, nm in enumerate(sorted(names), 1)}
-        ordered = sorted(names, key=len, reverse=True)
+        unscheduled = set()
+        for raw in _unscheduled_task_reprs(trace):
+            nm = _task_display_name(str(raw))
+            if nm and not _is_idle_task_name(nm) and nm != "TICK":
+                unscheduled.add(nm)
+        # Tasks that never ran are numbered last (see build_task_alias_map).
+        numbered = sorted(names) + sorted(unscheduled - names)
+        return {nm: f"Task-{i}" for i, nm in enumerate(numbered, 1)}
+
+    def _make_notebook_anonymizer(self):
+        """``fn(value)`` for Notebook content, identity unless anonymizing.
+
+        People and the AI also write a task by its bare name, which the
+        ``Name[id]`` replacement would miss. It gets the alias of its (first)
+        ``Name[id]``.
+        """
+        amap = self._export_alias_map()
+        for nm, alias in list(amap.items()):
+            amap.setdefault(nm.rsplit("[", 1)[0], alias)
+        return lambda v: anonymize_json_strings(v, amap) if amap else v
+
+    def _make_export_anonymizer(self):
+        """Return ``(fn, active)`` — ``fn`` maps task names to stable Task-N
+        aliases when ``report --anonymize`` is set, else identity."""
+        if not getattr(self, "_export_anonymize", False) or self._trace is None:
+            return (lambda v: v), False
+        amap = self._export_alias_map()
+        ordered = sorted(amap, key=len, reverse=True)
 
         def _anon(v):
             if not isinstance(v, str) or not v:
@@ -14509,18 +14848,24 @@ class _StatsPanel(QWidget):
                 return name
         return "trace"
 
-    def build_statistics_html(self) -> str:
+    def build_statistics_html(self, *, full_labels: bool = False) -> str:
         """Return the full statistics HTML report as a string (no file write).
 
         Backs :meth:`write_statistics_html_report` and the ``.btfw`` workspace
-        export.
+        export. ``full_labels`` is for a caller that replaces task names in the
+        result: a shortened chart label would not match and would leak.
         """
-        return self.write_statistics_html_report(None, return_html=True)
+        return self.write_statistics_html_report(
+            None, return_html=True, full_labels=full_labels)
 
-    def write_statistics_html_report(self, path, return_html: bool = False):
+    def write_statistics_html_report(self, path, return_html: bool = False,
+                                     full_labels: bool = False):
         trace = self._trace
         if trace is None:
             raise ValueError("no trace loaded")
+        anonymize = bool(getattr(self, "_export_anonymize", False))
+        # Never shorten a name that is still to be replaced.
+        clip = not (anonymize or full_labels)
 
         rng = self._stats_range()
         lo = hi = None
@@ -14553,7 +14898,7 @@ class _StatsPanel(QWidget):
         block_rows = self._blocking_time_rows_export(trace, lo, hi)
         mig_rows = _migration_rows(trace, lo, hi)
         preempt_rows, _ = _preemption_chain_rows(trace, lo, hi)
-        interval_rows = _interval_stats_rows(trace, lo, hi)
+        interval_rows = _interval_stats_rows(trace, lo, hi, owner_ids=anonymize)
         tag_rows = _tag_stats_rows(trace, lo, hi)
         priority_rows = _priority_stats_rows(trace, lo, hi)
         priority_eps = _priority_episode_detail_rows(trace, lo, hi)
@@ -14718,7 +15063,7 @@ class _StatsPanel(QWidget):
             _pri_note = _priority_holder_note(trace, lo, hi)
             pri_note_html = (f'<p class="detail-note">{_esc(_pri_note)}</p>'
                              if _pri_note else "")
-            ep_note = ('<p class="detail-note">Showing first 200 boost episodes in scope.</p>'
+            ep_note = ('<p class="detail-note">Showing first 200 boost episodes in scope (by start time).</p>'
                        if len(priority_eps) >= 200 else "")
             priority_html = f"""
     <section class=\"report-card\"><h2>Priority Inheritance{_esc(scope_title)}</h2>
@@ -15035,6 +15380,35 @@ class _StatsPanel(QWidget):
             f'{_note_p(_dispatch_source_note(trace, _dispatch_latency_by_mk(trace, lo, hi)))}</section>'
         )
 
+        irq_rows_html = interrupt_latency_rows(trace, lo, hi)
+        irq_rejected_note = format_interrupt_latency_rejected(
+            interrupt_latency_rejected_count(trace, lo, hi))
+        irq_body = "".join(
+            f"<tr><td>{_esc(row['core'])}</td><td>{row['irq']}</td>"
+            f"<td>{row['count']}</td>"
+            f"<td>{_esc(format_interrupt_latency_ns(row['min_ns']))}</td>"
+            f"<td>{_esc(format_interrupt_latency_ns(row['avg_ns']))}</td>"
+            f"<td>{_esc(format_interrupt_latency_ns(row['p50_ns']))}</td>"
+            f"<td>{_esc(format_interrupt_latency_ns(row['p95_ns']))}</td>"
+            f"<td>{_esc(format_interrupt_latency_ns(row['p99_ns']))}</td>"
+            f"<td>{_esc(format_interrupt_latency_ns(row['max_ns']))}</td>"
+            f"<td>{_esc(format_interrupt_latency_ns(row['jitter_ns']))}</td></tr>"
+            for row in irq_rows_html
+        ) or (
+            '<tr><td colspan="10" class="empty">No interrupt_latency STI samples</td></tr>'
+        )
+        irq_latency_html = (
+            f'<section class="report-card"><h2>Interrupt Latency{_esc(scope_title)}</h2>'
+            '<p class="detail-note">Deadline-to-handler latency from STI notes. '
+            'The marker time is the later trace write, not interrupt entry.</p>'
+            + (f'<p class="detail-note">{_esc(irq_rejected_note)}</p>'
+               if irq_rejected_note else '')
+            + '<table><thead><tr><th>Core</th><th>IRQ</th><th>Count</th><th>Min</th>'
+            '<th>Avg</th><th>p50</th><th>p95</th><th>p99</th><th>Max</th>'
+            '<th>Jitter</th></tr></thead>'
+            f'<tbody>{irq_body}</tbody></table></section>'
+        )
+
         aff_rows_html = _task_core_affinity_rows(trace, lo, hi)
         aff_body = "".join(
             f"<tr><td>{_esc(label)}</td><td>{_esc(mhex)}</td><td>{_esc(obs)}</td>"
@@ -15065,7 +15439,7 @@ class _StatsPanel(QWidget):
         activation_html = (
             f'<section class="report-card"><h2>Fitted Periodic Deviation{_esc(scope_title)}</h2>'
             '<p class="detail-note">Error = distance from a fitted periodic grid '
-            '(phi + k&#183;T, T = p50 inter-arrival), anchored at the first '
+            '(&#966; + k&#183;T, T = p50 inter-arrival), anchored at the first '
             'activation in scope.</p>'
             '<table><thead><tr><th>Task</th><th>Activations</th><th>Min</th>'
             '<th>Avg</th><th>Max</th><th>Jitter</th><th>&#963;</th><th>p50</th>'
@@ -15139,6 +15513,7 @@ class _StatsPanel(QWidget):
             ) if _tc_cap > 0 else "",
             unit="%",
             max_value_override=_tc_cap,
+            clip=clip,
         )
         task_core_html = (
             f'<section class="report-card"><h2>Task × Core{_esc(scope_title)}</h2>'
@@ -15193,7 +15568,7 @@ class _StatsPanel(QWidget):
         task_health_html = (
             f'<section class="report-card"><h2>Task Health{_esc(scope_title)}</h2>'
             '<p class="detail-note">Heuristic score from measured statistics, not an AI probability.</p>'
-            f'{html_health_bars(_th_rows)}'
+            f'{html_health_bars(_th_rows, clip=clip)}'
             '<table><thead><tr><th>Task</th><th>Score</th><th>Exec</th><th>Block</th>'
             '<th>Period</th><th>Mig</th><th>Deadline</th><th>CPU</th></tr></thead>'
             f'<tbody>{_th_body}</tbody></table></section>'
@@ -15223,8 +15598,9 @@ class _StatsPanel(QWidget):
         )
         _an_rows = detect_timeline_anomalies(
             _ux_evs, 12,
-            pair_mutex_waits(harvest_mutex_holds(trace, lo, hi)),
+            pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale),
             self._task_deadlines_ns,
+            trace.time_scale,
         )
         _an_body = "".join(
             f"<tr><td>{_esc(_format_time_trim(int(r.get('start') or 0), trace.time_scale))}</td>"
@@ -15253,7 +15629,7 @@ class _StatsPanel(QWidget):
             '<th>Duration</th><th>Why</th></tr></thead>'
             f'<tbody>{_woe_body}</tbody></table>'
         )
-        _wo = waiter_owner_matrix(pair_mutex_waits(harvest_mutex_holds(trace, lo, hi)))
+        _wo = waiter_owner_matrix(pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale))
         _wo_tasks = _wo.get("tasks") or []
         _wo_cells = _wo.get("cells") or {}
         if _wo_tasks:
@@ -15306,7 +15682,7 @@ class _StatsPanel(QWidget):
             f'<section class="report-card"><h2>Response Time{_esc(scope_title)}</h2>'
             '<p class="detail-note">Heuristic ready→completion from adjacent slices, '
             'not an explicit BTF release/completion pair.</p>'
-            f'{html_percentile_bars(_rt_rows, title="Response P50–P99")}'
+            f'{html_percentile_bars(_rt_rows, title="Response P50–P99", clip=clip)}'
             f'{html_response_p99_chart(_rt_rows, format_p99=lambda ns: _format_time_trim(int(ns), trace.time_scale))}'
             '<table><thead><tr><th>Task</th><th>N</th><th>Min</th><th>Avg</th><th>Max</th>'
             '<th>p50</th><th>p90</th><th>p95</th><th>p99</th><th>p99.9</th>'
@@ -15397,7 +15773,7 @@ class _StatsPanel(QWidget):
             '<th>Max</th><th>Top preemptors</th></tr></thead>'
             f'<tbody>{_pm_body}</tbody></table></section>'
         )
-        _mb_rows = mutex_blocking_table(pair_mutex_waits(harvest_mutex_holds(trace, lo, hi)))
+        _mb_rows = mutex_blocking_table(pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale))
         _mb_body = "".join(
             f"<tr><td>{_esc(r.get('task') or '')}</td><td>{_esc(r.get('object') or '')}</td>"
             f"<td>{_esc(r.get('owner') or '')}</td><td>{r.get('count') or 0}</td>"
@@ -15427,6 +15803,8 @@ class _StatsPanel(QWidget):
             tick=tick,
             deadline_viols=_dl_viols if (self._cpu_budget_pct > 0 or self._task_deadlines_ns) else None,
             time_scale=trace.time_scale,
+            irq_latency_rows=interrupt_latency_rows(trace, lo, hi),
+            irq_latency_rejected=interrupt_latency_rejected_count(trace, lo, hi),
         )
         analysis_findings = self._append_exec_anomaly_findings(
             analysis_findings, trace, lo, hi)
@@ -15466,10 +15844,13 @@ class _StatsPanel(QWidget):
             _inv_findings = build_investigation_findings(
                 analysis_findings, total_span_ns=_inv_span)
             _cur_ident = trace_identity(trace, trace_name)
-            _broken = detect_broken_references(
+            # References are checked against the real names, then replaced.
+            _nb_anon = self._make_notebook_anonymizer()
+            _broken = _nb_anon(detect_broken_references(
                 _inv, trace=trace,
                 known_rule_ids=[c.get("rule_id") for c in _inv_findings],
-                current_identity=_cur_ident)
+                current_identity=_cur_ident))
+            _inv = _nb_anon(_inv)
             investigation_html = html_investigation_section(
                 _inv, format_ns=_health_fmt, broken_refs=_broken,
                 chains=conclusion_evidence_chains(_inv), scope_title=scope_title)
@@ -15589,6 +15970,7 @@ class _StatsPanel(QWidget):
         evidence_refs = evidence_refs_from_findings(
             analysis_findings,
             format_ns=lambda ns: _format_time_trim(int(ns), trace.time_scale),
+            clip=clip,
         )
         evidence_refs_html = html_evidence_refs_card(evidence_refs)
         meta_html = html_trace_metadata_card(
@@ -15644,6 +16026,7 @@ class _StatsPanel(QWidget):
     {_render_exec_table(exec_rows, _resolution_note(trace, _all_timing_samples(trace, 'exec', lo, hi), lo, hi))}
     {_render_stats_table(f'Off-CPU Gap{scope_title}', block_rows, _resolution_note(trace, _all_timing_samples(trace, 'block', lo, hi), lo, hi))}
     {dispatch_html}
+    {irq_latency_html}
     {_render_stats_table(f'Inter-Arrival Time{scope_title}', inter_rows)}
     {activation_html}
     {ready_gap_html}
@@ -15688,7 +16071,7 @@ class _StatsPanel(QWidget):
         # and catches fragments built by stats_html helpers that use their own
         # plain escaper. Alias keys always contain "[<id>]", so they never
         # collide with markup, CSS or the static interactive script.
-        if getattr(self, "_export_anonymize", False):
+        if anonymize:
             out = _anon(out)
 
         if return_html or path is None:
@@ -15762,7 +16145,9 @@ class _StatsPanel(QWidget):
         block_rows = self._blocking_time_rows_export(trace, lo, hi)
         mig_rows = _migration_rows(trace, lo, hi)
         preempt_rows_csv, _ = _preemption_chain_rows(trace, lo, hi)
-        interval_rows_csv = _interval_stats_rows(trace, lo, hi)
+        interval_rows_csv = _interval_stats_rows(
+            trace, lo, hi,
+            owner_ids=bool(getattr(self, "_export_anonymize", False)))
         priority_rows_csv = _priority_stats_rows(trace, lo, hi)
         sync_rows_csv = _sync_object_stats_rows(trace, lo, hi)
         sync_issues_csv = [
@@ -16147,8 +16532,9 @@ class _StatsPanel(QWidget):
             writer.writerow(["Time", "Kind", "Task", "Duration", "Why"])
             _an_csv = detect_timeline_anomalies(
                 _ux_evs_csv, 12,
-                pair_mutex_waits(harvest_mutex_holds(trace, lo, hi)),
+                pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale),
                 self._task_deadlines_ns,
+                trace.time_scale,
             )
             if _an_csv:
                 for r in _an_csv:
@@ -16288,6 +16674,29 @@ class _StatsPanel(QWidget):
                 ])
             if not _disp_any:
                 writer.writerow(["No data"] + [""] * 8)
+
+            writer.writerow([])
+            writer.writerow([f"Interrupt Latency{scope_suffix}"])
+            writer.writerow([
+                "Core", "IRQ", "Count", "Min (ns)", "Avg (ns)", "p50 (ns)",
+                "p95 (ns)", "p99 (ns)", "Max (ns)", "Jitter (ns)",
+            ])
+            _irq_rows = interrupt_latency_rows(trace, lo, hi)
+            _irq_rejected = format_interrupt_latency_rejected(
+                interrupt_latency_rejected_count(trace, lo, hi))
+            if _irq_rows:
+                for row in _irq_rows:
+                    writer.writerow([
+                        row["core"], row["irq"], row["count"],
+                        f"{row['min_ns']:.1f}", f"{row['avg_ns']:.1f}",
+                        f"{row['p50_ns']:.1f}", f"{row['p95_ns']:.1f}",
+                        f"{row['p99_ns']:.1f}", f"{row['max_ns']:.1f}",
+                        f"{row['jitter_ns']:.1f}",
+                    ])
+            else:
+                writer.writerow(["No data"] + [""] * 9)
+            if _irq_rejected:
+                writer.writerow([_irq_rejected])
 
             writer.writerow([])
             writer.writerow([f"Inter-Arrival Time{scope_suffix}"])
@@ -16507,7 +16916,7 @@ class _StatsPanel(QWidget):
                     writer.writerow(["No pairing issues in scope", "", "", "", "", ""])
 
             _wo_csv = waiter_owner_matrix(
-                pair_mutex_waits(harvest_mutex_holds(trace, lo, hi)))
+                pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale))
             _wo_tasks_csv = _wo_csv.get("tasks") or []
             _wo_cells_csv = _wo_csv.get("cells") or {}
             writer.writerow([])
@@ -16534,7 +16943,7 @@ class _StatsPanel(QWidget):
             writer.writerow([f"Mutex Blocking{scope_suffix}"])
             writer.writerow(["Task", "Object", "Owner", "Count", "Total", "Max"])
             _mb_csv = mutex_blocking_table(
-                pair_mutex_waits(harvest_mutex_holds(trace, lo, hi)))
+                pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale))
             if _mb_csv:
                 for r in _mb_csv:
                     writer.writerow([
@@ -16729,8 +17138,7 @@ class _StatsPanel(QWidget):
                 for r in _top_by(list(block_rows), 6)
             ],
             "migrations_top": [
-                {"task": _anon(r[1]), "migrations": r[2],
-                 "dwell": r[4] if len(r) > 4 else None}
+                {"task": _anon(r[1]), "migrations": r[2], "dwell": r[13]}
                 for r in mig_rows[:10]
             ],
             "sync_objects": [
@@ -16749,21 +17157,23 @@ class _StatsPanel(QWidget):
         }
         _inv = getattr(self, "_export_investigation", None)
         if isinstance(_inv, dict) and (_inv.get("bookmarks") or _inv.get("conclusion")):
-            _inv_norm = load_investigation(_inv)
+            _nb_anon = self._make_notebook_anonymizer()
+            _broken = _nb_anon(detect_broken_references(
+                load_investigation(_inv), trace=trace,
+                known_rule_ids=[
+                    f.get("rule_id") or f.get("id")
+                    for f in investigation_findings
+                ],
+                current_identity=trace_identity(
+                    trace, self._resolve_export_trace_name())))
+            _inv_norm = _nb_anon(load_investigation(_inv))
             for _b in _inv_norm.get("bookmarks") or []:
                 _b["title"] = _anon(_b.get("title") or "")
                 _b["note"] = _anon(_b.get("note") or "")
             _inv_norm["title"] = _anon(_inv_norm.get("title") or "")
             _inv_norm["conclusion"] = _anon(_inv_norm.get("conclusion") or "")
             _inv_norm["chains"] = conclusion_evidence_chains(_inv_norm)
-            _inv_norm["broken_references"] = detect_broken_references(
-                _inv_norm, trace=trace,
-                known_rule_ids=[
-                    f.get("rule_id") or f.get("id")
-                    for f in investigation_findings
-                ],
-                current_identity=trace_identity(
-                    trace, self._resolve_export_trace_name()))
+            _inv_norm["broken_references"] = _broken
             payload["investigation"] = _inv_norm
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2, sort_keys=True, default=str)
@@ -16867,9 +17277,8 @@ class _StatsPanel(QWidget):
         sum_lay.setSpacing(1)
 
         def _sum_line(text: str) -> QLabel:
-            w = self._lbl(text, color="#888888", ui_fs=_fs)
-            w.setWordWrap(False)
-            return w
+            # Wraps at larger fonts, or its end is cut off.
+            return self._lbl(text, color="#888888", ui_fs=_fs)
 
         sum_lay.addWidget(_sum_line(
             f"Span: {span_str}{scope} | Tasks: {task_count:,}"))
@@ -16962,7 +17371,7 @@ class _StatsPanel(QWidget):
                             item.setForeground(QBrush(QColor("#88AAFF")))
                             item.setToolTip(f"Click to show \u2018{core}\u2019 in Core View")
                         tbl.setItem(r, c, item)
-                tbl.setSortingEnabled(True)
+                _enable_stats_sorting(tbl)
 
                 def _on_core_breakdown_row(row: int, _col: int) -> None:
                     item = tbl.item(row, 0)
@@ -17024,7 +17433,7 @@ class _StatsPanel(QWidget):
                                 f"Click to open interval-duration plot for "
                                 f"{n_active} active core(s)")
                         tbl.setItem(r, c, item)
-                tbl.setSortingEnabled(True)
+                _enable_stats_sorting(tbl)
 
                 def _on_concurrency_row(row: int, _col: int) -> None:
                     item = tbl.item(row, 0)
@@ -17175,7 +17584,7 @@ class _StatsPanel(QWidget):
                             item.setToolTip(
                                 f"Click to open switch-overhead plot for {core}")
                         tbl.setItem(r, c, item)
-                tbl.setSortingEnabled(True)
+                _enable_stats_sorting(tbl)
 
                 def _on_switch_row(row: int, _col: int) -> None:
                     item = tbl.item(row, 0)
@@ -17349,7 +17758,7 @@ class _StatsPanel(QWidget):
                 table.setWordWrap(False)
                 table.resizeColumnsToContents()
                 table.setColumnWidth(3, min(table.columnWidth(3), 76))
-                table.setSortingEnabled(True)
+                _enable_stats_sorting(table)
                 self._wire_stats_table_row_hover(table)
                 host = QWidget()
                 hlay = QVBoxLayout(host)
@@ -17563,7 +17972,7 @@ class _StatsPanel(QWidget):
                         item.setData(
                             Qt.ItemDataRole.UserRole, (fc, tc, cnt, bnc, avg_gap))
                     tbl.setItem(r, c, item)
-            tbl.setSortingEnabled(True)
+            _enable_stats_sorting(tbl)
 
             def _on_pair_row(row: int, _col: int) -> None:
                 item = tbl.item(row, 0)
@@ -17592,9 +18001,9 @@ class _StatsPanel(QWidget):
         # -- Timeline anomalies / worst events ----------------------------
         def _populate_anomalies(blay: QVBoxLayout) -> None:
             evs = self._ux_events(trace, lo, hi)
-            waits = pair_mutex_waits(harvest_mutex_holds(trace, lo, hi))
+            waits = pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale)
             rows = detect_timeline_anomalies(
-                evs, 12, waits, self._task_deadlines_ns)
+                evs, 12, waits, self._task_deadlines_ns, trace.time_scale)
             inv_row = QHBoxLayout()
             inv_btn = QPushButton("Investigate…")
             inv_btn.setSizePolicy(
@@ -17679,8 +18088,9 @@ class _StatsPanel(QWidget):
             evs = self._ux_events(trace, lo, hi)
             rows = recurring_patterns(detect_timeline_anomalies(
                 evs, 12,
-                pair_mutex_waits(harvest_mutex_holds(trace, lo, hi)),
+                pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale),
                 self._task_deadlines_ns,
+                trace.time_scale,
             ), 2)
             scale = trace.time_scale
             blay.addWidget(self._build_click_rows_table(
@@ -17838,6 +18248,99 @@ class _StatsPanel(QWidget):
             f"Dispatch / Scheduling Latency{scope}",
             _fs,
             _populate_dispatch,
+        )
+
+        def _populate_irq_latency(blay: QVBoxLayout) -> None:
+            rows = interrupt_latency_rows(trace, lo, hi)
+            rejected_note = format_interrupt_latency_rejected(
+                interrupt_latency_rejected_count(trace, lo, hi))
+            if not rows:
+                blay.addWidget(self._lbl(
+                    stats_empty_label(
+                        "stats_needs_sti",
+                        message=(
+                            "No interrupt_latency STI samples in cursor range"
+                            if rng is not None else
+                            "No interrupt_latency STI samples in this trace"
+                        ),
+                    ),
+                    color="#888888", ui_fs=_fs))
+                if rejected_note:
+                    blay.addWidget(self._lbl(
+                        rejected_note, color="#D97706", ui_fs=_fs))
+                return
+            headers = [
+                "Core", "IRQ", "Count", "Min", "Avg", "p50", "p95", "p99",
+                "Max", "Jitter",
+            ]
+            tbl = QTableWidget(len(rows), len(headers))
+            tbl.setHorizontalHeaderLabels(headers)
+            tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+            tbl.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+            tbl.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            tbl.verticalHeader().setVisible(False)
+            tbl.setShowGrid(False)
+            tbl.setFrameShape(QFrame.NoFrame)
+            tbl.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+            tbl.horizontalHeader().setSectionsClickable(True)
+            tbl.horizontalHeader().setSortIndicatorShown(True)
+            for r, row in enumerate(rows):
+                values = [
+                    (row["core"], row["core"]),
+                    (str(row["irq"]), int(row["irq"])),
+                    (str(row["count"]), int(row["count"])),
+                    (format_interrupt_latency_ns(row["min_ns"]), float(row["min_ns"])),
+                    (format_interrupt_latency_ns(row["avg_ns"]), float(row["avg_ns"])),
+                    (format_interrupt_latency_ns(row["p50_ns"]), float(row["p50_ns"])),
+                    (format_interrupt_latency_ns(row["p95_ns"]), float(row["p95_ns"])),
+                    (format_interrupt_latency_ns(row["p99_ns"]), float(row["p99_ns"])),
+                    (format_interrupt_latency_ns(row["max_ns"]), float(row["max_ns"])),
+                    (format_interrupt_latency_ns(row["jitter_ns"]), float(row["jitter_ns"])),
+                ]
+                for c, (text, key) in enumerate(values):
+                    item = _StatsSortItem(text, key)
+                    item.setTextAlignment(
+                        (Qt.AlignmentFlag.AlignLeft if c == 0
+                         else Qt.AlignmentFlag.AlignRight)
+                        | Qt.AlignmentFlag.AlignVCenter)
+                    if c == 0:
+                        item.setData(
+                            Qt.ItemDataRole.UserRole,
+                            irq_latency_plot_key(row["core"], row["irq"]))
+                        item.setToolTip(
+                            f"Click to open the interrupt-latency histogram for "
+                            f"{row['core']} IRQ {row['irq']}. "
+                            "Click a plot point to jump to that sample marker.")
+                    tbl.setItem(r, c, item)
+            _enable_stats_sorting(tbl)
+            self._apply_stats_table_theme(tbl, _fs)
+
+            def _on_irq_row(row_idx: int, _col: int) -> None:
+                item = tbl.item(row_idx, 0)
+                if item is None:
+                    return
+                key = item.data(Qt.ItemDataRole.UserRole)
+                if key:
+                    self._open_plot(trace, str(key), "irq_latency")
+
+            tbl.cellClicked.connect(_on_irq_row)
+            self._wire_stats_table_click_cursor(tbl)
+            self._wire_stats_table_row_hover(tbl)
+            self._wrap_table_with_resizer(blay, tbl, "irq_latency")
+            blay.addWidget(self._lbl(
+                "Duration is ticks × 1e9 / Hz from the STI note. "
+                "Jitter is Max − Min. Scope uses the trace-write marker time. "
+                "Click a row to open the histogram.",
+                color="#888888", ui_fs=_fs))
+            if rejected_note:
+                blay.addWidget(self._lbl(
+                    rejected_note, color="#D97706", ui_fs=_fs))
+
+        self._add_collapsible_section(
+            "irq_latency",
+            f"Interrupt Latency{scope}",
+            _fs,
+            _populate_irq_latency,
         )
 
         # -- Inter-arrival time -------------------------------------------
@@ -18321,7 +18824,7 @@ class _StatsPanel(QWidget):
                 self._wire_stats_table_click_cursor(table)
                 self._wire_stats_table_row_hover(table)
                 table.resizeColumnsToContents()
-                table.setSortingEnabled(True)
+                _enable_stats_sorting(table)
                 self._wrap_table_with_resizer(blay, table, "preempt_matrix")
 
         self._add_collapsible_section(
@@ -18394,7 +18897,7 @@ class _StatsPanel(QWidget):
                             if ci == 7 and "L/M/H" in pattern:
                                 item.setForeground(QBrush(QColor("#E74C3C")))
                             table.setItem(ri, ci, item)
-                    table.setSortingEnabled(True)
+                    _enable_stats_sorting(table)
 
                     def _on_priority_row_clicked(row: int, col: int) -> None:
                         item = table.item(row, 0)
@@ -18502,7 +19005,7 @@ class _StatsPanel(QWidget):
                                 color = "#E74C3C" if status == "error" else "#F39C12"
                                 item.setForeground(QBrush(QColor(color)))
                             table.setItem(ri, ci, item)
-                    table.setSortingEnabled(True)
+                    _enable_stats_sorting(table)
 
                     def _on_sync_row(row: int, _col: int) -> None:
                         item = table.item(row, 0)
@@ -18603,7 +19106,7 @@ class _StatsPanel(QWidget):
                                     elif sev == "warning":
                                         item.setForeground(QBrush(QColor("#F39C12")))
                                 itable.setItem(ri, ci, item)
-                        itable.setSortingEnabled(True)
+                        _enable_stats_sorting(itable)
                         self._wrap_table_with_resizer(play, itable, "sync_issues")
                         self._add_stats_table_cap_note(play, _issues_cap_note, _fs)
                 blay.addWidget(host)
@@ -18687,7 +19190,7 @@ class _StatsPanel(QWidget):
                             color = "#E74C3C" if status == "error" else "#F39C12"
                             item.setForeground(QBrush(QColor(color)))
                         table.setItem(ri, ci, item)
-                table.setSortingEnabled(True)
+                _enable_stats_sorting(table)
 
                 def _on_queue_row(row: int, _col: int) -> None:
                     item = table.item(row, 0)
@@ -18764,7 +19267,7 @@ class _StatsPanel(QWidget):
 
         def _populate_wait_owner(blay: QVBoxLayout) -> None:
             holds = harvest_mutex_holds(trace, lo, hi)
-            waits = pair_mutex_waits(holds)
+            waits = pair_mutex_waits(holds, time_scale=trace.time_scale)
             matrix = waiter_owner_matrix(waits)
             blay.addWidget(self._build_wait_owner_table(
                 matrix, _fs, "No mutex handoffs in this scope", trace))
@@ -18777,7 +19280,7 @@ class _StatsPanel(QWidget):
         )
 
         def _populate_mutex_block(blay: QVBoxLayout) -> None:
-            waits = pair_mutex_waits(harvest_mutex_holds(trace, lo, hi))
+            waits = pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale)
             rows = mutex_blocking_table(waits)
             scale = trace.time_scale
             def _on_mutex_block_row(r):
@@ -18904,7 +19407,7 @@ class _StatsPanel(QWidget):
                                           align=Qt.AlignmentFlag.AlignRight))
                 table.setItem(r, 5, _cell(str(evt_count), align=Qt.AlignmentFlag.AlignRight))
                 table.setItem(r, 6, _cell(str(run_count), align=Qt.AlignmentFlag.AlignRight))
-            table.setSortingEnabled(True)
+            _enable_stats_sorting(table)
 
             def _on_lifecycle_row(row: int, _col: int) -> None:
                 item = table.item(row, 0)
@@ -18971,7 +19474,7 @@ class _StatsPanel(QWidget):
                         item.setToolTip(
                             f"Click to highlight \u2018{label}\u2019 in the timeline")
                     tbl.setItem(r, c, item)
-            tbl.setSortingEnabled(True)
+            _enable_stats_sorting(tbl)
             self._apply_stats_table_theme(tbl, _fs)
 
             def _on_affinity_row(row: int, _col: int) -> None:
@@ -19064,7 +19567,7 @@ class _StatsPanel(QWidget):
             self._wire_stats_table_click_cursor(table)
             self._wire_stats_table_row_hover(table)
             table.resizeColumnsToContents()
-            table.setSortingEnabled(True)
+            _enable_stats_sorting(table)
             self._wrap_table_with_resizer(blay, table, "core_time")
 
         self._add_collapsible_section(
@@ -19115,7 +19618,7 @@ class _StatsPanel(QWidget):
                                 f"{_format_time(start_ns, trace.time_scale)}")
                         tbl_sv.setItem(r_i, c_i, item)
                 tbl_sv.horizontalHeader().setStretchLastSection(True)
-                tbl_sv.setSortingEnabled(True)
+                _enable_stats_sorting(tbl_sv)
                 self._apply_stats_table_theme(tbl_sv, _fs)
 
                 def _on_deadline_slice_row(row: int, _col: int) -> None:
@@ -19163,7 +19666,7 @@ class _StatsPanel(QWidget):
                                 f"Click to highlight \u2018{lbl_v}\u2019 in the timeline")
                         tbl_cv.setItem(r_i, c_i, item)
                 tbl_cv.horizontalHeader().setStretchLastSection(True)
-                tbl_cv.setSortingEnabled(True)
+                _enable_stats_sorting(tbl_cv)
                 self._apply_stats_table_theme(tbl_cv, _fs)
 
                 def _on_cpu_budget_row(row: int, _col: int) -> None:
@@ -19275,7 +19778,7 @@ class _StatsPanel(QWidget):
                     combo = _tag_settings_button(trace, channel,
                         lambda command, ch=channel: self._set_tag_representation(trace, ch, command))
                     table.setCellWidget(row, 2, combo)
-                table.setSortingEnabled(True)
+                _enable_stats_sorting(table)
                 table.resizeColumnsToContents()
             blay.addWidget(host)
 
@@ -19301,6 +19804,7 @@ class _StatsPanel(QWidget):
         if self._preserve_scroll:
             y = int(self._saved_scroll_y or 0)
             QTimer.singleShot(0, lambda y=y: self._restore_scroll_y(y))
+        self.rebuilt.emit()
 
     def _add_stats_table_cap_note(self, blay: QVBoxLayout, note: Optional[str],
                                   ui_fs: str) -> None:
@@ -19388,7 +19892,8 @@ def _parse_time_input(text: str) -> Optional[int]:
     except ValueError:
         return None
     unit = unit.rstrip("s") if unit.endswith("s") and len(unit) > 1 else unit
-    multipliers = {"n": 1, "u": 1_000, "us": 1_000, "m": 1_000_000, "s": 1_000_000_000}
+    # "\u00b5" (µ) is micro too — "2 µs" was read as 2 ns. Web jumpTime.js mirrors this.
+    multipliers = {"n": 1, "u": 1_000, "\u00b5": 1_000, "m": 1_000_000, "s": 1_000_000_000}
     prefix = unit[0] if unit else "n"
     mult = multipliers.get(prefix, 1)
     return int(round(val * mult))
@@ -20295,7 +20800,6 @@ class _SettingsDialog(QDialog):
                  show_hover_highlight: bool,
                  show_incident_overlay: bool = False,
                  link_compare_viewports: bool = False,
-                 zoom_unit: str,
                  label_width: int, row_height: int, row_gap: int,
                  sti_row_h: int, sti_waveform_h: int, sti_line_style: str,
                  timescale_per_px_default: float,
@@ -20351,7 +20855,11 @@ class _SettingsDialog(QDialog):
 
         # Sidebar
         self._sidebar = QListWidget()
-        self._sidebar.setFixedWidth(140)
+        _nav_names = ("Appearance", "Display", "Layout", "AI")
+        # Padding, icon and text margins: 140 px unless the UI font is large.
+        _nav_fm = QFontMetrics(_dlg_font)
+        _nav_w = max(140, 64 + max(map(_nav_fm.horizontalAdvance, _nav_names)))
+        self._sidebar.setFixedWidth(_nav_w)
         self._sidebar.setFont(_dlg_font)   # explicit - CSS font-size is ignored by macOS native item delegate
         self._sidebar.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._sidebar.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -20364,11 +20872,11 @@ class _SettingsDialog(QDialog):
             "Layout": _IC_SET_LAYOUT,
             "AI": _IC_SET_AI,
         }
-        for _name in ("Appearance", "Display", "Layout", "AI"):
+        for _name in _nav_names:
             _item = QListWidgetItem(_name)
             _item.setIcon(_svg_icon(_nav_icons[_name], _nav_ic_col, 16))
             _item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-            _item.setSizeHint(QSize(140, _item_h))
+            _item.setSizeHint(QSize(_nav_w, _item_h))
             self._sidebar.addItem(_item)
         self._sidebar.setCurrentRow(0)
         body.addWidget(self._sidebar)
@@ -20384,6 +20892,14 @@ class _SettingsDialog(QDialog):
         # Content stack (pages added below)
         self._content_stack = QStackedWidget()
         body.addWidget(self._content_stack, 1)
+
+        def _add_page(page: QWidget) -> None:
+            """Add *page*; it scrolls when the dialog is too low for it."""
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.NoFrame)
+            scroll.setWidget(page)
+            self._content_stack.addWidget(scroll)
 
         def _inp(widget: QWidget) -> QWidget:
             widget.setFixedWidth(self._INPUT_W)
@@ -20471,7 +20987,7 @@ class _SettingsDialog(QDialog):
             "The web viewer uses CSS pixels.")
         f1.addRow("UI / menus:", _inp(self._ui_font_spin))
 
-        self._content_stack.addWidget(p1)
+        _add_page(p1)
 
         # -- Page 2: Display --------------------------------------------------
         p2 = QWidget()
@@ -20560,7 +21076,7 @@ class _SettingsDialog(QDialog):
 
         v2.addStretch()
 
-        self._content_stack.addWidget(p2)
+        _add_page(p2)
 
         # -- Page 3: Layout ---------------------------------------------------
         p3 = QWidget()
@@ -20622,12 +21138,11 @@ class _SettingsDialog(QDialog):
         self._timescale_per_px_spin.setRange(0.5, 200.0)
         self._timescale_per_px_spin.setSingleStep(0.5)
         self._timescale_per_px_spin.setDecimals(1)
-        _disp_zoom_unit = "µs" if zoom_unit == "us" else zoom_unit
-        self._timescale_per_px_spin.setSuffix(f" {_disp_zoom_unit}/px")
+        self._timescale_per_px_spin.setSuffix(" ns/px")
         self._timescale_per_px_spin.setValue(timescale_per_px_default)
         self._tip(
             self._timescale_per_px_spin,
-            f"Maximum zoom-in level (0.5\u2013200 {_disp_zoom_unit}/px).\n"
+            "Maximum zoom-in level (0.5\u2013200 ns/px).\n"
             "Also sets the target level of the 1:1 zoom button.")
         f3.addRow("1:1 zoom level:", _inp(self._timescale_per_px_spin))
 
@@ -20659,7 +21174,7 @@ class _SettingsDialog(QDialog):
             "Height of each CPU load row (16\u2013120 px) \u2014 independent of timeline row height")
         f3.addRow("Row height:", _inp(self._cpu_row_h_spin))
 
-        self._content_stack.addWidget(p3)
+        _add_page(p3)
 
         # -- Page 4: AI --------------------------------------------------------
         p4 = QWidget()
@@ -20999,8 +21514,10 @@ class _SettingsDialog(QDialog):
             btn_reset,
             "Restore built-in defaults, including Statistics pins, order, "
             "and expand/collapse. Also removes any AI presets added by "
-            "Import… and clears saved API keys. The Statistics panel "
-            "updates immediately; OK writes them to btf_viewer.rc.")
+            "Import… and clears saved API keys, the AI chat, and what the AI "
+            "saved (knowledge, templates, baseline, experiments, memory). "
+            "The Statistics panel updates immediately; OK writes them to "
+            "btf_viewer.rc.")
         btn_reset.clicked.connect(self._reset_to_defaults)
         footer.addWidget(btn_reset)
 
@@ -22026,15 +22543,6 @@ class _AnnotationCanvas(QWidget):
             ed._drawing = None
             self.update()
 
-    def wheelEvent(self, event) -> None:  # noqa: N802
-        ed = self._editor
-        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            factor = 1.15 if event.angleDelta().y() > 0 else (1.0 / 1.15)
-            ed._zoom_at(event.position().x(), event.position().y(), factor)
-            event.accept()
-            return
-        super().wheelEvent(event)
-
     def contextMenuEvent(self, event) -> None:  # noqa: N802
         # Right-click just selects the shape under the cursor — the floating
         # inspector is the only property surface (web parity).
@@ -22186,7 +22694,7 @@ class SnapshotEditorDialog(QDialog):
         ("Delete", "Delete selection / crop"),
         ("Arrows", "Nudge selection (Shift = x10)"),
         ("[ / ]", "Send back / bring forward"),
-        ("Ctrl+wheel", "Zoom to cursor"),
+        ("Ctrl+wheel / pinch", "Zoom to cursor"),
         ("Space + drag", "Pan"),
         ("Esc", "Deselect, back to Select"),
         ("?", "This panel"),
@@ -22483,6 +22991,9 @@ class SnapshotEditorDialog(QDialog):
         self._text_input.hide()
         self._text_input.returnPressed.connect(self._commit_text_edit)
         self._text_input.installEventFilter(self)
+        # Zoom gestures, on the picture and on the space around it.
+        self._canvas.installEventFilter(self)
+        self._scroll.viewport().installEventFilter(self)
 
         # Floating inspector + crop chip (children of the canvas).
         self._inspector = self._build_inspector()
@@ -23061,14 +23572,34 @@ class SnapshotEditorDialog(QDialog):
     def _zoom_actual(self) -> None:
         self._set_zoom(1.0 / self._fit_scale)
 
-    def _zoom_at(self, cx: float, cy: float, factor: float) -> None:
+    @staticmethod
+    def _gesture_zoom_factor(event) -> Optional[float]:
+        """How much a pinch or a wheel with Ctrl zooms; None for other events.
+
+        A notch of a wheel is 120, a touch pad sends many small steps.  Qt
+        calls the Ctrl key of a Mac "Meta", and Cmd "Control".
+        """
+        if event.type() == QEvent.Type.NativeGesture:
+            return max(0.1, _native_gesture_zoom_factor(event)) if _is_zoom_native_gesture(event) else None
+        if event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier):
+            return 1.15 ** (event.angleDelta().y() / 120)
+        return None
+
+    def _zoom_at(self, pos: QPointF, factor: float) -> None:
+        """Zoom; what is at *pos* of the canvas stays where it is."""
+        view = self._scroll.viewport()
+        at = self._canvas.mapTo(view, pos)
         before = self._scale
         self._set_zoom(self._zoom * factor)
-        ratio = self._scale / before
-        sb_h = self._scroll.horizontalScrollBar()
-        sb_v = self._scroll.verticalScrollBar()
-        sb_h.setValue(int((sb_h.value() + cx) * ratio - cx))
-        sb_v.setValue(int((sb_v.value() + cy) * ratio - cy))
+        if self._scale == before:
+            return
+        # Lay the canvas out now: the scroll bars get their new ranges.
+        self._mat_layout.activate()
+        QApplication.sendEvent(self._scroll, QEvent(QEvent.Type.LayoutRequest))
+        moved = self._canvas.mapTo(view, pos * (self._scale / before)) - at
+        for bar, by in ((self._scroll.horizontalScrollBar(), moved.x()),
+                        (self._scroll.verticalScrollBar(), moved.y())):
+            bar.setValue(bar.value() + round(by))
 
     # ==================================================================
     # History (undo / redo)
@@ -23316,6 +23847,13 @@ class SnapshotEditorDialog(QDialog):
                 return True
             if event.type() == QEvent.Type.FocusOut:
                 QTimer.singleShot(0, self._deferred_commit_text_edit)
+        elif event.type() in (QEvent.Type.Wheel, QEvent.Type.NativeGesture):
+            factor = self._gesture_zoom_factor(event)
+            if factor is not None:
+                self._zoom_at(self._canvas.mapFrom(self._scroll.viewport(), event.position())
+                              if obj is not self._canvas else event.position(), factor)
+                event.accept()
+                return True
         return super().eventFilter(obj, event)
 
     def _deferred_commit_text_edit(self) -> None:

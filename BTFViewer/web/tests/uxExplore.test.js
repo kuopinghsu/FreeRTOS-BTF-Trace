@@ -580,6 +580,43 @@ describe('uxExplore', () => {
   })
 })
 
+describe('Timeline Anomalies limits', () => {
+  // The same case as tests/test_ux_explore.py.
+  it('are the same time in every trace unit', () => {
+    // One timeline, written in ns and in µs. Four gaps, wakeups, core hops and
+    // ISR slices are 0.2 ms apart; four more are 2 ms apart.
+    const timeline = (perUnit) => {
+      const evs = []
+      for (const [kind, name] of [['block', 'B{}[2]'], ['inter', 'I{}[3]'],
+        ['migration', 'M[4]'], ['exec', 'uart_isr[5]']]) {
+        for (let i = 0; i < 4; i++) {
+          for (const [base, step] of [[0, 200_000], [100_000_000, 2_000_000]]) {
+            evs.push(ev(kind, name.replace('{}', i), (base + i * step) / perUnit, 50_000 / perUnit))
+          }
+        }
+      }
+      for (const at of [200_000_000, 210_000_000, 260_000_000]) {
+        evs.push(ev('exec', 'A[1]', at / perUnit, 1_000_000 / perUnit))
+      }
+      return evs
+    }
+    let want = null
+    for (const [scale, perUnit] of [['ns', 1], ['us', 1000]]) {
+      const got = detectTimelineAnomalies(timeline(perUnit), 40, null, { 'A[1]': 20_000_000 }, scale)
+        .map(e => [e.kind, e.task, e.start * perUnit, e.reason])
+      const bursts = got.filter(g => g[3].includes('within'))
+      assert.deepEqual(bursts.map(g => g[3]).sort(), [
+        '4 ISRs within 1 ms', '4 migrations within 1 ms',
+        '4 preemptions within 1 ms', '4 wakeups within 1 ms'], scale)
+      assert.deepEqual(bursts.map(g => g[2]), [0, 0, 0, 0], scale)
+      assert.deepEqual(got.filter(g => g[0] === 'deadline'),
+        [['deadline', 'A[1]', 211_000_000, 'deadline miss (50.000 ms > 20.000 ms)']], scale)
+      want ??= got
+      assert.deepEqual(got, want)
+    }
+  })
+})
+
 describe('taskInspectorLine', () => {
   it('decodes merge keys to Name[id] (no NUL glyphs)', () => {
     assert.equal(taskInspectorLine('\x0028\x00CS', []), 'Task CS[28]')

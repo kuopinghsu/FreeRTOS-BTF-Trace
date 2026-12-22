@@ -1,43 +1,23 @@
 /**
- * Client for the statistics Web Worker (register trace + debounced table compute).
+ * Client for the statistics Web Worker (table compute off the main thread).
  */
 import { segIndicesMapFromTrace } from '../parser/statsCompute.js'
 
 let _worker = null
-let _ready = false
-let _pendingRegister = null
 let _initPromise = null
 let _seq = 0
+/** The one trace the worker holds; weak, so that a closed tab can be freed. */
+let _held = new WeakSet()
 const _callbacks = new Map()
 
 function wireWorker(worker) {
   worker.onmessage = ({ data }) => {
-    if (data.type === 'registered') {
-      _ready = true
-      _pendingRegister?.resolve()
-      _pendingRegister = null
-      return
-    }
-    if (data.type === 'result') {
-      const cb = _callbacks.get(data.id)
-      if (cb) {
-        _callbacks.delete(data.id)
-        cb(data)
-      }
-      return
-    }
-    if (data.type === 'error') {
-      const cb = _callbacks.get(data.id)
-      if (cb) {
-        _callbacks.delete(data.id)
-        cb(data)
-      }
-    }
+    const cb = _callbacks.get(data.id)
+    _callbacks.delete(data.id)
+    cb?.(data)
   }
   worker.onerror = () => {
-    _ready = false
-    _pendingRegister?.reject(new Error('Stats worker error'))
-    _pendingRegister = null
+    _held = new WeakSet()
     for (const cb of _callbacks.values()) cb({ type: 'error' })
     _callbacks.clear()
   }
@@ -63,66 +43,39 @@ async function ensureWorker() {
   return _initPromise
 }
 
-export function statsWorkerAvailable() {
-  return _worker != null
-}
-
 function copyArrayBuffer(buf) {
   return buf.slice(0)
 }
 
-export async function registerTraceWithStatsWorker(trace) {
-  const worker = await ensureWorker()
-  if (!worker || !trace?.segStore) return false
-
-  _ready = false
-  // A new registration supersedes any still-pending one - reject it now so its
-  // caller doesn't hang forever instead of silently losing its promise.
-  _pendingRegister?.reject(new Error('Superseded by a newer registration'))
+function registerTrace(worker, trace) {
   const store = trace.segStore
-  const segIndicesByMk = [...segIndicesMapFromTrace(trace).entries()].map(([mk, idx]) => [
-    mk, idx.buffer,
-  ])
-
-  const regPromise = new Promise((resolve, reject) => {
-    _pendingRegister = { resolve, reject }
+  _held = new WeakSet()
+  worker.postMessage({
+    type: 'register',
+    store: {
+      starts: copyArrayBuffer(store.starts.buffer),
+      ends: copyArrayBuffer(store.ends.buffer),
+      taskIds: copyArrayBuffer(store.taskIds.buffer),
+      coreIds: copyArrayBuffer(store.coreIds.buffer),
+      taskStrings: store.taskStrings,
+      coreStrings: store.coreStrings,
+    },
+    tasks: trace.tasks,
+    taskRepr: [...trace.taskRepr.entries()],
+    segIndicesByMk: [...segIndicesMapFromTrace(trace).entries()].map(([mk, idx]) => [
+      mk, idx.buffer,
+    ]),
+    timeMin: trace.timeMin,
+    timeMax: trace.timeMax,
+    openAtEndTasks: [...(trace.openAtEndTasks || [])],
   })
-  const timeout = setTimeout(() => {
-    if (_pendingRegister) {
-      _pendingRegister.reject(new Error('Stats worker registration timeout'))
-      _pendingRegister = null
-    }
-  }, 60_000)
-
-  try {
-    worker.postMessage({
-      type: 'register',
-      store: {
-        starts: copyArrayBuffer(store.starts.buffer),
-        ends: copyArrayBuffer(store.ends.buffer),
-        taskIds: copyArrayBuffer(store.taskIds.buffer),
-        coreIds: copyArrayBuffer(store.coreIds.buffer),
-        taskStrings: store.taskStrings,
-        coreStrings: store.coreStrings,
-      },
-      tasks: trace.tasks,
-      taskRepr: [...trace.taskRepr.entries()],
-      segIndicesByMk,
-      timeMin: trace.timeMin,
-      timeMax: trace.timeMax,
-      openAtEndTasks: [...(trace.openAtEndTasks || [])],
-    })
-    await regPromise
-    return true
-  } catch {
-    _ready = false
-    return false
-  } finally {
-    clearTimeout(timeout)
-  }
+  _held.add(trace)
 }
 
-export async function requestStatsCompute({
+/** The tables of `trace`, or null when the worker cannot make them.
+ *  The worker handles its messages in order, so a trace sent just before is
+ *  the one it computes on. */
+export async function requestStatsCompute(trace, {
   lo,
   hi,
   wantExec,
@@ -130,26 +83,26 @@ export async function requestStatsCompute({
   wantInter,
 }) {
   const worker = await ensureWorker()
-  if (!worker || !_ready) return null
+  if (!worker || !trace?.segStore) return null
 
   const id = ++_seq
   return new Promise((resolve) => {
-    _callbacks.set(id, (data) => {
-      if (data.type === 'error') {
-        resolve(null)
-        return
-      }
-      resolve(data)
-    })
-    worker.postMessage({
-      type: 'compute',
-      id,
-      lo,
-      hi,
-      wantExec: !!wantExec,
-      wantBlock: !!wantBlock,
-      wantInter: !!wantInter,
-    })
+    _callbacks.set(id, data => resolve(data.type === 'error' ? null : data))
+    try {
+      if (!_held.has(trace)) registerTrace(worker, trace)
+      worker.postMessage({
+        type: 'compute',
+        id,
+        lo,
+        hi,
+        wantExec: !!wantExec,
+        wantBlock: !!wantBlock,
+        wantInter: !!wantInter,
+      })
+    } catch {
+      _callbacks.delete(id)
+      resolve(null)
+    }
   })
 }
 
@@ -157,7 +110,7 @@ export function terminateStatsWorker() {
   if (_worker) {
     _worker.terminate()
     _worker = null
-    _ready = false
+    _held = new WeakSet()
     _initPromise = null
     _callbacks.clear()
   }

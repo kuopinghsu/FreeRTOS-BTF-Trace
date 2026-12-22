@@ -91,9 +91,10 @@ function mermaidSafeLabel(text, limit = 96) {
 
 export function mermaidLabelWithTime(text, time, limit = 96) {
   let lab = String(text ?? '').trim() || 'Node'
-  const tn = Number(time)
+  // No time ('' / null) → no jump token, as desktop (Number(null) would be 0).
+  const tn = time == null || time === '' ? NaN : Number(time)
   let tok = ''
-  if (Number.isFinite(tn)) tok = Number.isInteger(tn) ? String(tn) : String(tn)
+  if (Number.isFinite(tn)) tok = String(tn)
   if (tok && !lab.includes(`jump:${tok}`)) lab = `${lab} jump:${tok}`
   return mermaidSafeLabel(lab, limit)
 }
@@ -2422,6 +2423,40 @@ export function formatPrivacyChip(priv = null) {
   })[level] || level.replace(/_/g, ' ')
 }
 
+// "View request context" under each assistant reply: what one request sent.
+// Keep in lockstep with btf_viewer_pkg/ai_case.py format_request_context_text.
+export const REQUEST_CONTEXT_LINK_LABEL = 'View request context'
+export const REQUEST_CONTEXT_MISSING_NOTE = 'No request context recorded for this reply.'
+
+/** Plain-text body of the request-context box (camelCase or snake_case keys). */
+export function formatRequestContextText(ctx) {
+  if (!ctx || typeof ctx !== 'object' || Array.isArray(ctx)) return ''
+  const pick = (camel, snake = '') => {
+    let v = ctx[camel]
+    if (v == null && snake) v = ctx[snake]
+    return v
+  }
+  const filters = pick('filters')
+  const filtersText = Array.isArray(filters) && filters.length
+    ? filters.map(f => String(f)).join(' · ')
+    : 'None'
+  const count = pick('findingCount', 'finding_count')
+  const lines = [
+    `Mode: ${pick('mode') || '—'}`,
+    `Language: ${pick('language') || '—'}`,
+    `Scope: ${pick('scope') || '—'}`,
+    `Filters: ${filtersText}`,
+    `Findings: ${count == null ? '—' : count}`,
+    `Trace unit: ${pick('traceTimeUnit', 'trace_time_unit') || '—'}`,
+    `Privacy: ${pick('privacy') || '—'}`,
+    `Endpoint: ${pick('endpoint') || '—'}`,
+    `Template: ${pick('template') || '—'}`,
+  ]
+  const summary = pick('summary')
+  if (summary) lines.push(`Investigation summary:\n${summary}`)
+  return lines.join('\n')
+}
+
 export function investigationTemplatePrompt(template = null) {
   const tpl = template && typeof template === 'object' ? template : {}
   const label = String(tpl.label || 'Investigation')
@@ -2905,40 +2940,57 @@ export function builtinHistoricalCatalog() {
   ]
 }
 
+/**
+ * The saved entry that fits a finding best.
+ *
+ * Its label, or all of its words, must be in the finding, or it must be about
+ * the same task; the first counts more. A single shared word such as "core" is
+ * in most findings. Of two equal entries the one saved last wins.
+ */
+function bestSavedKnowledge(items, task, blob) {
+  let best = null
+  let bestRank = 1
+  for (const item of items) {
+    const issue = item.issue.toLowerCase()
+    const words = item.keywords.filter(Boolean).map(k => String(k).toLowerCase())
+    const named = (issue && blob.includes(issue))
+      || (words.length > 0 && words.every(w => blob.includes(w)))
+    const sameTask = item.task && item.task.toLowerCase() === task.toLowerCase()
+    const rank = (named ? 2 : 0) + (sameTask ? 1 : 0)
+    if (rank >= bestRank) {
+      best = item
+      bestRank = rank
+    }
+  }
+  return best
+}
+
 export function historicalKnowledgeForFinding(finding = null, {
   history = {}, current = {}, userCatalog = [],
 } = {}) {
   const f = finding && typeof finding === 'object' ? finding : {}
   const task = String(f.task || '')
   const blob = `${f.title || ''} ${f.text || ''} ${task}`.toLowerCase()
-  for (const item of parseUserHistoricalKnowledge(userCatalog)) {
-    const itemTask = String(item.task || '').trim()
-    const keys = (item.keywords || []).map(k => String(k).toLowerCase()).filter(Boolean)
-    if (
-      (itemTask && itemTask.toLowerCase() === task.toLowerCase())
-      || (keys.length && keys.some(k => blob.includes(k)))
-      || (item.issue && blob.includes(String(item.issue).toLowerCase()))
-    ) {
-      const issue = String(item.issue || '')
-      const fix = String(item.fix || '')
-      const build = String(item.build || '')
-      const typical = item.metrics && typeof item.metrics === 'object' ? item.metrics : {}
-      const flags = rateFlagsFromMetrics(current, typical)
-      return {
-        ok: true,
-        task: task || itemTask,
-        previous_issue: issue,
-        known_fix: fix,
-        last_occurrence: build,
-        flags,
-        typical,
-        current: metricsFromMapping(current),
-        resembles_previous: true,
-        source: 'user',
-        message: `This resembles the ${issue} issue`
-          + (build ? ` seen in ${build}` : '')
-          + (fix ? ` — known fix: ${fix}` : ''),
-      }
+  const saved = bestSavedKnowledge(parseUserHistoricalKnowledge(userCatalog), task, blob)
+  if (saved) {
+    const { issue, fix } = saved
+    // "typical" is the built-in catalog's, saved along with its fix.
+    const build = saved.build === 'typical' ? '' : saved.build
+    const typical = saved.metrics
+    return {
+      ok: true,
+      task: task || saved.task,
+      previous_issue: issue,
+      known_fix: fix,
+      last_occurrence: build,
+      flags: rateFlagsFromMetrics(current, typical),
+      typical,
+      current: metricsFromMapping(current),
+      resembles_previous: true,
+      source: 'user',
+      message: `This resembles the ${issue} issue`
+        + (build ? ` seen in ${build}` : '')
+        + (fix ? ` — known fix: ${fix}` : ''),
     }
   }
   const hit = matchHistoricalKnowledge(task, { current, history })
@@ -2962,6 +3014,35 @@ export function historicalKnowledgeForFinding(finding = null, {
     }
   }
   return hit
+}
+
+function isSavedKnowledge(hk) {
+  return !!hk && typeof hk === 'object' && hk.source === 'user'
+}
+
+/**
+ * The user's saved entry for the finding a tool result investigates.
+ *
+ * Results that name no finding keep the entry the evidence so far (`prev`, the
+ * Evidence payload) already shows.
+ */
+export function savedKnowledgeForResult(result = null, prev = null, userCatalog = []) {
+  const finding = result?.data?.finding || result?.finding
+  const hit = finding && typeof finding === 'object' && Object.keys(finding).length
+    ? historicalKnowledgeForFinding(finding, { current: finding, userCatalog })
+    : prev?.historical_knowledge
+  return isSavedKnowledge(hit) ? hit : null
+}
+
+/**
+ * An Evidence payload for an anonymized file. A saved label can name tasks of
+ * another trace, which this trace's aliases do not cover.
+ */
+export function withoutSavedKnowledge(payload = null) {
+  if (!isSavedKnowledge(payload?.historical_knowledge)) return payload
+  const out = { ...payload }
+  delete out.historical_knowledge
+  return out
 }
 
 export function buildInvestigationCase(investigateCtx = null, {

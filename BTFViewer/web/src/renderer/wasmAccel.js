@@ -301,7 +301,8 @@ export function packRowLayoutWasm(rows, rowBandHeightFn) {
 }
 
 export function accelVisibleRowRange(rows, scrollY, bodyH, buffer, rowBandHeightFn, packed) {
-  if (!_wasm || !packed?.ptr || !packed.len) {
+  // Packed rows of the layout before this one would give rows it lacks.
+  if (!_wasm || !packed?.ptr || packed.len !== rows.length) {
     return jsVisibleRowRange(rows, scrollY, bodyH, buffer, rowBandHeightFn)
   }
   _wasm.visible_row_range(

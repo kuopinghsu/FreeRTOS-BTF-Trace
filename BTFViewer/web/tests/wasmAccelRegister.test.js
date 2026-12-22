@@ -6,7 +6,9 @@ import {
   initWasmAccel,
   registerTraceWasmAccel,
   getWasmHandles,
+  accelVisibleRowRange,
   accelVisibleSegIndices,
+  packRowLayoutWasm,
   wasmPeekF64,
 } from '../src/renderer/wasmAccel.js'
 import { bisectLeft, bisectRight } from '../src/utils/bisect.js'
@@ -64,6 +66,20 @@ function buildTrace() {
     stiChannels: [],
   })
 }
+
+describe('accelVisibleRowRange', () => {
+  it('does not use the packed rows of an older layout', async () => {
+    assert.equal(await initWasmAccel(), true)
+    const layout = n => Array.from({ length: n }, (_, i) => ({ y: i * 20 }))
+    const band = () => 20
+    const packed = packRowLayoutWasm(layout(40), band)
+    assert.deepEqual(accelVisibleRowRange(layout(40), 400, 200, 0, band, packed),
+      accelVisibleRowRange(layout(40), 400, 200, 0, band, null))
+    // Rows were hidden; the drawing still has the old layout for one frame.
+    const { i0, i1 } = accelVisibleRowRange(layout(5), 0, 2000, 0, band, packed)
+    assert.ok(i0 >= 0 && i1 <= 5, `rows ${i0}..${i1} of 5`)
+  })
+})
 
 describe('registerTraceWasmAccel', () => {
   it('keeps per-task start arrays intact after a large gather upload', async () => {

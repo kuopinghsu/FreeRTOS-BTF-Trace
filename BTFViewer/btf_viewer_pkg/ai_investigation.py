@@ -819,6 +819,7 @@ def append_migration_burst_anomaly(
 _ANOMALY_ID_BOOST = frozenset({
     "wcet_anomaly", "migration_burst_anomaly", "thrashing", "blocking",
     "priority_inversion", "deadlines", "missed_ticks", "tick_health",
+    "irq_latency",
     "sync_bounce", "hot_pairs",
 })
 _SEV_RANK = {"error": 0, "warning": 1, "info": 2}
@@ -5023,8 +5024,10 @@ def analyze_multi_traces(
 
 # --- Heuristic what-if simulator / optimization experiments ---------------
 
+# "core 1" / "c1" / a bare number — never the id inside a task's Name[id]
+# ("pin CS[7] to core 1" → 1). Same pattern as web CORE_TOKEN_RE.
 _CORE_TOKEN_RE = re.compile(
-    r"(?:core[_\s-]*)?(\d+)\b|(?:c)(\d+)\b",
+    r"\bcore[_\s-]*(\d+)\b|\bc(\d+)\b|(?<![\[\w])(\d+)\b(?!\])",
     re.IGNORECASE,
 )
 
@@ -5062,15 +5065,16 @@ def parse_what_if_change(change: str, task: str = "") -> Dict[str, Any]:
         action["kind"] = "pin"
         m = _CORE_TOKEN_RE.search(blob)
         if m:
-            action["core"] = int(m.group(1) or m.group(2))
+            action["core"] = int(m.group(1) or m.group(2) or m.group(3))
         else:
             action["core"] = None  # choose later from slices
     elif "priorit" in blob:
         action["kind"] = "priority"
-        action["direction"] = "up" if any(
-            w in blob for w in ("raise", "increase", "higher", "boost", "up")
-        ) else ("down" if any(
-            w in blob for w in ("lower", "decrease", "reduce", "down")
+        # Whole-word up/down, as web (\bup\b) — "group" is not "up".
+        action["direction"] = "up" if re.search(
+            r"raise|increase|higher|boost|\bup\b", blob
+        ) else ("down" if re.search(
+            r"lower|decrease|reduce|\bdown\b", blob
         ) else "up")
     elif any(k in blob for k in ("mutex", "lock", "contention", "critical")):
         action["kind"] = "reduce_contention"
@@ -5082,6 +5086,8 @@ def parse_what_if_change(change: str, task: str = "") -> Dict[str, Any]:
     elif "migrat" in blob:
         action["kind"] = "reduce_migration"
         action["factor"] = 0.5
+    if not action["task"]:
+        action["task"] = _guess_task_name(text)  # web parseWhatIfChange
     return action
 
 

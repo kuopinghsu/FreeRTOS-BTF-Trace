@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
+import { buildTaskAliasMap, reportTextAnonymizer } from '../src/utils/anonymizeExport.js'
 import { BTF_HTML_REPORT_CSS, REPORT_THEME_CSS } from '../src/utils/htmlReport.js'
 import {
   STATS_HTML_EXTRA_CSS,
@@ -10,14 +11,20 @@ import {
   htmlGlossary,
   htmlHealthBars,
   htmlInvestigateAnomalies,
+  htmlInvestigationSection,
   htmlKpi,
+  htmlMatrixHeatmap,
+  htmlPercentileBars,
   htmlRankBars,
   htmlReportVerdict,
   htmlResponseP99Chart,
   htmlSchedulingBalanceChart,
   htmlScopeIdentityCard,
+  htmlTagOverview,
+  htmlTraceHealthCard,
   htmlUtilBarRow,
   htmlUtilSection,
+  setReportTaskNameReplacer,
 } from '../src/utils/statsHtmlReport.js'
 
 describe('stats HTML helpers', () => {
@@ -232,5 +239,62 @@ describe('stats HTML helpers', () => {
     assert.match(empty, /class="empty"/)
     assert.match(htmlUtilBarRow('W', 5, 'task'), /util-row-task/)
     assert.equal((STATS_HTML_EXTRA_CSS.match(/\.util-bar \{/g) || []).length, 1)
+  })
+})
+
+describe('anonymized report', () => {
+  // Longer than every chart label, so a shortened label would show part of it.
+  const NAME = 'Confidential_Motor_Controller'
+  const task = `${NAME}[3]`
+  const bar = { task, p50_ns: 1, p95_ns: 2, p99_ns: 3, max_ns: 3, score: 50, marks: {} }
+  const parts = {
+    kpi: () => htmlKpi('Worst response P99', '1 ms', { hint: task }),
+    scope: () => htmlScopeIdentityCard({ filename: `${NAME}.btf`, filters: NAME, cores: 1 }),
+    evidence: () => htmlEvidenceRefsCard(evidenceRefsFromFindings(
+      [{ title: task, evidence_text: `${'x'.repeat(145)} ${task}` }])),
+    ranks: () => htmlRankBars([[task, 1, '1']]),
+    util: () => htmlUtilSection('Top Tasks by CPU', [[task, 10]], 'task'),
+    p99: () => htmlResponseP99Chart([bar]),
+    percentiles: () => htmlPercentileBars([bar]),
+    health: () => htmlHealthBars([bar]),
+    heatmap: () => htmlMatrixHeatmap([task], [task], [[5]], { title: 'Task × Core', extraCol: [task, [1], '%'] }),
+    findings: () => htmlFindingCards([{ title: task, text: task, impact: NAME, evidence: [task] }]),
+    traceHealth: () => htmlTraceHealthCard({
+      checks: [{ summary: task, affectedEntities: [task], evidenceRefs: [NAME] }],
+    }),
+    notebook: () => htmlInvestigationSection({
+      title: `${NAME} is late`,
+      conclusion: `${NAME} starves`,
+      bookmarks: [{ id: 'b', type: 'observation', title: task, note: NAME, refs: [{ kind: 'entity', entity: task }] }],
+    }),
+    tags: () => htmlTagOverview([{ channel: 'tag_1', label: `${NAME}_load`, value: '1', valueNum: 1, timeNs: 0 }]),
+  }
+
+  for (const [name, build] of Object.entries(parts)) {
+    it(`${name}: no part of a task name is left`, () => {
+      assert.match(build(), /Confid/)
+      setReportTaskNameReplacer(reportTextAnonymizer(buildTaskAliasMap([NAME])))
+      try {
+        const html = build()
+        assert.doesNotMatch(html, /Confid/)
+        assert.match(html, /Task-1/)
+      } finally {
+        setReportTaskNameReplacer(null)
+      }
+      assert.match(build(), /Confid/)
+    })
+  }
+
+  it('keeps headings and section links when a task has the same name', () => {
+    setReportTaskNameReplacer(reportTextAnonymizer(buildTaskAliasMap(['Queue', 'High'])))
+    try {
+      assert.match(htmlUtilSection('Queue', [['Queue[1]', 1]], 'task'), /<h2>Queue<\/h2>.*Task-2\[1\]/)
+      const card = htmlFindingCards([{ title: 'High[2]', inspect: 'Queue', confidence: 'High — measured' }])
+      assert.match(card, /href="#sec-queue">Queue<\/a>/)
+      assert.match(card, /Confidence:<\/strong> High/)
+      assert.match(card, /Task-1\[2\]/)
+    } finally {
+      setReportTaskNameReplacer(null)
+    }
   })
 })

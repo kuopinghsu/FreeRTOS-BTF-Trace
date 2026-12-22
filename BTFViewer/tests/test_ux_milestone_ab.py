@@ -9,7 +9,9 @@ from btf_viewer_pkg.analysis_context import (
     is_context_stale,
 )
 from btf_viewer_pkg.cursor_scope import format_use_as_scope_prompt, should_offer_use_as_scope
-from btf_viewer_pkg.evidence_history import SHOW_ON_TIMELINE_LABEL, push_evidence_entry
+from btf_viewer_pkg.evidence_history import (
+    SHOW_ON_TIMELINE_LABEL, evidence_nav_state, push_evidence_entry, step_evidence_history,
+)
 from btf_viewer_pkg.evidence_strength import evidence_strength_badge
 from btf_viewer_pkg.findings_triage import (
     enrich_finding_card,
@@ -92,6 +94,20 @@ class UxMilestoneAbTests(unittest.TestCase):
     def test_evidence_history_roundtrip(self) -> None:
         hist = push_evidence_entry(None, {"time": 42, "task": "T"})
         self.assertEqual(hist["index"], 0)
+
+    def test_first_evidence_jump_counts(self) -> None:
+        """Index 0 is an entry, not "nothing yet" (as in evidenceHistory.js)."""
+        hist = push_evidence_entry(None, {"time": 1})
+        self.assertEqual(evidence_nav_state(hist)["current"], {"time": 1})
+        hist = push_evidence_entry(hist, {"time": 2})
+        hist = step_evidence_history(hist, -1)
+        nav = evidence_nav_state(hist)
+        self.assertEqual(
+            (nav["current"], nav["can_back"], nav["can_forward"]), ({"time": 1}, False, True))
+        self.assertEqual(step_evidence_history(hist, 1)["index"], 1)
+        # A jump made after going back replaces what came later.
+        hist = push_evidence_entry(hist, {"time": 3})
+        self.assertEqual([e["time"] for e in hist["entries"]], [1, 3])
 
     def test_symptom_section_map(self) -> None:
         from btf_viewer_pkg.stats_symptom_landing import symptom_card, symptom_section_id

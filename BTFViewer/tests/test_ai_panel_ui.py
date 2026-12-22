@@ -21,7 +21,7 @@ install()
 
 from unittest.mock import patch  # noqa: E402
 
-from PySide6.QtCore import QEvent, QPoint, Qt, QUrl  # noqa: E402
+from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QUrl  # noqa: E402
 from PySide6.QtGui import QKeyEvent  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication, QGridLayout, QLabel, QMainWindow, QPushButton, QScrollArea,
@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (  # noqa: E402
 )
 
 from btf_viewer_pkg.ai_assistant import (  # noqa: E402
+    _ai_chrome_colors,
     AI_DEFAULT_TEMPLATE_ORDER,
     AI_TEMPLATE_MENU_GROUPS,
     AI_TEMPLATE_MRU_MAX,
@@ -303,7 +304,7 @@ class AiPanelUiTests(unittest.TestCase):
         fold_id = _ev_fold_id("Tool calls · 2", "b1")
         opened = _tool_cards_html(done, "b1", open_folds={fold_id})
         self.assertIn("▾ Tool calls · 2", opened)
-        self.assertIn("<p>– [Navigation] Search timeline [contains] &#x27;mutex&#x27;</p>", opened)
+        self.assertIn("<p>– [Navigation] Search timeline [contains] &quot;mutex&quot;</p>", opened)
         self.assertNotIn("query=mutex", opened)
         self.assertNotIn("(applied)", opened)
 
@@ -871,6 +872,92 @@ class AiPanelUiTests(unittest.TestCase):
             panel._mermaid_img_local_pos(pt)
             panel._try_mermaid_node_click(pt)
 
+    def test_wide_diagram_is_scaled_to_the_chat(self) -> None:
+        """In proportion, without a sideways scroll bar, and with its nodes
+        still where they are drawn."""
+        panel = self._panel()
+        panel.resize(420, 700)
+        panel.show()
+        src = "flowchart LR\nA[SM_46] --> B[SM_47]\nB --> C[Core_1]\nC --> D[late jump:12345]"
+        panel._append("assistant", f"```mermaid\n{src}\n```")
+        QApplication.processEvents()
+        log, seen = panel._log, {}
+        self.assertEqual(log.horizontalScrollBar().maximum(), 0)
+        got: list = []
+        panel._on_jump_link = lambda url: got.append(url.toString())
+        for y in range(0, log.viewport().height(), 3):
+            for x in range(0, log.viewport().width(), 3):
+                if panel._try_mermaid_node_click(QPoint(x, y)):
+                    r = seen.setdefault(got[-1], [x, y, x, y])
+                    r[:] = [min(r[0], x), min(r[1], y), max(r[2], x), max(r[3], y)]
+        self.assertEqual(sorted(seen), [
+            "btfhighlight:task/Core_1", "btfhighlight:task/SM_46",
+            "btfhighlight:task/SM_47", "btfjump:time/12345"])
+        # A node is 72 x 34 in the diagram.
+        x0, y0, x1, y1 = seen["btfhighlight:task/SM_46"]
+        self.assertLess(x1 - x0, 60)
+        self.assertAlmostEqual((x1 - x0) / (y1 - y0 + 1), 72 / 34, delta=0.5)
+
+    def test_tool_folds_open_in_both_themes(self) -> None:
+        """Qt has no <details>: the light chat needs a link to open one, too."""
+        from btf_viewer_pkg import ai_assistant as mod
+
+        tools = [{"name": "get_trace_overview", "arguments": {}, "status": "applied"}] * 2
+        labels = mod.evidence_panel_labels("English")
+        for dark in (True, False):
+            closed = [
+                mod._tool_cards_html(tools, "b1", light=not dark),
+                mod._tool_usage_summary_fold_html(tools, labels, is_dark=dark),
+            ]
+            for html_out in closed:
+                self.assertNotIn("<details", html_out)
+                self.assertIn("btffold:open/", html_out)
+                self.assertNotIn("×2", html_out)
+                self.assertIn("#2a2418" if dark else "#fff8e8", html_out)
+            fold_id = re.search(r"btffold:open/([^\"]+)", closed[1]).group(1)
+            opened = mod._tool_usage_summary_fold_html(
+                tools, labels, is_dark=dark, open_folds={fold_id})
+            self.assertIn("get_trace_overview ×2", opened)
+        # An exported page has the real thing.
+        page = mod._tool_cards_html(tools, "", light=True, page=True)
+        self.assertIn('<details class="ai-tool-fold">', page)
+
+    def test_chat_style_is_what_qt_follows(self) -> None:
+        """The prompt stands on the right, the line between turns is dim, and
+        a fold's title is not smaller than that of a fold inside it."""
+        from PySide6.QtGui import QFontInfo, QTextFormat, QTextTable
+
+        panel = self._panel()
+        panel.resize(420, 700)
+        panel.show()
+        panel._entries = [
+            ("user", "why?"),
+            ("assistant",
+             '<details class="ai-ev-fold ai-ev-fold-l1" open>\n<summary>Outer</summary>\nText\n'
+             '<details class="ai-ev-fold ai-ev-fold-l2">\n<summary>Inner</summary>\nx\n</details>\n</details>'),
+        ]
+        panel._refresh_log()
+        QApplication.processEvents()
+        doc = panel._log.document()
+        lay, size, x = doc.documentLayout(), {}, {}
+        rules = []
+        block = doc.begin()
+        while block.isValid():
+            it = block.begin()
+            while not it.atEnd():
+                text = it.fragment().text().strip("▸▾ ")
+                size[text] = QFontInfo(it.fragment().charFormat().font()).pixelSize()
+                x[text] = lay.blockBoundingRect(block).x()
+                it += 1
+            fmt = block.blockFormat()
+            if fmt.hasProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth):
+                rules.append(fmt.background().color().name())
+            block = block.next()
+        self.assertGreater(x["why?"], 0.18 * panel._log.viewport().width())
+        self.assertEqual(rules, ["#3a4658"])
+        self.assertEqual(size["Outer"], size["Text"])
+        self.assertLess(size["Inner"], size["Outer"])
+
     def test_mermaid_zoom_opens_from_chat_link(self) -> None:
         panel = self._panel()
         src = "graph LR\n  C0[Core_0] --> C1[Core_1]\n"
@@ -967,6 +1054,43 @@ class AiPanelUiTests(unittest.TestCase):
         self.assertIn('width="320"', panel._more_btn.toolTip())
         investigate = next(iter(panel._template_actions.values()))
         self.assertIn('width="320"', investigate.toolTip())
+
+    def test_saved_finding_is_recognised_when_investigated_again(self) -> None:
+        cfg = {"enabled": "true"}
+        panel = self._panel(
+            get_settings=lambda: dict(cfg),
+            on_save_settings=lambda values, **_kw: cfg.update(values))
+        result = {"ok": True, "data": {
+            "finding": {
+                "title": "Highest CPU consumers", "task": "Med[151]",
+                "evidence": [{"label": "peak", "time": 3200000.0}],
+            },
+            "historical_knowledge": {"ok": True, "message": "No historical match"},
+        }}
+        panel._update_evidence_from_tool_result("investigate", result)
+        with patch("btf_viewer_pkg.ai_assistant.QInputDialog.getText",
+                   return_value=("Audio stall on Old[9]", True)):
+            panel._save_user_knowledge()
+        panel._clear_evidence_log_entry()
+
+        panel._update_evidence_from_tool_result("investigate", result)
+        # The next step names no finding; the match must stay on screen.
+        panel._update_evidence_from_tool_result(
+            "challenge_conclusion", {"ok": True, "data": {"verdict": "holds"}})
+        said = "This resembles the Audio stall on Old[9] issue"
+        self.assertEqual(
+            panel._evidence_payload["historical_knowledge"]["message"], said)
+        self.assertIn(said, ai_entry_text(panel._entries[-1]))
+
+        # A workspace keeps it. An anonymized one must not: Old[9] is a task of
+        # another trace, which has no alias in this one.
+        panel._append("user", "why?")
+        panel._append("assistant", "because")
+        self.assertIn("Old[9]", json.dumps(panel.workspace_ai_case()))
+        shared = panel.workspace_ai_case(anonymize=True)
+        self.assertNotIn("Old[9]", json.dumps(shared))
+        self.assertIn("jump:3200000", json.dumps(shared))
+        self.assertIn("Old[9]", ai_entry_text(panel._entries[0]))
 
     def test_evidence_syncs_to_log_for_export(self) -> None:
         from btf_viewer_pkg.ai_assistant import format_ai_conversation_html
@@ -1271,6 +1395,58 @@ class AiPanelUiTests(unittest.TestCase):
         log = panel._log.toPlainText()
         self.assertIn("Critical path: Low[266]", log)
         self.assertIn("Inspect core-pair migrations", log)
+
+    def test_view_request_context_link_matches_web(self) -> None:
+        """Each assistant reply links to what its request sent (web .ai-view-context)."""
+        import time
+        from btf_viewer_pkg import ai_assistant as aa
+        ctx = {
+            "findings_text": "f", "scope": "C1–C2", "filters": ["Task: A"],
+            "findings": [{"title": "x"}, {"title": "y"}], "trace_time_unit": "us",
+        }
+        panel = self._panel(
+            get_context=lambda: dict(ctx),
+            get_settings=lambda: {"enabled": "true", "context_mode": "compact"},
+        )
+        app = QApplication.instance()
+        with patch.object(aa, "ai_chat_completion",
+                          return_value={"content": "Answer here.", "tool_calls": []}):
+            panel._send_query("why?", dict(ctx))
+            deadline = time.time() + 10
+            while panel._busy and time.time() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+        self.assertFalse(panel._busy)
+        idx = max(i for i, e in enumerate(panel._entries)
+                  if ai_entry_role(e) == "assistant")
+        snap = panel._entries[idx]["request_context"]
+        self.assertEqual(snap["mode"], "Compact")
+        self.assertEqual(snap["scope"], "C1–C2")
+        self.assertEqual(snap["filters"], ["Task: A"])
+        self.assertEqual(snap["finding_count"], 2)
+        self.assertEqual(snap["trace_time_unit"], "us")
+        self.assertEqual(snap["privacy"], panel._privacy_chip.text())
+        self.assertEqual(snap["endpoint"], panel._auth_chip.text())
+        html_doc = panel._log.toHtml()
+        self.assertIn(f"btfctx:view/{idx}", html_doc)
+        self.assertIn("View request context", panel._log.toPlainText())
+        # The user's own row carries no snapshot, so it gets no link.
+        self.assertNotIn("btfctx:view/0", html_doc)
+
+        shown = {}
+        with patch.object(aa.QMessageBox, "information",
+                          side_effect=lambda _p, title, body: shown.update(t=title, b=body)):
+            panel._on_jump_link(QUrl(f"btfctx:view/{idx}"))
+        self.assertEqual(shown["t"], "View request context")
+        self.assertEqual(shown["b"].splitlines()[:5], [
+            "Mode: Compact", "Language: English", "Scope: C1–C2",
+            "Filters: Task: A", "Findings: 2",
+        ])
+        panel._on_jump_link(QUrl("btfctx:view/0"))
+        self.assertEqual(panel._status.text(), "No request context recorded for this reply.")
+
+        panel.clear_conversation()
+        self.assertIsNone(panel._last_request_context)
 
     def test_empty_final_reply_without_rich_evidence_still_shows_wrap_up(self) -> None:
         """Tools + Evidence with a thin payload must not leave the AI log blank."""
@@ -1748,6 +1924,45 @@ class NotebookCollabBannerThemeTests(unittest.TestCase):
         light_html = panel._nb_collab_lbl.text()
         self.assertNotEqual(dark_html, light_html)
         self.assertIn("Why does it stall?", light_html)
+
+    def test_empty_page_follows_the_theme(self) -> None:
+        # The question buttons kept the light text of the dark theme.
+        panel = self._panel()
+        for dark in (True, False):
+            panel.apply_theme(dark)
+            text = _ai_chrome_colors(dark)["text"]
+            other = _ai_chrome_colors(not dark)["text"]
+            rows = panel._intent_groups.findChildren(QWidget, "aiIntentChipRow")
+            self.assertTrue(rows)
+            for w in rows + [panel._intent_groups, panel._intent_prompt]:
+                self.assertIn(text, w.styleSheet())
+                self.assertNotIn(other, w.styleSheet())
+        self.assertTrue(panel._intent_prompt.wordWrap())
+
+    def test_chips_are_separate_labels(self) -> None:
+        # As <span> elements they ran together ("Scope: C1–C23 evidence").
+        panel = self._panel()
+        name = "a_long_trace_file_name_" * 6 + ".btf"
+        panel.set_notebook_collab(
+            {"investigation_title": "Q", "status_label": "Open", "trace": name,
+             "scope": "C1–C2", "evidence_count": 3, "selected_count": 1,
+             "stale_warning": "R&D trace changed"})
+        chips = [
+            panel._nb_collab_chips.layout().itemAt(i).widget()
+            for i in range(panel._nb_collab_chips.layout().count())]
+        texts = [c.text() for c in chips]
+        self.assertEqual(
+            texts[:1] + texts[2:],
+            ["Open", "Scope: C1–C2", "3 evidence · 1 selected",
+             "\u26a0 R&D trace changed"])
+        self.assertIn("\u2026", texts[1])
+        self.assertIn("a_long_trace_file_name_", chips[1].toolTip())
+        panel._nb_collab_chips.layout().setGeometry(QRect(0, 0, 360, 200))
+        for a, b in zip(chips, chips[1:]):
+            self.assertFalse(a.geometry().intersects(b.geometry()))
+        # A second call replaces them.
+        panel.set_notebook_collab({"investigation_title": "Q", "status_label": "Open"})
+        self.assertEqual(panel._nb_collab_chips.layout().count(), 3)
 
 
 if __name__ == "__main__":

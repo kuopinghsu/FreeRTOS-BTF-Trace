@@ -280,6 +280,25 @@ class TraceCompareTests(unittest.TestCase):
         self.assertTrue(tables["response"])
         self.assertTrue(any(r[0] == "Worker[1]" for r in tables["response"]))
 
+        # A plain name stands for every task of that name.
+        for deadlines in ({"Worker": 150}, {"Worker": 1, "Worker[1]": 150}):
+            by_name = _build_trace_compare_rows(tr_a, tr_b, deadlines=deadlines)
+            self.assertEqual(by_name["summary"], tables["summary"], deadlines)
+            self.assertEqual(by_name["shared_patterns"], tables["shared_patterns"], deadlines)
+
+        # Deadlines are set in ns: 150 µs is met by the ns trace, missed in µs.
+        tr_a.time_scale = "us"
+        tables = _build_trace_compare_rows(
+            tr_a, tr_a, deadlines={"Worker[1]": 150_000})
+        dl_us = next(r for r in tables["summary"] if r[0] == "Deadline misses")
+        self.assertEqual(dl_us[1:3], dl[1:2] * 2)
+        tr_b.time_scale = "ns"
+        tr_a.time_scale = "ns"
+        tables = _build_trace_compare_rows(
+            tr_a, tr_b, deadlines={"Worker[1]": 150_000})
+        dl_ns = next(r for r in tables["summary"] if r[0] == "Deadline misses")
+        self.assertEqual(list(dl_ns[1:3]), [0, 0])
+
     def test_top_tasks_lookup_uses_full_dataset(self):
         tr_a = _mini_trace({
             "W[0]": [(0, 1000, "Core_0")],

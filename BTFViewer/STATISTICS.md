@@ -92,7 +92,7 @@ Samples are sorted before percentiles are selected. For example, p95 uses the sa
 
 **Small-sample notice.** BTFViewer uses the nearest-rank method shown above (the header tooltip of every p50/p95/p99 column states it). When a table contains rows with fewer than 20 samples (p95 and p99 equal Max) or 20–99 samples (p99 equals Max), a caption under the table reports how many rows are affected.
 
-**Trace resolution.** Execution Time and Off-CPU Gap show a note when a large share of samples are at or below one unit of the trace's display scale (`us` → 1 µs, `ms` → 1 ms) — the grid the exported timestamps sit on. When that share is high, percentiles near that value describe the timestamp grid rather than task behavior; use a finer capture clock or an instrumented Interval for those cases.
+**Trace resolution.** Execution Time and Off-CPU Gap show a note when at least 15% of samples are at or below the trace's timestamp grid. The grid is the largest step that every recorded slice boundary is a multiple of — for example 10 µs when every timestamp in a `us` trace ends in 0. A trace whose timestamps step by one native unit never shows the note. When the note appears, percentiles near the grid value describe the timestamp grid rather than task behavior; use a finer capture clock or an instrumented Interval for those cases.
 
 In task tables, **CPU%** normally means `task on-CPU time ÷ Scope wall-clock duration × 100`. IDLE and TICK tasks are omitted from user-task rankings, but they are not subtracted from the denominator. On a multicore system, CPU% values across tasks can therefore add to more than 100%.
 
@@ -129,8 +129,6 @@ Deterministic structural checks on the parsed event model, run after parsing and
 **How to use it.** Read the status first. On **Caution** or **Insufficient data**, expand each check for its time range, affected cores or tasks, and the list of metrics it limits — those sections show *Insufficient data* or a limitation notice instead of a number. A warning never suppresses a metric that can still be computed.
 
 **Metric availability.** Below the checks, each metric family is listed as *available*, *limited*, or *unavailable* for the current trace, with the reason — for example *unavailable — no TICK events* or *limited — create→first run only; no named resume events*. The same list appears in the HTML report and in the AI evidence package.
-
-<a id="statistics-task_health" name="statistics-task_health"></a>
 
 ## 1. OVERVIEW — overall condition
 
@@ -173,6 +171,7 @@ A large gap can come from tickless idle, a long critical section, CPU pressure, 
 
 ![Tick interval distribution chart — scatter and histogram of consecutive TICK gaps in example-8cores.btf.gz](../images/stats/stats-tick.svg)
 
+<a id="statistics-task_health" name="statistics-task_health"></a>
 ### Task Health
 
 **What it tells you**
@@ -243,7 +242,7 @@ Repeated events are more likely to represent a systematic condition than a singl
 
 ## 3. TIMING — task latency and variation
 
-These sections describe when a task runs, how long it runs, and how long it waits. The metrics observe different boundaries and should not be treated as interchangeable.
+These sections describe when a task runs, how long it runs, and how long it waits. Interrupt Latency is the exception: it measures timer interrupt entry per core and IRQ, not a task. The metrics observe different boundaries and should not be treated as interchangeable.
 
 ![Execution Time, Block Time, and Inter-Arrival Time on consecutive task slices](../images/slice-timing-metrics.png)
 
@@ -317,6 +316,47 @@ The ready point comes from a task create or STI resume event. Synchronization-ob
 The distribution for `SR0[271]` demonstrates a lifecycle task with create, suspend, and resume samples. Use it to distinguish a consistently slow dispatch path from a few isolated scheduling delays.
 
 ![Dispatch latency distribution for SR0[271] in example-8cores.btf.gz](../images/stats/stats-dispatch-sr0.svg)
+
+<a id="statistics-irq_latency" name="statistics-irq_latency"></a>
+### Interrupt Latency
+
+**What it tells you**
+
+Summarizes `interrupt_latency` STI samples by servicing core and IRQ. Each sample is the timer deadline-to-handler duration recorded by the target. It is not ISR execution time, task dispatch delay, or the interval between kernel tick hooks.
+
+The measurement is:
+
+```math
+L_{\mathrm{IRQ}} = T_{\mathrm{entry}} - T_{\mathrm{request}}
+```
+
+`T_request` is the programmed timer deadline. `T_entry` is sampled after context save and interrupt classification, and before the trace lock is taken. The stored duration therefore includes context-save and capture overhead, interrupt masking, scheduling or load delay, and timer delivery delay. It does not include the later serialized trace write.
+
+The bundled RV64 demo probe (`IRQ_LATENCY=1`; see `INTERRUPT_LATENCY.md` at the repository root) records these samples. On a single-core system, Core 0's machine timer both drives the FreeRTOS tick and supplies the latency sample. On SMP, each core measures its own timer latency against the shared counter. Only Core 0 increments the kernel tick; the other cores use independent measurement timers and return without requesting a scheduling switch.
+
+![Interrupt latency from the timer deadline to handler entry, with single-core and SMP timing](../images/stats/stats-irq-latency-model.svg)
+
+The figure is illustrative timing, not a benchmark result. Orange is the measured latency. Green is ISR processing after handler entry, which this statistic does not measure.
+
+Each sample is stored in the STI note:
+
+```text
+irq:<id> ticks:<elapsed> hz:<counter frequency>
+```
+
+The duration is `ticks * 1e9 / hz` nanoseconds. For the demo's 20 MHz timer, one tick is 50 ns. The duration is not derived from the STI marker timestamp. The marker is the later trace-write time, so a scope filter uses that marker. Click a row to open the histogram; click a plot point to jump to that sample marker.
+
+A compare that is already overdue measures deadline lateness, including catch-up, not the physical time a pending line has been asserted. Zero-duration samples are valid. A maximum is an observed maximum, not a guaranteed bound.
+
+**Columns.** Count, Min, Avg, p50, p95, p99, Max, and Jitter (`Max − Min`). Percentiles use nearest rank. Traces without these STI events show an empty section. Malformed `interrupt_latency` notes are excluded, and the section reports how many rows were dropped. Trace Health marks the metric limited or unavailable when notes cannot be parsed.
+
+![Interrupt Latency table for a 2-core IRQ_LATENCY capture](../images/stats/stats-irq-latency.svg)
+
+In this capture both cores share the same 2.95 us floor, while the tail and jitter differ. That pattern is a prompt to compare cores, then inspect the worst marker on the timeline. It is not, by itself, a worst-case interrupt-latency guarantee.
+
+**How to use it.** Compare cores and IRQs in the same scope. Read p95, p99, and Max before the average. Click a row to open that core and IRQ's histogram and scatter plot. A cluster near the floor with a sparse tail means most handlers entered promptly and a few were delayed. Click a plot point to jump to that sample marker. A high tail or a maximum longer than one tick usually means the handler ran late because interrupts were masked or the core was busy. Then check Trace Health and Scheduling Load. Do not subtract the sample from the marker timestamp to locate the request.
+
+![Core_0 IRQ 7 interrupt latency histogram for the 2-core capture](../images/stats/stats-irq-latency-core0.svg)
 
 <a id="statistics-block" name="statistics-block"></a>
 ### Off-CPU Gap
@@ -419,7 +459,7 @@ For each periodic task, how far every actual activation lands from a fitted idea
 
 **Calculation.** The period `T` is the p50 inter-arrival gap (the same value **Period / Jitter** calls "Expected"). The grid is `anchor + k·T`, anchored at the first activation in the current Scope. For activation `t`, the error is `min_k |t − (anchor + k·T)|` — the distance to the nearest grid point. The Min / Avg / Max / Jitter / σ / p50 / p95 / p99 columns summarise that error distribution, worst (largest Max) first. Needs at least three activations per task.
 
-**How to use it.** A near-zero row is a task locked to the schedule. A large Max with a small p50 is an occasional slip; a p50 that is itself large is steady phase drift — check the task's release path and any lower-priority work delaying it. Compare with **Dispatch / Scheduling Latency** (ready → running) and **Ready-Gap** to see whether the late release is the task itself or the scheduler. Click a row to open the activation-latency distribution and highlight the task on the timeline.
+**How to use it.** A near-zero row is a task locked to the schedule. A large Max with a small p50 is an occasional slip; a p50 that is itself large is steady phase drift — check the task's release path and any lower-priority work delaying it. Compare with **Dispatch / Scheduling Latency** (ready → running) and **Ready-Gap** to see whether the late release is the task itself or the scheduler. Click a row to open the fitted-deviation distribution and highlight the task on the timeline.
 
 <a id="statistics-ready_gap" name="statistics-ready_gap"></a>
 ### Ready-Gap (Starvation)
@@ -428,7 +468,7 @@ For each periodic task, how far every actual activation lands from a fitted idea
 
 Per task, the off-CPU time it spent while arguably able to run — a starvation view. Long or frequent ready-gaps mean the task wanted the CPU and did not get it.
 
-**Calculation.** Built on the same off-CPU gap classifier as **Switch Reason Breakdown**. Each gap between two consecutive slices of a task is labelled `preempted` (another task ran on its core), `blocked` (an STI take/recv ended the slice), `suspended` (STI suspend), `period_wait` (only IDLE ran), or `unknown`. Ready-Gap keeps the `preempted` / `blocked` / `unknown` gaps and drops `suspended` / `period_wait`, which are the task voluntarily off-CPU. Columns: gap count, Longest single gap, Total, Avg, p95, and **% preempt** — the preempted share of the total, so you can tell scheduling starvation (high %) from lock contention (low %). Sorted longest-gap first.
+**Calculation.** Built on the same off-CPU gap classifier as **Switch Reason Breakdown**. Each gap between two consecutive slices of a task is labelled `preempted` (another task ran on its core), `blocked` (an STI take/recv ended the slice), `suspended` (STI suspend), `period_wait` (IDLE covered at least 80% of the gap), or `unknown`. Ready-Gap keeps the `preempted` / `blocked` / `unknown` gaps and drops `suspended` / `period_wait`, which are the task voluntarily off-CPU. Columns: gap count, Longest single gap, Total, Avg, p95, and **% preempt** — the preempted share of the total, so you can tell scheduling starvation (high %) from lock contention (low %). Sorted longest-gap first.
 
 **How to use it.** Rank by Longest or Total. A high **% preempt** points at priority or affinity — cross-check **Preemption Chain Analysis** and task priorities. A low **% preempt** means the gap is mostly `blocked`; follow it into **Mutex / Semaphore** and **Waiter × Owner**. `blocked` here is a heuristic (STI take/recv near the slice end), not a kernel-recorded wait. Click a row to open the ready-gap distribution and highlight the task on the timeline.
 
@@ -608,11 +648,11 @@ This measures **temporal parallelism**. It differs from load balance: cores can 
 
 **What it tells you**
 
-For each task, why it went off-CPU on every context switch in the Scope: **Preempted** (another user task ran on its previous core during the gap — involuntary), **Blocked** (an STI `take` / `recv` on that core ended the slice), **Suspended** (an STI `suspend` for that task), **Period** (only IDLE ran for the whole gap — the task is between activations), or **Other** (no signal — partial coverage, a capture gap, or an unrecorded cause). **Preempt/s** is the involuntary rate, the number most worth ranking on.
+For each task, why it went off-CPU on every context switch in the Scope: **Preempted** (another user task ran on its previous core during the gap — involuntary), **Blocked** (an STI `take` / `recv` on that core ended the slice), **Suspended** (an STI `suspend` for that task), **Period** (no other user task ran and IDLE covered at least 80% of the gap — the task is between activations), or **Other** (no signal — partial coverage, a capture gap, or an unrecorded cause). **Preempt/s** is the involuntary rate, the number most worth ranking on.
 
 Involuntary preemption count is a first-order real-time metric; a high or rising value points to scheduling thrash, an over-tuned tick, or a lock convoy.
 
-**Calculation.** Each off-CPU gap between consecutive slices of a task is classified in that priority order using same-core slice overlap and STI events within ~50 native time units of the slice end. The result is a heuristic screen, not a kernel-recorded reason.
+**Calculation.** Each off-CPU gap between consecutive slices of a task gets the first reason that matches, checked in this order: Preempted, Suspended, Blocked, Period, Other. The checks use same-core slice overlap and STI events within ~50 native time units of the slice end. The result is a heuristic screen, not a kernel-recorded reason.
 
 **How to use it.** Rank by **Preempted** or **Preempt/s**. Click a row to highlight that task on the timeline. Confirm a high count against **Preemption Matrix** and **Preemption Chain Analysis** for the interfering tasks, and check task priorities. A high **Period** count is normal for a periodic task that sleeps between jobs.
 
@@ -640,7 +680,7 @@ Summarizes estimated mutex wait time by task, object, and previous owner. The es
 
 Because the trace does not expose the kernel wait queue, this is not an exact record of which task was blocked on the mutex. Use it to locate likely contention and confirm the episode on the timeline.
 
-**Calculation.** Completed holds are ordered by object. When a different task acquires the object after the previous holder, BTFViewer treats the transition as a possible handoff and estimates the waiting interval from the observable hold/acquire sequence. Results are aggregated by possible waiter, object, and previous owner.
+**Calculation.** Completed holds are ordered by object. When a different task acquires the object within 1 ms after the previous holder released it, BTFViewer treats the transition as a possible handoff and estimates the waiting interval from the observable hold/acquire sequence. Results are aggregated by possible waiter, object, and previous owner.
 
 **How to use it.** Rank by Total to find accumulated contention and by Max or tail values to find a severe episode. Check **Mutex / Semaphore** pairing quality first. Then use **Waiter × Owner**, **Priority Inheritance**, and the timeline. Click a row to open the wait-time distribution. Treat a value as an upper-level contention estimate, not an exact kernel block time.
 
@@ -655,7 +695,7 @@ Shows an estimated handoff matrix. The next distinct task to acquire a mutex is 
 
 Large or frequent cells identify task pairs worth investigating. They do not prove a direct waiter–owner relationship when other unrecorded events occur between acquisitions.
 
-**Calculation.** Rows are possible waiters and columns are previous owners. The next distinct acquirer after a completed hold contributes to the corresponding cell. Re-acquisition by the same task does not establish a cross-task handoff.
+**Calculation.** Rows are possible waiters and columns are previous owners. The next distinct acquirer within 1 ms after a completed hold contributes to the corresponding cell. Re-acquisition by the same task does not establish a cross-task handoff.
 
 **How to use it.** A large cell shows a repeated relationship around one object or set of objects. Open the longest handoff, confirm that the tasks access the same object, and check whether priority and timing support the waiter–owner interpretation.
 
@@ -672,7 +712,7 @@ Common issues include an unmatched take, an orphan give, deletion while held, or
 
 **Span kinds.** The **Kind** column shows what each object's hold-time samples measure, because the same pairing means different things per object type: `mutex · hold` (take→give by the holder), `sem · take→give`, `sem · give→take` (a signal/wait span — the give came first), and `queue · send→recv`. Compare hold times only between rows of the same span kind.
 
-**What is left out.** A mutex give by a task other than the taker, a span that crosses the cursor window, and the kernel's own give right after `create` (within 1 µs) are not counted as hold-time samples; the caption under the table gives the counts. When the same handle is deleted and created again, the earlier lifetime keeps its own row marked `(gen N)` so pairing and hold times never mix two objects.
+**What is left out.** A mutex give by a task other than the taker, a span that crosses the cursor window, and the kernel's own give right after `create` (for a mutex, its first give before any take, however late the trace records it; for a semaphore, a give within 1 µs of `create`) are not counted as hold-time samples; the caption under the table gives the counts. When the same handle is deleted and created again, the earlier lifetime keeps its own row marked `(gen N)` so pairing and hold times never mix two objects.
 
 **Columns.** Alongside `Avg hold`, the table reports **p95 hold** / **p99 hold** — the tail of the hold-duration distribution, so one pathological hold shows even when the average looks fine. **Overlap** (formerly *Waiters*) is the number of distinct tasks that took the object while an earlier take was still open; **MaxNest** is the deepest set of simultaneously-open takes seen. Both are computed over the whole trace, not the current Scope. STI `take` events mark acquisition, not the start of waiting, so an overlap means recursion or a missing `give` — it is not a contention count. Use **Mutex Blocking** for waiting time.
 
@@ -850,6 +890,8 @@ Only recorded STI lifecycle events are shown. An absent event may mean the event
 
 Compares observed slice durations and CPU shares with per-task thresholds configured in **Settings → Display**.
 
+Enter each deadline on its own line as `TaskName=nanoseconds`. A plain name such as `Runner` applies to every task with that name. A name with an ID, such as `Runner[1]`, applies to that task only and takes precedence.
+
 - A **deadline violation** means an observed slice exceeded its configured duration threshold.
 - A **CPU budget violation** means the task's CPU share exceeded its configured limit in the current Scope.
 
@@ -866,12 +908,13 @@ The table below identifies the strongest dependencies. “Requires” describes 
 | Statistic | Requires | Confirm with |
 |---|---|---|
 | Core Utilization | Per-core slices and Scope duration | Core Time Breakdown, Task × Core, Core Time |
-| Trace Health | TICK events | Core Breakdown, Timeline |
+| Trace Health (TICK) | TICK events | Core Breakdown, Timeline |
 | Task Health | Several timing and scheduling statistics | The component section selected by the score |
 | Anomalies / Worst / Patterns | Derived sample sets | Timeline and the named source statistic |
 | Response Time | Consecutive task slices | Execution, Blocking, Dispatch, Interval |
 | Execution Time | Slice start/end | Distribution, Interval, Tags |
 | Dispatch Latency | Ready STI/create plus switch-in | Preemption, Core Time, Timeline |
+| Interrupt Latency | `interrupt_latency` STI notes with ticks and Hz | Trace Health Check, Scheduling Load, Timeline |
 | Off-CPU Gap | Consecutive task slices | Preemption, Mutex Blocking, Period |
 | Critical Path | Response windows and overlapping evidence | Execution, Blocking, Preemption, Migration |
 | Period / Inter-arrival | Consecutive activation starts | Unified Jitter, Deadline, Core Time |
@@ -896,7 +939,7 @@ The following workflows show how statistics should be combined. They are not rig
 
 The Statistics tab is available in the right-side panel. Its header shows **Full Trace** or the active **C1–Cn** cursor range. When a task, core, or migration filter is active, the panel shows a **Filtered** indicator. Scope and filters apply to the calculated samples, so they must be checked before any value is interpreted.
 
-Place at least two cursors and enable **Limit to C1–Cn** to recalculate Statistics and Analysis Findings for that time range. The toolbar **C1–Cn** chip (before the right-hand icons) uses the Statistics Scope colour when Limit is on and the muted Detail colour when it is off. Click it to toggle. Clear the cursor range to return to Full Trace. Restricting the range is useful for separating start-up, steady-state, overload, and recovery phases.
+Place at least two cursors and enable **Limit to C1–Cn** to recalculate Statistics and Analysis Findings for that time range. While Limit is on, a **C1–Cn** chip appears on the toolbar (before the right-hand icons); click it to turn Limit off. Clear the cursor range to return to Full Trace. Restricting the range is useful for separating start-up, steady-state, overload, and recovery phases.
 
 | Control | Action |
 |---|---|
@@ -979,6 +1022,8 @@ Toolbar **Analysis** provides a heuristic inbox for the current Scope. It stays 
 - The list is **ranked** by severity, then magnitude, evidence duration, and evidence quality.
 - When no rule fires the list shows **No findings under the current rules** — this is not a clean bill of health.
 
+The rules cover load balance, top CPU tasks, execution-time maxima and p95 overruns, off-CPU gaps and wake-up outliers, priority inversion, migration thrashing and bursts, period instability, deadlines, TICK health and missed ticks, interrupt latency, long gaps, and synchronization issues. A good or moderate load balance still produces an informational finding, so the load-balance score, population standard deviation, and Gini coefficient stay visible.
+
 <a id="analysis-context-strip" name="analysis-context-strip"></a>
 ### Analysis Context strip
 
@@ -996,7 +1041,7 @@ Use a finding to select the next measurement, not as the conclusion. Confirm the
 ### Workflow A — first review of an unfamiliar trace
 
 1. Set the Scope to a meaningful workload phase.
-2. Open **Trace Health** and confirm that the captured TICK pattern and gaps are plausible.
+2. Check the **Trace Health Check** status, then open **Trace Health (TICK)** and confirm that the captured TICK pattern and gaps are plausible.
 3. Check **Core Utilization**, **Core Time Breakdown**, and **Concurrent Core Active Distribution** for overall load and missing time.
 4. Use **Timeline Anomalies**, **Worst Events**, and **Task Health** to choose a task or time range.
 5. Inspect the relevant **Execution**, **Blocking**, **Response**, or **Period** distribution.
@@ -1050,7 +1095,7 @@ Use a finding to select the next measurement, not as the conclusion. Confirm the
 
 ## Advanced analysis tutorials
 
-The following tutorials provide practical investigation sequences that complement the per-section reference below.
+The following tutorials provide practical investigation sequences that complement the per-section reference above.
 
 ### Migration investigation
 
@@ -1245,7 +1290,7 @@ The `<section-id>` is the same identifier used by the Statistics panel. English 
 |---|---|
 | **OVERVIEW** | `cores`, `health`, `task_health` |
 | **TRIAGE** | `anomalies`, `worst`, `patterns` |
-| **TIMING** | `response`, `exec`, `dispatch`, `block`, `crit_path`, `period`, `jitter`, `inter`, `activation`, `ready_gap` |
+| **TIMING** | `response`, `exec`, `dispatch`, `irq_latency`, `block`, `crit_path`, `period`, `jitter`, `inter`, `activation`, `ready_gap` |
 | **SCHED** | `task_core`, `core_time`, `migrations`, `core_pairs`, `affinity`, `preempt_matrix`, `preemption`, `priority`, `concurrency`, `switch_reason`, `sched_load` |
 | **SYNC** | `mutex_block`, `wait_owner`, `sync`, `queue`, `sync_level` |
 | **DETAIL** | `core_breakdown`, `idle`, `switch_overhead`, `tasks`, `distrib`, `intervals`, `tags`, `lifecycle`, `deadline` |

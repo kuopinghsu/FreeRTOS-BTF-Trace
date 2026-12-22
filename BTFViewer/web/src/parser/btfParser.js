@@ -192,9 +192,9 @@ export async function parseBtf(text, progressCallback, { includeUxEvents = true 
         const parts = line.split(',')
         // Re-join excess fields into the note slot so commas within notes are preserved.
         if (parts.length > 8) parts[7] = parts.splice(7).join(',')
-        if (parts.length < 7) {
-          skippedLines++
-        } else {
+        // Short lines are ignored without counting, as desktop does; only an
+        // unparseable timestamp counts as a skipped line.
+        if (parts.length >= 7) {
           const t = tryParseBtfInt(parts[0])
           // Hex beyond 2^53 parses to a rounded (unsafe) number; decimal to null.
           const unsafe = t == null ? isUnsafeBtfInt(parts[0]) : !Number.isSafeInteger(t)
@@ -524,7 +524,7 @@ export async function parseBtf(text, progressCallback, { includeUxEvents = true 
     syncObjects,
     syncIssues,
     hasSyncObjectInstrumentation,
-  } = buildSyncObjectData(stiEvents, coreSegs, mkRepr, timeMax, coreSegStarts)
+  } = buildSyncObjectData(stiEvents, coreSegs, mkRepr, timeMax, coreSegStarts, timeScale)
 
   // -----------------------------------------------------------------------
   // Phase 4 – 1M-event performance pre-processing (LOD + bisect arrays)

@@ -27,7 +27,8 @@ STATS_TOC_GROUPS = (
     )),
     ("Timing, Latency and Jitter", (
         "Investigate Anomalies", "Execution Time Per Slice",
-        "Off-CPU Gap", "Dispatch / Scheduling Latency", "Inter-Arrival Time",
+        "Off-CPU Gap", "Dispatch / Scheduling Latency", "Interrupt Latency",
+        "Inter-Arrival Time",
         "Fitted Periodic Deviation", "Ready-Gap (Starvation)",
         "Period / Jitter", "Response Time", "Unified Jitter",
     )),
@@ -503,8 +504,12 @@ def evidence_refs_from_findings(
     *,
     format_ns=None,
     limit: int = 12,
+    clip: bool = True,
 ) -> list:
-    """Build ``{label, time_text}`` refs from Analysis Findings for HTML export."""
+    """Build ``{label, time_text}`` refs from Analysis Findings for HTML export.
+
+    ``clip=False`` keeps long evidence text whole, so that a report being
+    anonymized never holds part of a task name (see also the chart builders)."""
     out: list = []
     for f in findings or []:
         if not isinstance(f, dict):
@@ -534,7 +539,7 @@ def evidence_refs_from_findings(
         if not time_text:
             et = str(f.get("evidence_text") or "").strip()
             if et:
-                time_text = et[:160]
+                time_text = et[:160] if clip else et
         if not time_text:
             continue
         out.append({"label": label, "time_text": time_text})
@@ -1044,6 +1049,7 @@ def html_matrix_heatmap(
     tooltip_sep: str = "→",
     max_value_override: Optional[float] = None,
     extra_col: Optional[tuple] = None,
+    clip: bool = True,
 ) -> str:
     """CSS-grid heat matrix with fixed heat-0..heat-5 classes (not inline
     SVG rgb() fills - see _heat_bin). A cell value of ``None`` renders as a
@@ -1053,7 +1059,8 @@ def html_matrix_heatmap(
     ``extra_col``, if given, is ``(label, values, unit)``: one additional
     trailing column rendered as a plain (non heat-colored) value per row —
     e.g. a derived per-sample "Spread" figure that shouldn't be confused
-    with the matrix's own heat-scaled readings."""
+    with the matrix's own heat-scaled readings. ``clip=False`` keeps row
+    labels whole, for a report whose task names are replaced afterwards."""
     rows = list(row_labels or [])
     cols = list(col_labels or [])
     if not rows or not cols:
@@ -1097,7 +1104,7 @@ def html_matrix_heatmap(
     for i, row in enumerate(rows):
         row_s = str(row)
         parts.append(
-            f'<div class="heat-grid-rowlabel" title="{_esc(row_s)}">{_esc(row_s[:16])}</div>'
+            f'<div class="heat-grid-rowlabel" title="{_esc(row_s)}">{_esc(row_s[:16] if clip else row_s)}</div>'
         )
         line = cells[i] if i < len(cells) else []
         for j, col in enumerate(cols):
@@ -1158,7 +1165,10 @@ def html_percentile_bars(
     *,
     title: str = "Response P50–P99",
     width: int = 640,
+    clip: bool = True,
 ) -> str:
+    """Response interval bars. ``clip=False`` keeps task labels whole, for a
+    report whose task names are replaced afterwards."""
     items = [r for r in (rows or []) if isinstance(r, dict)][:12]
     if not items:
         return ""
@@ -1182,7 +1192,8 @@ def html_percentile_bars(
     ]
     for i, r in enumerate(items):
         y = header + i * row_h
-        lab = _esc(str(r.get("task") or "")[:16])
+        task = str(r.get("task") or "")
+        lab = _esc(task[:16] if clip else task)
         p50 = float(r.get("p50_ns") or 0)
         p95 = float(r.get("p95_ns") or 0)
         p99 = float(r.get("p99_ns") or 0)
@@ -1202,11 +1213,13 @@ def html_percentile_bars(
     return "".join(parts)
 
 
-def html_health_bars(rows: Sequence[dict], *, width: int = 640) -> str:
+def html_health_bars(rows: Sequence[dict], *, width: int = 640,
+                     clip: bool = True) -> str:
     """Task Health score bars. The score is a 0-100 magnitude, so it uses the
     shared quantitative bar component (``--data-bar``) like every other bar in
     the report; the per-metric deductions stay in the trailing text and the
-    table below."""
+    table below. ``clip=False`` keeps task labels whole, for a report whose
+    task names are replaced afterwards."""
     items = [r for r in (rows or []) if isinstance(r, dict)]
     items = sorted(items, key=lambda r: int(r.get("score") or 0))[:16]
     if not items:
@@ -1220,7 +1233,7 @@ def html_health_bars(rows: Sequence[dict], *, width: int = 640) -> str:
         task = str(r.get("task") or "")
         parts.append(
             f'<div class="pct-bar" title="{_esc(task)}: score {score}/100 · {_esc(reason)}">'
-            f'<span class="lab">{_esc(task[:18])}</span>'
+            f'<span class="lab">{_esc(task[:18] if clip else task)}</span>'
             f'<div class="track"><div class="fill" style="width:{score}%"></div></div>'
             f'<span>{score} · {_esc(reason)}</span></div>'
         )

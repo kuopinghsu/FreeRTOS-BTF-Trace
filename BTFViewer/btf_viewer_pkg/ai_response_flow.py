@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Sequence, Set, Tuple
 
 from .ai_tool_usage import record_tool_usage, summarize_tool_usage
+from .ai_tools import tool_mutates_gui
 
 
 def format_elapsed_seconds(s: Any) -> str:
@@ -87,6 +88,42 @@ def _tools(entry: Any) -> List[Dict[str, Any]]:
         if isinstance(raw, list):
             return [t for t in raw if isinstance(t, dict)]
     return []
+
+
+def last_answer_batch_ids(entries: Sequence[Any]) -> List[str]:
+    """The tool batches since the last question."""
+    ids: List[str] = []
+    for entry in reversed(entries):
+        if _role(entry) == "user":
+            break
+        batch_id = str(entry.get("batch_id") or "") if isinstance(entry, dict) else ""
+        if batch_id:
+            ids.insert(0, batch_id)
+    return ids
+
+
+def applied_gui_tools(entries: Sequence[Any], batch_ids: Sequence[str]) -> List[Dict[str, Any]]:
+    """What these batches did to the window and "Undo" can take back."""
+    return [
+        t for entry in entries
+        if isinstance(entry, dict) and entry.get("batch_id") in batch_ids
+        for t in _tools(entry)
+        if t.get("status") == "applied" and tool_mutates_gui(str(t.get("name") or ""))
+    ]
+
+
+def take_back(now: Sequence[Any], steps: Sequence[Tuple[Sequence[Any], Sequence[Any]]]) -> List[Any]:
+    """*now* (cursors or marks) without what an answer did to them. *steps*:
+    the same list before and after each of its batches. What the user changed
+    in between or later stays."""
+    now = list(now)
+    for before, after in reversed(steps):
+        if before != after:
+            now = (
+                [x for x in before if x in now or x not in after]
+                + [x for x in now if x not in before and x not in after]
+            )
+    return now
 
 
 def plan_query_blocks(

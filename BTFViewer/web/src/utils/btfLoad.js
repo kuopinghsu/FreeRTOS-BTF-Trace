@@ -109,7 +109,10 @@ export function listZipBtfMembers(names) {
     const da = (a.match(/[/\\]/g) || []).length
     const db = (b.match(/[/\\]/g) || []).length
     if (da !== db) return da - db
-    return a.toLowerCase().localeCompare(b.toLowerCase())
+    // Code-point order, as desktop sorted(key=str.lower).
+    const x = a.toLowerCase()
+    const y = b.toLowerCase()
+    return x < y ? -1 : (x > y ? 1 : 0)
   })
 }
 

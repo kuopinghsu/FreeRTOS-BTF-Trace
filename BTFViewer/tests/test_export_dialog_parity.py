@@ -102,8 +102,8 @@ class ExportDialogParityTests(unittest.TestCase):
         self.assertIn("anonymize=anon", MW)          # desktop _on_export
         self.assertIn("anonymize: anon", APP)        # web onExportRun
         # Same shared Task-N helper drives both.
-        self.assertIn("build_task_alias_map", MW)
-        self.assertIn("buildTaskAliasMap", APP)
+        self.assertIn("trace_task_alias_map", MW)
+        self.assertIn("traceTaskAliasMap", APP)
 
     def test_desktop_dialog_matches_web_style(self):
         # Fixed 460px width, theme-aware colours (light + dark), and a hover

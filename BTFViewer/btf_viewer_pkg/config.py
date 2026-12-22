@@ -437,7 +437,7 @@ WORKSPACE_PRESETS = {
     ),
     # Timing / latency path (response, execution, ready, period).
     "preset-latency": (
-        "response", "exec", "dispatch", "block",
+        "response", "exec", "dispatch", "irq_latency", "block",
         "period", "jitter", "activation", "ready_gap", "crit_path",
     ),
     # Multicore / migration focus.
@@ -753,6 +753,7 @@ STATS_PINNABLE_SECTIONS: Tuple[str, ...] = (
     "response",
     "exec",
     "dispatch",
+    "irq_latency",
     "block",
     "crit_path",
     "period",
@@ -802,6 +803,7 @@ STATS_SECTION_TITLES: Dict[str, str] = {
     "response": "Response Time",
     "exec": "Execution Time Per Slice",
     "dispatch": "Dispatch / Scheduling Latency",
+    "irq_latency": "Interrupt Latency",
     "block": "Off-CPU Gap",
     "crit_path": "Critical Path",
     "period": "Period / Jitter",
@@ -929,6 +931,7 @@ STATS_SECTION_CATEGORY: Dict[str, str] = {
     "response": "TIMING",
     "exec": "TIMING",
     "dispatch": "TIMING",
+    "irq_latency": "TIMING",
     "block": "TIMING",
     "crit_path": "TIMING",
     "period": "TIMING",
@@ -1078,6 +1081,7 @@ FINDING_SECTION_MAP: dict = {
     "sync_issues": "sync",
     "migration_burst_anomaly": "migrations",
     "wcet_anomaly": "exec",
+    "irq_latency": "irq_latency",
 }
 
 # One-line (or short paragraph) help shown under every Statistics section
@@ -1213,6 +1217,12 @@ STATS_SECTION_HELP: dict[str, str] = {
     "dispatch": (
         "Ready time from STI resume / create; dispatch = next switch-in. "
         "Sync-object wakes are not attributed (no woken-task id in BTF)."
+    ),
+    "irq_latency": (
+        "Timer deadline-to-handler latency from interrupt_latency STI samples, "
+        "grouped by servicing core and IRQ. Duration comes from the note ticks "
+        "and Hz, not from the later trace-write marker. Click a row to open "
+        "the histogram; click a plot point to jump to that sample marker."
     ),
     "inter": (
         "Time between successive activations of the same task. Click the "
@@ -1406,6 +1416,7 @@ def default_section_table_heights() -> Dict[str, int]:
         "sync_issues": STATS_TABLE_MIG_DEFAULT_H,
         "health": STATS_TABLE_DEFAULT_H,
         "dispatch": STATS_TABLE_DEFAULT_H,
+        "irq_latency": STATS_TABLE_DEFAULT_H,
         "switch_overhead": STATS_TABLE_DEFAULT_H,
         "concurrency": STATS_TABLE_DEFAULT_H,
         "switch_reason": STATS_TABLE_DEFAULT_H,
@@ -1757,8 +1768,7 @@ def _svg_icon(path_data: str, color: str = "#9E9E9E", size: int = 16) -> "QIcon"
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" '
         f'viewBox="0 0 16 16"><path fill="{color}" fill-rule="evenodd" d="{path_data}"/></svg>'
     )
-    pm, _ = rasterize_svg_pixmap(svg, dest_w=size, dest_h=size)
-    return QIcon(pm)
+    return QIcon(_screen_svg_pixmap(svg, size))
 
 def _svg_icon_checked(path_data: str, off: str = "#b0b0cc", on: str = "#e3f2fd",
                       size: int = 16) -> "QIcon":
@@ -1780,8 +1790,7 @@ def _svg_icon_markup(inner: str, size: int = 16) -> "QIcon":
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" '
         f'viewBox="0 0 16 16">{inner}</svg>'
     )
-    pm, _ = rasterize_svg_pixmap(svg, dest_w=size, dest_h=size)
-    return QIcon(pm)
+    return QIcon(_screen_svg_pixmap(svg, size))
 
 
 def _screen_raster_ratio() -> float:
@@ -1794,6 +1803,17 @@ def _screen_raster_ratio() -> float:
         r = 1.0
     # Bitmap headroom even on 1x displays; cap so 3x screens don't over-allocate.
     return max(2.0, min(3.0, r if r > 0 else 1.0))
+
+
+def _screen_svg_pixmap(svg: str, size: int) -> QPixmap:
+    """*svg* as a pixmap of *size* logical pixels, with all the pixels that a
+    HiDPI screen has for it."""
+    ratio = _screen_raster_ratio()
+    px = max(1, int(round(size * ratio)))
+    pm, _ = rasterize_svg_pixmap(svg, dest_w=px, dest_h=px)
+    if not pm.isNull():
+        pm.setDevicePixelRatio(ratio)
+    return pm
 
 
 def _rail_glyph_icon(

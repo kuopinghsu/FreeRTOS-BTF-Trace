@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="456" viewBox="0 0 760 456">
+  <title>Interrupt latency measurement model</title>
+  <desc>Illustrative timer deadline-to-handler timing for single-core and SMP. Not a benchmark result.</desc>
+  <rect width="760" height="456" fill="#1e1e1e"/>
+  <text x="24" y="28" fill="#cccccc" font-family="ui-sans-serif, system-ui, sans-serif" font-size="15">Interrupt latency measurement model</text>
+  <text x="24" y="48" fill="#9a9a9a" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Illustrative timing, not a benchmark result. L_IRQ = T_entry − T_request</text>
+
+  <!-- Measurement window -->
+  <rect x="48" y="78" width="664" height="36" rx="4" fill="#64748b" opacity="0.25"/>
+  <rect x="168" y="78" width="250" height="36" rx="3" fill="#d97706" opacity="0.85"/>
+  <rect x="418" y="78" width="250" height="36" rx="3" fill="#16a34a" opacity="0.7"/>
+  <line x1="168" y1="68" x2="168" y2="168" stroke="#d4d4d4" stroke-dasharray="4 3" opacity="0.7"/>
+  <line x1="418" y1="68" x2="418" y2="168" stroke="#d4d4d4" stroke-dasharray="4 3" opacity="0.7"/>
+  <text x="168" y="186" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" text-anchor="middle">IRQ deadline</text>
+  <text x="418" y="186" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" text-anchor="middle">Handler entry</text>
+  <text x="293" y="101" fill="#1e1e1e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="700" text-anchor="middle">Interrupt latency</text>
+  <text x="543" y="101" fill="#1e1e1e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" text-anchor="middle">ISR processing</text>
+  <path d="M168 140 H418 M176 134 L168 140 L176 146 M410 134 L418 140 L410 146" stroke="#d97706" stroke-width="2" fill="none"/>
+
+  <!-- Single-core sequence -->
+  <text x="24" y="222" fill="#9cdcfe" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13">Single-core</text>
+  <text x="24" y="258" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">Core 0</text>
+  <rect x="88" y="236" width="180" height="32" rx="3" fill="#64748b"/>
+  <rect x="268" y="236" width="110" height="32" rx="3" fill="#d97706"/>
+  <rect x="378" y="236" width="110" height="32" rx="3" fill="#16803c"/>
+  <rect x="488" y="236" width="180" height="32" rx="3" fill="#64748b"/>
+  <text x="178" y="257" fill="#ffffff" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" text-anchor="middle">Running task</text>
+  <text x="323" y="257" fill="#ffffff" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" text-anchor="middle">Latency</text>
+  <text x="433" y="257" fill="#ffffff" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" text-anchor="middle">ISR</text>
+  <text x="578" y="257" fill="#ffffff" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" text-anchor="middle">Task</text>
+
+  <!-- SMP -->
+  <text x="24" y="300" fill="#9cdcfe" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13">SMP — each core measures its own timer latency on the shared mtime counter</text>
+  <text x="24" y="328" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">Core 0</text>
+  <rect x="88" y="312" width="620" height="22" rx="3" fill="#64748b" opacity="0.28"/>
+  <rect x="250" y="312" width="36" height="22" fill="#d97706" opacity="0.9"/>
+  <rect x="286" y="312" width="54" height="22" rx="2" fill="#16a34a" opacity="0.85"/>
+  <text x="24" y="356" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">Core 1</text>
+  <rect x="88" y="340" width="620" height="22" rx="3" fill="#64748b" opacity="0.28"/>
+  <rect x="250" y="340" width="78" height="22" fill="#d97706" opacity="0.9"/>
+  <rect x="328" y="340" width="54" height="22" rx="2" fill="#16a34a" opacity="0.85"/>
+  <text x="24" y="384" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">Core 2</text>
+  <rect x="88" y="368" width="620" height="22" rx="3" fill="#64748b" opacity="0.28"/>
+  <rect x="250" y="368" width="24" height="22" fill="#d97706" opacity="0.9"/>
+  <rect x="274" y="368" width="54" height="22" rx="2" fill="#16a34a" opacity="0.85"/>
+  <text x="24" y="412" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">Core 3</text>
+  <rect x="88" y="396" width="620" height="22" rx="3" fill="#64748b" opacity="0.28"/>
+  <rect x="250" y="396" width="112" height="22" fill="#d97706" opacity="0.9"/>
+  <rect x="362" y="396" width="54" height="22" rx="2" fill="#16a34a" opacity="0.85"/>
+  <line x1="250" y1="306" x2="250" y2="428" stroke="#d4d4d4" stroke-dasharray="4 3" opacity="0.7"/>
+  <text x="250" y="446" fill="#d4d4d4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11" text-anchor="middle">Timer deadline</text>
+</svg>

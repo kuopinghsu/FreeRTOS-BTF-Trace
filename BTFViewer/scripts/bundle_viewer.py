@@ -176,6 +176,7 @@ import configparser
 import csv
 import datetime
 import functools
+import gc
 import hashlib
 import hmac
 import html
@@ -195,6 +196,8 @@ import shutil
 import subprocess
 import tempfile
 import traceback
+import weakref
+import signal
 import urllib.error
 import urllib.parse
 import urllib.request

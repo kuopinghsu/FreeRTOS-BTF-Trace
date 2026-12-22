@@ -273,6 +273,19 @@ export const SWITCH_OVERHEAD_SORT_ACCESSORS = {
   pct: r => r.pctOfCore,
 }
 
+export const IRQ_LATENCY_SORT_ACCESSORS = {
+  core: r => String(r.core || '').toLowerCase(),
+  irq: r => r.irq,
+  count: r => r.count,
+  min: r => r.minNs,
+  avg: r => r.avgNs,
+  p50: r => r.p50Ns,
+  p95: r => r.p95Ns,
+  p99: r => r.p99Ns,
+  max: r => r.maxNs,
+  jitter: r => r.jitterNs,
+}
+
 export const DISPATCH_SORT_ACCESSORS = {
   task: r => r.label.toLowerCase(),
   activations: r => r.activations,

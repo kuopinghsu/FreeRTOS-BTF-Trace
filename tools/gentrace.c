@@ -637,6 +637,11 @@ int genbtf(
                         "trigger",
                         event->param1);
                 break;
+            case TRACE_EVENT_INTERRUPT_LATENCY:
+                fprintf(fout, "%" PRIu64 ",Core_%d,0,STI,interrupt_latency,0,trigger,irq:%" PRIu32 " ticks:%" PRIu32 " hz:%" PRIu32 "\n",
+                        current_time, coreid, event->param1, event->param2,
+                        trace_data->h.core_clock);
+                break;
             case TRACE_EVENT_INTERVAL_START:
                 fprintf(fout, "%" PRIu64 ",Core_%d,0,STI,%s,0,%s,%d tid:%d\n",
                         current_time,

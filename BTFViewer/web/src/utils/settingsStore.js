@@ -66,6 +66,8 @@ const AI_BASELINE_KEY = 'btf-viewer-ai-baseline-v1'
 const AI_USER_TEMPLATES_KEY = 'btf-viewer-ai-user-templates-v1'
 const AI_USER_KNOWLEDGE_KEY = 'btf-viewer-ai-user-knowledge-v1'
 const AI_SPLIT_BOTTOM_KEY = 'btf-viewer-ai-split-bottom-v1'
+export const AI_EXPERIMENT_OUTCOMES_KEY = 'btf-experiment-outcomes'
+export const AI_INVESTIGATION_MEMORY_KEY = 'btf-investigation-memory'
 // Dynamic AI template row history — ids/counts only, never prompts or trace data.
 // Desktop mirrors these under `[ai] recent_templates` / `[ai] template_usage`.
 const AI_RECENT_TEMPLATES_KEY = 'btf.ai.recentTemplates'
@@ -434,7 +436,8 @@ export function clearAiTemplateHistory() {
 /**
  * Wipe every BTFViewer-owned AI personalization/history key that lives
  * outside the main settings object (btf-viewer-settings-v1): baseline
- * profile, user templates/knowledge, split position, and template MRU/usage.
+ * profile, user templates/knowledge, recorded experiments, investigation
+ * memory, split position, and template MRU/usage.
  * Called by Reset to Defaults. Never touches unrelated localStorage entries.
  * Keep in sync with Desktop's `clear_section("ai")` +
  * `_clear_template_history()` / `_restore_ai_split()` in mainwindow.py.
@@ -445,6 +448,8 @@ export function clearAiPersistentState() {
     localStorage.removeItem(AI_USER_TEMPLATES_KEY)
     localStorage.removeItem(AI_USER_KNOWLEDGE_KEY)
     localStorage.removeItem(AI_SPLIT_BOTTOM_KEY)
+    localStorage.removeItem(AI_EXPERIMENT_OUTCOMES_KEY)
+    localStorage.removeItem(AI_INVESTIGATION_MEMORY_KEY)
   } catch {
     /* quota / private mode */
   }

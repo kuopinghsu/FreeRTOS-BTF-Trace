@@ -23,13 +23,14 @@
       </div>
       <div class="jump-body">
         <label class="jump-label">
-          Time (same format as ruler, e.g. {{ example }})
+          {{ JUMP_TIME_LABEL }}
         </label>
         <input
           ref="inputRef"
           v-model="text"
           class="jump-input"
           type="text"
+          :placeholder="JUMP_TIME_PLACEHOLDER"
           @keydown.enter.prevent="onJump"
         >
         <div
@@ -37,6 +38,9 @@
           class="jump-error"
         >
           {{ error }}
+        </div>
+        <div class="jump-range">
+          Trace range: {{ rangeLo }} → {{ rangeHi }}
         </div>
         <div class="jump-quick">
           <button
@@ -77,7 +81,10 @@
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
-import { formatTime } from '../utils/timeFormat.js'
+import { formatTimeFixed } from '../utils/timeFormat.js'
+import {
+  parseTimeInput, JUMP_TIME_LABEL, JUMP_TIME_PLACEHOLDER, JUMP_TIME_ERROR,
+} from '../utils/jumpTime.js'
 
 const props = defineProps({
   trace: { type: Object, required: true },
@@ -89,36 +96,15 @@ const text = ref('')
 const error = ref('')
 const inputRef = ref(null)
 
-const example = computed(() => formatTime(props.trace.timeMin, props.trace.timeScale))
-
-function parseTimeInput(raw) {
-  const s = (raw || '').trim()
-  if (!s) return null
-  const scale = props.trace.timeScale
-  const unitMult = { ns: 1, us: 1000, ms: 1_000_000, s: 1_000_000_000 }
-  const m = s.match(/^(-?\d+(?:\.\d+)?)\s*(ns|us|µs|μs|ms|s)?$/i)
-  if (m) {
-    const num = parseFloat(m[1])
-    let u = (m[2] || scale || 'ns').toLowerCase().replace(/[µμ]/g, 'u')
-    if (u === 'u') u = 'us'
-    const mult = unitMult[u] ?? 1
-    return Math.round(num * mult)
-  }
-  const asNum = Number(s)
-  if (!Number.isNaN(asNum)) return Math.round(asNum)
-  return null
-}
+// Desktop _JumpToTimeDialog: "Trace range: lo → hi" in the padded ruler format.
+const rangeLo = computed(() => formatTimeFixed(props.trace.timeMin, props.trace.timeScale))
+const rangeHi = computed(() => formatTimeFixed(props.trace.timeMax, props.trace.timeScale))
 
 function onJump() {
+  // Desktop parity: a bare number is ns, no range check (the view clamps).
   const ns = parseTimeInput(text.value)
   if (ns == null) {
-    error.value = 'Enter a valid time value'
-    return
-  }
-  const lo = props.trace.timeMin
-  const hi = props.trace.timeMax
-  if (ns < lo || ns > hi) {
-    error.value = `Time must be between ${formatTime(lo, props.trace.timeScale)} and ${formatTime(hi, props.trace.timeScale)}`
+    error.value = JUMP_TIME_ERROR
     return
   }
   emit('jump', ns)
@@ -189,6 +175,7 @@ onMounted(() => inputRef.value?.focus())
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 24%, transparent);
 }
 .jump-error { font-size: var(--type-body); color: var(--semantic-error, #e07070); }
+.jump-range { font-size: var(--type-sm, 12px); color: var(--fg-dim); }
 .jump-quick { display: flex; gap: var(--sp-2); }
 .jump-footer {
   display: flex;

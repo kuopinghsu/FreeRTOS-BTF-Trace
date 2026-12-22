@@ -1,0 +1,23 @@
+<script>
+(function () {
+  document.querySelectorAll('.msg.evidence .ai-ev-panel-toggle').forEach(function (btn) {
+    if (btn.getAttribute('data-bound') === '1') return;
+    btn.setAttribute('data-bound', '1');
+    btn.addEventListener('click', function () {
+      var root = btn.closest('.msg.evidence');
+      if (!root) return;
+      var folds = root.querySelectorAll('details.ai-ev-fold');
+      var open = btn.getAttribute('data-open') === '1';
+      folds.forEach(function (d) {
+        if (open) d.removeAttribute('open');
+        else d.setAttribute('open', '');
+      });
+      var next = !open;
+      btn.setAttribute('data-open', next ? '1' : '0');
+      btn.textContent = next
+        ? (btn.getAttribute('data-collapse') || 'Collapse all')
+        : (btn.getAttribute('data-expand') || 'Expand all');
+    });
+  });
+})();
+</script>

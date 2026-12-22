@@ -21,10 +21,11 @@ Rule file (JSON)::
       ]
     }
 
-Thresholds: ``min`` / ``max`` (native units), ``minimum_us`` / ``maximum_us``
-(and ``_ms`` / ``_ns``) for time metrics, ``expect`` / ``expect_one_of`` for
-status metrics. A metric name may itself carry a ``_us`` / ``_ms`` suffix
-(``gap_max_us``) as a display-unit convenience.
+Thresholds: ``min`` / ``max`` (in the unit the metric's name says),
+``minimum_us`` / ``maximum_us`` (and ``_ns`` / ``_ms`` / ``_s``) for time
+metrics, ``expect`` / ``expect_one_of`` for status metrics. A metric name may
+itself carry a ``_us`` / ``_ms`` suffix (``gap_max_us``) as a display-unit
+convenience.
 
 Only trace-wide and structural-health metrics are supported in this version;
 a rule scoped to an ``entity`` on an unsupported metric fails with exit code 2.
@@ -33,6 +34,8 @@ from __future__ import annotations
 
 import json
 from typing import Any, Dict, List, Optional, Tuple
+
+from .timeline_util import _to_ns
 
 VERIFY_SCHEMA_VERSION = 1
 
@@ -114,15 +117,18 @@ def normalize_rule(rule: Any, index: int = 0) -> Dict[str, Any]:
         "severity": _clean_severity(rule.get("severity")),
         "label": str(rule.get("label") or "").strip(),
     }
-    # Threshold: min/max (native) or minimum_<unit>/maximum_<unit>, or expect*.
+    # Threshold: min/max (in the unit of the metric's name) or
+    # minimum_<unit>/maximum_<unit>, or expect*.
     lo = _first_present(rule, ("min", "minimum"))
     hi = _first_present(rule, ("max", "maximum"))
     unit = "ns"
     for u in ("ns", "us", "ms", "s"):
         if f"minimum_{u}" in rule:
             lo, unit = rule[f"minimum_{u}"], u
+            out["min_unit"] = u
         if f"maximum_{u}" in rule:
             hi, unit = rule[f"maximum_{u}"], u
+            out["max_unit"] = u
     expect = rule.get("expect")
     expect_one_of = rule.get("expect_one_of")
 
@@ -134,10 +140,14 @@ def normalize_rule(rule: Any, index: int = 0) -> Dict[str, Any]:
         raise ValueError(
             f"rule #{index + 1} ({metric}) has no threshold "
             "(min / max / minimum_us / maximum_us / expect / expect_one_of)")
-    if lo is not None:
-        out["min"] = float(lo)
-    if hi is not None:
-        out["max"] = float(hi)
+    for key, limit in (("min", lo), ("max", hi)):
+        if limit is None:
+            continue
+        try:
+            out[key] = float(limit)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"rule #{index + 1} ({metric}): {key} is not a number: {limit!r}") from None
     if lo is not None or hi is not None:
         out["threshold_unit"] = unit
     return out
@@ -284,14 +294,33 @@ def evaluate_rule(
         out["status"] = "error"
         out["message"] = reason or "metric could not be resolved"
         return out
-    lo = rule.get("min")
-    hi = rule.get("max")
+    lo = _threshold_in_metric_unit(rule, "min")
+    hi = _threshold_in_metric_unit(rule, "max")
     if lo is not None and value < lo:
         out["status"] = "fail"
         out["message"] = f"{_vr_num(value)} < min {_vr_num(lo)}"
     elif hi is not None and value > hi:
         out["status"] = "fail"
         out["message"] = f"{_vr_num(value)} > max {_vr_num(hi)}"
+    return out
+
+
+def _threshold_in_metric_unit(rule: Dict[str, Any], key: str) -> Optional[float]:
+    """A ``maximum_us`` limit in the unit the metric's own name says."""
+    limit = rule.get(key)
+    unit = rule.get(key + "_unit")
+    canon = _canonical_metric(rule["metric"])
+    if limit is None or unit is None or canon is None or canon[1][1] != "time_ns":
+        return limit
+    return limit * _TIME_UNIT_DIVISOR[unit] / _TIME_UNIT_DIVISOR[canon[2]]
+
+
+def snapshot_in_ns(snapshot: Dict[str, Any], time_scale: str) -> Dict[str, Any]:
+    """The summary of a trace with its times in ns, whatever unit the trace has."""
+    out = dict(snapshot)
+    for key, kind in _TRACE_METRICS.values():
+        if kind == "time_ns" and out.get(key) is not None:
+            out[key] = _to_ns(out[key], time_scale)
     return out
 
 

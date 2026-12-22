@@ -3,6 +3,7 @@
  * Keep in sync with btf_viewer_pkg/ai_investigation.py.
  */
 
+import { roundHalfEven } from './numericFormat.js'
 import {
   INVESTIGATION_SCOPE_OPTIONS,
   buildEvidenceGraph,
@@ -490,7 +491,9 @@ export function buildInvestigateContext(findings, findingId = '', { depth = 2 } 
     alternatives: alternativesSlice,
     evidenceChain: evidenceChainText,
   })
-  const quality = scoreData.quality || computeEvidenceQuality({
+  // Always recompute with the finding's evidence/alternatives (desktop parity):
+  // scoreData.quality is built without them and reports no direct evidence.
+  const quality = computeEvidenceQuality({
     score: scoreData.score,
     breakdown: scoreData.breakdown,
     evidence: finding.evidence,
@@ -1272,6 +1275,7 @@ const FINDING_STATS_SECTIONS = {
   hot_pairs: 'core_pairs',
   deadlines: 'deadline',
   tick_health: 'health',
+  irq_latency: 'irq_latency',
   missed_ticks: 'health',
   sync_bounce: 'sync',
   sync_issues: 'sync',
@@ -1877,7 +1881,7 @@ function formatEvidenceDuration(start, stop) {
   const hi = Number(stop)
   if (!Number.isFinite(lo) || !Number.isFinite(hi) || !(hi > lo)) return ''
   const delta = hi - lo
-  if (delta < 1.0) return `${Math.round(delta * 1_000_000)} µs`
+  if (delta < 1.0) return `${roundHalfEven(delta * 1_000_000)} µs`
   if (delta < 1000.0) return `${delta} s`
   return `${Math.round(delta)}`
 }
@@ -2650,6 +2654,7 @@ export function snapshotFromSummary(summary, { name = '' } = {}) {
 const ANOMALY_ID_BOOST = new Set([
   'wcet_anomaly', 'migration_burst_anomaly', 'thrashing', 'blocking',
   'priority_inversion', 'deadlines', 'missed_ticks', 'tick_health',
+  'irq_latency',
   'sync_bounce', 'hot_pairs',
 ])
 const SEV_RANK = { error: 0, warning: 1, info: 2 }
@@ -3033,8 +3038,8 @@ export function investigationTreeMermaid(chain = [], hypotheses = []) {
 
 /** Text meter for the AI Evidence Score, e.g. `████████░░ 82%`. */
 export function evidenceScoreBar(score, width = 10) {
-  const pct = Math.max(0, Math.min(100, Math.round(Number(score) || 0)))
-  const filled = Math.max(0, Math.min(width, Math.round(width * pct / 100)))
+  const pct = Math.max(0, Math.min(100, roundHalfEven(Number(score) || 0)))
+  const filled = Math.max(0, Math.min(width, roundHalfEven(width * pct / 100)))
   return '█'.repeat(filled) + '░'.repeat(width - filled) + ` ${pct}%`
 }
 
@@ -3844,7 +3849,7 @@ export function estimateWhatIf({
     : null
   let effect = '≈'
   let reason = 'Insufficient correlated evidence for a directional estimate'
-  let confidence
+  let confidence = 'Low'  // desktop default on the neutral path
   if (/pin|affin|core/.test(blob)) {
     effect = '↓ migrations / cache miss risk'
     reason = 'Affinity reduces cross-core bounce when thrashing dominates'
@@ -3938,7 +3943,9 @@ export function analyzeMultiTraces(snapshots) {
 
 // --- Heuristic what-if simulator / optimization experiments ---------------
 
-const CORE_TOKEN_RE = /(?:core[_\s-]*)?(\d+)\b|(?:c)(\d+)\b/i
+// "core 1" / "c1" / a bare number — never the id inside Name[id]
+// ("pin CS[7] to core 1" → 1). Same pattern as desktop _CORE_TOKEN_RE.
+const CORE_TOKEN_RE = /\bcore[_\s-]*(\d+)\b|\bc(\d+)\b|(?<![[\w])(\d+)\b(?!\])/i
 
 function giniLocal(values) {
   const vals = (values || []).map(Number).filter(v => Number.isFinite(v))
@@ -3969,7 +3976,7 @@ export function parseWhatIfChange(change, task = '') {
   if (/pin|affin|bind|stick/.test(blob)) {
     action.kind = 'pin'
     const m = blob.match(CORE_TOKEN_RE)
-    action.core = m ? Number(m[1] || m[2]) : null
+    action.core = m ? Number(m[1] || m[2] || m[3]) : null
   } else if (/priorit/.test(blob)) {
     action.kind = 'priority'
     action.direction = /raise|increase|higher|boost|\bup\b/.test(blob)
@@ -4139,7 +4146,7 @@ export function simulateWhatIf({
     confidence = 'Low'
   } else if (kind === 'reduce_migration') {
     const factor = Number(action.factor || 0.5)
-    simMig = Math.round(baseMig * (1 - factor))
+    simMig = roundHalfEven(baseMig * (1 - factor))
     notes.push(`Migration count scaled by ×${(1 - factor).toFixed(2)}`)
     confidence = migList.length ? 'Medium' : 'Low'
   } else {

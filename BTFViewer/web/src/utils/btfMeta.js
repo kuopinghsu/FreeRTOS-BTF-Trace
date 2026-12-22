@@ -7,8 +7,11 @@ export const SUPPORTED_BTF_VERSION_MAJOR = 2
 export function checkBtfVersion(meta) {
   const v = meta?.version
   if (!v) return null
-  const major = Number.parseInt(String(v).split('.')[0], 10)
-  if (!Number.isFinite(major) || major !== SUPPORTED_BTF_VERSION_MAJOR) {
+  // Strict integer major, as desktop int(): '2abc' / 'v2' are unrecognized.
+  const head = String(v).split('.')[0].trim()
+  if (!/^[+-]?\d+$/.test(head)) return `Unrecognized BTF version: ${v}`
+  const major = Number.parseInt(head, 10)
+  if (major !== SUPPORTED_BTF_VERSION_MAJOR) {
     return `Unsupported BTF format version: ${v} (expected 2.x)`
   }
   return null

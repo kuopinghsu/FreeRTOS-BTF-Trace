@@ -325,8 +325,11 @@ class AppSettingsViewModel(ViewModelBase):
         m.label_width = max(60, min(rc.get_int("view", "label_width", LABEL_WIDTH), 600))
         m.row_height = rc.get_int("view", "row_height", ROW_HEIGHT)
         m.row_gap = rc.get_int("view", "row_gap", ROW_GAP)
-        m.timescale_per_px_default = rc.get_float(
+        one_to_one = rc.get_float(
             "view", "timescale_per_px_default", _TIMESCALE_PER_PX_DEFAULT)
+        # ns/px.  Older versions saved it in the last trace's unit (0.002).
+        m.timescale_per_px_default = (
+            one_to_one if 0.5 <= one_to_one <= 200 else _TIMESCALE_PER_PX_DEFAULT)
         m.show_cpu_load = rc.get_bool("view", "show_cpu_load", True)
         m.cpu_load_row_h = rc.get_int("view", "cpu_load_row_h", CPU_LOAD_ROW_H)
         bottom = rc.get_int("view", "cpu_splitter_bottom_h", 0)

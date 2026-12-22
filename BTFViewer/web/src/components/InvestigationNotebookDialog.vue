@@ -11,7 +11,6 @@
       aria-label="Investigation notebook"
       :class="{ dragging }"
       :style="shellPos ? { position: 'fixed', left: shellPos.left + 'px', top: shellPos.top + 'px', margin: 0 } : null"
-      @keydown.esc="onEscape"
     >
       <!-- Header: label/title/status · More menu · Close — mousedown here (not
            on a button/input/link inside it) drags the window. -->
@@ -2246,6 +2245,8 @@ function goPrevStep() {
 function goNextStep() {
   if (stepIndex.value < STEP_ORDER.length - 1) goToStep(STEP_ORDER[stepIndex.value + 1])
 }
+// Called by App.vue for every Escape while the Notebook is open, wherever the
+// focus is: an open menu closes first, the Notebook on the next press.
 function onEscape() {
   if (stepSelectorOpen.value) { stepSelectorOpen.value = false; return }
   if (moreMenuOpen.value) { moreMenuOpen.value = false; return }
@@ -2255,6 +2256,7 @@ function onEscape() {
   if (restoreConfirmFor.value) { restoreConfirmFor.value = ''; return }
   emit('close')
 }
+defineExpose({ onEscape })
 
 function handleMqChange(e) { isCompactStepNav.value = e.matches }
 

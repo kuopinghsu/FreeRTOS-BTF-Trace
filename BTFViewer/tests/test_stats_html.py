@@ -114,6 +114,7 @@ class StatsHtmlHelpersTest(unittest.TestCase):
         self.assertEqual(css_py, css_js)
         start = vue.find("function exportHtml(")
         end = vue.find("\nfunction ", start + 10)
+        end = vue.find("\nfunction ", vue.find("function _buildReportHtml(") + 10)
         export_js = vue[start:end]
         self.assertNotIn("<h2>Cursor Range", export_js)
         self.assertIn("htmlInvestigateAnomalies", export_js)

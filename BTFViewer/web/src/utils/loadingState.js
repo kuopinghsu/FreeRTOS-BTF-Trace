@@ -6,6 +6,8 @@
  * avoids fake percentage precision in the load overlay.
  */
 
+import { roundHalfEven } from './numericFormat.js'
+
 export const LOADING_STAGES = Object.freeze({
   reading: 'Reading trace…',
   parsing: 'Parsing events…',
@@ -60,7 +62,8 @@ export function formatLoadingPct(pct) {
   const n = Number(pct)
   if (!Number.isFinite(n) || n <= 0) return ''
   if (n >= 100) return '100'
-  const rounded = Math.round(n / 5) * 5
+  // Halves go to the even step, as desktop Python round().
+  const rounded = roundHalfEven(n / 5) * 5
   return String(Math.max(5, Math.min(99, rounded)))
 }
 

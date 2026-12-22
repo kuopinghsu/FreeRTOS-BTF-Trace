@@ -13,10 +13,13 @@ if str(BTF_ROOT) not in sys.path:
     sys.path.insert(0, str(BTF_ROOT))
 
 from btf_viewer_pkg.ai_response_flow import (  # noqa: E402
+    applied_gui_tools,
     format_analysis_status,
     format_elapsed_seconds,
     format_tool_usage_summary_line,
+    last_answer_batch_ids,
     plan_query_blocks,
+    take_back,
     tool_usage_from_chat_tools,
 )
 
@@ -52,6 +55,45 @@ class ResponseFlowTests(unittest.TestCase):
             "Tool usage · 4 calls / 2 tools · 1 failed",
         )
         self.assertEqual(sum(g["count"] for g in s["groups"]), s["total"])
+
+    def test_what_undo_can_take_back(self) -> None:
+        msgs = [
+            {"role": "user", "text": "one"},
+            {"role": "assistant", "tools": [
+                {"name": "set_cursors", "status": "applied"}], "batch_id": "b1"},
+            ("assistant", "First."),
+            ("user", "two"),
+            {"role": "assistant", "tools": [
+                {"name": "zoom_to_range", "status": "applied"},
+                {"name": "highlight_task", "status": "failed"},
+                {"name": "query_raw_metric", "status": "applied"}], "batch_id": "b2"},
+            {"role": "assistant", "tools": [
+                {"name": "reset_view", "status": "undone"}], "batch_id": "b3"},
+            {"role": "assistant", "text": "Second."},
+        ]
+        self.assertEqual(last_answer_batch_ids(msgs), ["b2", "b3"])
+        self.assertEqual(last_answer_batch_ids(msgs[:4]), [])
+        self.assertEqual(last_answer_batch_ids([]), [])
+        self.assertEqual(
+            [t["name"] for t in applied_gui_tools(msgs, ["b2", "b3"])], ["zoom_to_range"])
+        self.assertEqual(applied_gui_tools(msgs, []), [])
+
+    def test_take_back(self) -> None:
+        def check(now, steps, want):
+            self.assertEqual(take_back(now, steps), want)
+
+        # Nothing changed since, by the answer or by the user.
+        check([8, 9], [([1, 2], [8, 9])], [1, 2])
+        check([3], [([1], [1])], [3])
+        # Added, moved and deleted since.
+        check([8, 9, 5], [([1, 2], [8, 9])], [1, 2, 5])
+        check([8, 7], [([1, 2], [8, 9])], [1, 2, 7])
+        check([1, 8], [([1, 2], [1, 2, 8])], [1])
+        # Between two batches, too.
+        check([8, 5, 9, 6], [([1], [8]), ([8, 5], [8, 5, 9])], [1, 5, 6])
+        # Marks: one with another note is the user's.
+        check([(1, 5, "ai"), (2, 6, "mine")],
+              [([], [(1, 5, "ai"), (2, 6, "ai")])], [(2, 6, "mine")])
 
     def test_completed_query_collapses_hiding_narration(self) -> None:
         msgs = [

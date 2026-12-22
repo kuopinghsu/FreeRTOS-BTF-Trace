@@ -116,6 +116,46 @@ class AiMermaidTests(unittest.TestCase):
         self.assertIn("ai-mermaid", html)
         self.assertNotIn("language-mermaid", html)
 
+    def test_flowchart_labels_and_chains_models_write(self) -> None:
+        from btf_viewer_pkg.ai_mermaid import _parse_flowchart
+
+        for src, nodes, edges in (
+            ('A["SM[46]"] -->|"waits for"| B["SM[47]<br/>holds it"]',
+             {"A": "SM[46]", "B": "SM[47] holds it"}, [("A", "B", "waits for")]),
+            ("A[SM[46]] --> B[Core_1]", {"A": "SM[46]", "B": "Core_1"}, [("A", "B", "")]),
+            ('A("Low (idle)") --> B{Late?}', {"A": "Low (idle)", "B": "Late?"}, [("A", "B", "")]),
+            ("B{Late?} -->|yes| C{{SM[46]}}", {"B": "Late?", "C": "SM[46]"}, [("B", "C", "yes")]),
+            ("A --> B -.-> C ==> D", dict(zip("ABCD", "ABCD")),
+             [("A", "B", ""), ("B", "C", ""), ("C", "D", "")]),
+            ("subgraph one\nA[x]\nend", {"A": "x"}, []),
+        ):
+            got_nodes, _order, got_edges = _parse_flowchart("flowchart TD\n" + src)
+            self.assertEqual((got_nodes, got_edges), (nodes, edges), src)
+        self.assertEqual(
+            mermaid_link_targets('graph TD\nA["SM[46]"] --> B{Core_1}'),
+            [("highlight", "SM[46]"), ("highlight", "Core_1")])
+
+    def test_prose_is_no_diagram(self) -> None:
+        for text in ("Graph shows the load rises.", "Graph TDMA slots\nnext", "Flowchart of the boot"):
+            html = markdown_to_safe_html(text, as_img=False)
+            self.assertNotIn("<pre", html, text)
+            self.assertIn(text.split("\n")[0], html)
+        for text in ("graph LR\nA --> B", "Flowchart TD\nA --> B", "sequenceDiagram\nA->>B: x"):
+            self.assertIn("<svg", markdown_to_safe_html(text, as_img=False), text)
+
+    def test_sequence_arrows_without_spaces(self) -> None:
+        from btf_viewer_pkg.ai_mermaid import _parse_sequence
+
+        parts, _index, rows = _parse_sequence(
+            "sequenceDiagram\nactor L as SM[46]\nL->>+H: take\nH-->>-L: give\n"
+            "Idle-x->>H: run\nNote over , H: nobody\n")
+        self.assertEqual(parts, [("L", "SM[46]"), ("H", "H"), ("Idle-x", "Idle-x")])
+        self.assertEqual(rows, [
+            ("arrow", "L", "H", "->>", "take"),
+            ("arrow", "H", "L", "-->>", "give"),
+            ("arrow", "Idle-x", "H", "->>", "run"),
+        ])
+
     def test_markdown_unfenced_mermaid(self) -> None:
         from btf_viewer_pkg.ai_assistant import markdown_to_safe_html
 
@@ -212,7 +252,8 @@ class AiMermaidTests(unittest.TestCase):
         self.assertIsNone(hit_test_mermaid(src, 2, 2))
         html = mermaid_block_html(src, as_img=True)
         self.assertRegex(html, r'width="\d+')
-        self.assertRegex(html, r'height="\d+')
+        # With a height, Qt squeezes a wide diagram instead of scaling it.
+        self.assertNotRegex(html, r'height="\d+')
 
     def test_svg_has_no_marker_blob_and_boxes_stay_in_view(self) -> None:
         seq_src = AI_MERMAID_SEQUENCE_EXAMPLE.replace("```mermaid", "").replace("```", "").strip()

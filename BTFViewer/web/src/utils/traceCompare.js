@@ -7,8 +7,8 @@ import { COMPARE_EVIDENCE, buildComparisonEvidence, formatEvidenceCell } from '.
 import { formatTime, formatTimeTrim } from './timeFormat.js'
 import { isStiTagChannel } from '../renderer/TimelineRenderer.js'
 import { parseTaskName, taskDisplayName, taskLabelForMergeKey, taskReprGet, isIdleTaskName } from './colors.js'
-import { schedulingStats, blockingTimeSamples, preemptionChainRows, coreSegsInRange } from './statsAnalysis.js'
-import { isMigratedTask, migrationRows } from './migrationAnalysis.js'
+import { schedulingStats, blockingTimeSamples, collectPreemptionEvents, coreSegsInRange } from './statsAnalysis.js'
+import { buildLockBounceNsSet, isMigratedTask, migrationRows } from './migrationAnalysis.js'
 import { syncObjectStatsRows } from './syncObjectAnalysis.js'
 import { getPlacedCursors, segFullyInRange, segOverlapNs } from './statsRange.js'
 import { tickHealthReport } from './tickHealth.js'
@@ -845,12 +845,13 @@ export function buildInterArrivalCompareRows(traceA, traceB, tabA = null, tabB =
 
 function preemptionTotalsByVictim(trace, lo, hi) {
   const map = new Map()
-  const { rows } = preemptionChainRows(trace, lo, hi)
-  for (const row of rows) {
-    const cur = map.get(row.victim) || { count: 0, totalNs: 0 }
-    cur.count += row.count
-    cur.totalNs += row.totalNs
-    map.set(row.victim, cur)
+  // Every event: the rows of the preemption chain table are capped.
+  for (const ev of collectPreemptionEvents(trace, lo, hi)) {
+    const victim = taskDisplayName(taskReprGet(trace, ev.mk) || ev.mk)
+    const cur = map.get(victim) || { count: 0, totalNs: 0 }
+    cur.count++
+    cur.totalNs += ev.durationNs
+    map.set(victim, cur)
   }
   return map
 }
@@ -862,7 +863,11 @@ export function buildPreemptionCompareRows(traceA, traceB, tabA = null, tabB = n
   const mapB = preemptionTotalsByVictim(traceB, rb.lo, rb.hi)
   const names = applyRowLimit(
     [...new Set([...mapA.keys(), ...mapB.keys()])]
-      .sort((a, b) => (mapB.get(b)?.count ?? 0) - (mapA.get(a)?.count ?? 0) || a.localeCompare(b)),
+      .sort((a, b) => {
+        const na = Math.max(mapA.get(a)?.count ?? 0, mapB.get(a)?.count ?? 0)
+        const nb = Math.max(mapA.get(b)?.count ?? 0, mapB.get(b)?.count ?? 0)
+        return nb - na || a.localeCompare(b)
+      }),
     limit,
   )
   const scale = traceA?.timeScale || traceB?.timeScale || 'ns'
@@ -884,10 +889,10 @@ export function buildPreemptionCompareRows(traceA, traceB, tabA = null, tabB = n
 
 function syncSummary(trace, lo, hi) {
   if (!trace?.hasSyncObjectInstrumentation) {
-    return { objects: 0, holds: 0, issues: 0, queue: 0, mutex: 0, sem: 0, bounces: 0 }
+    return { objects: 0, holds: 0, issues: 0, queue: 0, mutex: 0, sem: 0, bounces: 0, lockBounceMigrations: 0 }
   }
   const rows = syncObjectStatsRows(trace, lo, hi)
-  const out = { objects: rows.length, holds: 0, issues: 0, queue: 0, mutex: 0, sem: 0, bounces: 0 }
+  const out = { objects: rows.length, holds: 0, issues: 0, queue: 0, mutex: 0, sem: 0, bounces: 0, lockBounceMigrations: 0 }
   for (const row of rows) {
     out.holds += row.holdCount
     out.issues += row.issueCount
@@ -895,6 +900,9 @@ function syncSummary(trace, lo, hi) {
     if (row.kind === 'queue') out.queue++
     else if (row.kind === 'mutex') out.mutex++
     else if (row.kind === 'sem') out.sem++
+  }
+  for (const ns of buildLockBounceNsSet(trace)) {
+    if (lo == null || hi == null || (ns >= lo && ns <= hi)) out.lockBounceMigrations++
   }
   return out
 }
@@ -908,6 +916,12 @@ export function buildSyncCompareRows(traceA, traceB, tabA = null, tabB = null, s
     { label: 'Sync objects', a: a.objects, b: b.objects, delta: fmtSignedInt(a.objects - b.objects) },
     { label: 'Holds (paired)', a: a.holds, b: b.holds, delta: fmtSignedInt(a.holds - b.holds) },
     { label: 'Issues', a: a.issues, b: b.issues, delta: fmtSignedInt(a.issues - b.issues) },
+    {
+      label: 'Lock-bounce migrations',
+      a: a.lockBounceMigrations,
+      b: b.lockBounceMigrations,
+      delta: fmtSignedInt(a.lockBounceMigrations - b.lockBounceMigrations),
+    },
     { label: 'Core Affinity Violations (bounce)', a: a.bounces, b: b.bounces, delta: fmtSignedInt(a.bounces - b.bounces) },
     { label: 'Mutex objects', a: a.mutex, b: b.mutex, delta: fmtSignedInt(a.mutex - b.mutex) },
     { label: 'Semaphore objects', a: a.sem, b: b.sem, delta: fmtSignedInt(a.sem - b.sem) },

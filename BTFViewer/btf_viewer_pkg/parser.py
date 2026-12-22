@@ -336,7 +336,9 @@ def _open_btf_text(filepath: str, *, max_expanded=None, cancel_check=None):
     with _open_btf_binary(filepath) as raw:
         if max_expanded is not None:
             raw = io.BufferedReader(_BoundedTraceBytes(raw, max_expanded, cancel_check))
-        with io.TextIOWrapper(raw, encoding="utf-8", errors="replace") as text:
+        # utf-8-sig drops a leading BOM (web TextDecoder does the same), so a
+        # BOM-prefixed first header line such as #timeScale is not lost.
+        with io.TextIOWrapper(raw, encoding="utf-8-sig", errors="replace") as text:
             yield text
 
 
@@ -354,7 +356,21 @@ _SYNC_OBJECT_NOTE_RE = re.compile(
     re.IGNORECASE,
 )
 _SYNC_OBJECT_TARGETS = frozenset({"mutex", "sem", "queue"})
+# The kernel's own give right after create is not a hold sample. Per kind:
+# - mutex: xQueueCreateMutex always gives right after create, and a task can't
+#   give a mutex it doesn't hold, so the first give before any take is the
+#   kernel's however late tracing records it (23-37 us on the RV64 demo);
+# - semaphore: only the legacy vSemaphoreCreateBinary gives at create, so only a
+#   give within 1 us of create counts, whatever the trace's time unit.
+# Web syncObjectAnalysis.js mirrors this.
 _POST_CREATE_GIVE_MAX_NS = 1000
+_SYNC_NS_PER_UNIT = {"ns": 1, "us": 1_000, "ms": 1_000_000, "s": 1_000_000_000}
+
+
+def _post_create_give_window(time_scale: Optional[str]) -> float:
+    """Semaphore post-create window: 1 µs in trace-native units (an unknown unit counts as ns)."""
+    return _POST_CREATE_GIVE_MAX_NS / _SYNC_NS_PER_UNIT.get(time_scale or "ns", 1)
+
 _INTERVAL_START_CHANNELS = frozenset({"interval_start"})
 _INTERVAL_STOP_CHANNELS  = frozenset({"interval_stop"})
 _INTERVAL_COLORS = (
@@ -790,6 +806,245 @@ def _sample_variability(sorted_samples: "List") -> "Tuple[float, float, float, f
     return jitter, sigma, p50, p99
 
 
+_IRQ_LATENCY_NOTE_RE = re.compile(r"irq:(\d+) ticks:(\d+) hz:(\d+)", re.ASCII)
+_IRQ_LATENCY_CORE_RE = re.compile(r"Core_(\d+)$", re.ASCII)
+_IRQ_LATENCY_U32_MAX = (1 << 32) - 1
+
+
+def _round_half_up(value: float, places: int) -> str:
+    """Fixed-point text rounded half-up on the exact binary value, matching JS
+    ``Number.prototype.toFixed`` (Python's format rounds half-to-even)."""
+    from decimal import Decimal, ROUND_HALF_UP
+    if not math.isfinite(value):
+        return f"{value:.{places}f}"
+    quantum = Decimal(1).scaleb(-places)
+    # Keeps "-0.00" for tiny negatives, as JS toFixed() does.
+    return str(Decimal(value).quantize(quantum, rounding=ROUND_HALF_UP))
+
+
+def format_interrupt_latency_ns(ns: float) -> str:
+    """Human units for a deadline-to-handler latency stored in nanoseconds.
+
+    Parity with web ``formatInterruptLatencyNs``.
+    """
+    value = float(ns)
+    if not math.isfinite(value):
+        return "—"
+    if value < 1000.0:
+        return f"{math.floor(value + 0.5):.0f} ns"
+    if value < 1_000_000.0:
+        return f"{_round_half_up(value / 1000.0, 2)} us"
+    return f"{_round_half_up(value / 1_000_000.0, 3)} ms"
+
+
+def interrupt_latency_round1(value: float) -> float:
+    """One-decimal rounding identical to web ``Math.round(x * 10) / 10``."""
+    return math.floor(float(value) * 10.0 + 0.5) / 10.0
+
+
+def _interrupt_latency_events(trace: "BtfTrace"):
+    by_target = getattr(trace, "sti_events_by_target", None) or {}
+    events = by_target.get("interrupt_latency")
+    if events is None:
+        events = [
+            ev for ev in (getattr(trace, "sti_events", None) or [])
+            if getattr(ev, "target", "") == "interrupt_latency"
+        ]
+    return events
+
+
+def _interrupt_latency_in_scope(time: int, lo: Optional[int], hi: Optional[int]) -> bool:
+    if lo is not None and time < lo:
+        return False
+    if hi is not None and time > hi:
+        return False
+    return True
+
+
+def _parse_interrupt_latency_sample(ev) -> Optional[dict]:
+    event = str(getattr(ev, "event", "") or "").strip()
+    if event and event != "trigger":
+        return None
+    core = str(getattr(ev, "core", "") or "")
+    core_match = _IRQ_LATENCY_CORE_RE.fullmatch(core)
+    if core_match is None:
+        return None
+    core_id = int(core_match.group(1))
+    if not (0 <= core_id <= 127):
+        return None
+    match = _IRQ_LATENCY_NOTE_RE.fullmatch(str(getattr(ev, "note", "") or "").strip())
+    if match is None:
+        return None
+    irq = int(match.group(1))
+    ticks = int(match.group(2))
+    hz = int(match.group(3))
+    if not (irq <= _IRQ_LATENCY_U32_MAX and ticks <= _IRQ_LATENCY_U32_MAX
+            and 0 < hz <= _IRQ_LATENCY_U32_MAX):
+        return None
+    return {
+        "time": int(getattr(ev, "time", 0) or 0),
+        "core": core,
+        "irq": irq,
+        "ticks": ticks,
+        "hz": hz,
+        "ns": ticks * 1_000_000_000.0 / float(hz),
+    }
+
+
+def format_interrupt_latency_rejected(rejected: int) -> str:
+    """Warning text for malformed ``interrupt_latency`` STI notes."""
+    count = int(rejected or 0)
+    if count <= 0:
+        return ""
+    noun = "row" if count == 1 else "rows"
+    return f"Warning: {count} malformed interrupt latency {noun} excluded."
+
+
+def interrupt_latency_rejected_count(
+    trace: "BtfTrace",
+    lo: Optional[int] = None,
+    hi: Optional[int] = None,
+) -> int:
+    """Count in-scope ``interrupt_latency`` STI events with unusable notes."""
+    rejected = 0
+    for ev in _interrupt_latency_events(trace):
+        time = int(getattr(ev, "time", 0) or 0)
+        if not _interrupt_latency_in_scope(time, lo, hi):
+            continue
+        if _parse_interrupt_latency_sample(ev) is None:
+            rejected += 1
+    return rejected
+
+
+def interrupt_latency_rows(
+    trace: "BtfTrace",
+    lo: Optional[int] = None,
+    hi: Optional[int] = None,
+) -> List[dict]:
+    """Summarize ``interrupt_latency`` STI samples by servicing core and IRQ.
+
+    Each sample's duration comes from the note (``ticks`` / ``hz``), not from
+    the STI marker time. The marker is the later trace-write time. Scope
+    filtering uses that marker time because the request instant is not stored.
+    Zero-duration samples are kept. Malformed notes are skipped.
+    """
+    groups: Dict[Tuple[str, int], List[dict]] = {}
+    for ev in _interrupt_latency_events(trace):
+        sample = _parse_interrupt_latency_sample(ev)
+        if sample is None:
+            continue
+        if not _interrupt_latency_in_scope(sample["time"], lo, hi):
+            continue
+        core = sample["core"]
+        groups.setdefault((core, sample["irq"]), []).append({
+            "time": sample["time"],
+            "ns": sample["ns"],
+            "ticks": sample["ticks"],
+            "hz": sample["hz"],
+        })
+    rows: List[dict] = []
+    for (core, irq), samples in sorted(
+            groups.items(),
+            key=lambda item: (
+                int(_IRQ_LATENCY_CORE_RE.search(item[0][0]).group(1))
+                if _IRQ_LATENCY_CORE_RE.search(item[0][0]) else 10**9,
+                item[0][0],
+                item[0][1],
+            )):
+        values = sorted(sample["ns"] for sample in samples)
+        n = len(values)
+        worst = max(samples, key=lambda sample: (sample["ns"], sample["time"]))
+        rows.append({
+            "core": core,
+            "irq": irq,
+            "count": n,
+            "min_ns": values[0],
+            "avg_ns": sum(values) / n,
+            "p50_ns": values[_nearest_rank_index(n, 0.50)],
+            "p95_ns": values[_nearest_rank_index(n, 0.95)],
+            "p99_ns": values[_nearest_rank_index(n, 0.99)],
+            "max_ns": values[-1],
+            "jitter_ns": values[-1] - values[0],
+            "worst_time": int(worst["time"]),
+            "hz": int(samples[0]["hz"]),
+        })
+    return rows
+
+
+def interrupt_latency_summary(rows: List[dict]) -> Optional[dict]:
+    """Worst-core summary for findings and AI, or None when there are no samples."""
+    if not rows:
+        return None
+    worst = max(rows, key=lambda row: (row["max_ns"], row["p99_ns"], row["count"]))
+    return {
+        "groups": len(rows),
+        "samples": sum(int(row["count"]) for row in rows),
+        "worst_core": worst["core"],
+        "worst_irq": worst["irq"],
+        "worst_max_ns": worst["max_ns"],
+        "worst_p99_ns": worst["p99_ns"],
+        "worst_jitter_ns": worst["jitter_ns"],
+        "worst_time": worst["worst_time"],
+        "min_ns": min(row["min_ns"] for row in rows),
+    }
+
+
+def irq_latency_plot_key(core: str, irq: int) -> str:
+    """Stable plot key for one servicing core and IRQ."""
+    return f"{core}|{int(irq)}"
+
+
+def parse_irq_latency_plot_key(key: str) -> Optional[Tuple[str, int]]:
+    """Return ``(core, irq)`` from ``irq_latency_plot_key``, or None."""
+    text = str(key or "")
+    if "|" not in text:
+        return None
+    core, irq_text = text.rsplit("|", 1)
+    try:
+        irq = int(irq_text)
+    except ValueError:
+        return None
+    if not core:
+        return None
+    return core, irq
+
+
+def interrupt_latency_plot_points(
+    trace: "BtfTrace",
+    core: str,
+    irq: int,
+    lo: Optional[int] = None,
+    hi: Optional[int] = None,
+) -> List[tuple]:
+    """``(marker_time, latency_in_trace_units, marker_time)`` for one core/IRQ.
+
+    The y value is converted from nanoseconds into the trace time scale so the
+    shared histogram axis matches the other timing plots. The marker time is
+    the later trace write, not the interrupt entry.
+    """
+    from .timeline_util import _from_ns
+
+    scale = str(getattr(trace, "time_scale", "ns") or "ns")
+    points: List[tuple] = []
+    for ev in _interrupt_latency_events(trace):
+        sample = _parse_interrupt_latency_sample(ev)
+        if sample is None:
+            continue
+        if not _interrupt_latency_in_scope(sample["time"], lo, hi):
+            continue
+        if sample["core"] != str(core):
+            continue
+        if sample["irq"] != int(irq):
+            continue
+        points.append((
+            sample["time"],
+            _from_ns(sample["ns"], scale),
+            sample["time"],
+        ))
+    points.sort(key=lambda point: point[0])
+    return points
+
+
 def _nominal_resolution(trace: "BtfTrace") -> int:
     """Effective timestamp grid of the trace, in the trace's native time unit
     (review item B11).
@@ -865,20 +1120,25 @@ def _interval_stats_rows(
     trace: "BtfTrace",
     lo: Optional[int] = None,
     hi: Optional[int] = None,
+    *,
+    owner_ids: bool = False,
 ) -> List[tuple]:
     """Per-interval-id stats, variability shape (review item B10):
     ``(id, label, count, min, avg, max, jitter, sigma, p50, p95, p99)`` as
     formatted strings.
 
     ``label`` is ``Interval <id>``, suffixed with the owning task
-    (``Interval 5 · PS[228]``) when every instance in scope names the same one.
+    (``Interval 5 · PS``) when every instance in scope names the same one.
+    ``owner_ids`` writes that task as ``PS[228]``, the form an anonymized
+    report can replace.
     """
     scale = trace.time_scale
     _tid_to_name: Dict[str, str] = {}
     for _raw in getattr(trace, "task_repr", {}).values():
         _c, _tid, _name = _parse_task_name(str(_raw))
         if _tid is not None:
-            _tid_to_name.setdefault(str(_tid), _name)
+            _tid_to_name.setdefault(
+                str(_tid), _task_display_name(str(_raw)) if owner_ids else _name)
     rows = []
     for iid in trace.interval_ids:
         _insts = [
@@ -1335,6 +1595,31 @@ def _tag_stats_rows(
 
 _LIFECYCLE_NOTE_RE = re.compile(r"^(create|delete|suspend|resume)\b", re.IGNORECASE)
 
+def _unscheduled_task_reprs(trace: "BtfTrace") -> List[str]:
+    """Raw names of the tasks that never ran in the trace.
+
+    ``task_repr`` only lists tasks seen in a context switch. A task that was
+    just created, or is only named by an STI ``task`` note, still shows up in
+    the lifecycle table and the raw trace, so anonymizing needs its name too.
+    """
+    seen = getattr(trace, "task_repr", None) or {}
+    out: Dict[str, str] = {}
+    for mk, raw in (getattr(trace, "task_create_repr", None) or {}).items():
+        if mk not in seen:
+            out[mk] = raw
+    for ev in getattr(trace, "sti_events", None) or ():
+        if ev.target != "task":
+            continue
+        note = (ev.note or "").strip()
+        m = _LIFECYCLE_NOTE_RE.match(note)
+        label = note[m.end():].strip() if m else ""
+        if not label or label.startswith("/"):
+            continue
+        mk = _task_merge_key(label)
+        if mk not in seen:
+            out.setdefault(mk, label)
+    return list(out.values())
+
 def _task_lifecycle_rows(
     trace: "BtfTrace",
     lo: Optional[int] = None,
@@ -1687,6 +1972,19 @@ def _task_core_affinity_rows(
     return rows
 
 
+def _deadline_limit_ns(deadlines: Dict[str, int], mk: str, name: str) -> int:
+    """The deadline (ns) set for the task shown as *name*, 0 without one.
+
+    ``Name[id]=…`` is for one task; ``Name=…`` for every task of that name
+    without a line of its own.
+    """
+    for key in (mk, name, _parse_task_name(name)[2]):
+        limit_ns = int(deadlines.get(key) or 0)
+        if limit_ns > 0:
+            return limit_ns
+    return 0
+
+
 def _deadline_violations(
     trace: "BtfTrace",
     cpu_budget_pct: float,
@@ -1714,13 +2012,8 @@ def _deadline_violations(
         if _is_idle_task_name(tname) or tname == "TICK":
             continue
         disp = _task_display_name(raw_repr)
-        # Match deadline by merge key, task name, or display name
-        limit_ns: Optional[int] = None
-        for key in (mk, tname, disp):
-            if key in task_deadlines_ns:
-                limit_ns = task_deadlines_ns[key]
-                break
-        if limit_ns is not None and limit_ns > 0:
+        limit_ns = _deadline_limit_ns(task_deadlines_ns, mk, disp)
+        if limit_ns > 0:
             # Settings store true nanoseconds; segment times are trace-native.
             limit_tu = _from_ns(limit_ns, scale)
             for seg in segs:
@@ -1920,7 +2213,8 @@ def _build_priority_data(
     episodes_by_mk: Dict[str, List[PriorityEpisode]] = {}
 
     for mk, base_pri in task_base_priority.items():
-        changes = sorted(changes_by_mk.get(mk, []))
+        # Time only: same-time changes keep file order (web parity).
+        changes = sorted(changes_by_mk.get(mk, []), key=lambda c: c[0])
         if not changes:
             continue
         effective = base_pri
@@ -2252,8 +2546,10 @@ def _build_sync_object_data(
     time_max: int,
     core_seg_starts: Optional[Dict[str, list]] = None,
     mk_cache: Optional[Dict[str, str]] = None,
+    time_scale: Optional[str] = "ns",
 ) -> Tuple[Dict[str, dict], List[dict], bool]:
     objects: Dict[str, dict] = {}
+    post_create_max = _post_create_give_window(time_scale)
     global_issues: List[dict] = []
 
     events = []
@@ -2283,13 +2579,21 @@ def _build_sync_object_data(
             "waiters": set(),
             "max_nest": 0,
             "generation": 1,
-            # Gives within _POST_CREATE_GIVE_MAX_NS of create (kernel init), not paired.
+            # Kernel init gives after create (see _POST_CREATE_GIVE_MAX_NS), not paired.
             "post_create_gives": 0,
         }
 
+    # id() of each mutex whose kernel post-create give has not been seen yet.
+    mutex_init_pending: set = set()
+
     def _is_post_create_kernel_give(obj: dict, time_ns: int) -> bool:
+        if obj["kind"] == "mutex":
+            if id(obj) in mutex_init_pending:
+                mutex_init_pending.discard(id(obj))
+                return True
+            return False
         create_ns = obj.get("create_ns")
-        return create_ns is not None and time_ns - create_ns <= _POST_CREATE_GIVE_MAX_NS
+        return create_ns is not None and time_ns - create_ns <= post_create_max
 
     def _record_hold(obj: dict, take: dict, give: dict, take_first: bool,
                      cross_task: bool = False) -> None:
@@ -2356,11 +2660,14 @@ def _build_sync_object_data(
                 objects[prev["key"]] = prev
                 obj["generation"] = gen + 1
             objects[key] = obj
+            if obj["kind"] == "mutex":
+                mutex_init_pending.add(id(obj))
         else:
             if key not in objects:
                 objects[key] = _empty_obj(ev.target, ptr)
             obj = objects[key]
             if action in ("take", "recv"):
+                mutex_init_pending.discard(id(obj))
                 rec = {"time_ns": ev.time, "task_mk": task_mk, "task_label": task_label,
                        "core": ev.core or ""}
                 if obj["kind"] == "sem" and obj["open_gives"]:
@@ -2422,6 +2729,7 @@ def _build_sync_object_data(
                 else:
                     obj["open_gives"].append(give_rec)
             elif action == "delete":
+                mutex_init_pending.discard(id(obj))
                 obj["delete_ns"] = ev.time
                 if obj["open_takes"]:
                     obj["issues"].append({
@@ -2831,6 +3139,10 @@ def _format_plot_point_note(
     if kind == "switch_overhead":
         core = mk or "core"
         return f"{core}: switch overhead {fmt(y_ns)} at {fmt(x_ns)}"
+    if kind == "irq_latency":
+        parsed = parse_irq_latency_plot_key(mk or "")
+        label = f"{parsed[0]} IRQ {parsed[1]}" if parsed else (mk or "interrupt")
+        return f"{label}: interrupt latency {fmt(y_ns)} at marker {fmt(x_ns)}"
     if kind == "concurrency":
         n = mk if mk is not None else "?"
         return f"{n} active cores: dwell {fmt(y_ns)} starting {fmt(x_ns)}"
@@ -4101,15 +4413,13 @@ def _build_migration_index(
 
 def _count_ping_pong(migs: List[MigrationEvent],
                      window: int = _MIGRATION_PING_PONG_WINDOW) -> int:
-    """Count A→B→A core hops within *window* trace time units."""
-    if len(migs) < 3:
-        return 0
+    """Count A→B→A bounces: a migration undone by the next one within *window*
+    trace time units (the Corridor Inspector counts the same way)."""
     count = 0
-    for i in range(2, len(migs)):
-        a, b, c = migs[i - 2], migs[i - 1], migs[i]
-        if (b.ns - a.ns > window) or (c.ns - b.ns > window):
+    for a, b in zip(migs, migs[1:]):
+        if b.ns - a.ns > window:
             continue
-        if a.to_core == b.from_core and b.to_core == c.from_core and a.from_core == c.to_core:
+        if a.to_core == b.from_core and a.from_core == b.to_core:
             count += 1
     return count
 
@@ -8739,7 +9049,12 @@ def _parse_btf(filepath: str,
                             meta[key] = value
                 continue
 
-            parts = line.split(",", 8)
+            parts = line.split(",")
+            # Re-join excess fields into the note slot so commas within notes
+            # are preserved, matching the web parser.
+            if len(parts) > 8:
+                parts[7] = ",".join(parts[7:])
+                del parts[8:]
             if len(parts) < 7:
                 continue
 
@@ -8772,7 +9087,7 @@ def _parse_btf(filepath: str,
                 if _note == "task_create":
                     if _tgt_raw not in _task_create_raw:
                         _task_create_raw[_tgt_raw] = t
-                if _note.startswith("create"):
+                if _note[:6].lower() == "create":  # web accepts Create too
                     _create_pri = _parse_create_priority(_note)
                     if _create_pri is not None:
                         _task_create_raw.setdefault(_tgt_raw, t)
@@ -9022,7 +9337,7 @@ def _parse_btf(filepath: str,
     )
     _sync_objects, _sync_issues, _has_sync = _build_sync_object_data(
         sti_events, _core_segs, _mk_repr, time_max, _core_seg_starts,
-        mk_cache=_mk_cache)
+        mk_cache=_mk_cache, time_scale=time_scale)
 
     # ------------------------------------------------------------------
     # Phase 4 : 1M-event performance pre-processing

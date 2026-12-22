@@ -44,6 +44,25 @@ def set_investigation_memory(rows: Optional[Sequence[dict]] = None) -> None:
             _MEMORY.append(dict(row))
 
 
+def _msg_num(value: Any, sig: int = 4) -> str:
+    """Number text for tool messages — same as web ``msgNum``: whole values in
+    full, otherwise ``sig`` significant digits (half-up on the exact value),
+    never in exponent form."""
+    from decimal import Decimal, ROUND_HALF_UP
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if not math.isfinite(v) or v.is_integer():
+        return str(int(v)) if math.isfinite(v) else str(v)
+    d = Decimal(v)
+    places = max(0, sig - 1 - d.adjusted())
+    text = format(d.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP), "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return "0" if text in ("-0", "") else text
+
+
 def _items(findings: Optional[Sequence[dict]]) -> List[dict]:
     return [f for f in (findings or []) if isinstance(f, dict)]
 
@@ -409,11 +428,16 @@ def _responsible_tasks(edges: Sequence[dict], want: str) -> List[str]:
 
 def _cap_graph_edges(
     edges: Sequence[dict],
+    want: str = "",
     *,
     max_nodes: int = _GRAPH_MAX_NODES,
     max_edges: int = _GRAPH_MAX_EDGES,
 ) -> List[dict]:
+    """The largest edges, those of the task asked about before all others."""
     ranked = list(edges)
+    if want:
+        ranked.sort(key=lambda e: not (
+            _matches_focus(e["from"], want) or _matches_focus(e["to"], want)))
     picked: List[dict] = []
     nodes: set = set()
     for e in ranked:
@@ -480,7 +504,7 @@ def build_task_dependency_graph(
         source = "findings"
     scoped = _filter_graph_neighborhood(raw, want)
     responsible = _responsible_tasks(scoped, want)
-    capped = _cap_graph_edges(scoped, max_nodes=max_nodes, max_edges=max_edges)
+    capped = _cap_graph_edges(scoped, want, max_nodes=max_nodes, max_edges=max_edges)
     nodes: Dict[str, str] = {}
     for e in capped:
         nodes.setdefault(e["from"], e.get("from_type") or _node_type(e["from"]))
@@ -546,7 +570,10 @@ def decompose_response_time(
     leader = parts[0]["bucket"] if parts else "unknown"
     tree = [f"Response time ~ {total:.3f} (relative units)"]
     for p in parts:
-        tree.append(f"  └─ +{p['pct']}% {p['bucket']}")
+        # JS number text: 73.0 → "73", 12.5 → "12.5" (web aiCausal parity).
+        pct = float(p['pct'])
+        pct_s = str(int(pct)) if pct.is_integer() else repr(pct)
+        tree.append(f"  └─ +{pct_s}% {p['bucket']}")
     return {
         "ok": True,
         "message": f"Dominant delay: {leader}" if parts else "No delay components",
@@ -902,9 +929,9 @@ def analyze_distribution(
     return {
         "ok": True,
         "message": (
-            f"n={n} p50={p50:.4g} p90={p90:.4g} p95={p95:.4g} "
-            f"p99={p99:.4g} p99.9={p999:.4g} cv={cv:.3g} "
-            f"outliers={outlier_rate:.3g}%"
+            f"n={n} p50={_msg_num(p50)} p90={_msg_num(p90)} p95={_msg_num(p95)} "
+            f"p99={_msg_num(p99)} p99.9={_msg_num(p999)} cv={_msg_num(cv, 3)} "
+            f"outliers={_msg_num(outlier_rate, 3)}%"
         ),
         "metric": str(metric or ""),
         "task": str(task or ""),
@@ -1101,9 +1128,9 @@ def analyze_periodicity(
     return {
         "ok": True,
         "message": (
-            f"Expected period: {exp:.4g}  Measured p50={p50:.4g} "
-            f"p99={p99:.4g} max={max_gap:.4g}  Jitter RMS={rms:.4g} "
-            f"peak-to-peak={p2p:.4g}  ({kind})"
+            f"Expected period: {_msg_num(exp)}  Measured p50={_msg_num(p50)} "
+            f"p99={_msg_num(p99)} max={_msg_num(max_gap)}  Jitter RMS={_msg_num(rms)} "
+            f"peak-to-peak={_msg_num(p2p)}  ({kind})"
         ),
         "n": len(ts),
         "source": str(source or "auto"),

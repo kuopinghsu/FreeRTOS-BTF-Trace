@@ -25,6 +25,9 @@ export const SORT_LABELS = {
 }
 
 export function findingCategory(finding) {
+  // Interrupt latency text says "deadline-to-handler" and "jitter"; route by id
+  // so it is not mistaken for a task deadline or period finding.
+  if (finding?.id === 'irq_latency') return 'general'
   const blob = `${finding.title || ''} ${finding.text || ''}`.toLowerCase()
   if (/migrat|thrash|bounce/.test(blob)) return 'migration'
   if (/block|mutex|wait/.test(blob)) return 'blocking'

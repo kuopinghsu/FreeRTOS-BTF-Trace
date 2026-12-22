@@ -4,11 +4,13 @@ on:
   push:
     paths:
       - 'BTFViewer/**'
+      - 'BTFViewer-Rust/**'
       - 'tracedata/**'
       - '.github/workflows/btf-viewer-ci.yml'
   pull_request:
     paths:
       - 'BTFViewer/**'
+      - 'BTFViewer-Rust/**'
       - 'tracedata/**'
       - '.github/workflows/btf-viewer-ci.yml'
   release:
@@ -74,6 +76,25 @@ jobs:
       - name: Eclipse plug-in packaged resource freshness
         working-directory: BTFViewer
         run: make check-eclipse-resources
+
+  rust:
+    name: Rust app tests + release build
+    # The windows are tested without a screen, with the fonts of macOS.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Update Rust
+        run: rustup update stable --no-self-update && rustup default stable
+
+      - name: Unit tests
+        run: make -C BTFViewer-Rust test CARGO="cargo --locked"
+
+      - name: Release build
+        run: make -C BTFViewer-Rust build CARGO="cargo --locked"
+
+      - name: Command line
+        run: BTFViewer-Rust/target/release/btf-viewer-rs info tracedata/example-2cores.btf.gz
 
   docs-gate:
     name: Docs links, parity, PDF freshness

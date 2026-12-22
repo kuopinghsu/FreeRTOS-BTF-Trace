@@ -8,6 +8,7 @@
  */
 
 import { recordToolUsage, summarizeToolUsage } from './aiToolUsage.js'
+import { toolMutatesGui } from './aiTools.js'
 
 /** `28.3` — one decimal place. */
 export function formatElapsedSeconds(s) {
@@ -50,6 +51,38 @@ export function formatToolUsageSummaryLine(tools, labels = {}) {
   let out = `${labels.tool_usage || 'Tool usage'} · ${s.total} ${labels.calls || 'calls'}`
     + ` / ${s.unique} ${labels.uniq_tools || 'tools'}`
   if (s.failed) out += ` · ${s.failed} ${labels.failed_word || 'failed'}`
+  return out
+}
+
+/** The tool batches since the last question. */
+export function lastAnswerBatchIds(messages) {
+  const msgs = Array.isArray(messages) ? messages : []
+  const question = msgs.map(m => m?.role).lastIndexOf('user')
+  return msgs.slice(question + 1).map(m => m?.batchId).filter(Boolean)
+}
+
+/** What these batches did to the window and "Undo" can take back. */
+export function appliedGuiTools(messages, batchIds) {
+  return (messages || [])
+    .filter(m => m?.batchId && batchIds.includes(m.batchId))
+    .flatMap(m => m.tools || [])
+    .filter(t => t?.status === 'applied' && toolMutatesGui(String(t.name || '')))
+}
+
+/** `now` (cursors or marks) without what an answer did to them. `steps`: the
+ *  same list before and after each of its batches, [[before, after], ...]. What
+ *  the user changed in between or later stays. */
+export function takeBack(now, steps) {
+  const key = x => JSON.stringify(x)
+  let out = [...now]
+  for (const [before, after] of [...steps].reverse()) {
+    if (key(before) === key(after)) continue
+    const [was, did, is] = [before, after, out].map(list => new Set(list.map(key)))
+    out = [
+      ...before.filter(x => is.has(key(x)) || !did.has(key(x))),
+      ...out.filter(x => !was.has(key(x)) && !did.has(key(x))),
+    ]
+  }
   return out
 }
 

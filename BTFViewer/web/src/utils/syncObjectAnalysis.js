@@ -1,15 +1,28 @@
 /**
  * Pair mutex/sem STI take/give events by object pointer; detect mispairs and deadlock risk.
  */
-import { formatTime } from './timeFormat.js'
+import { formatTime, NS_PER_UNIT } from './timeFormat.js'
 import { taskMergeKey, taskLabelForMergeKey, normalizeSyncPtr } from './colors.js'
 import { bisectLeft } from './bisect.js'
 import { segmentStartsF64 } from './lod.js'
 
 export const SYNC_OBJECT_TARGETS = new Set(['mutex', 'sem', 'queue'])
 
-/** Max time after `create` for the kernel post-create `give` (mutex / binary sem available). */
+/**
+ * The kernel's own give right after `create` is not a hold sample. Per kind, as
+ * desktop parser._POST_CREATE_GIVE_MAX_NS:
+ * - mutex: xQueueCreateMutex always gives right after create, and a task can't
+ *   give a mutex it doesn't hold, so the first give before any take is the
+ *   kernel's however late tracing records it (23–37 µs on the RV64 demo);
+ * - semaphore: only the legacy vSemaphoreCreateBinary gives at create, so only a
+ *   give within 1 µs of create counts, whatever the trace's time unit.
+ */
 export const POST_CREATE_GIVE_MAX_NS = 1000
+
+/** Semaphore post-create window: 1 µs in trace-native units (an unknown unit counts as ns). */
+export function postCreateGiveWindow(timeScale) {
+  return POST_CREATE_GIVE_MAX_NS / (NS_PER_UNIT[timeScale || 'ns'] ?? 1)
+}
 
 const SYNC_NOTE_RE = /^(create|take|give|delete|send|recv)(?:\s+(0[xX][0-9a-fA-F]+|\d+))?$/i
 
@@ -60,13 +73,14 @@ function emptyObject(kind, ptr) {
     waiters: new Set(),
     maxNest: 0,
     generation: 1,
-    // Gives within POST_CREATE_GIVE_MAX_NS of create (kernel init), not paired.
+    // Kernel init gives after create (see POST_CREATE_GIVE_MAX_NS), not paired.
     postCreateGives: 0,
   }
 }
 
-function isPostCreateKernelGive(obj, timeNs) {
-  return obj.createNs != null && timeNs - obj.createNs <= POST_CREATE_GIVE_MAX_NS
+function isPostCreateKernelGive(obj, timeNs, maxGap, mutexInitPending) {
+  if (obj.kind === 'mutex') return mutexInitPending.delete(obj)
+  return obj.createNs != null && timeNs - obj.createNs <= maxGap
 }
 
 function recordHold(obj, take, give, takeFirst, crossTask = false) {
@@ -132,7 +146,10 @@ function inScope(timeNs, lo, hi) {
  * @param {Map<string, string>} taskRepr
  * @param {number} timeMax
  */
-export function buildSyncObjectData(stiEvents, coreSegs, taskRepr, timeMax, coreSegStarts = null) {
+export function buildSyncObjectData(stiEvents, coreSegs, taskRepr, timeMax, coreSegStarts = null, timeScale = 'ns') {
+  const postCreateMax = postCreateGiveWindow(timeScale)
+  // Mutexes whose kernel post-create give has not been seen yet.
+  const mutexInitPending = new Set()
   const objects = new Map()
   const globalIssues = []
 
@@ -169,10 +186,12 @@ export function buildSyncObjectData(stiEvents, coreSegs, taskRepr, timeMax, core
         obj.generation = gen + 1
       }
       objects.set(key, obj)
+      if (obj.kind === 'mutex') mutexInitPending.add(obj)
     } else {
       if (!objects.has(key)) objects.set(key, emptyObject(ev.target, parsed.ptr))
       const obj = objects.get(key)
       if (action === 'take' || action === 'recv') {
+        mutexInitPending.delete(obj)
         const rec = { timeNs: ev.time, taskMk, taskLabel, core: ev.core || '' }
         if (obj.kind === 'sem' && obj.openGives.length) {
           const give = obj.openGives.shift()
@@ -191,7 +210,7 @@ export function buildSyncObjectData(stiEvents, coreSegs, taskRepr, timeMax, core
           if (obj.openTakes.length > obj.maxNest) obj.maxNest = obj.openTakes.length
         }
       } else if (action === 'give' || action === 'send') {
-        if (action === 'give' && isPostCreateKernelGive(obj, ev.time)) {
+        if (action === 'give' && isPostCreateKernelGive(obj, ev.time, postCreateMax, mutexInitPending)) {
           obj.postCreateGives++
           continue
         }
@@ -243,6 +262,7 @@ export function buildSyncObjectData(stiEvents, coreSegs, taskRepr, timeMax, core
           obj.openGives.push(giveRec)
         }
       } else if (action === 'delete') {
+        mutexInitPending.delete(obj)
         obj.deleteNs = ev.time
         if (obj.openTakes.length) {
           pushIssue(obj, {

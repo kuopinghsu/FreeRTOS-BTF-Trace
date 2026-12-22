@@ -9,8 +9,9 @@ import { segFullyInRange, segOverlapsRange } from './statsRange.js'
 import { blockingTimeSamples, segOpenAtEnd } from './statsAnalysis.js'
 import { migrationRows, buildCorePairRows } from './migrationAnalysis.js'
 import { priorityStatsRows } from './priorityAnalysis.js'
-import { syncObjectStatsRows } from './syncObjectAnalysis.js'
+import { syncObjectStatsRows, syncObjectIssueRows } from './syncObjectAnalysis.js'
 import { tickHealthReport } from './tickHealth.js'
+import { formatInterruptLatencyNs, formatInterruptLatencyRejected, interruptLatencyRejectedCount, interruptLatencyRows, interruptLatencySummary } from './irqLatency.js'
 import { computeDeadlineViolations } from './deadlineAnalysis.js'
 import loadBalanceMetrics from './loadBalanceGauge.js'
 import {
@@ -64,6 +65,7 @@ export const FINDING_SECTION_MAP = Object.freeze({
   deadlines: 'deadline',
   tick_health: 'health',
   missed_ticks: 'health',
+  irq_latency: 'irq_latency',
   sync_bounce: 'sync',
   sync_issues: 'sync',
   migration_burst_anomaly: 'migrations',
@@ -106,6 +108,8 @@ export function buildWorkflowAnalysisFindings({
   tick = null,
   deadlineViols = null,
   timeScale = 'ns',
+  irqLatencyRows = [],
+  irqLatencyRejected = 0,
 } = {}) {
   const findings = []
 
@@ -297,7 +301,12 @@ export function buildWorkflowAnalysisFindings({
         'error',
         'Deadline / CPU budget breaches',
         `${parts.join(', ')} in scope. See Deadlines / CPU budget tables below.`,
-        { id: 'deadlines' },
+        {
+          id: 'deadlines',
+          inspect: 'Deadlines / CPU budget',
+          confidence: 'High — compared with configured limits',
+          evidence_text: parts.join(', '),
+        },
       ))
     }
   }
@@ -312,6 +321,8 @@ export function buildWorkflowAnalysisFindings({
         `Mode=${tick.isTickless ? 'TICKLESS' : 'TICK'}, CV=${((tick.tickCv || 0) * 100).toFixed(2)}%, missed≈${missed}. Investigate large TICK gaps and long slices.`,
         {
           id: 'tick_health',
+          inspect: 'Trace Health (TICK)',
+          confidence: 'High — measured TICK intervals',
           comparison_basis: 'TICK interval CV / large gaps vs the nominal period',
           measured_values: [
             { name: 'CV', value: Math.round((tick.tickCv || 0) * 100 * 100) / 100, unit: '%' },
@@ -327,6 +338,51 @@ export function buildWorkflowAnalysisFindings({
         { id: 'missed_ticks' },
       ))
     }
+  }
+
+  const irqSummary = interruptLatencySummary(irqLatencyRows)
+  const irqRejected = Number(irqLatencyRejected) || 0
+  const irqRejectedNote = formatInterruptLatencyRejected(irqRejected)
+  if (irqSummary) {
+    const tail = irqSummary.worstMaxNs >= 1_000_000 || irqSummary.worstP99Ns >= 100_000
+    const irqText = `${irqSummary.samples} sample(s) across ${irqSummary.groups} core/IRQ group(s). Worst is ${irqSummary.worstCore} IRQ ${irqSummary.worstIrq}: p99=${formatInterruptLatencyNs(irqSummary.worstP99Ns)}, max=${formatInterruptLatencyNs(irqSummary.worstMaxNs)}, jitter=${formatInterruptLatencyNs(irqSummary.worstJitterNs)}. This is deadline-to-handler lateness, including interrupt masking. The STI marker is the later trace-write time. See Interrupt Latency.`
+      + (irqRejectedNote ? ` ${irqRejectedNote}` : '')
+    findings.push(finding(
+      (tail || irqRejected) ? 'warning' : 'info',
+      tail ? 'Interrupt latency tail' : 'Interrupt latency samples',
+      irqText,
+      {
+        id: 'irq_latency',
+        inspect: 'Interrupt Latency',
+        confidence: irqRejected
+          ? 'Medium — some interrupt_latency notes were excluded'
+          : 'High — measured from interrupt_latency STI notes',
+        comparison_basis: 'observed p99/max vs 100 us / 1 ms heuristic; not a guaranteed interrupt-latency bound',
+        measured_values: [
+          { name: 'samples', value: irqSummary.samples, unit: '' },
+          { name: 'rejected', value: irqRejected, unit: '' },
+          { name: 'p99', value: Math.round(irqSummary.worstP99Ns * 10) / 10, unit: 'ns' },
+          { name: 'max', value: Math.round(irqSummary.worstMaxNs * 10) / 10, unit: 'ns', sample_count: irqSummary.samples },
+        ],
+        limitations: [
+          'Marker time is the trace-write time, not the interrupt entry.',
+          'A maximum is an observed maximum, not a guaranteed bound.',
+          ...(irqRejectedNote ? [irqRejectedNote] : []),
+        ],
+      },
+    ))
+  } else if (irqRejectedNote) {
+    findings.push(finding(
+      'warning',
+      'Interrupt latency notes excluded',
+      `${irqRejectedNote} No usable interrupt_latency samples remain. See Interrupt Latency.`,
+      {
+        id: 'irq_latency',
+        inspect: 'Interrupt Latency',
+        confidence: 'Low — no parseable interrupt_latency notes',
+        limitations: [irqRejectedNote],
+      },
+    ))
   }
 
   const bounceObjs = (syncRows || []).filter(r => (r.bounceCount || 0) > 0).length
@@ -347,7 +403,11 @@ export function buildWorkflowAnalysisFindings({
       'warning',
       'Sync pairing issues',
       `${syncIssues.length} mutex/semaphore pairing issue(s) in scope (orphan give, unmatched take, etc.).`,
-      { id: 'sync_issues' },
+      {
+        id: 'sync_issues',
+        inspect: 'Mutex / Semaphore',
+        confidence: 'High — unpaired STI events',
+      },
     ))
   }
 
@@ -523,8 +583,12 @@ export function collectTraceAnalysisFindings(trace, lo = null, hi = null, analys
       ? priorityStatsRows(trace, lo, hi)
       : [],
     syncRows,
-    syncIssues: syncRows.flatMap(r => r.issues || []),
+    // All scoped sync issues incl. trace-level ones (deadlock_risk), as desktop
+    // uses trace.sync_issues filtered to scope.
+    syncIssues: syncObjectIssueRows(trace, lo, hi),
     tick: tickHealthReport(trace, lo, hi),
+    irqLatencyRows: interruptLatencyRows(trace, lo, hi),
+    irqLatencyRejected: interruptLatencyRejectedCount(trace, lo, hi),
     deadlineViols: hasDeadline
       ? computeDeadlineViolations(trace, analysisSettings, lo, hi)
       : null,

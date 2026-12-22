@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { describe, it, beforeEach } from 'node:test'
 import {
   analyzeDistribution,
@@ -17,6 +18,7 @@ import {
   summarizeInvestigationContext,
   verifyClaim,
 } from '../src/utils/aiCausal.js'
+import { dependencyTraceContext } from '../src/utils/aiTools.js'
 
 const findings = [
   {
@@ -86,6 +88,56 @@ describe('aiCausal engines', () => {
     assert.ok(graph.responsible.includes('Holder[1]'))
     assert.ok(graph.responsible.includes('Hog[3]'))
     assert.ok(graph.disclaimer.includes('BTF'))
+  })
+
+  it('knows every preemption of the task asked about, however rare', () => {
+    // Main is preempted by 2,100 tasks for 10 each, Rare by one for 1.
+    const main = [], other = [], tasks = []
+    for (let n = 0; n <= 2100; n++) main.push({ task: 'Main[1]', core: 'Core_0', start: n * 20, end: n * 20 + 10 })
+    for (let n = 0; n < 2100; n++) other.push({ task: `P${n}[${n + 10}]`, core: 'Core_0', start: n * 20 + 10, end: n * 20 + 20 })
+    const rare = [
+      { task: 'Rare[2]', core: 'Core_1', start: 0, end: 5 },
+      { task: 'Hog[3]', core: 'Core_1', start: 5, end: 6 },
+      { task: 'Rare[2]', core: 'Core_1', start: 6, end: 9 },
+    ]
+    const trace = { segByMergeKey: new Map(), coreSegs: new Map(), taskRepr: new Map(), migrations: [], timeScale: 'ns' }
+    for (const seg of [...main, ...other, ...rare]) {
+      if (!trace.taskRepr.has(seg.task)) tasks.push(seg.task)
+      trace.taskRepr.set(seg.task, seg.task)
+      for (const [map, key] of [[trace.segByMergeKey, seg.task], [trace.coreSegs, seg.core]]) {
+        if (!map.has(key)) map.set(key, [])
+        map.get(key).push(seg)
+      }
+    }
+    for (const segs of trace.coreSegs.values()) segs.sort((a, b) => a.start - b.start)
+    const { preemptions } = dependencyTraceContext({ ...trace, tasks })
+    assert.equal(preemptions.length, 2101)
+    assert.deepEqual(preemptions.at(-1), { preemptor: 'Hog[3]', victim: 'Rare[2]', count: 1, weight: 1 })
+    const graph = buildTaskDependencyGraph([], { preemptions, task: 'Rare[2]' })
+    assert.deepEqual(graph.edges.map(e => [e.from, e.kind, e.to]), [['Hog[3]', 'preempts', 'Rare[2]']])
+  })
+
+  it('keeps the edges of the task asked about, however light', () => {
+    // Twenty tasks preempt Mid for much longer than Mid does Quiet.
+    const preemptions = Array.from({ length: 20 }, (_, n) => ({ preemptor: `B${n}[${n}]`, victim: 'Mid[50]', weight: 1000 + n }))
+    preemptions.push({ preemptor: 'Mid[50]', victim: 'Quiet[60]', weight: 1 })
+    const graph = task => buildTaskDependencyGraph([], { preemptions, task, maxEdges: 10 }).edges.map(e => [e.from, e.to])
+    assert.deepEqual(graph('Quiet[60]').slice(0, 2), [['Mid[50]', 'Quiet[60]'], ['B19[19]', 'Mid[50]']])
+    assert.equal(graph('Quiet[60]').length, 10)
+    assert.ok(!graph('').flat().includes('Quiet[60]'))
+  })
+
+  it('orders ties like the desktop', () => {
+    const preemptions = ['b[1]', 'B_2[2]', 'B[3]', 'a[4]'].map(preemptor => ({ preemptor, victim: 'V[9]', weight: 5 }))
+    assert.deepEqual(collectDependencyEdges({ preemptions }).map(e => e.from), ['B[3]', 'B_2[2]', 'a[4]', 'b[1]'])
+  })
+
+  it('never takes the range of an AI tool from empty cursor slots', () => {
+    const app = readFileSync(new URL('../src/App.vue', import.meta.url), 'utf8')
+    const start = app.indexOf('function dispatchAiTool(')
+    const tools = app.slice(start, app.indexOf('\n}\n', start))
+    assert.equal(tools.match(/= cursorRangeForCursors\(cursors\.value\)/g).length, 6)
+    assert.doesNotMatch(tools, /Math\.min\(\.\.\./)
   })
 
   it('verifies claims and challenges conclusions', () => {

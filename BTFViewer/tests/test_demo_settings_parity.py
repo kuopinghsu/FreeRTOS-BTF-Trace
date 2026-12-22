@@ -42,7 +42,7 @@ class DemoSettingsSourceParityTests(unittest.TestCase):
         py = DESKTOP_STATS.read_text(encoding="utf-8")
         vue = WEB_SETTINGS.read_text(encoding="utf-8")
         self.assertIn(
-            'for _name in ("Appearance", "Display", "Layout", "AI")', py)
+            '_nav_names = ("Appearance", "Display", "Layout", "AI")', py)
         for name, label in (
             ("appearance", "Appearance"),
             ("display", "Display"),

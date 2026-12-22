@@ -28,11 +28,23 @@ $(error TICKLESS must be 0 or 1 (got '$(TICKLESS)'))
 endif
 FREERTOS_CPPFLAGS_TICKLESS := -DconfigUSE_TICKLESS_IDLE=$(TICKLESS)
 
+# Optional per-hart timer interrupt latency probe. Keep normal demos unchanged.
+IRQ_LATENCY ?= 0
+ifeq ($(filter $(IRQ_LATENCY),0 1),)
+$(error IRQ_LATENCY must be 0 or 1 (got '$(IRQ_LATENCY)'))
+endif
+ifeq ($(IRQ_LATENCY),1)
+ifeq ($(TICKLESS),1)
+$(error IRQ_LATENCY=1 requires TICKLESS=0; secondary timer probes change idle behavior)
+endif
+IRQ_SUFFIX := -irq1
+endif
+
 # Use a per-CORES / per-TICKLESS output directory so switching either flag
 # always triggers a full rebuild: both object files and the linked ELF are
 # keyed on $(CORES) and $(TICKLESS).
-OUTDIR := ../../build/demo/examples/cores$(CORES)-tickless$(TICKLESS)
-OBJDIR := ../../build/demo/obj/cores$(CORES)-tickless$(TICKLESS)
+OUTDIR := ../../build/demo/examples/cores$(CORES)-tickless$(TICKLESS)$(IRQ_SUFFIX)
+OBJDIR := ../../build/demo/obj/cores$(CORES)-tickless$(TICKLESS)$(IRQ_SUFFIX)
 
 # ── Common sources ─────────────────────────────────────────────────────────────
 # Common/port.c only holds vApplicationGet*TaskMemory(); with
@@ -71,6 +83,7 @@ FREERTOS_CPPFLAGS := \
     -I$(FREERTOS_TRACE) \
     -DconfigNUMBER_OF_CORES=$(CORES) \
     -DconfigMAX_TRACE_EVENTS=$(MAX_TRACE_EVENTS) \
+    -DconfigBTF_IRQ_LATENCY=$(IRQ_LATENCY) \
     $(FREERTOS_CPPFLAGS_TICKLESS)
 
 # ── Port source selection ──────────────────────────────────────────────────────
@@ -119,11 +132,11 @@ stress_128:
 	$(MAKE) -C ../../sim
 	$(MAKE) -C ../../tools BUILD_DIR=$(abspath ../../build/tools)
 	$(MAKE) CORES=128 TICKLESS=$(TICKLESS) \
-		../../build/demo/examples/cores128-tickless$(TICKLESS)/stress_128.elf
+		../../build/demo/examples/cores128-tickless$(TICKLESS)$(IRQ_SUFFIX)/stress_128.elf
 	@echo "[stress128] launching 128-hart simulator (startup may take several minutes)"
 	@rm -f $(TRACE_BIN)
 	$(SIM) --cores 128 \
-		../../build/demo/examples/cores128-tickless$(TICKLESS)/stress_128.elf
+		../../build/demo/examples/cores128-tickless$(TICKLESS)$(IRQ_SUFFIX)/stress_128.elf
 	@test -f $(TRACE_BIN) || { echo "[stress128] error: $(TRACE_BIN) was not dumped" >&2; exit 1; }
 	@mkdir -p $(TRACEDATA)
 	$(GENTRACE) $(TRACE_BIN) $(STRESS_TRACE_BTF)

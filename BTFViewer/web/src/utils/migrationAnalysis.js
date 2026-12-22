@@ -8,6 +8,7 @@ import { computeFindHits } from './findAnalysis.js'
 import { blockingTimeSamples, schedulingStats } from './statsAnalysis.js'
 import { segOverlapsRange } from './statsRange.js'
 import { formatMigrationGapTime, formatTime } from './timeFormat.js'
+import { roundHalfEven } from './numericFormat.js'
 import { prepareUxEvents } from './uxExplore.js'
 import { classifyLoadBalance, loadBalanceMetrics } from './loadBalanceGauge.js'
 
@@ -362,15 +363,16 @@ export function prepareFullTraceStats(trace, { includeUxEvents = true } = {}) {
   return trace
 }
 
+/** A→B→A bounces: a migration undone by the next one within the window
+ *  (the Corridor Inspector counts the same way). */
 export function countPingPong(migs, window = MIGRATION_PING_PONG_WINDOW) {
-  if (!migs || migs.length < 3) return 0
+  if (!migs) return 0
   let count = 0
-  for (let i = 2; i < migs.length; i++) {
-    const a = migs[i - 2]
-    const b = migs[i - 1]
-    const c = migs[i]
-    if (b.ns - a.ns > window || c.ns - b.ns > window) continue
-    if (a.toCore === b.fromCore && b.toCore === c.fromCore && a.fromCore === c.toCore) count++
+  for (let i = 1; i < migs.length; i++) {
+    const a = migs[i - 1]
+    const b = migs[i]
+    if (b.ns - a.ns > window) continue
+    if (a.toCore === b.fromCore && a.fromCore === b.toCore) count++
   }
   return count
 }
@@ -439,7 +441,7 @@ export function migrationRows(trace, lo, hi) {
     const avgOther = allGaps.length ? allGaps.reduce((a, b) => a + b, 0) / allGaps.length : 0
     const dwellSamples = coreDwellSamples(segs, lo, hi)
     const avgDwellTu = dwellSamples.length
-      ? Math.round(dwellSamples.reduce((a, b) => a + b, 0) / dwellSamples.length)
+      ? roundHalfEven(dwellSamples.reduce((a, b) => a + b, 0) / dwellSamples.length)
       : 0
     const { label: migrRate, ratePerS } = formatMigrationRate(migs.length, total, tickCount, trace.timeScale)
     rows.push({

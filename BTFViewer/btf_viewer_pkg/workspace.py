@@ -103,7 +103,9 @@ def now_iso(when: Optional[datetime.datetime] = None) -> str:
     dt = when or datetime.datetime.now(datetime.timezone.utc)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=datetime.timezone.utc)
-    return dt.astimezone(datetime.timezone.utc).isoformat(timespec="seconds")
+    # "Z" suffix, as web nowIso() writes.
+    return (dt.astimezone(datetime.timezone.utc).isoformat(timespec="seconds")
+            .replace("+00:00", "Z"))
 
 
 def _dumps(obj: Any) -> bytes:
@@ -583,7 +585,9 @@ def workspace_trace_status(
                     "reason": "trace hash matches"}
         return {"embedded": embedded, "referenced": ref, "matches": False,
                 "reason": "trace content changed since the workspace was saved"}
-    if current_size is not None and int(current_size) != int(trace.get("size") or -1):
+    stored_size = trace.get("size")
+    stored_size = -1 if stored_size is None else int(stored_size)
+    if current_size is not None and int(current_size) != stored_size:
         return {"embedded": embedded, "referenced": ref, "matches": False,
                 "reason": "trace size changed since the workspace was saved"}
     return {"embedded": embedded, "referenced": ref, "matches": None,
