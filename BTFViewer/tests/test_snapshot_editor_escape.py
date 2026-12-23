@@ -47,9 +47,16 @@ class SnapshotEditorEscapeTests(unittest.TestCase):
         pixmap = QPixmap(20, 20)
         pixmap.fill(Qt.GlobalColor.white)
         dlg = SnapshotEditorDialog(pixmap)
+        # What the question about unsaved annotations is answered with.
+        self.asked, self.discard = 0, True
+        dlg._confirm_discard = self._answer
         self.addCleanup(destroy_qt_widget, dlg)
         dlg.show()
         return dlg
+
+    def _answer(self) -> bool:
+        self.asked += 1
+        return self.discard
 
     def test_escape_closes_with_nothing_else_active(self) -> None:
         dlg = self._make_dialog()
@@ -65,8 +72,10 @@ class SnapshotEditorEscapeTests(unittest.TestCase):
         dlg.keyPressEvent(_escape_event())
         self.assertEqual(dlg._selected_idx, -1)
         self.assertTrue(dlg.isVisible(), "first Escape should deselect, not close")
+        self.assertEqual(self.asked, 0)
         dlg.keyPressEvent(_escape_event())
         self.assertFalse(dlg.isVisible(), "second Escape should close")
+        self.assertEqual(self.asked, 1, "annotations are not lost without a question")
 
 
 if __name__ == "__main__":

@@ -51,7 +51,7 @@ fn resolve(p: &Path) -> PathBuf {
             Component::CurDir => {}
             c => {
                 out.push(c);
-                out = std::fs::canonicalize(&out).unwrap_or(out);
+                out = crate::demo::realpath(&out).unwrap_or(out);
             }
         }
     }

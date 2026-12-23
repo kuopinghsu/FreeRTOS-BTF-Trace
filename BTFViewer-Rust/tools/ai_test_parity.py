@@ -3,7 +3,7 @@
 compare stdout, stderr, exit code, the written report and, for a live run,
 every request the mock server got (see tools/ai_test_parity.sh).
 
-    python3 tools/ai_test_parity.py target/release/btf-ai-test-dump
+    python3 tools/ai_test_parity.py target/tools/btf-ai-test-dump
 
 A case is one or more command lines run one after the other in a folder of its
 own, once per side. Masked: today's run ids, the "Generated:" line, and
@@ -325,7 +325,7 @@ def run_side(side, exe, folder, spec, mock):
 
 
 def main():
-    exe = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "..", "target", "release", "btf-ai-test-dump"))
+    exe = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "..", "target", "tools", "btf-ai-test-dump"))
     root = os.environ.get("AI_TEST_PARITY_OUT")
     keep = bool(root)
     root = os.path.realpath(root or tempfile.mkdtemp(prefix="btf-ai-test-parity."))

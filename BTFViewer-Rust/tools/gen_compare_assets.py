@@ -33,7 +33,6 @@ FILES = {
     "app_icon_48.svg": H.app_icon_svg_markup(48),
     "product_name.txt": H.PRODUCT_NAME,
     "product_tagline.txt": H.PRODUCT_TAGLINE,
-    "app_version.txt": H.APP_VERSION,
 }
 
 changed = 0

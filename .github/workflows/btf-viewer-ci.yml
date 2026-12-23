@@ -94,7 +94,7 @@ jobs:
         run: make -C BTFViewer-Rust build CARGO="cargo --locked"
 
       - name: Command line
-        run: BTFViewer-Rust/target/release/btf-viewer-rs info tracedata/example-2cores.btf.gz
+        run: BTFViewer-Rust/target/release/btf-viewer info tracedata/example-2cores.btf.gz
 
   docs-gate:
     name: Docs links, parity, PDF freshness

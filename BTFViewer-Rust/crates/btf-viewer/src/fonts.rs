@@ -1,14 +1,12 @@
-//! Font setup, mirroring the Python app's choice of faces.
+//! Font setup.
 //!
-//! UI text: `config._application_ui_font` takes the system UI font, but that
-//! face lacks Hangul on every desktop OS, so it switches to the first
-//! installed family of `_CJK_FAMILY_PREFERENCE` (Malgun Gothic on Windows,
-//! Apple SD Gothic Neo on macOS, Noto Sans CJK / Nanum on Linux).
-//! Fixed-pitch text: `timeline_util._get_fixed_font_family` (Menlo, Monaco,
-//! Consolas, …, DejaVu Sans Mono, …, Courier New).
+//! UI text is set in the font of the desktop ([`SYSTEM_FAMILIES`]: SF on
+//! macOS, Segoe UI on Windows, Noto Sans and others on Linux); Chinese,
+//! Japanese and Korean come from the first installed family of
+//! [`UI_FAMILIES`]. Fixed-pitch text: SF Mono, Cascadia Mono, Consolas, …
 //!
-//! Qt picks a real face for `font-weight: 600` / bold, so the matching faces
-//! are registered as extra families ([`semibold`], [`bold`], [`mono_bold`]).
+//! Semibold and bold text have faces of their own, as extra families
+//! ([`semibold`], [`bold`], [`mono_bold`]).
 //! When none of the files is installed, egui's built-in fonts stay primary.
 //! A broad-coverage system fallback (Arial Unicode / DejaVu / Noto) and a
 //! symbol font follow in every family, so Δ … ▾ ⚠ ✓ render.
@@ -22,9 +20,6 @@ pub const SEMIBOLD: &str = "ui-semibold";
 pub const BOLD: &str = "ui-bold";
 /// Family name for bold fixed-pitch text.
 pub const MONO_BOLD: &str = "mono-bold";
-/// Bold face Qt resolves the generic `font-family:monospace` to: on macOS
-/// that is the system UI font (SF), not a fixed-pitch one.
-pub const GENERIC_MONO_BOLD: &str = "generic-mono-bold";
 pub const SYSTEM: &str = "system-ui";
 pub const SYSTEM_SEMIBOLD: &str = "system-ui-semibold";
 const SYSTEM_BOLD: &str = "system-ui-bold";
@@ -36,10 +31,17 @@ const DIAGRAM: &str = "diagram";
 struct Face {
     path: &'static str,
     index: u32,
+    /// The weight to take from a variable font; 0 = the file has one weight.
+    wght: f32,
 }
 
 const fn f(path: &'static str, index: u32) -> Face {
-    Face { path, index }
+    Face { path, index, wght: 0.0 }
+}
+
+/// A variable font at a weight.
+const fn v(path: &'static str, wght: f32) -> Face {
+    Face { path, index: 0, wght }
 }
 
 /// A family as regular / semibold / bold faces, each with alternative
@@ -50,7 +52,57 @@ struct Family {
     bold: &'static [Face],
 }
 
-/// `_CJK_FAMILY_PREFERENCE`, in order, with the files each family ships as.
+const SF: &str = "/System/Library/Fonts/SFNS.ttf";
+const UBUNTU: &str = "/usr/share/fonts/truetype/ubuntu/UbuntuSans[wdth,wght].ttf";
+const NOTO_VF: &str = "/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf";
+const CANTARELL: &str = "/usr/share/fonts/cantarell/Cantarell-VF.otf";
+
+/// The UI fonts of the desktops; the first one installed is used.
+const SYSTEM_FAMILIES: &[Family] = &[
+    Family { regular: &[v(SF, 400.0)], semibold: &[v(SF, 600.0)], bold: &[v(SF, 700.0)] },
+    Family {
+        regular: &[f("C:\\Windows\\Fonts\\segoeui.ttf", 0)],
+        semibold: &[f("C:\\Windows\\Fonts\\seguisb.ttf", 0)],
+        bold: &[f("C:\\Windows\\Fonts\\segoeuib.ttf", 0)],
+    },
+    // KDE Plasma's font.
+    Family {
+        regular: &[
+            f("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", 0),
+            f("/usr/share/fonts/noto/NotoSans-Regular.ttf", 0),
+            f("/usr/share/fonts/google-noto/NotoSans-Regular.ttf", 0),
+            v(NOTO_VF, 400.0),
+        ],
+        semibold: &[
+            f("/usr/share/fonts/truetype/noto/NotoSans-SemiBold.ttf", 0),
+            f("/usr/share/fonts/noto/NotoSans-SemiBold.ttf", 0),
+            f("/usr/share/fonts/google-noto/NotoSans-SemiBold.ttf", 0),
+            v(NOTO_VF, 600.0),
+        ],
+        bold: &[
+            f("/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf", 0),
+            f("/usr/share/fonts/noto/NotoSans-Bold.ttf", 0),
+            f("/usr/share/fonts/google-noto/NotoSans-Bold.ttf", 0),
+            v(NOTO_VF, 700.0),
+        ],
+    },
+    Family { regular: &[v(UBUNTU, 400.0)], semibold: &[v(UBUNTU, 600.0)], bold: &[v(UBUNTU, 700.0)] },
+    Family { regular: &[v(CANTARELL, 400.0)], semibold: &[v(CANTARELL, 600.0)], bold: &[v(CANTARELL, 700.0)] },
+    Family {
+        regular: &[f("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0), f("/usr/share/fonts/TTF/DejaVuSans.ttf", 0)],
+        semibold: &[f("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0), f("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", 0)],
+        bold: &[f("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0), f("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", 0)],
+    },
+];
+
+const SF_MONO: &str = "/System/Library/Fonts/SFNSMono.ttf";
+const CASCADIA: &str = "C:\\Windows\\Fonts\\CascadiaMono.ttf";
+
+/// The newer fixed-pitch fonts, before [`MONO_FAMILIES`]: (regular, bold).
+const SYSTEM_MONO: &[(&[Face], &[Face])] = &[(&[v(SF_MONO, 400.0)], &[v(SF_MONO, 700.0)]), (&[v(CASCADIA, 400.0)], &[v(CASCADIA, 700.0)])];
+
+/// The fonts with Chinese, Japanese and Korean, in order of preference, with
+/// the files each family ships as.
 const UI_FAMILIES: &[Family] = &[
     // Malgun Gothic (Windows; WSL sees it under /mnt/c). No SemiBold face:
     // Qt resolves weight 600 to Bold.
@@ -135,11 +187,14 @@ const MONO_NAMES: [&str; MONO_FAMILIES.len()] = [
     "Courier New",
 ];
 
-/// Names of the installed UI and fixed-pitch families
-/// (`_get_sans_font_family()`, `_get_fixed_font_family()`).
+/// Names of installed sans-serif and fixed-pitch families that also exist
+/// under these names elsewhere, for the files that are exported.
 pub fn family_names() -> (&'static str, &'static str) {
     let has = |faces: &[Face]| faces.iter().any(|f| std::path::Path::new(f.path).is_file());
+    // macOS finds the letters it lacks in its other fonts.
+    let mac = cfg!(target_os = "macos").then_some("Helvetica Neue");
     let ui = UI_FAMILIES.iter().position(|f| has(f.regular)).map_or("Arial", |i| UI_NAMES[i]);
+    let ui = mac.unwrap_or(ui);
     let mono = MONO_FAMILIES.iter().position(|f| has(f.0)).map_or("Courier New", |i| MONO_NAMES[i]);
     (ui, mono)
 }
@@ -220,60 +275,9 @@ pub fn px(ui: &egui::Ui) -> f32 {
     egui::TextStyle::Body.resolve(ui.style()).size
 }
 
-/// Weight-700 UI font (`QFont.Bold`).
-pub fn bold(px: f32) -> FontId {
-    FontId::new(px, FontFamily::Name(BOLD.into()))
-}
-
 /// Bold fixed-pitch font.
 pub fn mono_bold(px: f32) -> FontId {
     FontId::new(px, FontFamily::Name(MONO_BOLD.into()))
-}
-
-/// Bold `font-family:monospace` text as Qt resolves it.
-pub fn generic_mono_bold(px: f32) -> FontId {
-    FontId::new(px, FontFamily::Name(GENERIC_MONO_BOLD.into()))
-}
-
-/// The system UI font (SF on macOS), which Qt widgets fall back to when a
-/// stylesheet drops the application font.
-pub fn system(px: f32) -> FontId {
-    FontId::new(px, FontFamily::Name(SYSTEM.into()))
-}
-
-/// Weight-600 system UI font.
-pub fn system_semibold(px: f32) -> FontId {
-    FontId::new(px, FontFamily::Name(SYSTEM_SEMIBOLD.into()))
-}
-
-/// Tracking CoreText adds after every SF glyph, fitted to `QFontMetricsF`
-/// advances at 11–14 px.
-pub fn system_tracking(px: f32) -> f32 {
-    const FIT: [(f32, f32); 4] = [(11.0, 0.115), (12.0, -0.006), (13.0, -0.158), (14.0, -0.315)];
-    if !cfg!(target_os = "macos") {
-        return 0.0;
-    }
-    let k = FIT.iter().skip(1).position(|p| px <= p.0).unwrap_or(FIT.len() - 2);
-    let ((a, ta), (b, tb)) = (FIT[k], FIT[k + 1]);
-    (ta + (tb - ta) * (px - a) / (b - a)).min(0.13)
-}
-
-/// (ascent, descent) of the system UI font as Qt reports them.
-pub fn system_metrics(ctx: &egui::Context, f: &FontId) -> (f32, f32) {
-    if cfg!(target_os = "macos") {
-        return (f.size * 0.96605, f.size * 0.2105);
-    }
-    let g = ctx.fonts_mut(|x| x.layout_no_wrap("H".into(), f.clone(), egui::Color32::WHITE));
-    let asc = g.rows.first().and_then(|r| r.row.glyphs.first()).map_or(f.size * 0.8, |g| g.font_ascent);
-    (asc, g.size().y - asc)
-}
-
-/// System UI text wrapped at `wrap` (infinite = one line).
-pub fn system_job(s: &str, f: &FontId, c: egui::Color32, wrap: f32) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
-    job.append(s, 0.0, egui::TextFormat { font_id: f.clone(), color: c, extra_letter_spacing: system_tracking(f.size), ..Default::default() });
-    job.wrap.max_width = wrap;
-    job
 }
 
 /// The fonts of the Statistics Reference page (`-apple-system` in its CSS);
@@ -373,33 +377,31 @@ fn font_data(bytes: Vec<u8>) -> FontData {
     data
 }
 
-/// SF (variable) at a weight.
-fn sf(wght: f32) -> Option<FontData> {
-    let mut data = font_data(std::fs::read("/System/Library/Fonts/SFNS.ttf").ok()?);
-    data.tweak.coords = egui::epaint::text::VariationCoords::new([(b"wght", wght), (b"opsz", 17.0)]);
-    Some(data)
-}
-
 fn load(faces: &[Face]) -> Option<FontData> {
     faces.iter().find_map(|face| {
         let bytes = std::fs::read(face.path).ok()?;
         let mut data = font_data(bytes);
         data.index = face.index;
+        if face.wght > 0.0 {
+            use egui::epaint::text::VariationCoords;
+            data.tweak.coords = if face.path == SF { VariationCoords::new([(b"wght", face.wght), (b"opsz", 17.0)]) } else { VariationCoords::new([(b"wght", face.wght)]) };
+        }
         Some(data)
     })
 }
 
-/// Load the first installed UI family: (regular, semibold, bold).
-fn ui_faces() -> Option<(FontData, Option<FontData>, Option<FontData>)> {
-    UI_FAMILIES
+/// Load the first installed family: (regular, semibold, bold).
+fn first_family(families: &[Family]) -> Option<(FontData, Option<FontData>, Option<FontData>)> {
+    families
         .iter()
         .find_map(|fam| load(fam.regular).map(|r| (r, load(fam.semibold), load(fam.bold))))
 }
 
 /// Load the first installed fixed-pitch family: (regular, bold).
 fn mono_faces() -> Option<(FontData, Option<FontData>)> {
-    MONO_FAMILIES
+    SYSTEM_MONO
         .iter()
+        .chain(MONO_FAMILIES)
         .find_map(|(reg, bold)| load(reg).map(|r| (r, load(bold))))
 }
 
@@ -413,25 +415,21 @@ pub fn install(ctx: &egui::Context) {
     let mut prop: Vec<String> = Vec::new();
     let mut semi: Vec<String> = Vec::new();
     let mut boldf: Vec<String> = Vec::new();
-    if let Some((reg, sb, b)) = ui_faces() {
-        defs.font_data.insert("ui-regular".into(), Arc::new(reg));
-        let has_sb = sb.is_some();
-        let has_b = b.is_some();
-        if let Some(sb) = sb {
-            defs.font_data.insert("ui-semibold".into(), Arc::new(sb));
-        }
-        if let Some(b) = b {
-            defs.font_data.insert("ui-bold".into(), Arc::new(b));
-        }
+    // The desktop's font, then one with Chinese, Japanese and Korean.
+    for (name, families) in [("sys", SYSTEM_FAMILIES), ("ui", UI_FAMILIES)] {
+        let Some((reg, sb, b)) = first_family(families) else { continue };
+        let mut add = |weight: &str, data: Option<FontData>| {
+            let key = format!("{name}-{weight}");
+            data.map(|d| {
+                defs.font_data.insert(key.clone(), Arc::new(d));
+                key
+            })
+        };
+        let (reg, sb, b) = (add("regular", Some(reg)), add("semibold", sb), add("bold", b));
         // 600 prefers SemiBold, then Bold; 700 prefers Bold, then SemiBold.
-        let (sb_name, b_name) = ("ui-semibold".to_string(), "ui-bold".to_string());
-        semi.extend(has_sb.then(|| sb_name.clone()));
-        semi.extend(has_b.then(|| b_name.clone()));
-        boldf.extend(has_b.then(|| b_name.clone()));
-        boldf.extend(has_sb.then(|| sb_name.clone()));
-        prop.push("ui-regular".into());
-        semi.push("ui-regular".into());
-        boldf.push("ui-regular".into());
+        semi.extend([&sb, &b, &reg].into_iter().flatten().next().cloned());
+        boldf.extend([&b, &sb, &reg].into_iter().flatten().next().cloned());
+        prop.extend(reg);
     }
     let mut mono: Vec<String> = Vec::new();
     let mut mono_b: Vec<String> = Vec::new();
@@ -498,30 +496,16 @@ pub fn install(ctx: &egui::Context) {
     defs.families.insert(FontFamily::Monospace, mono);
     defs.families.insert(FontFamily::Name(SEMIBOLD.into()), semi);
     defs.families.insert(FontFamily::Name(BOLD.into()), boldf);
-    let mut generic = mono_b.clone();
-    let (mut system, mut system_sb) = (defs.families[&FontFamily::Proportional].clone(), defs.families[&FontFamily::Name(SEMIBOLD.into())].clone());
-    for (name, wght, list) in [("sf-regular", 400.0, &mut system), ("sf-semibold", 600.0, &mut system_sb)] {
-        if let Some(d) = sf(wght) {
-            defs.font_data.insert(name.into(), Arc::new(d));
-            list.insert(0, name.into());
-        }
+    for (name, like) in [(SYSTEM, FontFamily::Proportional), (SYSTEM_SEMIBOLD, FontFamily::Name(SEMIBOLD.into())), (SYSTEM_BOLD, FontFamily::Name(BOLD.into()))] {
+        let list = defs.families[&like].clone();
+        defs.families.insert(FontFamily::Name(name.into()), list);
     }
-    defs.families.insert(FontFamily::Name(SYSTEM.into()), system);
-    defs.families.insert(FontFamily::Name(SYSTEM_SEMIBOLD.into()), system_sb);
-    let mut system_b = defs.families[&FontFamily::Name(BOLD.into())].clone();
-    if let Some(d) = sf(700.0) {
-        defs.font_data.insert("sf-bold".into(), Arc::new(d));
-        generic.insert(0, "sf-bold".into());
-        system_b.insert(0, "sf-bold".into());
-    }
-    defs.families.insert(FontFamily::Name(SYSTEM_BOLD.into()), system_b);
     let mut diagram = defs.families[&FontFamily::Name(SYSTEM.into())].clone();
     if let Some(d) = load(&[f("/System/Library/Fonts/Supplemental/Trebuchet MS.ttf", 0), f("C:\\Windows\\Fonts\\trebuc.ttf", 0)]) {
         defs.font_data.insert("trebuchet".into(), Arc::new(d));
         diagram.insert(0, "trebuchet".into());
     }
     defs.families.insert(FontFamily::Name(DIAGRAM.into()), diagram);
-    defs.families.insert(FontFamily::Name(GENERIC_MONO_BOLD.into()), generic);
     defs.families.insert(FontFamily::Name(MONO_BOLD.into()), mono_b);
     ctx.set_fonts(defs);
 }

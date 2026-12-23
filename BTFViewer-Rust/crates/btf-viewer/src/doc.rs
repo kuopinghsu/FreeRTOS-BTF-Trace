@@ -2,6 +2,7 @@
 //! cursors, marks, selection, filters, undo) — `TimelineScene` + `TimelineView`
 //! state in the Python app.
 
+use crate::measure::Measurement;
 use crate::cpuload::{compute_bins, CpuBins};
 use btf_core::names::*;
 use btf_core::BtfTrace;
@@ -32,6 +33,10 @@ pub struct Mark {
     pub bookmark: bool,
 }
 
+fn bookmark_label(ns: i64, time_scale: &str, decimals: usize) -> String {
+    format!("Bookmark @{}", btf_core::timefmt::format_time_web(ns as f64, time_scale, decimals))
+}
+
 impl Mark {
     pub fn color(&self) -> Color32 {
         if self.bookmark {
@@ -47,6 +52,7 @@ struct Snapshot {
     cursors: Vec<i64>,
     bookmarks: Vec<Mark>,
     annotations: Vec<Mark>,
+    measurements: Vec<Measurement>,
     next_id: u64,
 }
 
@@ -70,6 +76,8 @@ pub enum Reveal {
     },
     Interval(String),
     Sti(String),
+    /// The row of a measurement.
+    Key(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +147,7 @@ pub struct Doc {
     pub cursors: Vec<i64>,
     pub bookmarks: Vec<Mark>,
     pub annotations: Vec<Mark>,
+    pub measurements: Vec<Measurement>,
     pub next_mark_id: u64,
     /// The marks as the settings file has them.
     pub marks_saved: crate::trace_memory::Marks,
@@ -146,6 +155,9 @@ pub struct Doc {
     redo: Vec<Snapshot>,
 
     pub hover_ns: Option<i64>,
+    /// Where the CPU load was last drawn: the pointer over it moves the hover
+    /// line, too.
+    pub load_rect: egui::Rect,
     pub locked_task: Option<String>,
     /// The task under the pointer in the legend.
     pub hover_task: Option<String>,
@@ -232,11 +244,13 @@ impl Doc {
             cursors: vec![],
             bookmarks: vec![],
             annotations: vec![],
+            measurements: vec![],
             next_mark_id: 1,
-            marks_saved: (vec![], vec![], 1),
+            marks_saved: (vec![], vec![], vec![], 1),
             undo: vec![],
             redo: vec![],
             hover_ns: None,
+            load_rect: egui::Rect::NOTHING,
             locked_task: None,
             locked_segment: None,
             reveal: None,
@@ -585,6 +599,27 @@ impl Doc {
             .map(|x| x.0)
     }
 
+    /// The bookmark or annotation to drag at `ns`.
+    pub fn nearest_mark(&self, ns: f64, px: f64) -> Option<u64> {
+        let far = |m: &Mark| (m.ns as f64 - ns).abs();
+        self.bookmarks.iter().chain(&self.annotations).filter(|m| far(m) <= px * self.tpp).min_by(|a, b| far(a).total_cmp(&far(b))).map(|m| m.id)
+    }
+
+    /// `_on_mark_dragging`: a bookmark that is named by its time takes the new one.
+    pub fn move_mark(&mut self, id: u64, ns: i64, decimals: usize) {
+        let ns = ns.min(self.trace.time_max).max(self.trace.time_min);
+        for list in [&mut self.bookmarks, &mut self.annotations] {
+            if let Some(m) = list.iter_mut().find(|m| m.id == id) {
+                m.ns = ns;
+                if m.bookmark && m.label.starts_with("Bookmark @") {
+                    m.label = bookmark_label(ns, &self.trace.time_scale, decimals);
+                }
+                list.sort_by_key(|m| m.ns);
+                return;
+            }
+        }
+    }
+
     pub fn clear_cursors(&mut self) {
         if !self.cursors.is_empty() {
             self.push_undo();
@@ -598,6 +633,7 @@ impl Doc {
             cursors: self.cursors.clone(),
             bookmarks: self.bookmarks.clone(),
             annotations: self.annotations.clone(),
+            measurements: self.measurements.clone(),
             next_id: self.next_mark_id,
         }
     }
@@ -605,6 +641,7 @@ impl Doc {
         self.cursors = s.cursors;
         self.bookmarks = s.bookmarks;
         self.annotations = s.annotations;
+        self.measurements = s.measurements;
         self.next_mark_id = s.next_id;
     }
     pub fn push_undo(&mut self) {
@@ -636,6 +673,7 @@ impl Doc {
         }
     }
 
+    /// The bookmarks and annotations by time.
     pub fn all_marks(&self) -> Vec<Mark> {
         let mut v: Vec<Mark> = self
             .bookmarks
@@ -674,10 +712,7 @@ impl Doc {
         let id = self.next_mark_id;
         self.next_mark_id += 1;
         let label = if bookmark {
-            format!(
-                "Bookmark @{}",
-                btf_core::timefmt::format_time_web(ns as f64, &self.trace.time_scale, decimals)
-            )
+            bookmark_label(ns, &self.trace.time_scale, decimals)
         } else {
             String::new()
         };

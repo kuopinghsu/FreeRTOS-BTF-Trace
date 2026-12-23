@@ -1,18 +1,19 @@
 # BTFViewer-Rust
 
-A Rust + egui port of the PySide6 desktop **BTFViewer** (`../BTFViewer`).
+A Rust + egui port of the PySide6 desktop **BTFViewer** (`../BTFViewer`). It
+computes what the Python app does, and has a look of its own.
 
 ## Layout
 
 | Crate | What it holds |
 |---|---|
 | `crates/btf-core` | BTF parser (a line-for-line port of `parser._parse_btf`), trace model, name helpers, time formatting, compressed/ZIP input |
-| `crates/btf-viewer` | The egui desktop app (`btf-viewer-rs`): main-window shell, timeline, CPU-load pane, right-panel pages, dialogs, command line |
+| `crates/btf-viewer` | The egui desktop app (`btf-viewer`): main-window shell, timeline, CPU-load pane, right-panel pages, dialogs, command line |
 
 ## Build and run
 
 ```bash
-make                    # release build → target/release/btf-viewer-rs
+make                    # release build → target/release/btf-viewer
 make run TRACE=my.btf   # build, then open a trace (default: the 8-core sample)
 make test               # unit tests
 make -j4 parity         # compare every feature with the Python app (slow)
@@ -22,12 +23,41 @@ make help               # the other targets, and one comparison at a time
 `make` only calls Cargo and the scripts in `tools/`, so
 `cargo run --release -p btf-viewer -- my.btf` works as well.
 
+`btf-viewer` is the only program a build makes. The small ones in
+`crates/btf-core/src/bin`, which the comparisons with the Python app run, are
+built by those checks (or `make tools`) into `target/tools`.
+
 Settings are read from and written to the same INI format as the Python app
 (`btf_viewer.rc`). The Rust port uses `$BTF_VIEWER_RC`, or
 `~/.config/btf_viewer/btf_viewer.rc` when that is unset. The file is replaced in
 one step and is left alone when it cannot be read. A new file, or one that holds
 an API key, is readable only by you. An API key that the Python app encrypted
 cannot be read here: enter it again in Settings ▸ AI.
+
+## Look and themes
+
+Settings ▸ Appearance picks light, dark or the desktop's choice, the color theme
+and the size of the text, one for the interface and one for the timeline: typed
+or picked from the list (9 to 28 px), or set with the slider, which stops at
+0.9×, 1×, 1.1×, 1.2× and 1.5×. The themes are the app's own, five of KDE Plasma's
+(Breeze, Breeze Classic, Oxygen, Oxygen Cold and Zion) and, in a Plasma session,
+the colors of that desktop ("This desktop").
+
+View ▸ Theme Editor… changes the colors one by one, for light and dark, with a
+preview. It lists those that are hard to read, starts from any of the themes,
+opens Plasma's own `.colors` files as well as its own JSON, and saves to JSON.
+The result is one more theme in Settings.
+
+| File | What it holds |
+|---|---|
+| `src/theme.rs` | The colors (`Tokens`), corner radii and control heights that everything is drawn with |
+| `src/themes.rs` | Which theme is in use, and the JSON of a theme |
+| `src/kde.rs` | Plasma's themes, and the reader of its color files |
+| `src/form.rs`, `src/win.rs` | The controls and the frame of the windows |
+
+The choice is in `[theme]` of the settings file: `source` is `app`, `plasma`,
+`custom` or the name of a Plasma theme, `custom` holds one's own. The sizes are
+`interface_font_px` and `timeline_font_px` in `[view]`.
 
 ## Parser parity
 
@@ -46,7 +76,7 @@ Set `BTF_VIEWER_SCREENSHOT=out.png` to have the app save a PNG of its own
 window once the trace is shown, then quit. `BTF_VIEWER_TEST_CURSORS=0.2,0.35`
 places cursors at fractions of the trace span, and
 `BTF_VIEWER_TEST_TAB=marks|find|legend` picks the right-panel page.
-`BTF_VIEWER_TEST_SIZE=1500x900` fixes the window size.
+`BTF_VIEWER_TEST_SIZE=1500x900` fixes the window size (not on Wayland).
 
 `BTF_VIEWER_TEST_DIALOG=about|shortcuts|jump|info` opens one of the plain
 dialogs (`knowledge`: the AI panel's "Save to knowledge";
@@ -86,7 +116,7 @@ window usable beside them, and every other dialog blocks it until it is closed.
 
 `src/win.rs` holds these rules. Code that reads `ctx.input` directly must ask
 `win::pointer` or `win::over` first, or it will react through a window on top.
-A new window gets its opening place from `win::place`, `win::dialog` or
+A new window gets its opening place from `win::client`, `win::dialog` or
 `win::opening`, which also makes it remembered.
 `src/app_window_tests.rs` drives every window through the whole app without a
 screen.
@@ -107,7 +137,7 @@ pictures to compare, like `help_pictures` above.
 
 After a zoom or a scroll, a small map of the whole trace shows for two seconds
 in the lower right corner of the timeline (`src/navigator.rs`). Click it to
-jump there, or drag its orange frame. `crates/btf-viewer/testdata/navigator`
+jump there, or drag its frame. `crates/btf-viewer/testdata/navigator`
 holds the Python app's pictures of the map and where its clicks and drags go;
 the tests `the_overview_map_…` compare with them.
 
@@ -161,7 +191,7 @@ modules, and `tools/analysis_render.py` draws the Python window.
 `BTF_VIEWER_TEST_DIALOG=analysis` opens the Rust one, and
 `BTF_VIEWER_TEST_ANALYSIS="row=4,done,severity=warning"` replays clicks in it.
 
-Settings ▸ Display ▸ "Timeline incident markers" draws dashed lines at the
+Settings ▸ Display ▸ "Incident markers" draws dashed lines at the
 findings' times and at the rows of Statistics ▸ Timeline Anomalies, for the
 range Statistics shows. A finding without a time of its own is marked at the
 longest slice or off-CPU gap of the task it names first; one about a share or
@@ -208,10 +238,10 @@ options, messages, exit codes and files are those of the Python app: `info`,
 `slice`, `workspace` and `verify`.
 
 ```bash
-target/release/btf-viewer-rs --help
-target/release/btf-viewer-rs report my.btf -o report.html
-target/release/btf-viewer-rs compare before.btf after.btf -o diff.html
-target/release/btf-viewer-rs snapshot my.btf -o view.png --view timeline
+target/release/btf-viewer --help
+target/release/btf-viewer report my.btf -o report.html
+target/release/btf-viewer compare before.btf after.btf -o diff.html
+target/release/btf-viewer snapshot my.btf -o view.png --view timeline
 ```
 
 | Check | What it compares |
@@ -262,21 +292,22 @@ report and workspace exports, and the command line. Nothing of the Python app is
 known to be missing. Each has a `tools/*_parity.sh` check against the Python app
 where its output can be compared.
 
-It has been used and tested on macOS only. For Windows the code has been
-type-checked but never run, and it has not been tried on Linux.
+It is used and tested on macOS. On Windows 11 and on Linux (KDE Plasma, Wayland),
+both ARM64, it has been built and its windows looked through.
 
-Snapshot Editor renders can be compared side by side: `tools/snapshot_render.py`
-draws the Python dialog, and `BTF_VIEWER_TEST_SNAPSHOT=img.png` (plus `_SIZE`,
-`_FIT`, `_OPS`, `_MENU`, `_SHORTCUTS`, `_TOAST`) opens the Rust one on the same
-image and replays the same edits.
+The Snapshot Editor has the layout and the behaviour of the ones in the Python
+and web apps. `tools/snapshot_parity.sh` replays the same edits here and in the
+Python one, and compares every step and the pictures. To look at both,
+`BTF_VIEWER_TEST_SNAPSHOT=img.png` (plus `_SIZE`, `_FIT`, `_OPS`, `_SHORTCUTS`,
+`_TOAST`) opens this one on an image and replays edits, and
+`tools/snapshot_render.py` draws the Python one.
+`BTF_VIEWER_SPEED_TRACE=/path/my.btf cargo test --release -p btf-viewer
+snapshot_editor_speed -- --ignored --nocapture` measures its frames.
 
 Marks, zoom, cursors and Legend filters of a trace are kept in the settings file
 (`[trace_state]` for the last 8 traces with marks, `[tab_view]` for the last 16
 views), with the keys and the JSON of the Python app.
 
-A few things look a little different:
-
-- The menu bar is inside the window, not at the top of the Mac's screen.
-- macOS draws the letters of the Python app slightly bolder.
-- A title of a Statistics section that is too long ends in "…"; the Python app
-  cuts it off.
+It does not try to look like the Python app. What may surprise a user of both:
+the menu bar is inside the window on the Mac, too, and a narrow window leaves out
+parts of the status bar before it cuts the others.

@@ -112,10 +112,8 @@ class ExportDialogParityTests(unittest.TestCase):
         self.assertIn("min(460px", VUE)
         self.assertIn("QFrame#exp_target_card:hover", DLG)
         self.assertIn(".exp-target:hover", VUE)
-        self.assertIn("_EXPORT_THEME", DLG)
+        self.assertIn("c = skin_tokens(dark)", DLG)
         self.assertIn('getattr(parent, "_is_dark"', DLG)
-        for hexval in ("#3C3C3C", "#DDDDDD"):   # web --border dark / light
-            self.assertIn(hexval, DLG)
 
 
 if __name__ == "__main__":

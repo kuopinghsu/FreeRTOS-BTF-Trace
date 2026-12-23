@@ -636,8 +636,10 @@
             @clear-selection="clearCpuLoadSelection"
             @add-bookmark="onAddBookmark"
             @add-annotation="onAddAnnotation"
+            @add-measurement="onAddMeasurement"
             @clear-bookmarks="onClearBookmarks"
             @clear-annotations="onClearAnnotations"
+            @clear-measurements="onClearMeasurements"
             @clear-all-marks="onClearAllMarks"
             @mark-move="onMoveMark"
             @copy-screenshot="onCopyScreenshot"
@@ -894,10 +896,12 @@
                     :time-decimals="appSettings.timeDecimals"
                     @delete-mark="onDeleteMark"
                     @jump-to="onJumpToMark"
+                    @jump-to-measurement="m => timelinePanelRef?.showMeasurement(m)"
                     @update-label="onUpdateMarkLabel"
                     @import-marks="onImportMarks"
                     @clear-bookmarks="onClearBookmarks"
                     @clear-annotations="onClearAnnotations"
+                    @clear-measurements="onClearMeasurements"
                     @export-session="onExportSession"
                     @import-session="onImportSession"
                     @select-mark="timelineOptions.selectedMarkId = $event"
@@ -1418,7 +1422,10 @@
               </div><div>Draw a time region and zoom in on release</div>
               <div class="k">
                 Ctrl+left-drag
-              </div><div>Measure time between two points (double-arrow ruler + Δtime)</div>
+              </div><div>Measure time between two points; stays until deleted in the Marks panel (release Ctrl first to discard)</div>
+              <div class="k">
+                Drag a measurement
+              </div><div>Move it, also to another row; drag an end to move only that end (Shift = snap)</div>
               <div class="k">
                 Left-drag ruler
               </div><div>Pan timeline</div>
@@ -2260,6 +2267,7 @@ import { startDemoRecording } from './utils/demoRecorder.js'
 import { acquirePointer, dispatchClickAt, moveTo as moveDemoPointer, releasePointer } from './utils/demoPointer.js'
 import { buildZoomPresetOptions } from './utils/zoomPresets.js'
 import { IC } from './utils/toolbarIcons.js'
+import { markKind } from './utils/marks.js'
 import exampleBtfB64   from 'virtual:example-btf'
 
 // ---- State ---------------------------------------------------------------
@@ -3743,7 +3751,7 @@ function _earliestMarkerInViewport() {
     if (c != null && c >= lo && c <= hi) times.push(c)
   }
   for (const m of marks.value) {
-    if (m.ns >= lo && m.ns <= hi) times.push(m.ns)
+    if (m.type !== 'measurement' && m.ns >= lo && m.ns <= hi) times.push(m.ns)
   }
   return times.length ? Math.min(...times) : null
 }
@@ -5744,8 +5752,12 @@ function dispatchAiTool(name, args) {
       cleared.push('annotations')
     }
     if (['bookmarks', 'everything'].includes(what)) {
-      marks.value = (marks.value || []).filter(m => m.type === 'annotation')
+      marks.value = (marks.value || []).filter(m => markKind(m) !== 'bookmark')
       cleared.push('bookmarks')
+    }
+    if (what === 'everything') {
+      marks.value = (marks.value || []).filter(m => m.type !== 'measurement')
+      cleared.push('measurements')
     }
     scheduleSessionSave()
     scheduleRender()
@@ -7881,7 +7893,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', onWorkspaceResize)
 })
 
-// ---- Marks (bookmarks + annotations) -------------------------------------
+// ---- Marks (bookmarks + annotations + measurements) ----------------------
 const MARK_TOGGLE_TOLERANCE_PX = 8   // matches desktop's cursor_drag_threshold
 
 /** Pixel position of *ns* in the current viewport, or null if unknown. */
@@ -7954,6 +7966,14 @@ function addMarkAtNs(ns, type = 'bookmark', label = '', { undo = true } = {}) {
   marks.value.sort((a, b) => a.ns - b.ns)
 }
 
+/** Keep the time between two points measured with Ctrl+drag. */
+function onAddMeasurement({ ns, end, row }) {
+  if (!trace.value || !activeTab.value) return
+  pushUndoSnapshot()
+  marks.value.push({ id: activeTab.value.markNextId++, ns, end, label: '', type: 'measurement', row })
+  marks.value.sort((a, b) => a.ns - b.ns)
+}
+
 function addAnnotationAtNs(ns, note) {
   if (!trace.value || !activeTab.value) return null
   const clamped = Math.max(trace.value.timeMin, Math.min(trace.value.timeMax, ns))
@@ -7971,10 +7991,11 @@ function onDeleteMark(id) {
   marks.value = marks.value.filter(m => m.id !== id)
 }
 
-function onMoveMark({ id, ns }) {
+function onMoveMark({ id, ns, end, row }) {
   if (!trace.value) return
   const m = marks.value.find(mk => mk.id === id)
   if (!m) return
+  if (m.type === 'measurement') Object.assign(m, { end, row })
   const clamped = Math.max(trace.value.timeMin, Math.min(trace.value.timeMax, ns))
   m.ns = clamped
   marks.value.sort((a, b) => a.ns - b.ns)
@@ -8018,27 +8039,28 @@ function onUpdateMarkLabel({ id, label }) {
 function onImportMarks(imported) {
   if (!activeTab.value) return
   pushUndoSnapshot()
-  for (const { ns, label, type } of imported) {
-    marks.value.push({
-      id: activeTab.value.markNextId++,
-      ns,
-      label: label || '',
-      type: type === 'annotation' ? 'annotation' : 'bookmark',
-    })
+  for (const mark of imported) {
+    marks.value.push({ ...mark, id: activeTab.value.markNextId++ })
   }
   marks.value.sort((a, b) => a.ns - b.ns)
 }
 
 function onClearBookmarks() {
-  if (!marks.value.some(m => m.type !== 'annotation')) return
+  if (!marks.value.some(m => markKind(m) === 'bookmark')) return
   pushUndoSnapshot()
-  marks.value = marks.value.filter(m => m.type === 'annotation')
+  marks.value = marks.value.filter(m => markKind(m) !== 'bookmark')
 }
 
 function onClearAnnotations() {
   if (!marks.value.some(m => m.type === 'annotation')) return
   pushUndoSnapshot()
   marks.value = marks.value.filter(m => m.type !== 'annotation')
+}
+
+function onClearMeasurements() {
+  if (!marks.value.some(m => m.type === 'measurement')) return
+  pushUndoSnapshot()
+  marks.value = marks.value.filter(m => m.type !== 'measurement')
 }
 
 function onClearAllMarks() {
@@ -8401,6 +8423,8 @@ body:has(.app:not(.dark)) {
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
+/* The browser's own font for these is another one, such as Arial. */
+button, input, select, textarea { font-family: var(--font-ui); }
 
 /* Keyboard focus — keep investigation controls accessible without pointer */
 :focus-visible {

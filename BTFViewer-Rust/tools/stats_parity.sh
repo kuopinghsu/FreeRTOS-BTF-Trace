@@ -12,8 +12,8 @@ PY_ROOT="${PY_ROOT:-$HERE/../BTFViewer}"
 TD="${TRACEDATA:-$HERE/../tracedata}"
 OUT="${STATS_PARITY_OUT:-$(mktemp -d "${TMPDIR:-/tmp}/btf-stats-parity.XXXXXX")}"
 mkdir -p "$OUT"
-[ -n "${SKIP_BUILD:-}" ] || cargo build --release -q -p btf-core --bin btf-stats-csv --manifest-path "$HERE/Cargo.toml" || exit 1
-RS="$HERE/target/release/btf-stats-csv"
+[ -n "${SKIP_BUILD:-}" ] || cargo build --profile tools -q -p btf-core --features parity-tools --bin btf-stats-csv --manifest-path "$HERE/Cargo.toml" || exit 1
+RS="$HERE/target/tools/btf-stats-csv"
 if [ $# -gt 0 ]; then TRACES=("$@"); else
   TRACES=(); for f in "$TD"/*.btf "$TD"/*.btf.gz "$TD"/*.zip; do [ -f "$f" ] && TRACES+=("$f"); done
 fi
@@ -25,8 +25,8 @@ for tr in "${TRACES[@]}"; do
   for scope in full scoped; do
     args=(); [ "$scope" = scoped ] && args=(--lo "$LO" --hi "$HI")
     py="$OUT/$name.$scope.py.csv"; rs="$OUT/$name.$scope.rs.csv"
-    (cd "$PY_ROOT" && python3 -m btf_viewer_pkg report "$tr" -o "$py" --format csv "${args[@]}" >/dev/null 2>&1) || { echo "PYERR $name $scope"; fail=1; continue; }
-    "$RS" "$tr" -o "$rs" "${args[@]}" || { echo "RSERR $name $scope"; fail=1; continue; }
+    (cd "$PY_ROOT" && python3 -m btf_viewer_pkg report "$tr" -o "$py" --format csv ${args[@]+"${args[@]}"} >/dev/null 2>&1) || { echo "PYERR $name $scope"; fail=1; continue; }
+    "$RS" "$tr" -o "$rs" ${args[@]+"${args[@]}"} || { echo "RSERR $name $scope"; fail=1; continue; }
     python3 "$HERE/tools/stats_csv_diff.py" "$py" "$rs" "$name [$scope]" || fail=1
   done
 done

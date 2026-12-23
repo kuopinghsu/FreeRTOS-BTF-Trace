@@ -1,6 +1,6 @@
 # BTFViewer-Rust — build, run, test and compare with the Python app
 #
-#   make -C BTFViewer-Rust                    # release build → target/release/btf-viewer-rs
+#   make -C BTFViewer-Rust                    # release build → target/release/btf-viewer
 #   make -C BTFViewer-Rust run TRACE=my.btf   # build and open a trace
 #   make -C BTFViewer-Rust test               # unit tests
 #   make -C BTFViewer-Rust parity-stats       # one comparison with the Python app
@@ -27,13 +27,13 @@ PARITY := parity-parser $(PARITY_SH) $(PARITY_AI) parity-demo-api
 
 .DEFAULT_GOAL := all
 
-.PHONY: all help build debug run check test parity $(PARITY) clean
+.PHONY: all help build tools debug run check test parity $(PARITY) clean
 
 help:
 	@echo "BTFViewer-Rust — make targets"
 	@echo ""
-	@echo "  make              Release build → target/release/btf-viewer-rs"
-	@echo "  make debug        Debug build → target/debug/btf-viewer-rs"
+	@echo "  make              Release build → target/release/btf-viewer"
+	@echo "  make debug        Debug build → target/debug/btf-viewer"
 	@echo "  make run          Release build, then open TRACE"
 	@echo "  make check        Type-check everything, tests included, without building"
 	@echo "  make test         Unit tests"
@@ -54,16 +54,20 @@ help:
 all: build
 
 build:
-	$(CARGO) build --release --workspace
+	$(CARGO) build --release -p btf-viewer
+
+# What only the comparisons with the Python app need → target/tools/btf-*.
+tools:
+	$(CARGO) build --profile tools -p btf-core --features parity-tools --bins
 
 debug:
-	$(CARGO) build --workspace
+	$(CARGO) build -p btf-viewer
 
 run:
 	$(CARGO) run --release -p btf-viewer -- "$(TRACE)"
 
 check:
-	$(CARGO) check --workspace --all-targets
+	$(CARGO) check --workspace --all-targets --features btf-core/parity-tools
 
 test:
 	$(CARGO) test --release --workspace
@@ -73,7 +77,7 @@ parity: $(PARITY)
 # cargo replaces its programs on every build, also unchanged ones, so with -j
 # one check could remove a program another is about to start: build them once
 # here and keep the scripts from doing it again.
-$(PARITY): build
+$(PARITY): build tools
 $(PARITY): export SKIP_BUILD = 1
 
 parity-parser:

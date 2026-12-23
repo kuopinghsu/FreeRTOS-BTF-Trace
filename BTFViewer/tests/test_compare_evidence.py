@@ -1,7 +1,11 @@
 """Focused evidence and Python/JavaScript contract regression coverage."""
 import json
 from pathlib import Path
+import shutil
 import subprocess
+import tempfile
+import unittest
+
 from btf_viewer_pkg.compare_evidence import build_comparison_evidence
 
 
@@ -66,3 +70,20 @@ def test_report_overview_and_summary_have_distinct_roles():
 
     assert html.index('<h2>Summary</h2>') < html.index('<h2>Overview</h2>')
     assert summary.index('class="compare-cards"') < summary.index('class="compare-verdict-banner')
+
+
+class CompareEvidenceTests(unittest.TestCase):
+    """The checks above, for unittest."""
+
+    @unittest.skipUnless(shutil.which("node"), "node not installed")
+    def test_both_apps_find_the_same_evidence(self):
+        test_cross_runtime_evidence_parity()
+        with tempfile.TemporaryDirectory() as tmp:
+            test_parsed_trace_pair_evidence_parity(Path(tmp))
+
+    def test_report_parts_have_distinct_roles(self):
+        test_report_overview_and_summary_have_distinct_roles()
+
+
+if __name__ == "__main__":
+    unittest.main()

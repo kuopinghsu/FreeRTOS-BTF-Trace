@@ -1,5 +1,5 @@
-//! What is kept of a trace when it is closed or the app quits: bookmarks and
-//! annotations in `[trace_state]` (`_persist_trace_state`), zoom, cursors and
+//! What is kept of a trace when it is closed or the app quits: bookmarks,
+//! annotations and measurements in `[trace_state]` (`_persist_trace_state`), zoom, cursors and
 //! Legend filters in `[tab_view]` (`mvvm/tab_viewport.py`). The keys and the
 //! JSON are Python's.
 //!
@@ -9,6 +9,7 @@
 use crate::app::BtfApp;
 use crate::doc::{Doc, Mark};
 use crate::export_host::{as_int, is_staged, py_true};
+use crate::measure::Measurement;
 use crate::settings::{trace_key, Rc};
 use btf_core::ai::pyjson::{dumps, Opts};
 use serde_json::{json, Value};
@@ -19,19 +20,20 @@ const VIEW: &str = "tab_view";
 const MARKS_KEPT: usize = 8;
 const VIEWS_KEPT: usize = 16;
 
-/// Bookmarks, annotations and the next id.
-pub type Marks = (Vec<Mark>, Vec<Mark>, u64);
+/// Bookmarks, annotations, measurements and the next id.
+pub type Marks = (Vec<Mark>, Vec<Mark>, Vec<Measurement>, u64);
 
 fn list<'a>(v: &'a Value, k: &str) -> &'a [Value] {
     v.get(k).and_then(Value::as_array).map_or(&[], Vec::as_slice)
 }
 
 fn marks_json(d: &Doc) -> Option<String> {
-    if d.bookmarks.is_empty() && d.annotations.is_empty() {
+    if d.bookmarks.is_empty() && d.annotations.is_empty() && d.measurements.is_empty() {
         return None;
     }
     let rows = |marks: &[Mark], text: &str| marks.iter().map(|m| json!({"id": m.id, "ns": m.ns, text: m.label})).collect::<Vec<_>>();
-    let v = json!({"next_id": d.next_mark_id, "bookmarks": rows(&d.bookmarks, "label"), "annotations": rows(&d.annotations, "note")});
+    let measurements: Vec<Value> = d.measurements.iter().map(Measurement::to_mark).collect();
+    let v = json!({"next_id": d.next_mark_id, "bookmarks": rows(&d.bookmarks, "label"), "annotations": rows(&d.annotations, "note"), "measurements": measurements});
     Some(dumps(&v, Opts::DEFAULT))
 }
 
@@ -52,7 +54,15 @@ fn read_marks(raw: &str, time_max: i64) -> Marks {
         out
     };
     let (b, a) = (rows("bookmarks", "label", true), rows("annotations", "note", false));
-    (b, a, (last + 1).max(as_int(v.get("next_id")).unwrap_or(0).max(0) as u64))
+    let mut ms = vec![];
+    for e in list(&v, "measurements") {
+        if let Some(m) = Measurement::from_mark(e, last + 1) {
+            last = last.max(m.id);
+            ms.push(m);
+        }
+    }
+    ms.sort_by_key(|m| m.ns);
+    (b, a, ms, (last + 1).max(as_int(v.get("next_id")).unwrap_or(0).max(0) as u64))
 }
 
 /// `viewport_to_json`
@@ -120,7 +130,7 @@ pub(crate) fn recall(d: &mut Doc, rc: &mut Rc, max_cursors: usize) {
     let key = trace_key(&d.path);
     let marks = read_marks(&rc.get(MARKS, &key), d.trace.time_max);
     d.marks_saved = marks.clone();
-    (d.bookmarks, d.annotations, d.next_mark_id) = marks;
+    (d.bookmarks, d.annotations, d.measurements, d.next_mark_id) = marks;
     apply_view(d, &rc.get(VIEW, &key), max_cursors);
     // In use again: the last ones to go.
     rc.touch(MARKS, &key);
@@ -145,11 +155,11 @@ impl BtfApp {
         for t in &mut self.tabs {
             let d = &mut t.doc;
             let s = &d.marks_saved;
-            if s.0 == d.bookmarks && s.1 == d.annotations && s.2 == d.next_mark_id {
+            if s.0 == d.bookmarks && s.1 == d.annotations && s.2 == d.measurements && s.3 == d.next_mark_id {
                 continue;
             }
             store(&mut self.rc, MARKS, d, marks_json(d), MARKS_KEPT);
-            d.marks_saved = (d.bookmarks.clone(), d.annotations.clone(), d.next_mark_id);
+            d.marks_saved = (d.bookmarks.clone(), d.annotations.clone(), d.measurements.clone(), d.next_mark_id);
             any = true;
         }
         any
@@ -173,14 +183,15 @@ mod tests {
 
     #[test]
     fn marks_as_python_reads_them() {
-        let raw = r#"{"next_id": 4, "bookmarks": [{"id": 0, "ns": "70", "label": " b "}, {"ns": "x"}, {"id": 1, "ns": -5}], "annotations": [{"id": 9, "ns": 900, "note": "gr\u00f6\u00dfe"}]}"#;
-        let (b, a, next) = read_marks(raw, 100);
+        let raw = r#"{"next_id": 4, "bookmarks": [{"id": 0, "ns": "70", "label": " b "}, {"ns": "x"}, {"id": 1, "ns": -5}], "annotations": [{"id": 9, "ns": 900, "note": "gr\u00f6\u00dfe"}], "measurements": [{"id": 12, "ns": 50, "end": 20, "label": "m", "type": "measurement", "row": "task:x"}, {"ns": 5}]}"#;
+        let (b, a, m, next) = read_marks(raw, 100);
         let rows = |m: &[Mark]| m.iter().map(|m| (m.id, m.ns, m.label.clone(), m.bookmark)).collect::<Vec<_>>();
         assert_eq!(rows(&b), [(1, 0, "".into(), true), (1, 70, "b".into(), true)]);
         assert_eq!(rows(&a), [(9, 100, "größe".into(), false)]);
-        assert_eq!(next, 10, "never an id in use");
+        assert_eq!(m, [Measurement { id: 12, ns: 20, end: 50, label: "m".into(), row: "task:x".into() }]);
+        assert_eq!(next, 13, "never an id in use");
         for bad in ["", "[]", "{", "null", r#"{"bookmarks": 3}"#] {
-            assert_eq!(read_marks(bad, 100), (vec![], vec![], 1), "{bad}");
+            assert_eq!(read_marks(bad, 100), (vec![], vec![], vec![], 1), "{bad}");
         }
     }
 

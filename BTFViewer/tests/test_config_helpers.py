@@ -16,10 +16,14 @@ from btf_viewer_pkg.config import (  # noqa: E402
     STATS_PINNABLE_SECTIONS,
     STATS_SECTION_HELP,
     STATS_TABLE_DISPLAY_ROW_CAP,
+    UI_FONT_PX_MAX,
+    UI_FONT_PX_MIN,
+    UI_FONT_SIZE,
+    _clamp_ui_font_px,
     _cursor_colors,
     _is_tag_sti_channel,
     _sanitize_tab_filters,
-    _scaled_font_pixel_size,
+    _saved_font_px,
     _sti_channel_sort_key,
     cap_stats_table_rows,
     default_section_collapsed,
@@ -130,7 +134,7 @@ class ConfigDefaultsTests(unittest.TestCase):
         for key, h in heights.items():
             self.assertGreater(h, 0, msg=key)
 
-    def test_cores_default_shows_gauge_and_two_util_rows(self) -> None:
+    def test_cores_default_shows_gauge_and_six_util_rows(self) -> None:
         from btf_viewer_pkg.config import (
             STATS_CORES_DEFAULT_VISIBLE_ROWS,
             STATS_CORES_UTIL_DEFAULT_H,
@@ -138,10 +142,10 @@ class ConfigDefaultsTests(unittest.TestCase):
             STATS_UTIL_DEFAULT_H,
             _stats_util_viewport_height,
         )
-        self.assertEqual(STATS_CORES_DEFAULT_VISIBLE_ROWS, 2)
+        self.assertEqual(STATS_CORES_DEFAULT_VISIBLE_ROWS, 6)
         self.assertEqual(
             STATS_CORES_UTIL_DEFAULT_H,
-            STATS_LB_GAUGE_H + _stats_util_viewport_height(2))
+            STATS_LB_GAUGE_H + _stats_util_viewport_height(6))
         self.assertGreater(STATS_CORES_UTIL_DEFAULT_H, STATS_UTIL_DEFAULT_H)
         self.assertEqual(
             default_section_table_heights()["cores"],
@@ -189,18 +193,37 @@ class StatsTableCapTests(unittest.TestCase):
         self.assertIn("Showing first", note)
 
 
-class FontScalingTests(unittest.TestCase):
-    def test_scaled_pixel_size_clamps(self) -> None:
-        px = _scaled_font_pixel_size(4)
-        if px is not None:
-            self.assertGreaterEqual(px, 6)
-        px_hi = _scaled_font_pixel_size(99)
-        if px_hi is not None:
-            px_cap = _scaled_font_pixel_size(24)
-            assert px_cap is not None
-            # pt input is capped at 24; oversized values must not exceed 24pt in px.
-            self.assertLessEqual(px_hi, px_cap)
-            self.assertEqual(px_hi, px_cap)
+class _SavedSizes:
+    """The two text sizes of a settings file, or neither."""
+
+    def __init__(self, **saved) -> None:
+        self._saved = saved
+
+    def get_int(self, _section, key, default):
+        return int(self._saved.get(key, default))
+
+    def get_float(self, _section, key, default):
+        return float(self._saved.get(key, default))
+
+
+class FontSizeTests(unittest.TestCase):
+    def test_a_size_stays_in_its_range(self) -> None:
+        self.assertEqual(_clamp_ui_font_px(1), UI_FONT_PX_MIN)
+        self.assertEqual(_clamp_ui_font_px(99), UI_FONT_PX_MAX)
+        self.assertEqual(_clamp_ui_font_px(14.4), 14)
+        for no_size in ("large", None, float("inf"), float("nan")):
+            self.assertEqual(_clamp_ui_font_px(no_size), UI_FONT_SIZE)
+
+    def test_a_size_in_points_is_taken_over(self) -> None:
+        def size(**saved) -> int:
+            return _saved_font_px(_SavedSizes(**saved), "px", "pt", UI_FONT_SIZE)
+
+        self.assertEqual(size(), UI_FONT_SIZE)
+        self.assertEqual(size(pt=8), UI_FONT_SIZE)           # was the usual one
+        self.assertGreater(size(pt=10), UI_FONT_SIZE)
+        self.assertLess(size(pt=7), UI_FONT_SIZE)
+        self.assertEqual(size(pt=10, px=15), 15)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,7 @@ license.workspace = true
 description = "RTOS BTF Viewer — Rust + egui port"
 
 [[bin]]
-name = "btf-viewer-rs"
+name = "btf-viewer"
 path = "src/main.rs"
 
 [dependencies]

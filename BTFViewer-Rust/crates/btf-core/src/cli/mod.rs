@@ -1,4 +1,4 @@
-//! The command line (`cli.py`): `btf-viewer-rs report …`, `compare …` and so
+//! The command line (`cli.py`): `btf-viewer report …`, `compare …` and so
 //! on, without a window. Parity: `tools/cli_parity.sh`.
 //!
 //! * `args` — the options, from `spec.json` (`tools/gen_cli_spec.py`)

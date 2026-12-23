@@ -2,6 +2,7 @@
 //! screen: only the front one gets the wheel, presses and keys, and every
 //! one can be moved and resized.
 
+use crate::measure::Measurement;
 use super::*;
 use egui::{Event, Id, PointerButton, RawInput};
 
@@ -21,8 +22,14 @@ struct T {
     ppp: f32,
     /// What went to the clipboard.
     copied: Vec<String>,
+    /// An input method, such as the one for Chinese, gets the keys.
+    ime: bool,
     /// How long the window may rest after the last frame.
     rest: Duration,
+    /// How long the last frame took, and how many pixels it sent to the screen's
+    /// memory.
+    spent: Duration,
+    uploaded: usize,
 }
 
 /// What a wheel, press or key could change in the main window.
@@ -47,7 +54,7 @@ impl T {
     fn fresh() -> T {
         let ctx = egui::Context::default();
         let app = BtfApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), vec![]);
-        T { ctx, app, frame: eframe::Frame::_new_kittest(), time: 0.0, screen: SCREEN, drawn: vec![], clipped: vec![], textures: Default::default(), ppp: 1.0, copied: vec![], rest: Duration::ZERO }
+        T { ctx, app, frame: eframe::Frame::_new_kittest(), time: 0.0, screen: SCREEN, drawn: vec![], clipped: vec![], textures: Default::default(), ppp: 1.0, copied: vec![], ime: false, rest: Duration::ZERO, spent: Duration::ZERO, uploaded: 0 }
     }
 
     fn at_scale(n: usize, ppp: f32) -> T {
@@ -78,16 +85,21 @@ impl T {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.screen)),
             time: Some(self.time),
             events,
+            max_texture_side: Some(16384),
             ..Default::default()
         };
         input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(self.ppp);
         eframe::App::raw_input_hook(&mut self.app, &self.ctx, &mut input);
         let (app, frame) = (&mut self.app, &mut self.frame);
+        let from = std::time::Instant::now();
         let mut out = self.ctx.clone().run_ui(input, |ui| eframe::App::ui(app, ui, frame));
+        self.spent = from.elapsed();
+        self.uploaded = out.textures_delta.set.iter().flat_map(|(_, all)| all.iter()).map(|d| d.image.width() * d.image.height()).sum();
         self.rest = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         self.textures.update(&out.textures_delta);
         out.textures_delta.clear();
         self.clipped = out.shapes.clone();
+        self.ime = out.platform_output.ime.is_some();
         self.copied.extend(out.platform_output.commands.iter().filter_map(|c| if let egui::OutputCommand::CopyText(s) = c { Some(s.clone()) } else { None }));
         fn flat(s: egui::Shape, to: &mut Vec<egui::Shape>) {
             match s {
@@ -228,8 +240,18 @@ impl T {
     /// By the close button of its title bar.
     fn close(&mut self, c: &Case) {
         let r = self.rect(c.id);
-        self.click(r.right_top() + Vec2::new(-14.0, 13.0));
+        self.click(crate::win::close_button(r).center());
         assert!(!self.visible(c.id, c.order), "{} did not close", c.name);
+    }
+
+    /// Where the control `name` is: an icon, which has no text.
+    fn spot(&self, name: &str) -> Rect {
+        crate::win::marked(&self.ctx, name).unwrap_or_else(|| panic!("{name} is not on screen"))
+    }
+
+    fn click_spot(&mut self, name: &str) {
+        let at = self.spot(name).center();
+        self.click(at);
     }
 
     /// The `[dialogs]` settings.
@@ -267,7 +289,7 @@ struct Case {
 }
 
 fn cases() -> Vec<Case> {
-    use egui::Order::{Foreground, Middle};
+    use egui::Order::Middle;
     fn c(name: &'static str, id: Id, order: egui::Order, modal: bool, open: fn(&mut T)) -> Case {
         Case { name, id, order, modal, fixed_height: false, open }
     }
@@ -281,7 +303,7 @@ fn cases() -> Vec<Case> {
         c("Info", Id::unique(("info_dialog", "Open Error")), Middle, true, |t| t.app.show_info("Open Error", "Failed to parse:\n/tmp/a/rather/long/path/to/a/trace.btf\n\nline 3: bad field")),
         c("Settings", u("settings_dialog"), Middle, true, |t| t.app.open_settings()),
         c("Command palette", u("command_palette"), Middle, true, |t| t.command(Key::K)),
-        c("Export", u("export_dialog"), Foreground, true, |t| t.app.open_export()),
+        c("Export", u("export_dialog"), Middle, true, |t| t.app.open_export()),
         c("Trace Compare", u("trace_compare_dialog"), Middle, true, |t| t.app.open_trace_compare()),
         c("Snapshot Editor", u("snapshot_editor_dialog"), Middle, true, |t| {
             let img = btf_core::snapshot::Image { w: 900, h: 600, px: vec![200; 900 * 600 * 4] };
@@ -336,8 +358,10 @@ fn boxes() -> Vec<Case> {
         c("New check", Id::unique(("nb_qinput", "New check")), Foreground, true, |t| nb(t).test_open_new_check()),
         c("AI language", Id::unique("ai_lang_dialog"), Middle, false, |t| ai(t, true)),
         c("AI context", Id::unique("ai_ctx_box"), Middle, false, |t| ai(t, false)),
-        c("Snapshot shortcuts", Id::unique("snapshot_shortcuts"), Foreground, false, |t| snap(t).test_open_box(false)),
-        c("Snapshot save error", Id::unique("snapshot_error"), Foreground, false, |t| snap(t).test_open_box(true)),
+        c("Snapshot shortcuts", Id::unique("snapshot_shortcuts"), Foreground, false, |t| snap(t).test_open_box("keys")),
+        c("Snapshot color", Id::unique("snapshot_picker"), Foreground, false, |t| snap(t).test_open_box("color")),
+        c("Snapshot save error", Id::unique("snapshot_error"), Middle, false, |t| snap(t).test_open_box("error")),
+        c("Snapshot closing", Id::unique("snapshot_closing"), Middle, false, |t| snap(t).test_open_box("closing")),
         c("Dismiss finding", Id::unique(("nb_qinput", "Dismiss finding")), Foreground, true, |t| {
             if t.app.analysis.dlg.is_none() {
                 t.app.open_analysis();
@@ -406,7 +430,7 @@ fn windows_move_and_resize() {
     for c in cases() {
         let mut t = T::new(2);
         // Room for the tallest to grow.
-        t.screen.y = 1300.0;
+        t.screen.y = 1800.0;
         (c.open)(&mut t);
         t.settle(6);
         let r0 = t.rect(c.id);
@@ -436,6 +460,54 @@ fn windows_move_and_resize() {
         assert_eq!(t.rect(c.id), r4, "{}: keeps the size it was given", c.name);
         assert!((r4.min - r1.min).length() < 1.5, "{}: resizing moved it", c.name);
         assert_eq!(t.main(), m, "{}: dragging the window changed the timeline", c.name);
+    }
+}
+
+/// On the screen of a small laptop, too, all of a window is in view.
+#[test]
+fn windows_fit_a_small_screen() {
+    let mut off = vec![];
+    for c in cases().into_iter().chain(boxes()) {
+        let mut t = T::new(2);
+        t.screen = Vec2::new(1024.0, 660.0);
+        t.settle(3);
+        (c.open)(&mut t);
+        t.settle(8);
+        let r = t.rect(c.id);
+        let all = Rect::from_min_size(Pos2::ZERO, t.screen);
+        if !all.contains_rect(r) || (r.center().x - all.center().x).abs() > 3.0 {
+            off.push((c.name, r));
+        }
+        // The ends of the rows that are the widest.
+        for name in ["ci/task", "ci/close"] {
+            if let Some(b) = crate::win::marked(&t.ctx, name).filter(|b| !r.shrink(10.0).contains_rect(*b)) {
+                off.push((name, b));
+            }
+        }
+    }
+    assert!(off.is_empty(), "{off:?}");
+}
+
+/// The hover line goes with the pointer over the timeline and the CPU load,
+/// and away with it.
+#[test]
+fn the_hover_line_goes_away_with_the_pointer() {
+    for vertical in [false, true] {
+        let mut t = T::new(2);
+        t.app.set_vertical(vertical);
+        t.settle(3);
+        let load = t.app.doc().unwrap().load_rect;
+        assert!(load.is_positive(), "the CPU load shows");
+        let over = [Pos2::new(load.center().x, load.top() - 200.0), load.center()];
+        for at in over {
+            for away in [Some(Pos2::new(at.x, 8.0)), None] {
+                t.run(vec![Event::PointerMoved(at)]);
+                t.settle(2);
+                assert!(t.app.doc().unwrap().hover_ns.is_some(), "over it at {at:?}, vertical: {vertical}");
+                t.run(vec![away.map_or(Event::PointerGone, Event::PointerMoved)]);
+                assert!(t.app.doc().unwrap().hover_ns.is_none(), "from {at:?} to {away:?}, vertical: {vertical}");
+            }
+        }
     }
 }
 
@@ -694,12 +766,19 @@ fn esc_closes_one_window_at_a_time() {
 /// An open list or menu takes Esc first; a text field does not.
 #[test]
 fn esc_closes_a_menu_before_its_window() {
-    let menus = [("Corridor Inspector", "All paths"), ("Notebook", "⋯"), ("Settings", "Dark"), ("Analysis Findings", "All")];
+    let menus = [("Corridor Inspector", "All paths"), ("Notebook", ""), ("Settings", "Linear (point to point)"), ("Analysis Findings", "All")];
     for (name, text) in menus {
         let c = cases().into_iter().find(|c| c.name == name).unwrap();
         let mut t = T::new(1);
         t.open(&c);
-        t.click_text(text);
+        match name {
+            "Notebook" => t.click_spot("nb/more"),
+            "Settings" => {
+                t.click_text("Layout");
+                t.click_text(text);
+            }
+            _ => t.click_text(text),
+        }
         assert!(egui::Popup::is_any_open(&t.ctx), "{name}: no menu at {text:?}");
         t.key(Key::Escape);
         t.settle(3);
@@ -710,14 +789,14 @@ fn esc_closes_a_menu_before_its_window() {
         assert!(!t.visible(c.id, c.order), "{name}: still open");
     }
     // The question is 60 px below its heading.
-    for (name, at, down) in [("Notebook", "What do you want to understand?", 60.0), ("Corridor Inspector", "Filter paths by task na…", 0.0)] {
+    for (name, at, down) in [("Notebook", "What do you want to understand?", 60.0), ("Corridor Inspector", "Filter paths by", 0.0)] {
         let c = cases().into_iter().find(|c| c.name == name).unwrap();
         let mut t = T::new(1);
         t.open(&c);
         if name == "Notebook" {
             t.click_text("Edit question");
         }
-        let at = t.text(at).expect(name) + Vec2::new(0.0, down);
+        let at = t.part(at).expect(name) + Vec2::new(0.0, down);
         t.click(at);
         assert!(t.ctx.egui_wants_keyboard_input(), "{name}: no text field at {at:?}");
         t.key(Key::Escape);
@@ -730,18 +809,22 @@ fn esc_closes_a_menu_before_its_window() {
 #[test]
 fn dialogs_open_at_the_size_of_their_content() {
     for (name, id, open, lo, hi) in [
-        ("About", Id::unique("about_dialog"), Dialog::About, 702.0, 740.0),
-        ("Shortcuts", Id::unique("shortcuts_dialog"), Dialog::Shortcuts, 1000.0, 1050.0),
-        ("Jump", Id::unique("jump_dialog"), Dialog::JumpToTime(String::new()), 90.0, 130.0),
-        ("Info", Id::unique(("info_dialog", "T")), Dialog::Info("T".into(), "a\nb\n\nc".into()), 130.0, 180.0),
-        ("Wrapped info", Id::unique(("info_dialog", "T")), Dialog::Info("T".into(), "a long line of words ".repeat(40)), 180.0, 260.0),
-        ("Long info", Id::unique(("info_dialog", "T")), Dialog::Info("T".into(), "line\n".repeat(300)), 800.0, 910.0),
+        ("About", Id::unique("about_dialog"), Dialog::About, 720.0, 820.0),
+        ("Shortcuts", Id::unique("shortcuts_dialog"), Dialog::Shortcuts, 1000.0, SCREEN.y),
+        ("Jump", Id::unique("jump_dialog"), Dialog::JumpToTime(String::new()), 150.0, 190.0),
+        ("Info", Id::unique(("info_dialog", "T")), Dialog::Info("T".into(), "a\nb\n\nc".into()), 170.0, 210.0),
+        ("Wrapped info", Id::unique(("info_dialog", "T")), Dialog::Info("T".into(), "a long line of words ".repeat(40)), 220.0, 420.0),
+        ("Long info", Id::unique(("info_dialog", "T")), Dialog::Info("T".into(), "line\n".repeat(300)), 800.0, SCREEN.y - 100.0),
     ] {
         let mut t = T::new(1);
         t.app.dialog = open;
         t.settle(6);
         let h = t.rect(id).height();
         assert!(h > lo && h < hi, "{name} opens {h} points tall");
+        if name.contains("nfo") && name != "Long info" {
+            let (view, content) = (t.spot("body/view"), t.spot("body/content"));
+            assert!(content.height() <= view.height() && content.width() <= view.width(), "{name} scrolls: {content:?} in {view:?}");
+        }
     }
 }
 
@@ -1226,14 +1309,14 @@ fn findings_are_filtered() {
     let all = ids(&t);
     // Below the last row there is nothing: the menus are above the list.
     t.press("Severity");
-    t.press("Severity/Warning");
+    t.click_text("Warning");
     let some = ids(&t);
     assert!(!some.is_empty() && some.len() < all.len(), "{some:?} of {all:?}");
     t.press("Severity");
-    t.press("Severity/All");
+    t.click_text("All");
     assert_eq!(ids(&t), all);
     t.press("Sort");
-    t.press("Sort/Title");
+    t.click_text("Title");
     let mut sorted = ids(&t);
     sorted.sort();
     let mut same = all.clone();
@@ -1312,7 +1395,7 @@ fn cursors_offer_a_scope() {
 /// back, one set per trace, and the range's own when Statistics is limited.
 #[test]
 fn incident_markers_follow_the_setting_and_the_scope() {
-    const SWITCH: &str = "Timeline incident markers (findings + anomalies)";
+    const SWITCH: &str = "Incident markers";
     fn marks(t: &T) -> Vec<f64> {
         t.app.doc().unwrap().incident_marks.clone()
     }
@@ -1410,11 +1493,10 @@ fn task_deadlines_apply_on_ok() {
         let link = t.part("Settings → Display").expect("the link");
         t.click(link);
         t.settle(6);
-        let label = t.text("CPU budget (0 = off):").expect("Settings ▸ Display");
-        t.click(label + Vec2::new(120.0, 0.0));
+        t.click(spin_box(t, "Analysis thresholds CPU budget").center());
         t.command(Key::A);
         t.run(vec![Event::Text(budget.into())]);
-        let label = t.text("Task deadlines (ns):").unwrap();
+        let label = t.text("Task deadlines (ns)").unwrap();
         t.click(label + Vec2::new(100.0, 70.0));
         for (i, line) in lines.iter().enumerate() {
             if i > 0 {
@@ -1465,7 +1547,7 @@ fn task_deadlines_apply_on_ok() {
 
     t.app.open_settings_at("Display");
     t.settle(6);
-    t.click_text("Reset to Defaults");
+    t.click_text("Reset to defaults");
     t.click_text("OK");
     assert_eq!((finding(&t), t.app.thresholds.clone()), (None, Default::default()));
     assert_eq!(compared(&t), before);
@@ -1476,8 +1558,9 @@ fn task_deadlines_apply_on_ok() {
 fn esc_leaves_the_deadlines_alone() {
     let mut t = T::new(1);
     t.app.open_settings_at("Display");
+    t.app.settings_ui.as_mut().unwrap().goto = Some("Analysis thresholds");
     t.settle(6);
-    let label = t.text("Task deadlines (ns):").unwrap();
+    let label = t.text("Task deadlines (ns)").unwrap();
     t.click(label + Vec2::new(100.0, 70.0));
     t.run(vec![Event::Text("Runner=50000".into())]);
     assert_eq!(t.app.settings_ui.as_ref().unwrap().deadlines, "Runner=50000");
@@ -1744,13 +1827,13 @@ fn ai_records_survive_settings_changes_but_not_a_reset() {
     // Cancel takes the reset back.
     t.app.open_settings();
     t.settle(6);
-    t.click_text("Reset to Defaults");
+    t.click_text("Reset to defaults");
     t.click_text("Cancel");
     assert_eq!((chat(&mut t), t.app.rc.get("ai", RECORDS[2].0)), (before, RECORDS[2].1.to_string()));
 
     t.app.open_settings();
     t.settle(6);
-    t.click_text("Reset to Defaults");
+    t.click_text("Reset to defaults");
     t.click_text("OK");
     for (k, _) in RECORDS {
         assert_eq!(t.app.rc.get("ai", k), "", "{k}");
@@ -1874,20 +1957,21 @@ fn statistics_sections_can_be_dragged() {
 #[test]
 fn statistics_table_heights_are_remembered() {
     let mut t = T::new(1);
-    let load = |t: &T| crate::stats_panel::StatsPanelState::load(&t.app.rc).heights;
+    let load = |t: &T| crate::stats_panel::StatsPanelState::load(&t.app.rc);
     t.app.stats.heights.insert("exec".into(), 300.4);
     t.app.stats.save(&mut t.app.rc);
     assert_eq!(t.app.rc.get("stats", "table_height_exec"), "300");
-    assert_eq!(t.app.rc.get("stats", "table_height_migrations"), "162");
+    assert_eq!(t.app.rc.get("stats", "table_height_migrations"), "234");
     let h = load(&t);
-    assert_eq!((h["exec"], h["migrations"], h["cores"]), (300.0, 162.0, 235.0));
-    for (id, kept, then) in [("exec", "5", 80.0), ("tasks", "5", 18.0), ("exec", "9999", 480.0), ("cores", "100", 235.0)] {
+    assert_eq!((h.height("exec"), h.height("migrations"), h.height("cores")), (300.0, 234.0, 320.0));
+    assert_eq!(h.heights.len(), 1, "the others go with their rows: {:?}", h.heights);
+    for (id, kept, then) in [("exec", "5", 80.0), ("tasks", "5", 24.0), ("exec", "9999", 640.0), ("cores", "100", 320.0), ("cores", "235", 320.0), ("exec", "148", 210.0)] {
         t.app.rc.set("stats", &format!("table_height_{id}"), kept);
-        assert_eq!(load(&t)[id], then, "{id} {kept}");
+        assert_eq!(load(&t).height(id), then, "{id} {kept}");
     }
     t.app.stats.reset_layout(None);
     t.app.stats.save(&mut t.app.rc);
-    assert_eq!(load(&t)["exec"], 148.0);
+    assert_eq!(load(&t).height("exec"), 210.0);
 }
 
 /// "… visible" in the status bar is the time beside the task names: at the
@@ -1898,7 +1982,7 @@ fn the_status_bar_shows_the_time_that_can_be_seen() {
     t.app.doc_mut().unwrap().fit_mode = true;
     t.settle(6);
     let d = t.app.doc().unwrap();
-    let want = format!("·  {} visible", btf_core::timefmt::format_time(d.span(), &d.trace.time_scale, 1));
+    let want = format!("{} visible", btf_core::timefmt::format_time(d.span(), &d.trace.time_scale, 1));
     let shown = t.drawn.iter().filter_map(|s| match s {
         egui::Shape::Text(x) if x.galley.text().ends_with(" visible") => Some(x.galley.text().to_string()),
         _ => None,
@@ -1920,12 +2004,8 @@ fn the_info_button_opens_the_reference_at_its_section() {
         // The window that is open must not be over the panel.
         t.app.help.open = false;
         t.settle(2);
-        let row = t.section_row(title);
-        let info = t.drawn.iter().find_map(|s| match s {
-            egui::Shape::Text(x) if x.galley.text() == "ⓘ" && row.contains(x.pos + x.galley.size() / 2.0) => Some(x.pos + x.galley.size() / 2.0),
-            _ => None,
-        });
-        t.click(info.unwrap_or_else(|| panic!("no info button on {title}")));
+        assert!(t.section_row(title).contains(t.spot(&format!("info/{sid}")).center()), "no info button on {title}");
+        t.click_spot(&format!("info/{sid}"));
         t.settle(6);
         assert!(t.visible(id, egui::Order::Middle), "the info button of {title} opens nothing");
         assert_eq!(t.app.help.section.as_deref(), Some(sid));
@@ -1954,7 +2034,7 @@ fn every_way_to_the_help_works() {
     key(&mut t, Key::F1, Modifiers::NONE);
     assert_eq!(shown(&t), [false, true, false], "F1");
     // Its banner leads to the reference and closes it.
-    t.click_text("Statistics Reference — full documentation for every stat →");
+    t.click_text("Statistics Reference");
     t.settle(6);
     assert_eq!(shown(&t), [true, false, false], "the banner");
     key(&mut t, Key::Escape, Modifiers::NONE);
@@ -2017,11 +2097,11 @@ fn the_reference_window_can_be_used() {
     assert_eq!(t.app.help.section.as_deref(), Some("response"));
     let at_response = t.app.help.offset;
     assert!(at_response > at_health);
-    t.click_text("←");
+    t.click_spot("ref/back");
     assert_eq!((t.app.help.section.as_deref(), t.app.help.offset), (Some("health"), at_health));
-    t.click_text("←");
+    t.click_spot("ref/back");
     assert_eq!(t.app.help.section.as_deref(), Some("health"), "there is nothing before it");
-    t.click_text("→");
+    t.click_spot("ref/forward");
     assert_eq!((t.app.help.section.as_deref(), t.app.help.offset), (Some("response"), at_response));
 
     // The sub-headings of a section.
@@ -2055,17 +2135,17 @@ fn the_reference_window_can_be_used() {
     // The language is remembered.
     t.app.open_stats_reference("health");
     t.settle(6);
-    t.click_text("EN");
+    t.click_text("繁體中文");
     t.settle(4);
     assert_eq!(t.app.rc.get("help", "stats_ref_lang"), "zh-tw");
     assert!(t.text("追蹤健康狀態（Trace Health / TICK）").is_some(), "the Chinese page does not show the section");
     assert_eq!(crate::help_ref::HelpRef::new(&t.app.rc).lang, "zh-tw");
 
     // The browser gets the page, at the section.
-    t.click_text("↗");
+    t.click_spot("ref/browser");
     let url = OPENED.lock().unwrap().pop().expect("nothing was opened");
     assert!(url.starts_with("file://") && url.ends_with(".html#statistics-health"), "{url}");
-    let path = url.trim_start_matches("file://").split('#').next().unwrap().replace("%20", " ");
+    let path = url.trim_start_matches(if cfg!(windows) { "file:///" } else { "file://" }).split('#').next().unwrap().replace("%20", " ");
     let page = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     assert!(page.contains("statistics-health"));
@@ -2647,7 +2727,7 @@ fn the_vertical_layout_reaches_the_rest() {
     }
 }
 
-/// The overview map is painted like Qt does: these pictures are Python's.
+/// The overview map shows what the Python app's does: these pictures are its.
 #[test]
 fn the_overview_map_looks_like_pythons() {
     let mut t = T::new(1);
@@ -2687,8 +2767,9 @@ fn the_overview_map_looks_like_pythons() {
         assert_eq!((theirs.w, theirs.h), (260, 130));
         let same = |a: &[u8; 4], b: &[u8]| a[3] == b[3] && (0..3).all(|i| (i32::from(a[i]) - i32::from(b[i]) * i32::from(b[3]) / 255).abs() <= 2);
         let off: Vec<_> = ours.iter().zip(theirs.px.chunks_exact(4)).enumerate().filter(|(_, (a, b))| !same(a, b)).map(|(i, (a, b))| (i % 260, i / 260, *a, [b[0], b[1], b[2], b[3]])).collect();
-        // Qt rounds the dots of the events its own way, everything else is
-        // the same.
+        // Qt rounds the dots of the events its own way, and there is a line
+        // around the map; everything else is the same.
+        let off: Vec<_> = off.into_iter().filter(|p| p.0 > 0 && p.0 < 259 && p.1 > 0 && p.1 < 129).collect();
         assert!(off.len() < 200 && off.iter().all(|p| p.1 > 100), "{name}: {} pixels differ {:?}", off.len(), &off[..off.len().min(4)]);
     }
 }
@@ -2909,7 +2990,7 @@ impl T {
         format!(
             "{:#?}",
             (
-                (&d.cursors, marks(&d.bookmarks), marks(&d.annotations), d.next_mark_id),
+                (&d.cursors, marks(&d.bookmarks), marks(&d.annotations), &d.measurements, d.next_mark_id),
                 (d.core_view, d.vertical, d.fit_mode, d.tpp, d.t0.round(), d.scroll_y.round()),
                 (&d.locked_task, &d.locked_segment, sorted(&d.expanded_cores), sorted(&d.cpu_collapsed)),
                 (&d.legend_filter, d.migrated_only, sorted(&d.core_filter), &d.heatmap_filter),
@@ -3217,7 +3298,7 @@ fn marks_are_exported_and_imported() {
     t.app.show_marks = true;
     t.app.right_tab = RightTab::Marks;
     t.app.export_marks(Some(file.0.clone()));
-    assert_eq!(t.app.dialog_text(), Some(("No Marks", "No bookmarks or annotations to export.")));
+    assert_eq!(t.app.dialog_text(), Some(("No Marks", "No bookmarks, annotations or measurements to export.")));
     t.app.dialog = Dialog::None;
     assert!(!file.0.exists());
     let of = |t: &T| {
@@ -3228,16 +3309,19 @@ fn marks_are_exported_and_imported() {
     let mark = |id, ns, label: &str, bookmark| crate::doc::Mark { id, ns, label: label.into(), bookmark };
     d.bookmarks = vec![mark(1, 1_100_000, "start, \"quoted\"", true), mark(2, 1_300_500, "", true)];
     d.annotations = vec![mark(3, 1_200_000, "=SUM(A1)", false), mark(4, 1_300_500, "línea", false)];
-    d.next_mark_id = 5;
+    let span = Measurement { id: 5, ns: 1_100_000, end: 1_150_500, label: "wake".into(), row: "task:CS[1]".into() };
+    d.measurements = vec![span.clone()];
+    d.next_mark_id = 6;
     let before = of(&t);
     t.app.export_marks(Some(file.0.clone()));
     let name = file.0.file_name().unwrap().to_string_lossy().into_owned();
     assert_eq!(t.status(), format!("Marks exported → {name}"));
     let text = std::fs::read_to_string(&file.0).unwrap();
     let lines: Vec<&str> = text.split("\r\n").collect();
-    assert_eq!(lines[0], "\u{feff}\"type\",\"time\",\"us\",\"label\"");
-    assert_eq!(lines[1], "\"bookmark\",\"1.100 s\",\"1100000\",\"start, \"\"quoted\"\"\"");
-    assert_eq!(lines.len(), 6, "{text}");
+    assert_eq!(lines[0], "\u{feff}\"type\",\"time\",\"us\",\"label\",\"end\",\"duration\",\"row\"");
+    assert_eq!(lines[1], "\"bookmark\",\"1.100 s\",\"1100000\",\"start, \"\"quoted\"\"\",\"\",\"\",\"\"");
+    assert_eq!(lines[2], "\"measurement\",\"1.100 s\",\"1100000\",\"wake\",\"1150500\",\"50.500 ms\",\"task:CS[1]\"");
+    assert_eq!(lines.len(), 7, "{text}");
 
     // They are all there: nothing is added twice.
     t.app.import_marks(Some(file.0.clone()));
@@ -3246,13 +3330,15 @@ fn marks_are_exported_and_imported() {
     let d = t.app.doc_mut().unwrap();
     d.bookmarks.clear();
     d.annotations.remove(0);
+    d.measurements.clear();
     t.app.import_marks(Some(file.0.clone()));
-    assert_eq!(t.status(), format!("Imported 3 mark(s) from {name}"));
+    assert_eq!(t.status(), format!("Imported 4 mark(s) from {name}"));
     let (got, d) = (of(&t), t.app.doc().unwrap());
     assert_eq!(got.iter().map(|m| (m.0, m.1)).collect::<Vec<_>>(), before.iter().map(|m| (m.0, m.1)).collect::<Vec<_>>());
     assert_eq!((got[0].2.as_str(), got[2].2.as_str()), ("start, \"quoted\"", "'=SUM(A1)"), "Excel must not run it");
-    let ids: std::collections::HashSet<_> = d.bookmarks.iter().chain(&d.annotations).map(|m| m.id).collect();
-    assert_eq!(ids.len(), 4);
+    assert_eq!(d.measurements, [Measurement { id: d.measurements[0].id, ..span }]);
+    let ids: std::collections::HashSet<_> = d.bookmarks.iter().chain(&d.annotations).map(|m| m.id).chain([d.measurements[0].id]).collect();
+    assert_eq!(ids.len(), 5);
     t.app.doc_mut().unwrap().undo();
     assert_eq!(of(&t).len(), 1, "one step back");
 
@@ -3338,18 +3424,18 @@ fn tag_settings_change_what_is_shown() {
     assert!(t.texts().contains(&"34,832"), "the highest value: {:?}", t.texts());
 
     // From Statistics.
-    t.click_text("UInt32 ▾");
+    t.click_text("UInt32");
     assert!(t.text("Unsigned integer · 0x00002FA0 → 12,192").is_some(), "{:?}", t.texts());
     assert!(t.text("Default · UInt32 / Linear / Fit range").is_some() && t.text("Reset tag name").is_none());
     t.click_text("Float32");
     assert!(t.text("Reset to default").is_none(), "the menu closes");
     assert_eq!(prefs(&t).format, "float32");
     assert_eq!(stored(&t), r#"{"tag0_event": {"format": "float32", "scale": "linear", "includeZero": false}}"#);
-    assert_eq!(t.texts().iter().filter(|s| **s == "Float32 ▾").count(), 2, "Statistics and the timeline");
+    assert_eq!(t.texts().iter().filter(|s| **s == "Float32").count(), 2, "Statistics and the timeline");
     assert!(t.timeline_text("4.881e-41").is_some() && t.texts().iter().filter(|s| **s == "1.16588e-41").count() > 1, "the timeline and the table");
 
     // From the timeline: the pill opens the menu, the name folds the row.
-    let pill = t.timeline_text("Float32 ▾").expect("the pill");
+    let pill = t.spot("tag/pill").center();
     t.click(pill);
     assert!(t.text("IEEE 754 bit interpretation · 0x00002FA0 → 1.70846e-41").is_some());
     assert!(t.app.doc().unwrap().sti_expanded.contains(CH));
@@ -3367,7 +3453,7 @@ fn tag_settings_change_what_is_shown() {
     t.settle(2);
     t.click_text("Save");
     assert_eq!(prefs(&t).alias, "Motor speed");
-    assert!(t.timeline_text("▼ Motor speed").is_some(), "{:?}", t.texts());
+    assert!(t.timeline_text("Motor speed").is_some(), "{:?}", t.texts());
     t.click(pill);
     t.click_text("Rename tag…");
     t.settle(4);
@@ -3382,12 +3468,12 @@ fn tag_settings_change_what_is_shown() {
     t.app.open_plot("tag", CH);
     t.settle(6);
     assert!(t.texts().iter().any(|s| s.starts_with("Motor speed — Value")), "{:?}", t.texts());
-    t.click_text("Float32 ▾");
+    t.click_text("Float32");
     t.click_text("Int32");
     t.settle(2);
     assert_eq!(prefs(&t).format, "int32");
-    assert_eq!(t.texts().iter().filter(|s| **s == "Int32 ▾").count(), 3);
-    assert!(t.texts().iter().filter(|s| **s == "8,320").count() >= 3, "{:?}", t.texts());
+    assert_eq!(t.texts().iter().filter(|s| **s == "Int32").count(), 3, "Statistics, the timeline and the plot");
+    assert!(t.texts().iter().filter(|s| **s == "8,320").count() >= 2, "the timeline and the plot: {:?}", t.texts());
     t.app.plot.close();
 
     // The same file again, as after a restart.
@@ -3406,11 +3492,11 @@ fn tag_settings_change_what_is_shown() {
 
     // Reset keeps the name.
     t.open_section("tags");
-    t.click_text("Int32 ▾");
+    t.click_text("Int32");
     assert!(t.text("Saved for this trace").is_some());
     t.click_text("Reset to default");
     assert_eq!(prefs(&t), misc::TagPrefs { alias: "Motor speed".into(), ..Default::default() });
-    t.click_text("UInt32 ▾");
+    t.click_text("UInt32");
     t.click_text("Reset tag name");
     assert_eq!(prefs(&t), Default::default());
 }
@@ -3421,12 +3507,12 @@ fn tag_settings_change_what_is_shown() {
 fn the_tag_menu_goes_away() {
     let mut t = T::new(1);
     t.open_section("tags");
-    t.click_text("UInt32 ▾");
+    t.click_text("UInt32");
     assert!(t.text("Include zero").is_some());
     let at = t.app.tl_capture.unwrap().center();
     t.click(at);
     assert!(t.text("Include zero").is_none());
-    t.click_text("UInt32 ▾");
+    t.click_text("UInt32");
     t.click_text("Rename tag…");
     t.settle(3);
     assert!(t.app.tag_ui.renaming());
@@ -3444,7 +3530,7 @@ fn esc_closes_a_menu_before_the_focus_mode() {
     d.scroll_y = 1e6;
     t.app.toggle_focus();
     t.settle(4);
-    let pill = t.timeline_text("UInt32 ▾").unwrap();
+    let pill = t.spot("tag/pill").center();
     t.click(pill);
     assert!(t.app.tag_ui.open() && t.app.focus_mode);
     t.key(Key::Escape);
@@ -3474,12 +3560,12 @@ fn tag_pictures() {
         d.zoom_fit();
         d.scroll_y = 1e6;
         t.settle(4);
-        t.timeline_text("Float32 ▾").unwrap()
+        t.spot("tag/pill").center()
     }
     let shots: [(&str, Shot); 8] = [
         ("menu_default", |t| {
             t.open_section("tags");
-            let at = t.text("UInt32 ▾").unwrap();
+            let at = t.text("UInt32").unwrap();
             t.click(at);
             around(at, 160.0, 70.0, 460.0, 420.0)
         }),
@@ -3542,11 +3628,11 @@ fn tag_pictures() {
 }
 
 /// What a restart, or opening a trace again, brings back.
-fn kept(t: &T) -> (Vec<crate::doc::Mark>, Vec<crate::doc::Mark>, u64, Vec<i64>, bool, (String, bool, Vec<String>)) {
+fn kept(t: &T) -> (Vec<crate::doc::Mark>, Vec<crate::doc::Mark>, u64, Vec<i64>, bool, (String, bool, Vec<String>), Vec<Measurement>) {
     let d = t.app.doc().unwrap();
     let mut cores: Vec<String> = d.core_filter.iter().cloned().collect();
     cores.sort();
-    (d.bookmarks.clone(), d.annotations.clone(), d.next_mark_id, d.cursors.clone(), d.fit_mode, (d.legend_filter.clone(), d.migrated_only, cores))
+    (d.bookmarks.clone(), d.annotations.clone(), d.next_mark_id, d.cursors.clone(), d.fit_mode, (d.legend_filter.clone(), d.migrated_only, cores), d.measurements.clone())
 }
 
 impl T {
@@ -3589,6 +3675,7 @@ fn a_restart_brings_marks_and_zoom_back() {
     d.toggle_mark(at(42), true, 3);
     d.toggle_mark(at(44), false, 3);
     d.annotations[0].label = "größe \"x\" 50%".into();
+    d.add_measurement(at(43), at(41), "task:größe".into());
     d.cursors = vec![at(60), at(30)];
     d.legend_filter = "CS".into();
     d.migrated_only = true;
@@ -3596,7 +3683,7 @@ fn a_restart_brings_marks_and_zoom_back() {
     d.zoom_to_range(at(40) as f64, at(45) as f64);
     t.settle(3);
     let (before, view) = (kept(&t), t.app.doc().unwrap().visible_range());
-    assert!(!before.4 && before.2 == 3 && before.0.len() + before.1.len() == 2);
+    assert!(!before.4 && before.2 == 4 && before.6[0].end == at(43) && before.0.len() + before.1.len() == 2);
 
     let mut t = t.restart();
     assert_eq!(t.app.active, 0, "the tab that was in front");
@@ -3622,7 +3709,7 @@ fn a_restart_brings_marks_and_zoom_back() {
     assert_eq!(t.on_disk("tab_view"), 0);
     t.app.active = 0;
     t.settle(3);
-    assert!(kept(&t).4 && kept(&t).0 == before.0 && kept(&t).1 == before.1);
+    assert!(kept(&t).4 && kept(&t).0 == before.0 && kept(&t).1 == before.1 && kept(&t).6 == before.6);
 }
 
 /// Marks are safe without a proper end, but a drag or typing is one change.
@@ -3939,9 +4026,9 @@ fn the_marks_page_works() {
     // An empty name of a bookmark becomes its time again.
     let d = t.app.doc_mut().unwrap();
     let (id, ns) = (d.bookmarks[0].id, d.bookmarks[0].ns);
-    d.rename_mark(true, id, "  here ", 3);
+    d.rename_mark(crate::marks_panel::Kind::Bookmark, id, "  here ", 3);
     assert_eq!(d.bookmarks[0].label, "here");
-    d.rename_mark(true, id, " ", 3);
+    d.rename_mark(crate::marks_panel::Kind::Bookmark, id, " ", 3);
     assert_eq!(d.bookmarks[0].label, format!("Bookmark @{}", time(ns)));
 }
 
@@ -3959,6 +4046,9 @@ fn a_session_is_exported_and_imported() {
     d.toggle_mark(at(0.4), true, 3);
     d.toggle_mark(at(0.5), false, 3);
     d.annotations[0].label = "ligne é".into();
+    d.measurements.clear();
+    d.add_measurement(at(0.3), at(0.35), "core:Core_0".into());
+    let spans = d.measurements.clone();
     d.zoom_to_range(at(0.25) as f64, at(0.65) as f64);
     d.core_filter = [d.trace.core_names[0].clone()].into();
     d.find_query = "Runner".into();
@@ -3973,7 +4063,7 @@ fn a_session_is_exported_and_imported() {
     assert!(text.contains("ligne \\u00e9"));
 
     let d = t.app.doc_mut().unwrap();
-    (d.cursors, d.bookmarks, d.annotations) = Default::default();
+    (d.cursors, d.bookmarks, d.annotations, d.measurements) = Default::default();
     d.core_filter.clear();
     d.find_query.clear();
     d.zoom_fit();
@@ -3984,6 +4074,7 @@ fn a_session_is_exported_and_imported() {
     let d = t.app.doc().unwrap();
     assert_eq!(d.cursors, vec![at(0.6), at(0.3)]);
     assert_eq!((d.bookmarks.len(), d.annotations[0].label.as_str(), d.core_filter.len(), d.find_query.as_str()), (1, "ligne é", 1, "Runner"));
+    assert_eq!(d.measurements, spans);
     let got = d.visible_range();
     assert!((got.0 - seen.0).abs() < 2.0 * d.tpp && (got.1 - seen.1).abs() < 2.0 * d.tpp, "{got:?} {seen:?}");
 
@@ -4068,6 +4159,180 @@ fn timeline_menu_pictures() {
         println!("{name} {r:?}");
         t.picture(r, &name);
     }
+}
+
+impl T {
+    /// Ctrl and a drag; `first` lets go of Ctrl before the button.
+    fn measure(&mut self, from: Pos2, by: Vec2, first: bool) {
+        let button = |pos, pressed, modifiers| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+        self.run(vec![Event::ModifiersChanged(Modifiers::CTRL), Event::PointerMoved(from)]);
+        self.run(vec![button(from, true, Modifiers::CTRL)]);
+        for i in 1..=4 {
+            self.run(vec![Event::PointerMoved(from + by * i as f32 / 4.0)]);
+        }
+        let held = if first { Modifiers::NONE } else { Modifiers::CTRL };
+        if first {
+            self.run(vec![Event::ModifiersChanged(held)]);
+        }
+        self.run(vec![button(from + by, false, held)]);
+        self.run(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        self.settle(2);
+    }
+
+    /// The badges of measurements on the timeline.
+    fn badges(&self) -> Vec<String> {
+        let tl = self.app.tl_capture.unwrap();
+        let text = |s: &egui::Shape| match s {
+            egui::Shape::Text(t) if tl.contains(t.pos) && t.galley.text().starts_with('Δ') => Some(t.galley.text().to_string()),
+            _ => None,
+        };
+        self.drawn.iter().filter_map(text).collect()
+    }
+}
+
+#[test]
+fn a_measurement_stays_until_it_is_deleted() {
+    let mut t = T::new(1);
+    t.app.show_marks = true;
+    t.app.right_tab = RightTab::Marks;
+    t.settle(3);
+    for vertical in [false, true] {
+        t.app.set_vertical(vertical);
+        t.settle(3);
+        let turn = |v: Vec2| if vertical { Vec2::new(v.y, v.x) } else { v };
+        let tl = t.app.tl_capture.unwrap();
+        let from = tl.min + turn(Vec2::new(if vertical { 300.0 } else { 400.0 }, 120.0));
+        let d = t.app.doc_mut().unwrap();
+        d.measurements.clear();
+        let id = d.next_mark_id;
+        // A click, or letting go of Ctrl first, leaves nothing.
+        t.measure(from, Vec2::ZERO, false);
+        t.measure(from, turn(Vec2::new(150.0, 0.0)), true);
+        assert!(t.app.doc().unwrap().measurements.is_empty() && t.badges().is_empty());
+        t.measure(from, turn(Vec2::new(-150.0, 30.0)), false);
+        let d = t.app.doc().unwrap();
+        let [m] = d.measurements.as_slice() else { panic!("{:?}", d.measurements) };
+        assert!(m.id == id && m.end > m.ns && m.row.starts_with("task:"), "{m:?}");
+        assert!(((m.end - m.ns) as f64 / d.tpp - 150.0).abs() < 1.5, "{m:?}");
+        assert_eq!((t.badges().len(), d.cursors.len()), (1, 0));
+        // Any view shows it.
+        t.app.set_view_mode(true);
+        t.settle(2);
+        assert_eq!(t.badges().len(), 1);
+        t.app.set_view_mode(false);
+        t.app.doc_mut().unwrap().undo();
+        t.settle(2);
+        assert!(t.badges().is_empty());
+        t.app.doc_mut().unwrap().redo();
+        t.settle(2);
+        assert_eq!(t.badges().len(), 1);
+    }
+    t.app.set_vertical(false);
+    t.settle(3);
+
+    // In the list: shown on a click, deleted with the cross.
+    let d = t.app.doc_mut().unwrap();
+    let (m, span) = (d.measurements[0].clone(), d.trace.time_max - d.trace.time_min);
+    d.zoom_to_range((d.trace.time_max - span / 50) as f64, d.trace.time_max as f64);
+    t.settle(2);
+    let when = format!("Δ {}", btf_core::timefmt::format_time_web((m.end - m.ns) as f64, &t.app.doc().unwrap().trace.time_scale, 3));
+    t.click_text(&when);
+    t.settle(3);
+    let (lo, hi) = t.app.doc().unwrap().visible_range();
+    assert!(lo <= m.ns as f64 && m.end as f64 <= hi, "{m:?} {lo} {hi}");
+    let cross = t.spot("mark_del/0");
+    t.click(cross.center());
+    t.settle(2);
+    assert!(t.app.doc().unwrap().measurements.is_empty() && t.badges().is_empty());
+    t.app.doc_mut().unwrap().undo();
+    t.settle(2);
+    t.click_text("Clear M");
+    t.settle(2);
+    assert!(t.app.doc().unwrap().measurements.is_empty());
+}
+
+#[test]
+fn a_measurement_moves_with_the_mouse() {
+    let mut t = T::new(1);
+    t.app.right_tab = RightTab::Marks;
+    t.settle(3);
+    for vertical in [false, true] {
+        t.app.set_vertical(vertical);
+        t.settle(3);
+        let turn = |v: Vec2| if vertical { Vec2::new(v.y, v.x) } else { v };
+        let from = t.app.tl_capture.unwrap().min + turn(Vec2::new(if vertical { 300.0 } else { 400.0 }, 120.0));
+        t.app.doc_mut().unwrap().measurements.clear();
+        t.measure(from, turn(Vec2::new(150.0, 0.0)), false);
+        let of = |t: &T| t.app.doc().unwrap().measurements[0].clone();
+        let (was, tpp) = (of(&t), t.app.doc().unwrap().tpp);
+        // Its line is on the middle of the row it was drawn on, near `from`.
+        let badge = |t: &T| {
+            let tl = t.app.tl_capture.unwrap();
+            let r = |s: &egui::Shape| match s {
+                egui::Shape::Text(x) if tl.contains(x.pos) && x.galley.text().starts_with('Δ') => Some(x.galley.rect.translate(x.pos.to_vec2()).center()),
+                _ => None,
+            };
+            t.drawn.iter().find_map(r).unwrap()
+        };
+        let line = |t: &T, end: f32| badge(t) + turn(Vec2::new(end * 75.0, 0.0));
+
+        t.drag(badge(&t), turn(Vec2::new(60.0, 0.0)));
+        let m = of(&t);
+        assert_eq!((m.end - m.ns, &m.row, m.id), (was.end - was.ns, &was.row, was.id));
+        assert!(((m.ns - was.ns) as f64 / tpp - 60.0).abs() < 1.5, "{was:?} {m:?}");
+        // Another row.
+        t.drag(badge(&t), turn(Vec2::new(0.0, 60.0)));
+        assert!(of(&t).ns == m.ns && of(&t).row != m.row && of(&t).row.starts_with("task:"), "{:?}", of(&t));
+        // Each end by itself, on the same row.
+        let m = of(&t);
+        t.drag(line(&t, 1.0), turn(Vec2::new(50.0, 30.0)));
+        let longer = of(&t);
+        assert!(longer.ns == m.ns && longer.row == m.row && ((longer.end - m.end) as f64 / tpp - 50.0).abs() < 1.5, "{m:?} {longer:?}");
+        for _ in 0..3 {
+            t.app.doc_mut().unwrap().undo();
+        }
+        t.settle(2);
+        assert_eq!(of(&t), was, "one step for each drag");
+        // A click is one on the timeline.
+        let (cursors, segment) = (t.app.doc().unwrap().cursors.len(), t.app.doc().unwrap().locked_segment.is_some());
+        t.click(badge(&t));
+        let d = t.app.doc().unwrap();
+        assert!(d.cursors.len() != cursors || d.locked_segment.is_some() != segment);
+        assert_eq!(of(&t), was);
+        let d = t.app.doc_mut().unwrap();
+        d.cursors.clear();
+        d.locked_segment = None;
+        t.settle(2);
+    }
+}
+
+#[test]
+fn bookmarks_and_annotations_move_with_the_mouse() {
+    let mut t = T::new(1);
+    let tl = t.app.tl_capture.unwrap();
+    let d = t.app.doc_mut().unwrap();
+    let (lo, hi) = d.visible_range();
+    let ns = ((lo + hi) / 2.0) as i64;
+    d.add_mark(ns, true, 3);
+    d.add_mark(ns + (d.tpp * 40.0) as i64, false, 3);
+    let label = d.bookmarks[0].label.clone();
+    t.settle(3);
+    let d = t.app.doc().unwrap();
+    let x = |d: &crate::doc::Doc, ns: i64| tl.left() + d.label_width + ((ns as f64 - d.t0) / d.tpp) as f32;
+    let (b, a) = (x(d, ns), x(d, d.annotations[0].ns));
+    let (tpp, undo) = (d.tpp, |t: &mut T| t.app.doc_mut().unwrap().undo());
+    let y = tl.bottom() - 60.0;
+    t.drag(Pos2::new(b, y), Vec2::new(-100.0, 0.0));
+    let d = t.app.doc().unwrap();
+    assert!(((d.bookmarks[0].ns - ns) as f64 / tpp + 100.0).abs() < 2.0, "{:?}", d.bookmarks);
+    assert!(d.bookmarks[0].label.starts_with("Bookmark @") && d.bookmarks[0].label != label);
+    let was = d.annotations[0].ns;
+    t.drag(Pos2::new(a, y), Vec2::new(80.0, 0.0));
+    assert!(((t.app.doc().unwrap().annotations[0].ns - was) as f64 / tpp - 80.0).abs() < 2.0);
+    undo(&mut t);
+    undo(&mut t);
+    let d = t.app.doc().unwrap();
+    assert_eq!((d.bookmarks[0].ns, &d.bookmarks[0].label, d.annotations[0].ns), (ns, &label, was));
 }
 
 /// The entries of the menu that ask the AI or fill the notebook.
@@ -4391,7 +4656,7 @@ fn the_ai_log_menu() {
     assert_eq!(t.ai_status(), "Copied to clipboard.");
 
     // Part of a line selected: it stays so while the menu is open.
-    t.drag(at - Vec2::new(80.0, 0.0), Vec2::new(180.0, 0.0));
+    t.drag(at - Vec2::new(125.0, 0.0), Vec2::new(230.0, 0.0));
     t.copied.clear();
     t.log_menu(at);
     let label = t.drawn.iter().find_map(|s| if let egui::Shape::Text(x) = s { x.galley.text().strip_prefix("Ask AI (").map(String::from) } else { None }).expect("the selection is offered");
@@ -4401,7 +4666,7 @@ fn the_ai_log_menu() {
     assert!(line.contains(&text) && text.contains("blocked by"), "{text:?}");
     assert_eq!(format!("Ask AI ({label}"), btf_core::ai::ui_model::ask_ai_selection_menu_label(&text));
     // Asked about it, the model gets just that.
-    t.drag(at - Vec2::new(80.0, 0.0), Vec2::new(180.0, 0.0));
+    t.drag(at - Vec2::new(125.0, 0.0), Vec2::new(230.0, 0.0));
     t.log_menu(at);
     t.app.ai.replies = Some([says("Yes.")].into());
     t.click_text(&format!("Ask AI ({label}"));
@@ -4433,7 +4698,8 @@ fn the_ai_log_menu() {
         }));
         t.click_text(item);
         t.settle(2);
-        let text = std::fs::read_to_string(dir.join(format!("talk.{kind}"))).unwrap();
+        // On Windows it has the line ends of Windows.
+        let text = std::fs::read_to_string(dir.join(format!("talk.{kind}"))).unwrap().replace("\r\n", "\n");
         assert!(text.starts_with(start) && text.contains("blocked by SM[47]"), "{text}");
         assert_eq!(t.ai_status(), format!("Saved conversation to talk.{kind}"));
     }
@@ -4446,7 +4712,9 @@ fn the_ai_log_menu() {
     t.click_text("Save As Text…");
     t.settle(2);
     let (title, text) = t.app.dialog_text().unwrap();
-    assert!(title == "Save failed" && text.starts_with("Could not write file:\n[Errno 2] No such file or directory: '") && text.contains("x.md"), "{title} {text}");
+    // Windows says it in its own language, with another number.
+    let why = if cfg!(windows) { "[Errno " } else { "[Errno 2] No such file or directory: '" };
+    assert!(title == "Save failed" && text.starts_with(&format!("Could not write file:\n{why}")) && text.contains("x.md"), "{title} {text}");
     t.app.dialog = Dialog::None;
     t.settle(2);
 
@@ -4466,6 +4734,55 @@ fn the_ai_log_menu() {
     assert!(t.text("Copy conversation").is_none(), "no menu without a conversation");
 }
 
+/// The usual text size, or one that was `pt` points in the Python app.
+fn ui_px(pt: f32) -> f32 {
+    if pt == 8.0 {
+        crate::app::UI_FONT_PX
+    } else {
+        crate::app::font_px(pt)
+    }
+}
+
+/// The theme editor, and the window in the themes of KDE Plasma.
+#[test]
+#[ignore]
+fn theme_pictures() {
+    use crate::themes::{Look, Source};
+    let one = |i: usize, dark: bool| {
+        let mut t = T::at_scale(1, 2.0);
+        t.app.doc_mut().unwrap().fit_mode = true;
+        t.screen = Vec2::new(1400.0, 900.0);
+        let ctx = t.ctx.clone();
+        t.app.look = Look { source: Source::Preset(i), custom: None };
+        t.app.dark = !dark;
+        t.app.toggle_theme(&ctx);
+        t.settle(8);
+        let name = format!("{}_{}", crate::kde::presets().nth(i).unwrap().replace(' ', "_"), if dark { "dark" } else { "light" });
+        t.picture(Rect::from_min_size(Pos2::ZERO, t.screen), &format!("theme_{name}"));
+        if i < 1 {
+            t.app.open_theme_editor();
+            t.settle(5);
+            let r = t.ctx.memory(|m| m.area_rect(egui::Id::unique("theme_editor"))).unwrap();
+            t.picture(r, &format!("theme_editor_{name}"));
+            t.click_text("Themes");
+            t.settle(3);
+            t.picture(Rect::from_min_size(Pos2::ZERO, t.screen), &format!("theme_editor_menu_{name}"));
+            t.key(egui::Key::Escape);
+            t.settle(2);
+            t.click_spot(&format!("theme/{}", crate::theme::PALETTE_KEYS[0].1[0].0));
+            t.settle(3);
+            t.picture(Rect::from_min_size(Pos2::ZERO, t.screen), &format!("theme_editor_color_{name}"));
+        }
+    };
+    std::thread::scope(|s| {
+        for i in 0..crate::kde::presets().count() {
+            for dark in [true, false] {
+                s.spawn(move || one(i, dark));
+            }
+        }
+    });
+}
+
 /// Every page of Settings.
 #[test]
 #[ignore]
@@ -4473,7 +4790,7 @@ fn settings_pictures() {
     let pages = |dark: bool| {
         let mut t = T::new(1);
         if let Some(pt) = std::env::var("BTF_VIEWER_UI_PT").ok().and_then(|s| s.parse().ok()) {
-            t.app.set_ui_font_pt(pt);
+            t.app.set_ui_font_px(ui_px(pt));
             t.app.apply_theme(&t.ctx.clone());
         }
         // A sign-in preset has some more rows.
@@ -4510,7 +4827,7 @@ fn main_window_pictures() {
                 let mut t = T::at_scale(1, 2.0);
                 t.app.doc_mut().unwrap().fit_mode = true;
                 t.screen = Vec2::new(1500.0, 950.0);
-                t.app.set_ui_font_pt(pt);
+                t.app.set_ui_font_px(ui_px(pt));
                 t.app.apply_theme(&t.ctx.clone());
                 if t.app.dark != dark {
                     let ctx = t.ctx.clone();
@@ -4558,12 +4875,12 @@ fn the_find_page_works() {
     assert!(t.side_text(&format!("1 / {n}")).is_some(), "{:?}", t.texts());
     let marked = |t: &T| t.app.doc().unwrap().find_marker;
     assert_eq!(marked(&t), None, "not before the first step");
-    t.click_side("›");
+    t.click_spot("find/next");
     let first = marked(&t).expect("a step shows a match");
-    t.click_side("›");
+    t.click_spot("find/next");
     let second = marked(&t).unwrap();
     assert!(second > first);
-    t.click_side("‹");
+    t.click_spot("find/prev");
     assert_eq!(marked(&t), Some(first));
 
     // An example leaves the text cursor behind the text; Enter is the next.
@@ -4577,11 +4894,7 @@ fn the_find_page_works() {
     assert!(!t.texts().iter().any(|s| s.starts_with("1 / ")), "{:?}", t.texts());
 
     // The clear button brings the first page back.
-    let clear = t.drawn.iter().find_map(|s| match s {
-        egui::Shape::Circle(c) if c.fill == hex(0x4D4D4D) => Some(c.center),
-        _ => None,
-    });
-    t.click(clear.expect("the clear button"));
+    t.click_spot("find/clear");
     assert!(t.app.doc().unwrap().find_query.is_empty() && t.side_text(EMPTY).is_some());
 
     // Without a trace, what is typed stays.
@@ -4629,7 +4942,7 @@ fn the_legend_page_works() {
     t.settle(30);
     assert!(t.side_text(&label(&t, last)).is_some(), "{:?}", t.texts());
 
-    t.click(t.side_text("Filter tasks...").unwrap());
+    t.click(t.side_text("Filter tasks…").unwrap());
     t.run(vec![Event::Text("no such task".into())]);
     t.settle(3);
     assert!(t.side_text("No tasks match the current filter.").is_some());
@@ -4687,9 +5000,8 @@ fn core_pair_buttons_use_the_clicked_row() {
     assert!(t.side_text(NONE).is_some(), "{:?}", t.texts());
     t.click_side("Filter Timeline");
     assert!(t.app.doc().unwrap().heatmap_filter.is_none(), "nothing is selected yet");
-    let row = t.texts().iter().find(|s| s.starts_with("Core_") && s.contains('→')).map(|s| s.to_string());
-    let from = row.unwrap_or_else(|| "Core_0".into());
-    t.click_side(&from);
+    // The migrations of the first pair.
+    t.click_side("529");
     t.settle(3);
     assert!(t.side_text(NONE).is_none() && t.app.stats.pair_sel.is_some(), "{:?}", t.texts());
     let (a, b) = t.app.stats.pair_sel.clone().unwrap();
@@ -4744,7 +5056,7 @@ fn side_page_pictures() {
             s.spawn(move || {
                 let mut t = T::at_scale(1, 2.0);
                 t.screen = Vec2::new(1500.0, 950.0);
-                t.app.set_ui_font_pt(pt);
+                t.app.set_ui_font_px(ui_px(pt));
                 t.app.apply_theme(&t.ctx.clone());
                 if t.app.dark != dark {
                     let ctx = t.ctx.clone();
@@ -4795,7 +5107,7 @@ fn marks_page_states() {
             s.spawn(move || {
                 let mut t = T::at_scale(1, 2.0);
                 t.screen = Vec2::new(1500.0, 950.0);
-                t.app.set_ui_font_pt(pt);
+                t.app.set_ui_font_px(ui_px(pt));
                 t.app.apply_theme(&t.ctx.clone());
                 if t.app.dark != dark {
                     let ctx = t.ctx.clone();
@@ -4835,7 +5147,7 @@ fn ai_page_pictures() {
             s.spawn(move || {
                 let mut t = T::at_scale(1, 2.0);
                 t.screen = Vec2::new(1500.0, 950.0);
-                t.app.set_ui_font_pt(pt);
+                t.app.set_ui_font_px(ui_px(pt));
                 t.app.apply_theme(&t.ctx.clone());
                 if t.app.dark != dark {
                     let ctx = t.ctx.clone();
@@ -4953,7 +5265,7 @@ fn the_notebook_banner_works() {
         t.settle(3);
         assert_eq!(t.side_text("one fact").is_some(), shown);
     }
-    t.click_side("✕");
+    t.click_spot("nb_banner/close");
     t.settle(3);
     assert!(t.app.ai.session.as_ref().unwrap().nb_collab.is_none());
     assert!(t.side_text("COLLABORATING ON").is_none() && t.side_text("Why late?").is_none());
@@ -4996,16 +5308,57 @@ fn the_more_menu_works() {
 }
 
 /// Windows with fields or labels like the inspector's.
+/// Every window and every small box, in both looks.
 #[test]
 #[ignore]
 fn window_pictures() {
-    for c in cases().into_iter().filter(|c| c.name == "Metrics plot" || c.name == "Analysis Findings") {
-        let mut t = T::at_scale(1, 2.0);
-        t.open(&c);
-        t.settle(20);
-        let r = t.ctx.memory(|m| m.area_rect(c.id)).unwrap();
-        t.picture(r, &format!("win_{}", c.name.replace(' ', "_")));
-    }
+    std::thread::scope(|s| {
+        for dark in [true, false] {
+            for (part, small) in [(0, false), (1, false), (0, true)] {
+                s.spawn(move || {
+                    let mut all = if small { boxes() } else { cases() };
+                    if !small {
+                        let half = all.len() / 2;
+                        all = if part == 0 { all.drain(..half).collect() } else { all.split_off(half) };
+                    }
+                    for c in all {
+                        let mut t = T::at_scale(2, 2.0);
+                        let ctx = t.ctx.clone();
+                        t.app.dark = !dark;
+                        t.app.toggle_theme(&ctx);
+                        t.open(&c);
+                        t.settle(20);
+                        let r = t.rect(c.id);
+                        t.picture(r, &format!("win_{}_{}", c.name.replace(' ', "_"), if dark { "d" } else { "l" }));
+                    }
+                });
+            }
+        }
+    });
+}
+
+/// The steps of the investigation notebook with something in them.
+#[test]
+#[ignore]
+fn notebook_pictures() {
+    std::thread::scope(|s| {
+        for dark in [true, false] {
+            s.spawn(move || {
+                let mut t = T::at_scale(1, 2.0);
+                let ctx = t.ctx.clone();
+                t.app.dark = !dark;
+                t.app.toggle_theme(&ctx);
+                t.op(serde_json::json!({"op": "notebook", "scaffold": true})).unwrap();
+                t.settle(20);
+                for step in crate::notebook_dialog::STEPS {
+                    t.app.nb.dlg.as_mut().unwrap().go(step);
+                    t.settle(6);
+                    let r = t.rect(Id::unique("investigation_notebook_dialog"));
+                    t.picture(r, &format!("nb_{}_{step}", if dark { "d" } else { "l" }));
+                }
+            });
+        }
+    });
 }
 
 /// The fields and buttons of the Migration & Corridor Inspector.
@@ -5087,7 +5440,7 @@ fn the_inspector_works() {
 #[test]
 fn the_page_of_a_path_scrolls() {
     let mut t = T::new(1);
-    t.app.set_ui_font_pt(14.0);
+    t.app.set_ui_font_px(ui_px(14.0));
     t.app.apply_theme(&t.ctx.clone());
     t.app.open_inspector("heatmap");
     let trace = t.app.doc().unwrap().trace.clone();
@@ -5111,7 +5464,7 @@ fn inspector_pictures() {
         for (pt, dark) in [(8.0, true), (8.0, false), (12.0, true)] {
             s.spawn(move || {
                 let mut t = T::at_scale(1, 2.0);
-                t.app.set_ui_font_pt(pt);
+                t.app.set_ui_font_px(ui_px(pt));
                 t.app.apply_theme(&t.ctx.clone());
                 if t.app.dark != dark {
                     let ctx = t.ctx.clone();
@@ -5146,7 +5499,7 @@ fn ai_menu_pictures() {
             s.spawn(move || {
                 let mut t = T::at_scale(1, 2.0);
                 t.screen = Vec2::new(1500.0, 950.0);
-                t.app.set_ui_font_pt(pt);
+                t.app.set_ui_font_px(ui_px(pt));
                 t.app.apply_theme(&t.ctx.clone());
                 if t.app.dark != dark {
                     let ctx = t.ctx.clone();
@@ -5196,7 +5549,7 @@ fn statistics_state_pictures() {
                 let mut t = T::at_scale(1, 2.0);
                 t.app.doc_mut().unwrap().fit_mode = true;
                 t.screen = Vec2::new(1500.0, 950.0);
-                t.app.set_ui_font_pt(pt);
+                t.app.set_ui_font_px(ui_px(pt));
                 t.app.apply_theme(&t.ctx.clone());
                 if t.app.dark != dark {
                     let ctx = t.ctx.clone();
@@ -5242,7 +5595,7 @@ fn statistics_section_pictures() {
         for (pt, dark) in [(8.0, true), (8.0, false), (12.0, true)] {
             s.spawn(move || {
                 let mut t = T::at_scale(1, 2.0);
-                t.app.set_ui_font_pt(pt);
+                t.app.set_ui_font_px(ui_px(pt));
                 t.app.apply_theme(&t.ctx.clone());
                 if t.app.dark != dark {
                     let ctx = t.ctx.clone();
@@ -5272,15 +5625,9 @@ fn statistics_section_pictures() {
     });
 }
 
-/// The spin box beside `label` in the settings: its place.
-fn spin_box(t: &T, label: &str) -> Rect {
-    let at = t.drawn.iter().find_map(|s| match s {
-        egui::Shape::Text(g) if g.galley.text() == label => Some(g.galley.rect.translate(g.pos.to_vec2())),
-        _ => None,
-    });
-    let l = at.unwrap_or_else(|| panic!("{label:?} is not on screen"));
-    let top = (l.center().y - 11.0).round();
-    Rect::from_min_size(Pos2::new((l.right() + 16.0).round(), top), Vec2::new(110.0, 32.0))
+/// The spin box `name` (its section and label) in the settings: its place.
+fn spin_box(t: &T, name: &str) -> Rect {
+    t.spot(&format!("spin/{name}"))
 }
 
 fn settings(t: &mut T, page: &str) {
@@ -5294,7 +5641,7 @@ fn settings(t: &mut T, page: &str) {
 fn settings_spin_boxes() {
     let mut t = T::new(1);
     settings(&mut t, "Layout");
-    let r = spin_box(&t, "Row height:");
+    let r = spin_box(&t, "Timeline rows Row height");
     let (up, down) = (r.right_top() + Vec2::new(-10.0, 9.0), r.right_bottom() + Vec2::new(-10.0, -9.0));
     t.click(up);
     t.click(up);
@@ -5327,7 +5674,7 @@ fn settings_spin_boxes() {
     t.settle(40);
     assert!(t.app.cfg.row_h <= 56.0, "{}", t.app.cfg.row_h);
     t.button(down, false, PointerButton::Primary);
-    let z = spin_box(&t, "1:1 zoom level:");
+    let z = spin_box(&t, "Zoom and cursors 1:1 zoom level");
     t.click(z.right_top() + Vec2::new(-10.0, 9.0));
     assert_eq!(t.app.cfg.tpp_ns, 2.5);
     assert!(t.text("2.5").is_some() && t.text(" ns/px").is_some());
@@ -5335,6 +5682,167 @@ fn settings_spin_boxes() {
     t.key(Key::Enter);
     assert!(t.app.settings_ui.is_none());
     assert_eq!(t.app.rc.get("view", "timescale_per_px_default"), "2.5");
+}
+
+/// Moves the slider of a text size to one of `TEXT_SCALES`, by its place.
+fn text_scale(t: &mut T, label: &str, i: usize) {
+    show_slider(t, label);
+    let at = text_stop(t, label, i);
+    t.click(at);
+    t.settle(3);
+}
+
+/// Scrolls to the slider of a text size.
+fn show_slider(t: &mut T, label: &str) {
+    let page = t.rect(Id::unique("settings_dialog"));
+    for _ in 0..20 {
+        if t.spot(&format!("settings/{label}")).bottom() < page.bottom() - 80.0 {
+            break;
+        }
+        t.wheel(page.center() + Vec2::new(100.0, 0.0), Vec2::new(0.0, -60.0), Modifiers::NONE);
+        t.settle(3);
+    }
+}
+
+/// Where a stop of such a slider is: above the middle of its name.
+fn text_stop(t: &T, label: &str, i: usize) -> Pos2 {
+    let r = t.spot(&format!("settings/{label}"));
+    let name = t.text_near(&format!("{}×", crate::app::TEXT_SCALES[i]), Pos2::new(r.center().x, (r.top() + 20.0 + r.bottom()) / 2.0)).unwrap();
+    Pos2::new(name.x, r.top() + 9.0)
+}
+
+/// The slider has a stop for each size; one from an older version stays until
+/// another one is picked.
+#[test]
+fn text_sizes_to_choose_from() {
+    let mut t = T::new(1);
+    t.app.set_ui_font_px(17.0);
+    settings(&mut t, "Appearance");
+    assert_eq!(t.app.ui_font_px(), 17.0);
+    for (i, ui, timeline) in [(0, 12.0, 11.0), (1, 13.0, 12.0), (2, 14.0, 13.0), (3, 16.0, 14.0), (4, 20.0, 18.0)] {
+        text_scale(&mut t, "Interface text", i);
+        text_scale(&mut t, "Timeline labels", i);
+        assert_eq!((t.app.ui_font_px(), t.app.cfg.font_px), (ui, timeline), "{i}");
+    }
+    t.click_text("OK");
+    let kept = T::new(1).app;
+    assert_eq!((kept.ui_font_px(), kept.cfg.font_px), (20.0, 18.0));
+}
+
+/// A text size can also be typed, picked from the list, dragged, moved with
+/// the arrow keys, and set back.
+#[test]
+fn text_size_typed_listed_dragged_and_restored() {
+    let mut t = T::new(1);
+    settings(&mut t, "Appearance");
+    let size = |t: &T| t.app.cfg.font_px;
+    let field = |t: &T| t.spot("settings/Timeline labels size");
+    let restore = |t: &mut T| {
+        let at = t.spot("settings/Timeline labels restore").center();
+        t.click(at);
+        t.settle(3);
+    };
+    show_slider(&mut t, "Timeline labels");
+    // Typed: what is no size yet, or none at all, changes nothing.
+    for (keys, want) in [("1", 12.0), ("7", 17.0), ("99", 17.0), ("x", 17.0), ("22", 22.0), ("28", 28.0)] {
+        if keys != "7" {
+            let at = field(&t).left_center() + Vec2::new(14.0, 0.0);
+            t.click(at);
+            t.command(Key::A);
+        }
+        t.run(vec![Event::Text(keys.into())]);
+        t.settle(3);
+        assert_eq!(size(&t), want, "{keys}");
+    }
+    t.key(Key::ArrowDown);
+    t.settle(3);
+    assert_eq!(size(&t), 27.0);
+    restore(&mut t);
+    assert_eq!(size(&t), 12.0);
+    // From the list.
+    let at = field(&t).right_center() - Vec2::new(12.0, 0.0);
+    t.click(at);
+    t.settle(4);
+    t.click_text("15");
+    t.settle(3);
+    assert_eq!(size(&t), 15.0);
+    // Dragged: it counts when the slider is let go.
+    show_slider(&mut t, "Timeline labels");
+    let (from, to) = (text_stop(&t, "Timeline labels", 1), text_stop(&t, "Timeline labels", 4));
+    let to = to - Vec2::new(9.0, 0.0);
+    t.button(from, true, PointerButton::Primary);
+    t.run(vec![Event::PointerMoved(from + Vec2::new(20.0, 0.0))]);
+    t.run(vec![Event::PointerMoved(to)]);
+    t.settle(3);
+    assert_eq!(size(&t), 15.0);
+    t.button(to, false, PointerButton::Primary);
+    t.settle(3);
+    assert_eq!(size(&t), 18.0);
+    t.key(Key::ArrowLeft);
+    t.settle(3);
+    assert_eq!(size(&t), 14.0);
+    restore(&mut t);
+    t.click_text("OK");
+    assert_eq!(T::new(1).app.cfg.font_px, 12.0);
+}
+
+/// The page gets longer with larger text; the box one types in stays in sight,
+/// and it goes below its label before its button would pass the edge.
+#[test]
+fn text_size_stays_in_sight() {
+    let mut t = T::new(1);
+    t.screen = Vec2::new(940.0, 610.0);
+    settings(&mut t, "Appearance");
+    show_slider(&mut t, "Timeline labels");
+    let page = |t: &T| t.rect(Id::unique("settings_dialog"));
+    for keys in ["28", "12", "20"] {
+        let at = t.spot("settings/Interface text size").left_center() + Vec2::new(14.0, 0.0);
+        t.click(at);
+        t.command(Key::A);
+        t.run(vec![Event::Text(keys.into())]);
+        t.settle(8);
+        assert_eq!(t.app.ui_font_px().to_string(), keys);
+        let (field, bar) = (t.spot("settings/Interface text size"), t.spot("settings/Interface text"));
+        let button = t.spot("settings/Interface text restore");
+        assert!(button.right() < page(&t).right() - 10.0 && bar.width() > 240.0, "{keys}: {button:?} {bar:?} in {:?}", page(&t));
+        assert!(field.top() > page(&t).top() + 40.0 && bar.bottom() < page(&t).bottom() - 50.0, "{keys}: {field:?} {bar:?} in {:?}", page(&t));
+    }
+}
+
+/// At the largest text in a small window, the number fields end at the edge.
+#[test]
+fn number_fields_end_at_the_edge() {
+    let mut t = T::new(1);
+    t.screen = Vec2::new(940.0, 610.0);
+    settings(&mut t, "Layout");
+    let usual = t.spot("settings/Row height number").width();
+    t.app.set_ui_font_px(28.0);
+    t.settle(6);
+    let (page, r) = (t.rect(Id::unique("settings_dialog")), t.spot("settings/Row height number"));
+    assert!(r.right() < page.right() - 10.0 && r.width() > usual, "{r:?} in {page:?}");
+}
+
+/// Digits go to a number field as they are: the input method for Chinese in
+/// Windows would take 2 and 8 for sounds.
+#[test]
+fn number_fields_need_no_input_method() {
+    let mut t = T::new(1);
+    settings(&mut t, "Appearance");
+    show_slider(&mut t, "Timeline labels");
+    let typing = |t: &T| t.ctx.memory(|m| m.focused().is_some());
+    let at = t.spot("settings/Timeline labels size").left_center() + Vec2::new(14.0, 0.0);
+    t.click(at);
+    t.settle(3);
+    assert!(typing(&t) && !t.ime, "text size");
+    settings(&mut t, "Layout");
+    let at = spin_box(&t, "Timeline rows Row height").left_center() + Vec2::new(14.0, 0.0);
+    t.click(at);
+    t.settle(3);
+    assert!(typing(&t) && !t.ime, "number");
+    // Words need it.
+    t.click_text("Search settings");
+    t.settle(3);
+    assert!(typing(&t) && t.ime, "search");
 }
 
 /// Everything on the pages, OK keeps it and a new start has it again.
@@ -5346,22 +5854,21 @@ fn settings_are_kept() {
         let r = spin_box(t, label);
         t.click(r.right_top() + Vec2::new(-10.0, 9.0));
     };
-    up(&mut t, "Timeline labels:");
-    assert_eq!(t.app.cfg.font_px, 12.0);
-    let wide = t.text("Reset to Defaults").unwrap();
-    up(&mut t, "UI / menus:");
-    t.settle(3);
-    assert_eq!(t.app.ui_font_px(), 12.0);
-    assert!(t.text("Reset to Defaults").unwrap().x > wide.x, "the dialog itself has the new size");
+    text_scale(&mut t, "Timeline labels", 2);
+    assert_eq!(t.app.cfg.font_px, 13.0);
+    let wide = t.text("Reset to defaults").unwrap();
+    text_scale(&mut t, "Interface text", 2);
+    assert_eq!(t.app.ui_font_px(), 14.0);
+    assert!(t.text("Reset to defaults").unwrap().x > wide.x, "the dialog itself has the new size");
     t.click_text("Layout");
-    for label in ["Label column:", "STI collapsed height:", "STI expanded height:"] {
+    for label in ["Timeline rows Label column", "STI rows Collapsed height", "STI rows Expanded height"] {
         up(&mut t, label);
     }
     t.click_text("Display");
     t.click_text("Link A/B timeline zoom when switching compare tabs");
-    t.click_text("Highlight segments on label hover");
+    t.click_text("Highlight a task while the pointer is on its label");
     let now = |a: &BtfApp| (a.cfg.label_width, a.cfg.sti_row_h, a.cfg.sti_waveform_h, a.link_viewports, a.cfg.hover_highlight, a.cfg.font_px, a.ui_font_px());
-    let want = (170.0, 19.0, 81.0, true, true, 12.0, 12.0);
+    let want = (170.0, 19.0, 81.0, true, true, 13.0, 14.0);
     assert_eq!(now(&t.app), want);
     assert_eq!(t.app.doc().unwrap().label_width, 170.0);
     t.click_text("OK");
@@ -5385,18 +5892,17 @@ fn settings_cancel_and_reset() {
     t.settle(2);
     let was = state(&t);
     settings(&mut t, "Appearance");
-    let r = spin_box(&t, "UI / menus:");
-    t.click(r.right_top() + Vec2::new(-10.0, 9.0));
-    t.click_text("Reset to Defaults");
+    text_scale(&mut t, "Interface text", 4);
+    t.click_text("Reset to defaults");
     t.settle(2);
     let reset = state(&t);
-    assert_eq!((reset.0, reset.1, reset.2, reset.5, reset.6, reset.7), (160.0, 18.0, 2.0, 11.0, 160.0, 2.0));
+    assert_eq!((reset.0, reset.1, reset.2, reset.5, reset.6, reset.7), (160.0, 18.0, 2.0, 13.0, 160.0, 2.0));
     assert_eq!((&reset.3[..], &reset.4[0][..]), (&["cores".to_string()][..], crate::stats_catalog::SECTIONS[0]));
     t.click_text("Cancel");
     t.settle(2);
     assert_eq!(state(&t), was);
     settings(&mut t, "Appearance");
-    t.click_text("Reset to Defaults");
+    t.click_text("Reset to defaults");
     t.click_text("OK");
     t.settle(2);
     assert_eq!(state(&t), reset);
@@ -5617,8 +6123,7 @@ fn monkey(seed: u64, steps: usize) {
                 let cfg = &mut t.app.cfg;
                 cfg.label_width = 60.0 + d.below(541) as f32;
                 cfg.time_decimals = d.below(10);
-                cfg.font_pt = 6.0 + d.below(19) as f32;
-                cfg.font_px = crate::app::font_px(cfg.font_pt);
+                cfg.font_px = crate::app::font_px(6.0 + d.below(19) as f32);
                 cfg.row_h = 12.0 + d.below(49) as f32;
                 cfg.cpu_row_h = 16.0 + d.below(105) as f32;
                 cfg.sti_waveform_h = 40.0 + d.below(261) as f32;
@@ -5981,4 +6486,837 @@ fn monkey_for_long() {
         }
     }
     assert!(bad.is_empty(), "seeds that failed: {bad:?}");
+}
+
+/// Each choice of the text size leaves the buttons beside, not on, each other.
+#[test]
+fn large_text_keeps_buttons_apart() {
+    for (px, screen) in [(13.0, SCREEN), (24.0, SCREEN), (28.0, SCREEN), (18.0, Vec2::new(900.0, 700.0)), (28.0, Vec2::new(900.0, 700.0))] {
+        let mut t = T::new(2);
+        t.screen = screen;
+        t.app.set_ui_font_px(px);
+        t.app.apply_theme(&t.ctx.clone());
+        t.app.show_marks = true;
+        t.app.right_tab = RightTab::Marks;
+        let d = t.app.doc_mut().unwrap();
+        d.bookmarks.clear();
+        let (a, b) = (d.trace.time_min, d.trace.time_max);
+        for k in 1..4 {
+            d.add_mark(a + (b - a) / 4 * k, true, 3);
+        }
+        t.settle(5);
+        // The list may be below what a small window shows.
+        let above = t.spot("mark_del/0").center_top() - Vec2::new(0.0, 20.0);
+        t.wheel(above, Vec2::new(0.0, -600.0), Modifiers::NONE);
+        t.settle(5);
+        let dels: Vec<Rect> = (0..3).map(|i| t.spot(&format!("mark_del/{i}"))).collect();
+        assert!(dels.windows(2).all(|w| w[0].bottom() <= w[1].top()), "{px}: {dels:?}");
+        // The lowest pixels of the first "×" delete the first mark.
+        t.click(dels[0].center_bottom() - Vec2::new(0.0, 1.0));
+        let d = t.app.doc().unwrap();
+        assert_eq!(d.bookmarks.iter().map(|m| m.ns).collect::<Vec<_>>(), [2, 3].map(|k| a + (b - a) / 4 * k), "{px}");
+
+        t.app.open_trace_compare();
+        t.settle(8);
+        let win = t.rect(Id::unique("trace_compare_dialog"));
+        let at: Vec<(&str, Rect)> = ["Export HTML", "Save baseline", "Score vs baseline", "Validate experiment…", "Close", "Ask AI about this"].map(|s| (s, t.spot(&format!("compare/{s}")))).into();
+        for (i, (name, r)) in at.iter().enumerate() {
+            assert!(win.contains_rect(*r), "{px}: {name} {r:?} is outside {win:?}");
+            assert!(at[i + 1..].iter().all(|o| !o.1.intersects(*r)), "{px}: {name} touches another one: {at:?}");
+        }
+    }
+}
+
+/// Enter presses the control that has the keyboard, and is OK otherwise.
+#[test]
+fn enter_presses_what_tab_reached() {
+    let open = |t: &T| t.app.settings_ui.is_some();
+    let mut t = T::new(1);
+    settings(&mut t, "Appearance");
+    t.click_text("Light");
+    let dark = t.text("Dark").unwrap();
+    // Tab goes on until the segment "Dark" has the keyboard.
+    for _ in 0..40 {
+        t.key(Key::Tab);
+        let on = t.ctx.memory(|m| m.focused()).and_then(|f| t.ctx.read_response(f));
+        if on.is_some_and(|r| r.rect.contains(dark)) {
+            break;
+        }
+    }
+    t.key(Key::Enter);
+    t.settle(2);
+    assert!(open(&t), "Settings stay open");
+    assert_eq!(t.app.mode, crate::themes::Mode::Dark);
+
+    // In the search, Enter ends the typing; the next one is OK.
+    t.command(Key::F);
+    t.run(vec![Event::Text("text".into())]);
+    t.key(Key::Enter);
+    assert!(open(&t));
+    t.key(Key::Enter);
+    t.settle(2);
+    assert!(!open(&t));
+
+    // In a number field it is OK.
+    settings(&mut t, "Layout");
+    t.click(spin_box(&t, "Timeline rows Row height").center());
+    t.key(Key::Enter);
+    t.settle(2);
+    assert!(!open(&t));
+}
+
+/// OK without a change leaves the choice, and one's own theme, as they were.
+#[test]
+fn the_theme_editor_keeps_what_is_unchanged() {
+    use crate::themes::{Look, Source};
+    let own = crate::theme::Theme { name: "Mine".into(), ..crate::kde::preset(2) };
+    for source in [Source::Plasma, Source::App, Source::Preset(1), Source::Custom] {
+        let mut t = T::new(1);
+        let look = Look { source, custom: Some(own.clone()) };
+        t.app.look = look.clone();
+        let mode = t.app.mode;
+        t.app.apply_theme(&t.ctx.clone());
+        t.app.open_theme_editor();
+        t.settle(4);
+        // Looking at the other side is no change.
+        t.click_text(if t.app.dark { "Light" } else { "Dark" });
+        t.click_text("OK");
+        t.settle(3);
+        assert!(t.app.theme_editor.is_none());
+        assert_eq!((&t.app.look, t.app.mode), (&look, mode));
+    }
+}
+
+/// The box of a swatch mixes its colour, and stays open meanwhile.
+#[test]
+fn the_theme_editor_mixes_a_color() {
+    let mut t = T::new(1);
+    t.app.open_theme_editor();
+    t.settle(4);
+    let key = crate::theme::PALETTE_KEYS[0].1[0].0;
+    let now = |t: &T| {
+        let e = t.app.theme_editor.as_ref().unwrap();
+        e.theme.palette(e.dark).get(key).unwrap()
+    };
+    let old = now(&t);
+    t.click_spot(&format!("theme/{key}"));
+    t.settle(3);
+    assert_eq!(now(&t), old, "opening it changes nothing");
+    let at = t.spot("mixer/square").lerp_inside(Vec2::new(0.6, 0.3));
+    t.click(at);
+    t.settle(2);
+    assert_ne!(now(&t), old);
+    assert!(egui::Popup::is_any_open(&t.ctx));
+}
+
+/// A click on the cross of the only tab, and with the middle button on it.
+#[test]
+fn the_last_tab_closes_from_its_bar() {
+    for middle in [true, false] {
+        let mut t = T::new(1);
+        let tab = t.drawn.iter().find_map(|s| match s {
+            egui::Shape::Text(x) if x.galley.text() == "example-4cores.btf.gz" => Some(x.visual_bounding_rect()),
+            _ => None,
+        });
+        let mut at = tab.expect("no tab").center();
+        if middle {
+            t.button(at, true, PointerButton::Middle);
+            t.button(at, false, PointerButton::Middle);
+        } else {
+            // The cross is right of the name.
+            let end = at.x + 200.0;
+            while !t.app.tabs.is_empty() && at.x < end {
+                at.x += 8.0;
+                t.click(at);
+            }
+        }
+        t.settle(3);
+        assert!(t.app.tabs.is_empty(), "middle button: {middle}");
+    }
+}
+
+/// Without the CPU load, the timeline does not take its old place for it.
+#[test]
+fn a_hidden_cpu_load_keeps_no_hover_line() {
+    let mut t = T::new(1);
+    let load = t.app.doc().unwrap().load_rect;
+    assert!(load.is_positive());
+    t.app.show_cpu_load = false;
+    t.settle(3);
+    assert!(!t.app.doc().unwrap().load_rect.is_positive());
+}
+
+/// In a narrow window "…" stands for what the findings are of.
+#[test]
+fn analysis_context_that_does_not_fit_is_told() {
+    for (px, w, hidden) in [(13.0, 1800.0, false), (24.0, 960.0, true)] {
+        let mut t = T::new(1);
+        t.screen = Vec2::new(w, 800.0);
+        t.app.set_ui_font_px(px);
+        t.app.apply_theme(&t.ctx.clone());
+        t.app.open_analysis();
+        t.settle(8);
+        assert_eq!(crate::win::marked(&t.ctx, "context/more").is_some(), hidden, "{px} {w}");
+        if hidden {
+            let at = t.spot("context/more").center();
+            assert!(t.rect(Id::unique("analysis_findings_dialog")).contains(at));
+        }
+    }
+}
+
+/// What is no number in the settings file gives the usual text size.
+#[test]
+fn text_sizes_that_are_no_number() {
+    let mut rc = crate::settings::Rc::load();
+    for (value, px) in [("nan", 13.0), ("inf", 28.0), ("-3", 9.0), ("15", 15.0), ("big", 13.0)] {
+        rc.set("view", "interface_font_px", value);
+        assert_eq!(saved_font_px(&rc, "interface_font_px", "ui_font_size", UI_FONT_PX), px, "{value}");
+    }
+}
+
+impl T {
+    /// Pairs of texts of the last frame that cover each other inside `win`.
+    fn overlaps(&self, win: Rect) -> Vec<String> {
+        fn flat<'a>(s: &'a egui::Shape, clip: Rect, to: &mut Vec<(&'a str, Rect)>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| flat(s, clip, to)),
+                egui::Shape::Text(t) if !t.galley.text().trim().is_empty() => {
+                    for row in &t.galley.rows {
+                        let r = row.rect_without_leading_space().translate(t.pos.to_vec2());
+                        // The letters are lower than their line.
+                        let r = r.shrink2(Vec2::new(0.5, r.height() * 0.2)).intersect(clip);
+                        if r.is_positive() {
+                            to.push((t.galley.text(), r));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // From the background of the window on: what is under it does not count.
+        let is_window = |c: &egui::epaint::ClippedShape| {
+            let r = c.shape.visual_bounding_rect();
+            win.expand(40.0).contains_rect(r) && r.area() > win.area() * 0.9
+        };
+        let from = self.clipped.iter().position(is_window).unwrap_or(0);
+        let mut texts = vec![];
+        self.clipped[from..].iter().for_each(|c| flat(&c.shape, c.clip_rect, &mut texts));
+        texts.retain(|t| win.contains(t.1.center()));
+        assert!(!texts.is_empty(), "no text in {win:?}");
+        let mut out = vec![];
+        for (i, a) in texts.iter().enumerate() {
+            for b in &texts[i + 1..] {
+                let both = a.1.intersect(b.1);
+                if both.width() > 1.0 && both.height() > 1.0 {
+                    out.push(format!("{:?} covers {:?} by {:.0}", a.0, b.0, both.width()));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// At every text size, on a small screen and in a narrow side panel, too.
+#[test]
+fn no_text_covers_another() {
+    let bad = std::sync::Mutex::new(vec![]);
+    let check = |t: &T, what: String, win: Rect| bad.lock().unwrap().extend(t.overlaps(win).into_iter().map(|l| format!("{what}: {l}")));
+    let start = |px: f32, screen: Vec2| {
+        let mut t = T::new(2);
+        t.screen = screen;
+        t.app.set_ui_font_px(px);
+        t.app.apply_theme(&t.ctx.clone());
+        t.settle(3);
+        t
+    };
+    let (check, start) = (&check, &start);
+    std::thread::scope(|s| {
+        for px in [9.0, 13.0, 20.0, 28.0] {
+            s.spawn(move || {
+                for c in cases() {
+                    let mut t = start(px, Vec2::new(1024.0, 700.0));
+                    (c.open)(&mut t);
+                    t.settle(8);
+                    check(&t, format!("{} at {px}", c.name), t.rect(c.id));
+                }
+            });
+            s.spawn(move || {
+                let mut t = start(px, Vec2::new(1024.0, 768.0));
+                for (page, _) in crate::settings_dialog::PAGES {
+                    settings(&mut t, page);
+                    check(&t, format!("{page} at {px}"), t.rect(Id::unique("settings_dialog")));
+                }
+                t.app.settings_ui = None;
+                t.app.dialog = Dialog::None;
+                t.app.open_theme_editor();
+                t.settle(5);
+                check(&t, format!("Theme editor at {px}"), t.rect(Id::unique("theme_editor")));
+                t.app.theme_editor = None;
+                t.op(serde_json::json!({"op": "notebook", "scaffold": true})).unwrap();
+                t.settle(20);
+                for step in crate::notebook_dialog::STEPS {
+                    t.app.nb.dlg.as_mut().unwrap().go(step);
+                    t.settle(6);
+                    check(&t, format!("Notebook {step} at {px}"), t.rect(Id::unique("investigation_notebook_dialog")));
+                }
+            });
+            for wide in [340.0, 440.0] {
+                s.spawn(move || {
+                    let mut t = start(px, Vec2::new(1500.0, 1000.0));
+                    (t.app.show_marks, t.app.show_find, t.app.show_legend, t.app.show_ai) = (true, true, true, true);
+                    let d = t.app.doc_mut().unwrap();
+                    let at = |k: i64| d.trace.time_min + (d.trace.time_max - d.trace.time_min) / 6 * k;
+                    let (cursors, bookmark, note) = (vec![at(2), at(3), at(4)], at(1), at(5));
+                    d.cursors = cursors;
+                    d.add_mark(bookmark, true, 3);
+                    d.add_mark(note, false, 3);
+                    for id in crate::stats_catalog::SECTIONS {
+                        t.app.stats.collapsed.insert(id.to_string(), false);
+                    }
+                    for tab in [RightTab::Marks, RightTab::Find, RightTab::Legend, RightTab::Ai, RightTab::Stats] {
+                        t.app.right_tab = tab;
+                        t.app.force_right_w = Some(wide);
+                        t.screen.y = if tab == RightTab::Stats { 22_000.0 } else { 1000.0 };
+                        t.settle(6);
+                        check(&t, format!("{} {wide} wide at {px}", tab.title()), Rect::from_min_size(Pos2::ZERO, t.screen));
+                    }
+                });
+            }
+        }
+    });
+    let bad = bad.into_inner().unwrap();
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Large text in the windows where it needs the most room.
+#[test]
+#[ignore]
+fn large_text_pictures() {
+    std::thread::scope(|s| {
+        for px in [13.0, 22.0, 28.0] {
+            s.spawn(move || {
+                let mut t = T::at_scale(2, 1.0);
+                t.screen = Vec2::new(1280.0, 860.0);
+                t.app.set_ui_font_px(px);
+                t.app.apply_theme(&t.ctx.clone());
+                t.app.show_marks = true;
+                t.app.right_tab = RightTab::Marks;
+                let d = t.app.doc_mut().unwrap();
+                let at = |k: i64| d.trace.time_min + (d.trace.time_max - d.trace.time_min) / 6 * k;
+                let (cursors, marks) = (vec![at(2), at(4)], [at(1), at(3), at(5)]);
+                d.cursors = cursors;
+                for m in marks {
+                    d.add_mark(m, true, 3);
+                }
+                t.settle(6);
+                t.picture(Rect::from_min_size(Pos2::ZERO, t.screen), &format!("large_{px}_main"));
+                for c in cases().into_iter().filter(|c| ["Trace Compare", "Notebook", "Analysis Findings", "Corridor Inspector", "Metrics plot", "Export", "Settings", "Snapshot Editor", "Shortcuts", "Statistics Reference"].contains(&c.name)) {
+                    (c.open)(&mut t);
+                    t.settle(10);
+                    t.picture(t.rect(c.id), &format!("large_{px}_{}", c.name.replace(' ', "_")));
+                    t.key(Key::Escape);
+                    t.settle(4);
+                }
+            });
+        }
+    });
+}
+
+/// The text sizes in Settings, at the stops, between them and at both ends;
+/// the main window at both ends.
+#[test]
+#[ignore]
+fn text_size_setting_pictures() {
+    use crate::app::FONT_PX;
+    std::thread::scope(|s| {
+        for (px, dark) in [(12.0, true), (13.0, false), (14.0, true), (16.0, false), (20.0, true), (15.0, true), (*FONT_PX.start(), false), (*FONT_PX.end(), true)] {
+            s.spawn(move || {
+                let mut t = T::at_scale(1, 1.0);
+                t.screen = Vec2::new(1440.0, 900.0);
+                t.app.set_ui_font_px(px);
+                t.app.cfg.font_px = px;
+                let ctx = t.ctx.clone();
+                t.app.dark = !dark;
+                t.app.toggle_theme(&ctx);
+                if [*FONT_PX.start(), *FONT_PX.end()].contains(&px) {
+                    for tab in [RightTab::Stats, RightTab::Marks] {
+                        t.app.right_tab = tab;
+                        t.settle(8);
+                        t.picture(Rect::from_min_size(Pos2::ZERO, t.screen), &format!("ts_{px}_{}", tab.title()));
+                    }
+                }
+                settings(&mut t, "Appearance");
+                show_slider(&mut t, "Timeline labels");
+                t.picture(t.rect(Id::unique("settings_dialog")), &format!("ts_{px}"));
+            });
+        }
+    });
+}
+
+/// How long the frames after a new text size take, in a release build.
+#[test]
+#[ignore]
+fn text_size_times() {
+    let mut t = T::new(1);
+    t.app.open_file(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tracedata/example-128cores.btf.gz").into());
+    t.until("the trace did not load", |t| t.app.tabs.len() == 2);
+    for tab in [RightTab::Stats, RightTab::Ai] {
+        t.app.right_tab = tab;
+        settings(&mut t, "Appearance");
+        for (timeline, px) in [(false, 14.0), (false, 16.0), (false, 20.0), (false, 13.0), (true, 13.0), (true, 18.0), (true, 12.0)] {
+            if timeline {
+                t.app.cfg.font_px = px;
+            } else {
+                t.app.set_ui_font_px(px);
+                let ctx = t.ctx.clone();
+                t.app.apply_theme(&ctx);
+            }
+            let frames: Vec<String> = (0..8)
+                .map(|_| {
+                    t.run(vec![]);
+                    format!("{:.1} ms {}k", t.spent.as_secs_f64() * 1e3, t.uploaded / 1000)
+                })
+                .collect();
+            println!("{} {} {px}: {}", tab.title(), if timeline { "timeline" } else { "interface" }, frames.join(", "));
+        }
+    }
+}
+
+/// Every page and every window at each text size of the settings.
+#[test]
+#[ignore]
+fn text_size_pictures() {
+    use crate::app::{scaled_px, TEXT_SCALES, TIMELINE_FONT_PX, UI_FONT_PX};
+    std::thread::scope(|s| {
+        for (k, dark) in TEXT_SCALES.into_iter().flat_map(|k| [(k, true), (k, false)]) {
+            s.spawn(move || {
+                let start = |tabs: usize| {
+                    let mut t = T::at_scale(tabs, 1.0);
+                    t.screen = Vec2::new(1440.0, 900.0);
+                    t.app.doc_mut().unwrap().fit_mode = true;
+                    t.app.set_ui_font_px(scaled_px(UI_FONT_PX, k));
+                    t.app.cfg.font_px = scaled_px(TIMELINE_FONT_PX, k);
+                    let ctx = t.ctx.clone();
+                    t.app.dark = !dark;
+                    t.app.toggle_theme(&ctx);
+                    t
+                };
+                let name = |what: &str| format!("size_{k}_{}_{}", if dark { "d" } else { "l" }, what.replace(' ', "_"));
+                let mut t = start(1);
+                for tab in [RightTab::Stats, RightTab::Marks, RightTab::Find, RightTab::Legend, RightTab::Ai] {
+                    t.app.right_tab = tab;
+                    t.settle(8);
+                    t.picture(Rect::from_min_size(Pos2::ZERO, t.screen), &name(&format!("main {}", tab.title())));
+                }
+                for (page, _) in crate::settings_dialog::PAGES {
+                    settings(&mut t, page);
+                    t.picture(t.rect(Id::unique("settings_dialog")), &name(&format!("settings {page}")));
+                    t.key(Key::Escape);
+                }
+                t.op(serde_json::json!({"op": "notebook", "scaffold": true})).unwrap();
+                t.settle(20);
+                for step in crate::notebook_dialog::STEPS {
+                    t.app.nb.dlg.as_mut().unwrap().go(step);
+                    t.settle(6);
+                    t.picture(t.rect(Id::unique("investigation_notebook_dialog")), &name(&format!("nb {step}")));
+                }
+                for c in cases().into_iter().chain(boxes()).filter(|c| !["Settings", "Notebook"].contains(&c.name)) {
+                    let mut t = start(2);
+                    t.open(&c);
+                    t.settle(12);
+                    t.picture(t.rect(c.id), &name(&format!("win {}", c.name)));
+                }
+            });
+        }
+    });
+}
+
+/// Large text needs more rows, and fields and buttons that are higher.
+#[test]
+fn the_inspector_has_room_for_large_text() {
+    for (px, screen) in [(13.0, SCREEN), (22.0, Vec2::new(1280.0, 860.0)), (28.0, Vec2::new(1280.0, 860.0))] {
+        let mut t = T::new(2);
+        t.screen = screen;
+        t.app.set_ui_font_px(px);
+        t.app.apply_theme(&t.ctx.clone());
+        t.app.open_inspector("heatmap");
+        t.settle(8);
+        let win = t.rect(Id::unique("corridor_inspector"));
+        let names = ["Filter Inspector", "Filter Timeline", "Clear Inspector filters", "Return timeline to all tasks"];
+        let rects = names.map(|n| t.spot(&format!("ci/{n}")));
+        for (i, r) in rects.iter().enumerate() {
+            assert!(win.contains_rect(*r), "{} at {px}: {r:?} in {win:?}", names[i]);
+            assert!(r.height() >= control_h(px), "{} at {px}: {r:?}", names[i]);
+            assert!(rects[i + 1..].iter().all(|o| !o.intersect(*r).is_positive()), "{} at {px}", names[i]);
+        }
+        assert_eq!(rects[0].top() == rects[3].top(), px < 28.0, "a second row at the largest size only");
+    }
+}
+
+/// No window is larger than a small screen, whatever the size of the text.
+#[test]
+fn every_window_fits_a_small_screen() {
+    let bad = std::sync::Mutex::new(vec![]);
+    let bad_ref = &bad;
+    std::thread::scope(|s| {
+        for px in [13.0, 20.0, 28.0] {
+            s.spawn(move || {
+                for c in cases().into_iter().chain(boxes()) {
+                    let mut t = T::new(2);
+                    t.screen = Vec2::new(1024.0, 700.0);
+                    t.app.set_ui_font_px(px);
+                    t.app.apply_theme(&t.ctx.clone());
+                    (c.open)(&mut t);
+                    t.settle(8);
+                    let r = t.rect(c.id);
+                    if !r.is_positive() && c.name == "Dismiss finding" {
+                        continue; // its button has to be scrolled to
+                    }
+                    if !Rect::from_min_size(Pos2::ZERO, t.screen).expand(0.5).contains_rect(r) {
+                        bad_ref.lock().unwrap().push(format!("{} at {px}: {r:?}", c.name));
+                    }
+                }
+            });
+        }
+    });
+    let bad = bad.into_inner().unwrap();
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn the_choice_of_appearance_fits_the_page() {
+    for px in [13.0, 28.0] {
+        let mut t = T::new(1);
+        t.screen = Vec2::new(1024.0, 768.0);
+        t.app.set_ui_font_px(px);
+        t.app.apply_theme(&t.ctx.clone());
+        settings(&mut t, "Appearance");
+        let (r, win) = (t.spot("settings/mode"), t.rect(Id::unique("settings_dialog")));
+        assert!(r.right() <= win.right() - 12.0, "{px}: {r:?} in {win:?}");
+    }
+}
+
+/// The Snapshot Editor on a picture of the timeline, in what one does there.
+#[test]
+#[ignore]
+fn snapshot_editor_pictures() {
+    use serde_json::json;
+    let sheet = {
+        let mut t = T::at_scale(2, 1.0);
+        t.screen = Vec2::new(1500.0, 900.0);
+        t.settle(6);
+        t.picture(Rect::from_min_max(Pos2::new(44.0, 110.0), Pos2::new(1100.0, 830.0)), "snap_source");
+        let dir = std::env::var("BTF_VIEWER_PICTURES").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
+        btf_core::snapshot::render::decode_png(&std::fs::read(format!("{dir}/snap_source.png")).unwrap()).unwrap()
+    };
+    let drag = |tool: &str, a: (f64, f64), b: (f64, f64)| {
+        vec![json!({"op": "tool", "t": tool}), json!({"op": "press", "x": a.0, "y": a.1}), json!({"op": "move", "x": b.0, "y": b.1}), json!({"op": "release", "x": b.0, "y": b.1})]
+    };
+    let rect = drag("rect", (330.0, 250.0), (560.0, 340.0));
+    let mut many = drag("blur", (12.0, 60.0), (120.0, 160.0));
+    many.extend(drag("highlight", (300.0, 480.0), (520.0, 480.0)));
+    many.push(json!({"op": "tool", "t": "badge"}));
+    many.extend([json!({"op": "press", "x": 330.0, "y": 250.0}), json!({"op": "release", "x": 330.0, "y": 250.0})]);
+    many.extend(drag("arrow", (700.0, 420.0), (570.0, 330.0)));
+    many.push(json!({"op": "insp_text", "s": "Late"}));
+    many.push(json!({"op": "timer"}));
+    let text = vec![json!({"op": "tool", "t": "text"}), json!({"op": "press", "x": 500.0, "y": 120.0}), json!({"op": "release", "x": 500.0, "y": 120.0}), json!({"op": "text", "s": "Here it waits"})];
+    let mut text_done = text.clone();
+    text_done.extend([json!({"op": "commit"}), json!({"op": "tool", "t": "select"})]);
+    let blur = drag("blur", (12.0, 60.0), (160.0, 200.0));
+    let crop = drag("crop", (200.0, 100.0), (800.0, 500.0));
+    let number = [250.0, 350.0, 480.0].iter().flat_map(|x| drag("badge", (*x, 250.0), (*x, 250.0))).collect();
+    let mut dashes = drag("line", (60.0, 60.0), (420.0, 60.0));
+    dashes.extend(drag("rect", (60.0, 110.0), (420.0, 260.0)));
+    dashes.extend(drag("circle", (480.0, 60.0), (820.0, 260.0)));
+    dashes.extend(drag("dblarrow", (60.0, 460.0), (420.0, 330.0)));
+    dashes.extend(drag("arrow", (480.0, 460.0), (820.0, 330.0)));
+    let states: Vec<(&str, Vec<serde_json::Value>)> = vec![("empty", vec![]), ("dashes", dashes), ("rect", rect), ("many", many), ("typing", text), ("text", text_done), ("blur", blur), ("number", number), ("crop", crop), ("sample", vec![json!({"op": "eyedrop", "v": true})]), ("keys", vec![]), ("color", vec![]), ("closing", vec![]), ("error", vec![])];
+    std::thread::scope(|s| {
+        for (look, dark, px, screen) in [("dark", true, 13.0, Vec2::new(1400.0, 900.0)), ("light", false, 13.0, Vec2::new(1400.0, 900.0)), ("large", true, 22.0, Vec2::new(1280.0, 860.0)), ("small", true, 13.0, Vec2::new(900.0, 640.0))] {
+            let (sheet, states) = (&sheet, &states);
+            s.spawn(move || {
+                for (name, ops) in states {
+                    let mut t = T::at_scale(1, 1.0);
+                    t.screen = screen;
+                    t.app.set_ui_font_px(px);
+                    t.app.apply_theme(&t.ctx.clone());
+                    if t.app.dark != dark {
+                        let ctx = t.ctx.clone();
+                        t.app.toggle_theme(&ctx);
+                    }
+                    let img = btf_core::snapshot::Image { w: sheet.w, h: sheet.h, px: sheet.px.clone() };
+                    t.app.snap = Some(crate::snapshot_editor::SnapshotEditor::new(img, 1.0, screen));
+                    t.settle(5);
+                    let mut run = btf_core::snapshot::ops::Run::default();
+                    let ed = t.app.snap.as_mut().unwrap();
+                    if *name == "dashes" {
+                        ed.ed.set_dashed(true);
+                        ed.ed.set_default_width(10);
+                    }
+                    for op in ops {
+                        btf_core::snapshot::ops::run_op(&mut ed.ed, &mut run, op);
+                    }
+                    if *name == "number" {
+                        for (s, r) in ed.ed.shapes.iter_mut().zip([10.0, 20.0, 45.0]) {
+                            (s.r, s.n) = (Some(r), s.n.map(|n| n + 8));
+                        }
+                    }
+                    if ["keys", "color", "closing", "error"].contains(name) {
+                        ed.test_open_box(name);
+                    }
+                    t.settle(2);
+                    if *name == "sample" {
+                        t.run(vec![Event::PointerMoved(screen.to_pos2() * 0.5)]);
+                    }
+                    t.settle(6);
+                    t.picture(Rect::from_min_size(Pos2::ZERO, screen), &format!("snap_{look}_{name}"));
+                }
+            });
+        }
+    });
+}
+
+/// The Snapshot Editor with a labelled shape selected and a crop: every
+/// button is in the window, and none on another.
+#[test]
+fn the_snapshot_editor_has_room() {
+    use serde_json::json;
+    let bad = std::sync::Mutex::new(vec![]);
+    std::thread::scope(|s| {
+        for px in [9.0, 13.0, 20.0, 28.0] {
+            let bad = &bad;
+            s.spawn(move || {
+                for screen in [Vec2::new(800.0, 600.0), Vec2::new(1024.0, 700.0), Vec2::new(1600.0, 1000.0)] {
+                    let mut t = T::new(1);
+                    t.screen = screen;
+                    t.app.set_ui_font_px(px);
+                    t.app.apply_theme(&t.ctx.clone());
+                    let img = btf_core::snapshot::Image { w: 1200, h: 700, px: vec![200; 1200 * 700 * 4] };
+                    let mut se = crate::snapshot_editor::SnapshotEditor::new(img, 1.0, screen);
+                    let mut run = btf_core::snapshot::ops::Run::default();
+                    for (tool, x) in [("crop", 20), ("arrow", 60), ("rect", 200)] {
+                        for op in [json!({"op": "tool", "t": tool}), json!({"op": "press", "x": x, "y": 40}), json!({"op": "move", "x": x + 120, "y": 160}), json!({"op": "release", "x": x + 120, "y": 160})] {
+                            btf_core::snapshot::ops::run_op(&mut se.ed, &mut run, &op);
+                        }
+                    }
+                    se.ed.inspector_text("Too late");
+                    t.app.snap = Some(se);
+                    t.settle(8);
+                    let what = format!("{px} on {screen:?}");
+                    let win = t.rect(Id::unique("snapshot_editor_dialog"));
+                    bad.lock().unwrap().extend(t.overlaps(win).into_iter().map(|l| format!("{what}: {l}")));
+                    let tools = btf_core::snapshot::model::TOOLS.map(|t| format!("tool/{}", t.name()));
+                    let names = ["undo", "redo", "clear", "help", "duplicate", "delete", "back", "front", "close", "save", "copy"];
+                    // The zoom buttons go where there is no room for them.
+                    let zoom = ["fit", "zoom_in", "zoom_100", "zoom_out"].into_iter().filter(|n| crate::win::marked(&t.ctx, &format!("snap/{n}")).is_some());
+                    let all: Vec<(&str, Rect)> = tools.iter().map(String::as_str).chain(names).chain(zoom).map(|n| (n, crate::win::marked(&t.ctx, &format!("snap/{n}")).unwrap_or_else(|| panic!("{what}: no {n}")))).collect();
+                    for (i, (n, r)) in all.iter().enumerate() {
+                        if !win.contains_rect(*r) {
+                            bad.lock().unwrap().push(format!("{what}: {n} at {r:?} is not in {win:?}"));
+                        }
+                        for (m, q) in &all[i + 1..] {
+                            if r.shrink(0.5).intersects(q.shrink(0.5)) {
+                                bad.lock().unwrap().push(format!("{what}: {n} on {m}"));
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let bad = bad.into_inner().unwrap();
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// An edit sends only a small part of the picture to the graphics card and
+/// zooming nothing until it is over; what shows is what the renderer draws.
+#[test]
+fn the_snapshot_editor_sends_little() {
+    let (w, h) = (2700u32, 1600u32);
+    let px = (0..w * h).flat_map(|i| [(i % w / 6) as u8, (i / w / 4) as u8, if (i / 9) % 2 == 0 { 200 } else { 30 }, 255]).collect();
+    let mut t = T::at_scale(1, 2.0);
+    let ed = crate::snapshot_editor::SnapshotEditor::new(btf_core::snapshot::Image { w, h, px }, 2.0, t.screen);
+    t.app.snap = Some(ed);
+    t.settle(40);
+    let press = |pos: Pos2, pressed: bool| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let wheel = |y: f32| vec![Event::ModifiersChanged(Modifiers::COMMAND), Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, y), modifiers: Modifiers::COMMAND, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel }];
+    let same = |t: &T, what: &str| {
+        let ed = &t.app.snap.as_ref().unwrap().ed;
+        let r = t.spot("snap/canvas").intersect(t.spot("snap/view").shrink(12.0));
+        let at = (r.min - t.spot("snap/canvas").min) * 2.0;
+        let r = Rect::from_min_size(t.spot("snap/canvas").min + Vec2::new(at.x.ceil(), at.y.ceil()) / 2.0, (r.size() * 2.0).floor() / 2.0);
+        let at = ((r.min - t.spot("snap/canvas").min) * 2.0).round();
+        let got = t.textures.paint(&t.ctx.tessellate(t.clipped.clone(), 2.0), r, 2.0);
+        let want = btf_core::snapshot::render::render_canvas(ed, crate::snapshot_editor::glyphs(), 2.0, (at.x as i64, at.y as i64, got.width() as u32, got.height() as u32)).unwrap();
+        // Enlarged, the edge of a pixel may be one farther.
+        let (gw, gh) = (got.width() as i64, got.height() as i64);
+        let like = |i: i64, by: (i64, i64)| {
+            let (x, y) = (i % gw + by.0, i / gw + by.1);
+            (0..gw).contains(&x) && (0..gh).contains(&y) && (0..3).all(|c| got.pixels()[i as usize].to_array()[c].abs_diff(want.data()[((y * gw + x) * 4) as usize + c]) <= 60)
+        };
+        let off = (0..gw * gh).filter(|i| !like(*i, (0, 0)) && !(-1..=1).any(|y| (-1..=1).any(|x| like(*i, (x, y))))).count();
+        assert!(off < 40, "{what}: {off} of {} pixels, at a scale of {}", got.pixels().len(), ed.scale);
+    };
+    same(&t, "just opened");
+
+    let mid = t.spot("snap/view").center();
+    let view = t.spot("snap/canvas").area() * 4.0;
+    t.key(egui::Key::A);
+    t.run(vec![Event::PointerMoved(mid), press(mid, true)]);
+    for i in 1..8 {
+        t.run(vec![Event::PointerMoved(mid + Vec2::new(12.0, 9.0) * i as f32)]);
+        assert!(t.uploaded > 0 && (t.uploaded as f32) < view / 3.0, "drawn: {} of {view}", t.uploaded);
+    }
+    t.run(vec![press(mid + Vec2::new(84.0, 63.0), false)]);
+    same(&t, "drawn");
+    t.settle(5);
+    t.run(vec![Event::PointerMoved(mid)]);
+    assert_eq!(t.uploaded, 0, "nothing has changed");
+
+    let whole = (w * h) as usize;
+    // The first step is sharp at once: it shows in the next frame.
+    t.run(wheel(6.0));
+    t.run(vec![]);
+    for i in 0..8 {
+        t.run(wheel(2.0));
+        assert!(t.uploaded < whole / 5, "only the annotations, at step {i}: {}", t.uploaded);
+    }
+    let less = t.app.snap.as_ref().unwrap().ed.scale * 2.0 < 1.0;
+    assert!(less && t.rest < Duration::from_millis(200), "it will be drawn once more: {:?}, {}", t.rest, t.app.snap.as_ref().unwrap().ed.scale);
+    let mut sharp = 0;
+    for _ in 0..20 {
+        t.run(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        sharp += (t.uploaded > whole / 5) as usize;
+    }
+    assert_eq!(sharp, 1, "made sharp once");
+    same(&t, "zoomed a little");
+    for _ in 0..4 {
+        t.click_spot("snap/zoom_in");
+        t.settle(15);
+        same(&t, "zoomed in");
+    }
+}
+
+/// How long a frame of the Snapshot Editor takes, for each thing to do in it.
+#[test]
+#[ignore = "measures"]
+fn snapshot_editor_speed() {
+    use serde_json::json;
+    // `BTF_VIEWER_SPEED=5k`: on a large screen.
+    let large = std::env::var("BTF_VIEWER_SPEED").is_ok_and(|v| v == "5k");
+    // As grabbed from a screen with two pixels per point: noise is the worst.
+    let (screen, (w, h)) = if large { (Vec2::new(2560.0, 1400.0), (4900u32, 2500u32)) } else { (Vec2::new(1600.0, 1000.0), (2900, 1700)) };
+    let img = || {
+        let mut n = 1u32;
+        let px = (0..w * h).flat_map(|i| { n = n.wrapping_mul(1664525).wrapping_add(1013904223); let v = if (i / w / 24) % 2 == 0 { 40 } else { (n >> 24) as u8 }; [v, v / 2, 90, 255] }).collect();
+        btf_core::snapshot::Image { w, h, px }
+    };
+    // `BTF_VIEWER_SPEED_TRACE=file`: with this trace in the window behind.
+    let mut t = match std::env::var("BTF_VIEWER_SPEED_TRACE") {
+        Ok(path) => {
+            let mut t = T { ppp: 2.0, ..T::fresh() };
+            t.app.open_file(path);
+            while t.app.tabs.is_empty() {
+                t.run(vec![]);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            t
+        }
+        _ => T::at_scale(1, 2.0),
+    };
+    t.screen = screen;
+    t.settle(10);
+    let time = |t: &mut T, what: &str, events: &mut dyn FnMut(usize, &T) -> Vec<Event>| {
+        let (mut all, mut up, mut mesh) = (vec![], 0usize, vec![]);
+        for i in 0..24 {
+            let e = events(i, t);
+            t.run(e);
+            all.push(t.spent.as_secs_f64() * 1000.0);
+            up = up.max(t.uploaded);
+            let from = std::time::Instant::now();
+            let n = t.ctx.tessellate(t.clipped.clone(), t.ppp).len();
+            mesh.push((from.elapsed().as_secs_f64() * 1000.0, n));
+        }
+        mesh.sort_by(|a, b| a.0.total_cmp(&b.0));
+        all.sort_by(f64::total_cmp);
+        println!("{what:28} {:7.2} ms  (worst {:7.2})  upload {:6.2} MB   meshes {:5.2} ms ({})", all[12], all[23], up as f64 * 4.0 / 1e6, mesh[12].0, mesh[12].1);
+    };
+    println!();
+    time(&mut t, "main window, at rest", &mut |_, _| vec![]);
+    let mut ed = crate::snapshot_editor::SnapshotEditor::new(img(), 2.0, screen);
+    let mut run = btf_core::snapshot::ops::Run::default();
+    for (tool, x) in [("blur", 100), ("arrow", 300), ("rect", 420), ("circle", 520), ("highlight", 200), ("line", 640)] {
+        for op in [json!({"op": "tool", "t": tool}), json!({"op": "press", "x": x, "y": 80}), json!({"op": "move", "x": x + 90, "y": 220}), json!({"op": "release", "x": x + 90, "y": 220})] {
+            btf_core::snapshot::ops::run_op(&mut ed.ed, &mut run, &op);
+        }
+    }
+    ed.ed.inspector_text("Too late");
+    t.app.snap = Some(ed);
+    for i in 0..4 {
+        t.run(vec![]);
+        println!("frame {i} of the editor: {:.2} ms, upload {:.2} MB", t.spent.as_secs_f64() * 1000.0, t.uploaded as f64 * 4.0 / 1e6);
+    }
+    t.settle(10);
+    let at = |t: &T, x: f32, y: f32| t.spot("snap/canvas").min + Vec2::new(x, y);
+    let press = |pos: Pos2, pressed: bool| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    time(&mut t, "editor, at rest", &mut |_, _| vec![]);
+    time(&mut t, "pointer moves", &mut |i, t| vec![Event::PointerMoved(at(t, 200.0 + 9.0 * i as f32, 300.0))]);
+    for (zoom, name) in [(0, "fit"), (6, "zoomed in")] {
+        for _ in 0..zoom {
+            t.click_spot("snap/zoom_in");
+        }
+        t.settle(3);
+        let mid = t.spot("snap/view").center();
+        t.key(egui::Key::A);
+        t.run(vec![Event::PointerMoved(mid), press(mid, true)]);
+        time(&mut t, &format!("{name}: draw an arrow"), &mut |i, _| vec![Event::PointerMoved(mid + Vec2::new(10.0 * i as f32, 7.0 * i as f32))]);
+        let end = mid + Vec2::new(230.0, 161.0);
+        t.run(vec![press(end, false)]);
+        t.settle(20);
+        t.key(egui::Key::V);
+        let on = mid + Vec2::new(115.0, 80.5);
+        t.run(vec![Event::PointerMoved(on), press(on, true)]);
+        time(&mut t, &format!("{name}: move it"), &mut |i, _| vec![Event::PointerMoved(on - Vec2::new(4.0 * i as f32, 6.0 * i as f32))]);
+        t.run(vec![press(on, false)]);
+        t.settle(20);
+        let r = t.spot("snap/Thickness");
+        let knob = |i: usize| Pos2::new(r.left() + 8.0 + 4.0 * i as f32, r.center().y);
+        t.run(vec![Event::PointerMoved(knob(0)), press(knob(0), true)]);
+        time(&mut t, &format!("{name}: a slider"), &mut |i, _| vec![Event::PointerMoved(knob(i))]);
+        t.run(vec![press(knob(23), false)]);
+        t.settle(20);
+        t.run(vec![Event::PointerMoved(mid)]);
+        let wheel = |delta: Vec2, m: Modifiers| vec![Event::ModifiersChanged(m), Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, modifiers: m, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel }];
+        if zoom > 0 {
+            time(&mut t, &format!("{name}: scroll"), &mut |_, _| wheel(Vec2::new(-14.0, -14.0), Modifiers::NONE));
+        }
+        time(&mut t, &format!("{name}: zoom"), &mut |i, _| wheel(Vec2::new(0.0, if i % 6 < 3 { 12.0 } else { -12.0 }), Modifiers::COMMAND));
+        t.run(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        t.key(egui::Key::Escape);
+        t.click_spot("snap/zoom_100");
+        t.settle(20);
+    }
+    // Copy goes through `Event::Copy`, all in one frame.
+    t.run(vec![Event::Copy]);
+    println!("copy: {:.2} ms", t.spent.as_secs_f64() * 1000.0);
+    // The parts of it.
+    let ed = t.app.snap.as_mut().unwrap();
+    let from = std::time::Instant::now();
+    let out = btf_core::snapshot::render::render_export(&mut ed.ed, crate::snapshot_editor::glyphs());
+    let a = from.elapsed().as_secs_f64() * 1000.0;
+    let n = btf_core::snapshot::render::encode_png(&out, 2.0).unwrap().len();
+    println!("export {a:.2} ms, as PNG {:.2} ms ({n} bytes)", from.elapsed().as_secs_f64() * 1000.0 - a);
+    for scale in [0.4, 0.5, 1.0] {
+        ed.ed.set_fit_scale(scale);
+        ed.ed.set_zoom(1.0);
+        let view = (0, 0, ((w as f64 * scale * 2.0) as u32).min(2400), ((h as f64 * scale * 2.0) as u32).min(1600));
+        for what in ["first", "again"] {
+            let from = std::time::Instant::now();
+            let pm = btf_core::snapshot::render::render_canvas(&ed.ed, crate::snapshot_editor::glyphs(), 2.0, view).unwrap();
+            let a = from.elapsed().as_secs_f64() * 1000.0;
+            let c = egui::ColorImage::from_rgba_premultiplied([pm.width() as usize, pm.height() as usize], pm.data());
+            println!("render at {scale} {what}: {a:.2} ms, to an egui picture {:.2} ms ({:?})", from.elapsed().as_secs_f64() * 1000.0 - a, c.resolution());
+        }
+    }
 }

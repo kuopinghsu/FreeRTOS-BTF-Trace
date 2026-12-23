@@ -18,7 +18,7 @@ pub fn applies(sid: &str, cx: &StatsCtx) -> Option<bool> {
     }
 }
 
-pub fn build(sid: &str, cx: &StatsCtx, dark: bool) -> Option<Vec<Block>> {
+pub fn build(sid: &str, cx: &StatsCtx) -> Option<Vec<Block>> {
     Some(match sid {
         "cores" => cores(cx),
         "core_breakdown" => core_breakdown(cx),
@@ -28,7 +28,7 @@ pub fn build(sid: &str, cx: &StatsCtx, dark: bool) -> Option<Vec<Block>> {
         "switch_overhead" => switch_overhead(cx),
         "idle" => idle(cx),
         "tasks" => tasks(cx),
-        "health" => health(cx, dark),
+        "health" => health(cx),
         _ => return None,
     })
 }
@@ -49,7 +49,7 @@ fn cores(cx: &StatsCtx) -> Vec<Block> {
         rows: rows
             .iter()
             .map(|r| UtilRow {
-                label: format!("  {}:", r.core),
+                label: r.core.clone(),
                 pct: r.pct,
                 action: None,
             })
@@ -283,7 +283,7 @@ fn tasks(cx: &StatsCtx) -> Vec<Block> {
         rows: rows
             .iter()
             .map(|r| UtilRow {
-                label: format!("  {}", r.name),
+                label: r.name.clone(),
                 pct: r.pct,
                 action: Some(StatsAction::SelectTask(r.mk.clone())),
             })
@@ -295,7 +295,7 @@ fn tasks(cx: &StatsCtx) -> Vec<Block> {
     }]
 }
 
-fn health(cx: &StatsCtx, dark: bool) -> Vec<Block> {
+fn health(cx: &StatsCtx) -> Vec<Block> {
     let th = ov::tick_health_rows(cx);
     if th.tick_count == 0 {
         return vec![note("No STI TICK events")];
@@ -318,18 +318,12 @@ fn health(cx: &StatsCtx, dark: bool) -> Vec<Block> {
         col,
     )];
     // `_tick_mode_badge_style`
-    let (bg, fg) = match (dark, th.is_tickless) {
-        (true, true) => (0x3A2E15, 0xFFB74D),
-        (true, false) => (0x162336, 0x64B5F6),
-        (false, true) => (0xFFF4E5, 0xFFB74D),
-        (false, false) => (0xE8F4FC, 0x64B5F6),
-    };
+    let fg = if th.is_tickless { 0xFFB74D } else { 0x64B5F6 };
     out.push(Block::Badge {
         text: format!(
             "{} · CV {cv_pct:.1}%",
             if th.is_tickless { "TICKLESS" } else { "TICK" }
         ),
-        bg: hex(bg),
         fg: hex(fg),
         tip: format!(
             "{} mode detected (interval CV={cv_pct:.1}%): {}",

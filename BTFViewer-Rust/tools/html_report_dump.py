@@ -37,7 +37,6 @@ install()
 from btf_viewer_pkg import investigation_notebook as nb  # noqa: E402
 from btf_viewer_pkg import stats as S  # noqa: E402
 from btf_viewer_pkg.cli import _bootstrap_qt_app  # noqa: E402
-from btf_viewer_pkg.html_report import APP_VERSION  # noqa: E402
 from btf_viewer_pkg.parser import (  # noqa: E402
     _from_ns, _is_idle_task_name, _parse_btf, _parse_task_name, _tag_preferences, _task_display_name,
 )
@@ -205,7 +204,7 @@ def main():
                   "filter_label": " Filtered:  <3 tasks> on Core_0 ",
                   "investigation": notebook(trace, args.trace, findings, foreign=True)},
     }
-    meta = {"trace": os.path.abspath(args.trace), "stamp": STAMP, "app_version": APP_VERSION,
+    meta = {"trace": os.path.abspath(args.trace), "stamp": STAMP,
             "sans": _get_sans_font_family(), "mono": _get_fixed_font_family(), "cases": {}}
     for name in [c for c in args.cases.split(",") if c]:
         case = {**base, **changes[name]}

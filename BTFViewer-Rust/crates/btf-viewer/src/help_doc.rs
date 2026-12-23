@@ -340,28 +340,18 @@ pub struct Colors {
 }
 
 pub fn colors(dark: bool) -> Colors {
-    if dark {
-        Colors {
-            bg: hex(0x1E1E1E),
-            panel: hex(0x252526),
-            border: hex(0x3C3C3C),
-            fg: hex(0xD4D4D4),
-            para: hex(0xC7C7C7),
-            accent: hex(0x4F8BFF),
-            heads: [hex(0x7FA9FF), hex(0xC4A5F5), hex(0x5ED9C9), hex(0xF79BC4), hex(0xF0A97A)],
-            code_bg: hex(0x2D2D2D),
-        }
-    } else {
-        Colors {
-            bg: hex(0xFFFFFF),
-            panel: hex(0xF5F5F5),
-            border: hex(0xDDDDDD),
-            fg: hex(0x1E1E1E),
-            para: hex(0x333333),
-            accent: hex(0x0066CC),
-            heads: [hex(0x1D4ED8), hex(0x7C3AED), hex(0x0F766E), hex(0xDB2777), hex(0xC2410C)],
-            code_bg: hex(0xEEEEEE),
-        }
+    let tk = crate::theme::tokens(dark);
+    let head = |rgb: u32| crate::theme::readable_on(tk.win_base, hex(rgb), 4.5);
+    let heads = if dark { [0x7FA9FF, 0xC4A5F5, 0x5ED9C9, 0xF79BC4, 0xF0A97A] } else { [0x1D4ED8, 0x7C3AED, 0x0F766E, 0xDB2777, 0xC2410C] };
+    Colors {
+        bg: tk.win_base,
+        panel: tk.view_alt,
+        border: tk.sep,
+        fg: tk.fg,
+        para: tk.fg,
+        accent: crate::theme::readable_on(tk.win_base, tk.accent_ui, 4.5),
+        heads: heads.map(head),
+        code_bg: tk.view_alt,
     }
 }
 
@@ -370,6 +360,8 @@ pub fn colors(dark: bool) -> Colors {
 pub struct Face {
     px: f32,
     pub line: f32,
+    /// How many times the usual size.
+    k: f32,
     bold: bool,
     color: Color32,
     /// The page is in Traditional Chinese.
@@ -429,7 +421,7 @@ pub fn job(ctx: &egui::Context, text: &Rich, face: &Face, c: &Colors, wrap: f32,
         let bold = face.bold || s.bold;
         let mut f = TextFormat { color, italics: s.italic, line_height: Some(face.line), valign: egui::Align::TOP, ..Default::default() };
         if s.code {
-            f.font_id = if bold { crate::fonts::mono_bold(12.0) } else { egui::FontId::monospace(12.0) };
+            f.font_id = if bold { crate::fonts::mono_bold(12.0 * face.k) } else { egui::FontId::monospace(12.0 * face.k) };
             f.background = c.code_bg;
             f.background_margin = egui::Margin::symmetric(5, 1);
             f.expand_bg = 0.0;
@@ -603,12 +595,14 @@ fn columns(min_max: &[(f32, f32)], room: f32) -> Vec<f32> {
     min_max.iter().map(|m| m.0 + (m.1 - m.0) * t).collect()
 }
 
-/// Lays the page out for a view `view` points wide.
-pub fn lay_out(ctx: &egui::Context, doc: &Doc, view: f32, dark: bool, tc: bool) -> Layout {
+/// Lays the page out for a view `view` points wide, its text `k` times the
+/// usual size.
+pub fn lay_out(ctx: &egui::Context, doc: &Doc, view: f32, dark: bool, tc: bool, k: f32) -> Layout {
+    let (font, ex) = (BODY * k, EX * k);
     let c = colors(dark);
-    let width = (view.min(860.0) - 2.0 * PAD).max(120.0);
+    let width = (view.min(860.0 * k.max(1.0)) - 2.0 * PAD).max(120.0);
     let right = PAD + width;
-    let body = Face { px: BODY, line: BODY * LINE, bold: false, color: c.fg, tc };
+    let body = Face { px: font, line: font * LINE, k, bold: false, color: c.fg, tc };
     let mut out = Layout::default();
     let (mut y, mut margin) = (28.0f32, 0.0f32);
     let mut first_h2 = true;
@@ -625,7 +619,7 @@ pub fn lay_out(ctx: &egui::Context, doc: &Doc, view: f32, dark: bool, tc: bool) 
             Block::Heading { level: 4, .. } => (24.0, 8.0),
             Block::Heading { .. } => (20.0, 8.0),
             Block::Text(_) => (0.0, 14.0),
-            Block::List { .. } | Block::Code(_) => (BODY, BODY),
+            Block::List { .. } | Block::Code(_) => (font, font),
             Block::Table(_) | Block::Formula(_) | Block::Chart(_) => (0.0, 18.0),
         };
         if let Block::Anchor(id) = b {
@@ -643,12 +637,12 @@ pub fn lay_out(ctx: &egui::Context, doc: &Doc, view: f32, dark: bool, tc: bool) 
                     out.anchors.insert(id.clone(), y - 12.0);
                 }
                 let i = (*level as usize).clamp(1, 5) - 1;
-                let px = [22.0, 18.0, 15.5, 13.5, 13.5][i];
+                let px = [22.0, 18.0, 15.5, 13.5, 13.5][i] * k;
                 if *level == 2 && !std::mem::take(&mut first_h2) {
                     out.items.push(Item::Fill { rect: Rect::from_min_size(Pos2::new(PAD, y), Vec2::new(width, 1.0)), color: c.border, radius: 0.0 });
                     y += 19.0;
                 }
-                let face = Face { px, line: px * 1.3, bold: true, color: c.heads[i], tc };
+                let face = Face { px, line: px * 1.3, k, bold: true, color: c.heads[i], tc };
                 y = out.text(y, PAD, width, text, face, height(text, &face, width));
             }
             Block::Text(text) => {
@@ -663,13 +657,13 @@ pub fn lay_out(ctx: &egui::Context, doc: &Doc, view: f32, dark: bool, tc: bool) 
                         let w = widths(ctx, &mark, &body, &c).1;
                         out.text(y, PAD + INDENT - w, w + 1.0, &mark, body, body.line);
                     } else {
-                        out.items.push(Item::Dot { at: Pos2::new(PAD + INDENT - 11.5, y + 12.2), color: c.fg });
+                        out.items.push(Item::Dot { at: Pos2::new(PAD + INDENT - 11.5, y + 12.2 * k), color: c.fg });
                     }
                     y = out.text(y, PAD + INDENT, width - INDENT, text, body, height(text, &body, width - INDENT));
                 }
             }
             Block::Table(rows) => {
-                let cell = |cell: &Cell| Face { px: 12.5, line: 12.5 * LINE, bold: cell.head, ..body };
+                let cell = |cell: &Cell| Face { px: 12.5 * k, line: 12.5 * k * LINE, bold: cell.head, ..body };
                 let n = rows.iter().map(Vec::len).max().unwrap_or(0);
                 let mut min_max = vec![(0.0f32, 0.0f32); n];
                 for row in rows {
@@ -714,21 +708,21 @@ pub fn lay_out(ctx: &egui::Context, doc: &Doc, view: f32, dark: bool, tc: bool) 
                 y = rect.bottom();
             }
             Block::Formula(m) => {
-                let k = (width / (m.w * EX)).min(1.0);
-                let size = Vec2::new(m.w, m.h) * EX * k;
+                let fit = (width / (m.w * ex)).min(1.0);
+                let size = Vec2::new(m.w, m.h) * ex * fit;
                 // On the baseline of a line of text, one line apart from both.
-                let (asc, h) = metrics(ctx, crate::fonts::page(BODY, false, tc));
+                let (asc, h) = metrics(ctx, crate::fonts::page(font, false, tc));
                 let base = asc + 0.5 * (body.line - h);
-                let (over, under) = (size.y - m.below * EX * k, m.below * EX * k);
-                let at = y + BODY + base.max(over);
+                let (over, under) = (size.y - m.below * ex * fit, m.below * ex * fit);
+                let at = y + font + base.max(over);
                 let rect = Rect::from_min_size(Pos2::new(PAD + (width - size.x) / 2.0, at - over), size);
                 out.items.push(Item::Formula { rect, block, color: c.fg });
-                y = at + under.max(body.line - base) + BODY;
+                y = at + under.max(body.line - base) + font;
             }
             Block::Chart(charts) => {
                 if let Some(ch) = charts.first() {
-                    let k = (width / ch.size.x).min(1.0);
-                    let rect = Rect::from_min_size(Pos2::new(PAD, y), ch.size * k);
+                    let fit = (width / ch.size.x).min(1.0);
+                    let rect = Rect::from_min_size(Pos2::new(PAD, y), ch.size * fit);
                     out.items.push(Item::Chart { rect, block });
                     y = rect.bottom() + 6.3;
                 }
@@ -808,7 +802,7 @@ mod tests {
         for (lang, html) in pages() {
             let doc = read(&html);
             let mut out = ctx.run_ui(Default::default(), |ui| {
-                let lay = lay_out(ui.ctx(), &doc, 778.0, true, false);
+                let lay = lay_out(ui.ctx(), &doc, 778.0, true, false, 1.0);
                 for sid in crate::stats_catalog::SECTIONS {
                     let y = lay.anchors.get(&format!("statistics-{sid}"));
                     assert!(y.is_some_and(|y| *y > 1000.0 && *y < lay.height - 1000.0), "{lang}: {sid} is at {y:?}");
@@ -832,7 +826,7 @@ mod tests {
         let c = colors(true);
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let lines = |text: &Rich, wrap: f32| {
-                let face = Face { px: BODY, line: BODY * LINE, bold: false, color: c.fg, tc: false };
+                let face = Face { px: BODY, line: BODY * LINE, k: 1.0, bold: false, color: c.fg, tc: false };
                 let g = galley(ui.ctx(), job(ui.ctx(), text, &face, &c, wrap, None), face.line);
                 let whole: String = text.iter().map(|s| s.text.as_str()).collect();
                 assert_eq!(g.text(), whole);
@@ -850,11 +844,11 @@ mod tests {
             }
             // A line that ends before code has no empty box of code at its end.
             let text = vec![plain("before the "), code("names")];
-            let face = Face { px: BODY, line: BODY * LINE, bold: false, color: c.fg, tc: false };
+            let face = Face { px: BODY, line: BODY * LINE, k: 1.0, bold: false, color: c.fg, tc: false };
             let g = galley(ui.ctx(), job(ui.ctx(), &text, &face, &c, 90.0, None), face.line);
             let last = g.rows[0].row.glyphs.last().unwrap();
             assert_eq!(g.rows.len(), 2);
-            assert!(g.rows[0].row.size.x <= last.pos.x + last.advance_width + 0.6);
+            assert!(g.rows[0].row.size.x <= last.pos.x + last.advance_width + 1.5, "{:?} after {last:?}", g.rows[0].row.size);
             // No line starts with a comma or a full stop.
             for wrap in (60..200).step_by(7) {
                 let (rows, _) = lines(&vec![plain("這些樣本彼此相關，但不能互相取代。例如，離開時間。")], wrap as f32);

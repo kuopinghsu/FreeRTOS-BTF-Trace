@@ -818,7 +818,7 @@ def ai_viewer_tools() -> List[Dict[str, Any]]:
                 "description": (
                     "Clear timeline clutter before focusing a new issue. "
                     "all = annotations + cursors (default). everything also "
-                    "clears bookmarks."
+                    "clears bookmarks and measurements."
                 ),
                 "parameters": {
                     "type": "object",

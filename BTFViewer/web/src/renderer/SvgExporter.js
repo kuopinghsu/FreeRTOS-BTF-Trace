@@ -28,6 +28,7 @@ import {
 import { cursorSortedPlaced } from '../utils/cursorAnalysis.js'
 import { stripeColorForBand } from '../utils/timelineStripes.js'
 import { tagAlias, formatTagValue, interpretTagValue, tagAxisBounds, tagTransform, tagPreferences } from '../utils/tagAnalysis.js'
+import { MEASUREMENT_COLOR, layoutMeasurements, measureArrows } from './measurements.js'
 
 function L() {
   return getTimelineLayout()
@@ -190,7 +191,7 @@ function appendPriorityBoostBands(els, trace, mk, rowY, rowH, timeStart, timeEnd
  *
  * @param {object} trace     BtfTrace from parseBtf()
  * @param {object} viewport  { timeStart, timeEnd, scrollY, canvasW, canvasH }
- * @param {object} options   { viewMode, expanded, darkMode, showGrid, cursors, marks, showSti }
+ * @param {object} options   { viewMode, expanded, darkMode, showGrid, cursors, marks, measurements, showSti }
  * @returns {string}         SVG markup ready for download
  */
 export function renderToSvg(trace, viewport, options = {}) {
@@ -202,6 +203,8 @@ export function renderToSvg(trace, viewport, options = {}) {
     showGrid  = false,
     cursors   = [],
     marks     = [],
+    measurements = [],
+    timeDecimals = 3,
     showSti     = true,
     stiExpanded = new Set(),
     tagRepresentations = {},
@@ -533,6 +536,36 @@ export function renderToSvg(trace, viewport, options = {}) {
         els.push(`<text x="${(dbx + 3).toFixed(1)}" y="${dby + 3}" dominant-baseline="hanging" fill="#000" font-family="monospace" font-size="10" font-weight="bold">${esc(dStr)}</text>`)
       }
     }
+  }
+
+  // ---- Measurements (below the ruler and beside the labels, as on the canvas) ----
+  const shapes = layoutMeasurements(measurements, {
+    vertical: false,
+    rows,
+    trace,
+    rowOffset: 0,
+    timeStart,
+    pxPerNs,
+    timeOffset: OX,
+    viewLo: OX,
+    viewHi: svgW,
+    orthLo: RULER_H,
+    decimals: timeDecimals,
+    textWidth: text => text.length * 6.6,
+  })
+  if (shapes.length) {
+    const cid = `measure_clip_${clipId}`
+    defs.push(`<clipPath id="${cid}"><rect x="${OX}" y="${RULER_H}" width="${canvasW}" height="${Math.max(0, svgH - RULER_H)}"/></clipPath>`)
+    els.push(`<g clip-path="url(#${cid})">`)
+    for (const s of shapes) {
+      els.push(`<line x1="${s.a.toFixed(1)}" y1="${s.orth.toFixed(1)}" x2="${s.b.toFixed(1)}" y2="${s.orth.toFixed(1)}" stroke="${MEASUREMENT_COLOR}" stroke-width="1.6"/>`)
+      for (const head of measureArrows(s, false)) {
+        els.push(`<polygon points="${head.map(p => p.map(v => v.toFixed(1)).join(',')).join(' ')}" fill="${MEASUREMENT_COLOR}"/>`)
+      }
+      els.push(`<rect x="${s.x.toFixed(1)}" y="${s.y.toFixed(1)}" width="${s.w.toFixed(1)}" height="${s.h}" fill="${MEASUREMENT_COLOR}"/>`)
+      els.push(`<text x="${(s.x + 4).toFixed(1)}" y="${(s.orth + 1).toFixed(1)}" dominant-baseline="middle" fill="#000" font-family="monospace" font-size="11" font-weight="bold" xml:space="preserve">${esc(s.text)}</text>`)
+    }
+    els.push('</g>')
   }
 
   // ---- Mark lines (mirrors drawMarksHorizontal canvas behavior) ----

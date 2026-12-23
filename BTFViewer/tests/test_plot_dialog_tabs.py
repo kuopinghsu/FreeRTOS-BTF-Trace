@@ -81,9 +81,9 @@ class TestPlotDialogTabs(unittest.TestCase):
 
     def test_checked_tab_uses_the_accent_style(self) -> None:
         dlg = self._dialog(_MIG_PLOT_TABS, "mig_dwell", [])
-        ss = dlg._tab_buttons["mig_dwell"].styleSheet()
-        self.assertIn("QPushButton#plot_tab:checked", ss)
-        self.assertIn("#1976D2", ss)
+        # The choices of a segmented field, styled by the application.
+        for button in dlg._tab_buttons.values():
+            self.assertEqual(button.property("role"), "segment")
 
     def test_no_tab_row_without_tabs(self) -> None:
         dlg = self._dialog(None, None, [])

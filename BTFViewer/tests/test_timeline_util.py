@@ -9,6 +9,10 @@ BTF_ROOT = Path(__file__).resolve().parents[1]
 if str(BTF_ROOT) not in sys.path:
     sys.path.insert(0, str(BTF_ROOT))
 
+from btf_viewer_pkg._bootstrap import install  # noqa: E402
+
+install()
+
 from btf_viewer_pkg.timeline_util import (  # noqa: E402
     _format_time,
     _format_timescale_per_px,

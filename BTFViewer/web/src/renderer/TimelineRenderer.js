@@ -24,6 +24,7 @@ import {
 import { formatTime, formatMigrationGapTime } from '../utils/timeFormat.js'
 import { cursorSortedPlaced } from '../utils/cursorAnalysis.js'
 import { getTimelineLayout } from '../utils/timelineLayout.js'
+import { markKind } from '../utils/marks.js'
 import { cursorColors } from '../utils/cursorColors.js'
 import { tagAlias, formatTagValue, interpretTagValue, tagAxisBounds, tagTransform, tagPreferences } from '../utils/tagAnalysis.js'
 import {
@@ -1887,86 +1888,6 @@ export function drawRangeSelectVertical(ctx, t0, t1, timeStart, pxPerNs, canvasW
   ctx.restore()
 }
 
-/** Double-arrow ruler + Δtime label for the Ctrl+drag measure tool — horizontal mode. */
-export function drawMeasureRuler(ctx, t0, t1, anchorPx, trace, timeStart, pxPerNs, canvasW, canvasH, darkMode, decimals = 3) {
-  const lo = Math.min(t0, t1)
-  const hi = Math.max(t0, t1)
-  const x1 = Math.round((lo - timeStart) * pxPerNs)
-  const x2 = Math.round((hi - timeStart) * pxPerNs)
-  const y  = anchorPx
-  const color = '#FFB300'   // amber - distinct from cursor/hover/mark colours
-  const arrow = 6
-  const half  = 3
-  ctx.save()
-  ctx.strokeStyle = color
-  ctx.fillStyle   = color
-  ctx.lineWidth   = 1.6
-  ctx.beginPath()
-  ctx.moveTo(x1, y + 0.5)
-  ctx.lineTo(x2, y + 0.5)
-  ctx.stroke()
-  for (const [tipX, sign] of [[x1, 1], [x2, -1]]) {
-    ctx.beginPath()
-    ctx.moveTo(tipX, y)
-    ctx.lineTo(tipX + sign * arrow, y - half)
-    ctx.lineTo(tipX + sign * arrow, y + half)
-    ctx.closePath()
-    ctx.fill()
-  }
-  const label = `\u0394 ${formatTime(Math.abs(t1 - t0), trace.timeScale, decimals)}`
-  ctx.font = 'bold 11px monospace'
-  ctx.textAlign = 'center'
-  ctx.textBaseline = 'middle'
-  const tw = ctx.measureText(label).width
-  const th = 14
-  const midX = (x1 + x2) / 2
-  const lblY = y - th - 8
-  ctx.fillRect(midX - tw / 2 - 4, lblY, tw + 8, th)
-  ctx.fillStyle = '#000000'
-  ctx.fillText(label, midX, lblY + th / 2 + 1)
-  ctx.restore()
-}
-
-/** Double-arrow ruler + Δtime label for the Ctrl+drag measure tool — vertical mode. */
-export function drawMeasureRulerVertical(ctx, t0, t1, anchorPx, trace, timeStart, pxPerNs, canvasW, canvasH, headerH, darkMode, decimals = 3) {
-  const lo = Math.min(t0, t1)
-  const hi = Math.max(t0, t1)
-  const y1 = headerH + Math.round((lo - timeStart) * pxPerNs)
-  const y2 = headerH + Math.round((hi - timeStart) * pxPerNs)
-  const x  = anchorPx
-  const color = '#FFB300'
-  const arrow = 6
-  const half  = 3
-  ctx.save()
-  ctx.strokeStyle = color
-  ctx.fillStyle   = color
-  ctx.lineWidth   = 1.6
-  ctx.beginPath()
-  ctx.moveTo(x + 0.5, y1)
-  ctx.lineTo(x + 0.5, y2)
-  ctx.stroke()
-  for (const [tipY, sign] of [[y1, 1], [y2, -1]]) {
-    ctx.beginPath()
-    ctx.moveTo(x, tipY)
-    ctx.lineTo(x - half, tipY + sign * arrow)
-    ctx.lineTo(x + half, tipY + sign * arrow)
-    ctx.closePath()
-    ctx.fill()
-  }
-  const label = `\u0394 ${formatTime(Math.abs(t1 - t0), trace.timeScale, decimals)}`
-  ctx.font = 'bold 11px monospace'
-  ctx.textAlign = 'left'
-  ctx.textBaseline = 'middle'
-  const tw = ctx.measureText(label).width
-  const th = 14
-  const midY = (y1 + y2) / 2
-  const lblX = x + 8
-  ctx.fillRect(lblX, midY - th / 2, tw + 8, th)
-  ctx.fillStyle = '#000000'
-  ctx.fillText(label, lblX + 4, midY + 1)
-  ctx.restore()
-}
-
 // ---- Hit-test: find STI event near canvas X,Y --------------------------------
 
 /**
@@ -2102,10 +2023,6 @@ export function hitTestSegmentVertical(trace, viewport, options, cx, cy) {
 const BOOKMARK_COLOR = '#FFD700'
 const ANNOTATION_COLOR = '#FF8C00'
 
-function markKind(mark) {
-  return mark?.type === 'annotation' ? 'annotation' : 'bookmark'
-}
-
 function markColor(mark) {
   return markKind(mark) === 'annotation' ? ANNOTATION_COLOR : BOOKMARK_COLOR
 }
@@ -2169,6 +2086,7 @@ export function drawMarksHorizontal(ctx, marks, trace, timeStart, pxPerNs, canva
   ctx.textBaseline = 'top'
 
   for (const mark of marks) {
+    if (markKind(mark) === 'measurement') continue   // renderer/measurements.js
     const x = Math.round((mark.ns - timeStart) * pxPerNs)
     if (x < -2 || x > canvasW + 2) continue
     const kind = markKind(mark)
@@ -3018,6 +2936,7 @@ export function drawMarksVertical(ctx, marks, trace, timeStart, pxPerNs, canvasW
   ctx.textBaseline = 'middle'
 
   for (const mark of marks) {
+    if (markKind(mark) === 'measurement') continue   // renderer/measurements.js
     const y = Math.round(headerH + (mark.ns - timeStart) * pxPerNs)
     if (y < headerH - 2 || y > canvasH + 2) continue
     const kind = markKind(mark)
@@ -3078,11 +2997,13 @@ export function findNearestCursorIndex(cursors, t, snapNs) {
   return bestIdx
 }
 
+/** The bookmark or annotation to drag at time *t* (see measurementAt() too). */
 export function findNearestMark(marks, t, snapNs) {
   if (!marks || marks.length === 0) return null
   let best = null
   let bestDist = Infinity
   for (const mark of marks) {
+    if (markKind(mark) === 'measurement') continue
     const d = Math.abs(mark.ns - t)
     if (d <= snapNs && d < bestDist) {
       bestDist = d

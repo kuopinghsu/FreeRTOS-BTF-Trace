@@ -232,6 +232,30 @@ export function normalizeSettings(raw) {
   }
 }
 
+/**
+ * The numbers of a form that are not in their range, such as the "1" on the
+ * way to "16". They stay as they are while they are being typed.
+ * @returns {string[]} their keys
+ */
+export function unfinishedNumbers(draft) {
+  const s = normalizeSettings(draft)
+  return Object.keys(s).filter((k) => typeof s[k] === 'number' && draft[k] !== s[k])
+}
+
+/** What a form shows so far: an unfinished number does not count, `shown` has the last one that did. */
+export function settingsWhileTyping(draft, shown) {
+  const s = normalizeSettings(draft)
+  for (const k of unfinishedNumbers(draft)) s[k] = shown[k]
+  return s
+}
+
+/** The numbers to put in their place once typing is done: the nearest one allowed, or for none the last. */
+export function finishedNumbers(draft, shown) {
+  const s = normalizeSettings(draft)
+  return Object.fromEntries(unfinishedNumbers(draft)
+    .map((k) => [k, Number.isFinite(Number.parseFloat(draft[k])) ? s[k] : shown[k]]))
+}
+
 /** Pane flex/pixel weights. Drag produces fractions; parseInt would reset to 1:2:1. */
 export function normalizeInspectorSplit(v) {
   const fb = [...CI_SPLIT_RATIO]

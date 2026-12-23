@@ -25,7 +25,7 @@ pub const THEME_TOGGLE_JS: &str = include_str!("assets/theme_toggle.js");
 pub const APP_ICON_48: &str = include_str!("assets/app_icon_48.svg");
 pub const PRODUCT_NAME: &str = include_str!("assets/product_name.txt");
 pub const PRODUCT_TAGLINE: &str = include_str!("assets/product_tagline.txt");
-pub const APP_VERSION: &str = include_str!("assets/app_version.txt");
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // ---------------------------------------------------------------------------
 // CSV

@@ -3,11 +3,10 @@
 use crate::app::{BtfApp, RightTab};
 use crate::doc::Doc;
 use crate::theme::*;
-use egui::{Align, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use egui::{Align, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use crate::compare_dialog::qt_text;
-use crate::marks_panel::fm_h;
-use crate::notebook_dialog::{adv, bld, btn_w, check_box_at, label_h, line_edit_at, line_edit_text, placeholder_color, qbtn_at, edit_row, qcombo_padded, reg, text_at, wrap_galley, Combo};
+use crate::notebook_dialog::{adv, btn_w, check_box_at, chevron, field_at, label_h, line_edit_text, semi, placeholder_color, qbtn_at, edit_row, qcombo_padded, reg, text_at, wrap_galley, Combo};
 
 #[derive(Default)]
 pub struct PanelState {
@@ -52,16 +51,16 @@ fn stats_footer(ui: &mut Ui, app: &mut BtfApp, tk: &Tokens, loaded: bool) -> boo
     const NAME: &str = "Anonymize";
     let px = app.ui_font_px();
     let l = label_h(ui, px);
-    let r = ui.max_rect().shrink2(egui::vec2(8.0, 0.0));
-    let row = Rect::from_min_size(Pos2::new(r.left(), r.top() + 12.0), egui::vec2(r.width(), l.max(18.0)));
-    let hit = row.with_max_x(row.left() + 24.0 + adv(ui, NAME, &reg(px)).ceil());
+    let r = ui.max_rect();
+    let row = Rect::from_min_size(Pos2::new(r.left(), r.top()), egui::vec2(r.width(), l.max(18.0)));
+    let hit = row.with_max_x(row.left() + 26.0 + adv(ui, NAME, &reg(px)).ceil());
     let resp = ui.interact(hit, ui.scope_id().with("anonymize"), if loaded { egui::Sense::click() } else { egui::Sense::hover() });
     check_box_at(ui, tk, Pos2::new(row.left(), row.center().y - 9.0), app.stats.export_anonymize);
-    text_at(ui, row.with_min_x(row.left() + 24.0), NAME, reg(px), tk.fg);
+    text_at(ui, row.with_min_x(row.left() + 26.0), NAME, reg(px), tk.fg);
     if resp.on_hover_text("Replace task names with stable Task-N aliases in the exported report").clicked() {
         app.stats.export_anonymize = !app.stats.export_anonymize;
     }
-    let btn = Rect::from_min_size(Pos2::new(r.left(), row.bottom() + 4.0), egui::vec2(r.width(), l + 14.0));
+    let btn = Rect::from_min_size(Pos2::new(r.left(), row.bottom() + 8.0), egui::vec2(r.width(), control_h(px)));
     crate::demo_host::mark(ui.ctx(), "stats:export", btn);
     qbtn_at(ui, tk, px, btn, "Export HTML", loaded, ui.scope_id().with("stats_export"))
         .on_hover_text("Export statistics as an HTML report (each table has Search / Show all and a CSV download)")
@@ -87,10 +86,11 @@ fn stats_page(ui: &mut Ui, app: &mut BtfApp) {
     // The footer keeps its place below the scrolling body.
     let full = ui.available_rect_before_wrap().shrink(1.0);
     let line = crate::notebook_dialog::label_h(ui, app.ui_font_px());
-    let foot = full.with_min_y((full.bottom() - line.max(18.0) - line - 38.0).max(full.top()));
+    let foot = full.with_min_y((full.bottom() - line.max(18.0) - control_h(app.ui_font_px()) - 30.0).max(full.top()));
     let mut body = ui.new_child(egui::UiBuilder::new().max_rect(full.with_max_y(foot.top())));
     let actions = crate::stats_panel::show(&mut body, &mut app.stats, inp, &mut limit, &tk);
-    let mut fui = ui.new_child(egui::UiBuilder::new().max_rect(foot));
+    ui.painter().hline(foot.x_range(), foot.top() + 0.5, Stroke::new(1.0, tk.sep));
+    let mut fui = ui.new_child(egui::UiBuilder::new().max_rect(foot.shrink2(Vec2::new(12.0, 10.0))));
     let export = stats_footer(&mut fui, app, &tk, loaded);
     ui.allocate_rect(full, egui::Sense::hover());
     if export {
@@ -188,6 +188,10 @@ fn stats_page(ui: &mut Ui, app: &mut BtfApp) {
     }
     if let Some(page) = settings_req {
         app.open_settings_at(page);
+        // Where the deadlines are set.
+        if let Some(st) = app.settings_ui.as_mut() {
+            st.goto = Some("Analysis thresholds");
+        }
     }
     if let Some((kind, key)) = plot_req {
         app.open_plot(&kind, &key);
@@ -246,14 +250,6 @@ pub fn find_step(d: &mut Doc, forward: bool) {
     d.center_on(ns as f64);
 }
 
-/// The clear button that a macOS line edit has.
-pub(crate) fn clear_mark(p: &egui::Painter, c: Pos2) {
-    p.circle_filled(c, 7.0, hex(0x4D4D4D));
-    for d in [Vec2::new(2.75, 2.75), Vec2::new(2.75, -2.75)] {
-        p.line_segment([c - d, c + d], Stroke::new(1.75, Color32::WHITE));
-    }
-}
-
 /// `find_host`: the find bar, the Match row, and the empty state or a note.
 fn find_page(ui: &mut Ui, app: &mut BtfApp) {
     let tk = app.tokens();
@@ -261,7 +257,7 @@ fn find_page(ui: &mut Ui, app: &mut BtfApp) {
     let focus = std::mem::take(&mut app.panels.find_focus);
     let page = ui.available_rect_before_wrap();
     ui.allocate_rect(page, Sense::hover());
-    let area = page.shrink(9.0);
+    let area = page.shrink(14.0);
     let id = ui.scope_id().with("find");
     // Without a trace the page only keeps what is typed.
     let (mut query, mut mode, hits, pos) = match app.doc_mut() {
@@ -271,28 +267,22 @@ fn find_page(ui: &mut Ui, app: &mut BtfApp) {
     let mut step: Option<bool> = None;
     let mut example = false;
 
-    // `_findbar`
-    let small = (px * 10.0 / 11.0).round();
-    let glyph = reg((px * 15.0 / 11.0).round());
-    let step_size = |s: &str| Vec2::new(adv(ui, s, &glyph).round() + 2.0 * adv(ui, " ", &glyph).round() + 16.0, fm_h(ui, &glyph) + 3.0);
-    let (prev, next) = (step_size("‹"), step_size("›"));
-    let field_h = fm_h(ui, &reg(px)).max(14.0) + 10.0;
-    let bar = Rect::from_min_size(area.min, Vec2::new(area.width(), field_h.max(next.y) + 10.0));
-    ui.painter().rect(bar.shrink(0.5), 5.5, tk.input_bg, Stroke::new(1.0, tk.control_border), StrokeKind::Middle);
-    let mid = |right: f32, size: Vec2| Rect::from_min_size(Pos2::new(right - size.x, bar.top() + ((bar.height() - size.y) / 2.0).round()), size);
-    let next = mid(bar.right() - 5.0, next);
-    let prev = mid(next.left() - 4.0, prev);
+    let small = (px * 0.92).round();
+    let h = control_h(px) + 2.0;
+    let bar = Rect::from_min_size(area.min, Vec2::new(area.width(), h));
+    let qid = id.with("query");
+    field_at(ui, &tk, bar, ui.memory(|m| m.has_focus(qid)));
+    let next = Rect::from_center_size(Pos2::new(bar.right() - 16.0, bar.center().y), Vec2::splat(24.0));
+    let prev = next.translate(Vec2::new(-24.0, 0.0));
     let count = if hits > 0 { format!("{} / {hits}", pos.map_or(1, |p| p + 1)) } else { String::new() };
-    let edge = 2.0 + adv(ui, "x", &reg(small)).round() / 2.0;
-    let counter = mid(prev.left() - 4.0, Vec2::new(adv(ui, &count, &reg(small)).ceil() + 2.0 * edge, field_h));
-    qt_text(ui, ui.painter(), counter.right() - edge, counter, Align::Max, &count, reg(small), tk.fg_dim);
-    let field = Rect::from_min_max(Pos2::new(bar.left() + 7.0, counter.top()), Pos2::new(counter.left() - 4.0, counter.bottom()));
-    let lead = Rect::from_center_size(Pos2::new(field.left() + 15.0, field.center().y), Vec2::splat(16.0));
-    ui.put(lead, crate::icons::ic("findq", crate::icons::IC_FIND, hex(0x9E9E9E), 16.0));
-    let clear = Rect::from_center_size(Pos2::new(field.right() - 15.0, field.center().y - 0.5), Vec2::new(22.0, 18.0));
-    let text = field.with_min_x(field.left() + 30.0).with_max_x(if query.is_empty() { field.right() - 4.0 } else { clear.left() });
+    let count_w = adv(ui, &count, &reg(small)).ceil();
+    qt_text(ui, ui.painter(), prev.left() - 4.0, bar, Align::Max, &count, reg(small), tk.fg_dim);
+    let clear = Rect::from_center_size(Pos2::new(prev.left() - count_w - 20.0, bar.center().y), Vec2::splat(22.0));
+    crate::form::lens(ui.painter(), Pos2::new(bar.left() + 17.0, bar.center().y), tk.fg_dim);
+    let text = bar.with_min_x(bar.left() + 32.0).with_max_x(if query.is_empty() { prev.left() - 4.0 } else { clear.left() - 2.0 });
     let row = edit_row(ui, text, &reg(px));
-    let r = line_edit_text(ui, row, &mut query, id.with("query"), "Find task, annotation, migration…", px, tk.fg, placeholder_color(&tk), false)
+    let hint = crate::compare_dialog::elide_f(ui, "Find task, annotation, migration…", reg(px), text.width());
+    let r = line_edit_text(ui, row, &mut query, qid, &hint, px, tk.fg, placeholder_color(&tk), false)
         .on_hover_text("Search the active tab. Enter = next match; Shift+Enter / F3 / Shift+F3 step hits on the timeline.");
     if focus {
         r.request_focus();
@@ -302,18 +292,21 @@ fn find_page(ui: &mut Ui, app: &mut BtfApp) {
         step = Some(true);
         r.request_focus();
     }
-    if !query.is_empty() {
-        clear_mark(ui.painter(), clear.center());
-        if ui.interact(clear, id.with("clear"), Sense::click()).on_hover_cursor(egui::CursorIcon::Default).clicked() {
-            query.clear();
-            changed = true;
-            r.request_focus();
-        }
+    if !query.is_empty() && crate::win::close_at(ui, &tk, clear, id.with("clear")).on_hover_text("Clear").clicked() {
+        query.clear();
+        changed = true;
+        r.request_focus();
     }
-    for (r, s, fwd, tip) in [(prev, "‹", false, "Find previous match  (Shift+F3)"), (next, "›", true, "Find next match  (F3)")] {
-        let resp = ui.interact(r, id.with(s), if hits > 0 { Sense::click() } else { Sense::hover() });
-        let c = if hits == 0 { tk.tb_disabled } else if resp.hovered() { tk.fg } else { tk.fg_dim };
-        qt_text(ui, ui.painter(), r.center().x, r, Align::Center, s, glyph.clone(), c);
+    for (name, r) in [("find/clear", clear), ("find/prev", prev), ("find/next", next)] {
+        crate::win::mark(ui.ctx(), name, r);
+    }
+    for (r, turn, fwd, tip) in [(prev, 0.25, false, "Find previous match  (Shift+F3)"), (next, 0.75, true, "Find next match  (F3)")] {
+        let resp = ui.interact(r, id.with(("step", fwd)), if hits > 0 { Sense::click() } else { Sense::hover() });
+        if hits > 0 && resp.hovered() {
+            ui.painter().rect_filled(r, R_SM, tk.hover);
+        }
+        let c = if hits == 0 { tk.tb_disabled } else { tk.fg };
+        chevron(ui.painter(), r.center(), 9.0, turn, c);
         if resp.on_hover_text(tip).clicked() {
             step = Some(fwd);
         }
@@ -322,23 +315,23 @@ fn find_page(ui: &mut Ui, app: &mut BtfApp) {
     // The Match row.
     let l = label_h(ui, px);
     let lw = adv(ui, "Match", &reg(px)).ceil();
-    let row = Rect::from_min_size(Pos2::new(area.left(), bar.bottom() + 8.0), Vec2::new(area.width(), (1.8 * px + 11.2).round()));
+    let row = Rect::from_min_size(Pos2::new(area.left(), bar.bottom() + 10.0), Vec2::new(area.width(), control_h(px)));
     text_at(ui, row, "Match", reg(px), tk.fg_dim);
     let names = FIND_MODES.map(|m| m.0.to_string());
     let tips = FIND_MODES.map(|m| m.1);
-    let look = Combo { pad: (9.0, 8.5), triangle: true, tip: tips[mode.min(tips.len() - 1)], tips: &tips };
-    if let Some(i) = qcombo_padded(ui, &tk, px, row.with_min_x(row.left() + lw + 6.0), &names, mode, id.with("mode"), look) {
+    let look = Combo { tip: tips[mode.min(tips.len() - 1)], tips: &tips };
+    if let Some(i) = qcombo_padded(ui, &tk, px, row.with_min_x(row.left() + lw + 12.0), &names, mode, id.with("mode"), look) {
         mode = i;
         changed = true;
     }
 
-    let below = Rect::from_min_max(Pos2::new(area.left(), row.bottom() + 8.0), area.max);
+    let below = Rect::from_min_max(Pos2::new(area.left(), row.bottom() + 14.0), area.max);
     if query.trim().is_empty() {
         // `_find_empty`
-        let icon = Rect::from_min_size(Pos2::new(below.center().x - 11.0, below.top() + 12.0), Vec2::splat(22.0));
-        ui.put(icon, crate::icons::ic("findbig", crate::icons::IC_FIND, hex(0x8b98a8), 22.0));
+        let icon = Rect::from_min_size(Pos2::new(below.center().x - 14.0, below.top() + 28.0), Vec2::splat(28.0));
+        ui.put(icon, crate::icons::ic("findbig", crate::icons::IC_FIND, tk.tb_disabled, 28.0));
         let g = wrap_galley(ui, "Enter a task name, annotation, or migration to search.", reg(px), tk.fg_dim, below.width() - 8.0, 0.0);
-        let mut y = icon.bottom() + 8.0;
+        let mut y = icon.bottom() + 14.0;
         for line in &g.rows {
             let r = Rect::from_min_size(Pos2::new(below.left(), y), Vec2::new(below.width(), l));
             qt_text(ui, ui.painter(), r.center().x, r, Align::Center, line.text().trim(), reg(px), tk.fg_dim);
@@ -348,10 +341,10 @@ fn find_page(ui: &mut Ui, app: &mut BtfApp) {
         let chips = ["IDLE", "TICK", "Core_0"].map(|s| (s, (adv(ui, s, &mono) + 2.0 * adv(ui, " ", &mono)).round() + 26.0));
         let mut x = (below.center().x - (chips.iter().map(|c| c.1).sum::<f32>() + 12.0) / 2.0).round();
         for (s, w) in chips {
-            let r = Rect::from_min_size(Pos2::new(x, y + 8.0), Vec2::new(w, (fm_h(ui, &mono) + 9.0).max(21.0)));
+            let r = Rect::from_min_size(Pos2::new(x, y + 14.0), Vec2::new(w, control_h(small) - 2.0));
             let resp = ui.interact(r, id.with(("example", s)), Sense::click());
-            let (edge, c) = if resp.hovered() { (tk.chip_accent, tk.chip_accent) } else { (tk.sep, tk.fg_dim) };
-            ui.painter().rect_stroke(r.shrink(0.5), 8.5, Stroke::new(1.0, edge), StrokeKind::Middle);
+            let (fill, edge, c) = if resp.hovered() { (tk.hover, tk.control_border, tk.fg) } else { (tk.menu_bg, tk.sep, tk.fg_dim) };
+            ui.painter().rect(r, r.height() / 2.0, fill, Stroke::new(1.0, edge), StrokeKind::Inside);
             qt_text(ui, ui.painter(), r.center().x, r, Align::Center, s, mono.clone(), c);
             if resp.clicked() {
                 query = s.into();
@@ -390,7 +383,7 @@ fn legend_page(ui: &mut Ui, app: &mut BtfApp) {
     // A click beside the tasks takes the highlight away.
     let back = ui.interact(page, id, Sense::click());
     ui.allocate_rect(page, Sense::hover());
-    let area = Rect::from_min_max(page.min + Vec2::splat(13.0), page.max - Vec2::new(7.0, 13.0));
+    let area = page.shrink(14.0);
     let (left, w) = (area.left(), area.width());
     let l = label_h(ui, px);
     let at = |y: f32, h: f32| Rect::from_min_size(Pos2::new(left, y), Vec2::new(w, h));
@@ -398,8 +391,8 @@ fn legend_page(ui: &mut Ui, app: &mut BtfApp) {
     let mut clear_filter = false;
     let (mut nothing, mut off) = (String::new(), false);
 
-    let field = at(area.top(), fm_h(ui, &reg(px)).max(14.0) + 12.0);
-    let check = at(field.bottom() + 4.0, l.max(18.0));
+    let field = at(area.top(), control_h(px) + 2.0);
+    let check = at(field.bottom() + 10.0, l.max(20.0));
     let shown_lock = std::mem::take(&mut app.panels.legend_shown);
     let chips_h = std::mem::take(&mut app.panels.legend_chips_h);
     let mut doc = app.doc_mut();
@@ -407,40 +400,40 @@ fn legend_page(ui: &mut Ui, app: &mut BtfApp) {
         Some(d) => (&mut d.legend_filter, &mut d.migrated_only),
         None => (&mut nothing, &mut off),
     };
-    line_edit_at(ui, &tk, field, text, id.with("filter"), "Filter tasks...", px);
-    let hit = check.with_max_x((left + 24.0 + adv(ui, "Migrated tasks only", &reg(px)).ceil()).min(area.right()));
+    crate::form::search_at(ui, &tk, px, field, id.with("filter"), text, "Filter tasks…");
+    let hit = check.with_max_x((left + 26.0 + adv(ui, "Migrated tasks only", &reg(px)).ceil()).min(area.right()));
     let resp = ui.interact(hit, id.with("migrated"), Sense::click()).on_hover_text("Show only tasks that executed on two or more CPU cores");
     check_box_at(ui, &tk, Pos2::new(left, check.center().y - 9.0), *migrated);
-    text_at(ui, check.with_min_x(left + 24.0), "Migrated tasks only", reg(px), tk.fg);
+    text_at(ui, check.with_min_x(left + 26.0), "Migrated tasks only", reg(px), tk.fg);
     if resp.clicked() {
         *migrated = !*migrated;
         if let Some(d) = doc.as_deref_mut().filter(|d| d.migrated_only) {
             d.heatmap_filter = None;
         }
     }
-    let mut y = check.bottom() + 4.0;
-    let accent = hex(0x5B9BD5);
+    let mut y = check.bottom() + 10.0;
+    let accent = tk.accent_ui;
     if let Some((mks, label)) = doc.as_ref().and_then(|d| d.heatmap_filter.as_ref()) {
         // `_heatmap_banner`
         let bw = btn_w(ui, px, "Clear");
         let s = format!("Migration: {} ({})", if label.is_empty() { "tasks" } else { label }, mks.len());
         let g = wrap_galley(ui, &s, reg(px), accent, w - bw - 6.0, 0.0);
-        let r = at(y, (l + 14.0).max(g.size().y));
+        let r = at(y, control_h(px).max(g.size().y));
         ui.painter().galley(Pos2::new(left, r.center().y - g.size().y / 2.0), g, accent);
-        let b = Rect::from_center_size(Pos2::new(r.right() - bw / 2.0, r.center().y), Vec2::new(bw, l + 14.0));
+        let b = Rect::from_center_size(Pos2::new(r.right() - bw / 2.0, r.center().y), Vec2::new(bw, control_h(px)));
         clear_filter = qbtn_at(ui, &tk, px, b, "Clear", true, id.with("clear")).on_hover_text("Show all tasks (clear Migration Filter)").clicked();
-        y = r.bottom() + 4.0;
+        y = r.bottom() + 8.0;
     }
 
     // `_cores_section`, at the bottom.
-    let small = (px * 10.0 / 11.0).round();
+    let small = (px * 0.92).round();
     let mut bottom = area.bottom();
     let mut chips_used = 0.0;
     if let Some(d) = doc.as_deref_mut().filter(|d| d.trace.core_names.len() > 1) {
-        let g = wrap_galley(ui, "Shared filter — also scopes the timeline & Cursors panel.", reg(small), hex(0x888888), w, 0.0);
+        let g = wrap_galley(ui, "Shared filter — also scopes the timeline & Cursors panel.", reg(small), tk.fg_dim, w, 0.0);
         let chips_h = if chips_h > 0.0 { chips_h } else { 20.0 };
-        let top = bottom - g.size().y - 2.0 - chips_h;
-        ui.painter().galley(Pos2::new(left, bottom - g.size().y), g, hex(0x888888));
+        let top = bottom - g.size().y - 6.0 - chips_h;
+        ui.painter().galley(Pos2::new(left, bottom - g.size().y), g, tk.fg_dim);
         chips_used = crate::marks_panel::core_chips(ui, &tk, px, d, left, top, area.right(), "legend") - top;
         if (chips_used - chips_h).abs() > 0.5 {
             ui.ctx().request_repaint();
@@ -449,18 +442,19 @@ fn legend_page(ui: &mut Ui, app: &mut BtfApp) {
     }
 
     let head = at(y, l);
-    text_at(ui, head, "Tasks", bld(px), hex(if dark { 0xAAAAAA } else { 0x555555 }));
-    let list = Rect::from_min_max(Pos2::new(left, head.bottom() + 2.0), Pos2::new(area.right(), bottom.max(head.bottom() + 20.0)));
-    ui.painter().rect_filled(list, 4.0, tk.win_base);
+    text_at(ui, head, "Tasks", semi(px), tk.fg_dim);
+    let list = Rect::from_min_max(Pos2::new(left, head.bottom() + 6.0), Pos2::new(area.right(), bottom.max(head.bottom() + 24.0)));
+    ui.painter().rect(list, R_LG, tk.win_base, Stroke::new(1.0, tk.sep), StrokeKind::Inside);
     // The list takes the clicks on its empty part.
     ui.interact(list, id.with("list"), Sense::click());
     let mut lock_shown = None;
     if let Some(d) = doc {
         let t = d.trace.clone();
         let shown: Vec<&String> = t.tasks.iter().filter(|mk| d.task_matches_filter(mk)).collect();
-        let row_h = (fm_h(ui, &reg(px)) + 4.0).max(16.0);
+        let row_h = row_h(px) - 1.0;
+        let list = list.shrink(5.0);
         if shown.is_empty() && !t.tasks.is_empty() {
-            text_at(ui, Rect::from_min_size(list.min + Vec2::new(7.0, -1.0), Vec2::new(w, row_h + 1.0)), "No tasks match the current filter.", reg(px), hex(0x888888));
+            text_at(ui, Rect::from_min_size(list.min + Vec2::new(8.0, 0.0), Vec2::new(w, row_h + 1.0)), "No tasks match the current filter.", reg(px), tk.fg_dim);
         }
         // A task that was just selected is scrolled into the list.
         let reveal = d.locked_task.as_ref().filter(|mk| shown_lock.as_ref() != Some(mk)).and_then(|mk| shown.iter().position(|s| s == &mk));
@@ -483,15 +477,14 @@ fn legend_page(ui: &mut Ui, app: &mut BtfApp) {
                     let raw = t.task_repr.get(*mk).map_or(mk.as_str(), |s| s.as_str());
                     if resp.hovered() {
                         d.hover_task = Some((*mk).clone());
-                        ui.painter().rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(128, 128, 128, 46));
+                        ui.painter().rect_filled(r, R_SM, tk.hover);
                     } else if d.locked_task.as_ref() == Some(mk) {
-                        ui.painter().rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(255, 215, 0, 45));
+                        ui.painter().rect_filled(r, R_SM, tk.selected);
                     }
-                    let swatch = Rect::from_min_size(Pos2::new(r.left() + 8.0, r.top() + ((row_h - 14.0) / 2.0).floor() + 1.0), Vec2::splat(12.0));
-                    let edge = hex(if dark { 0x555555 } else { 0xAAAAAA });
-                    ui.painter().rect(swatch, 2.0, task_color(raw, dark, cb), Stroke::new(1.0, edge), StrokeKind::Middle);
+                    let swatch = Rect::from_center_size(Pos2::new(r.left() + 15.0, r.center().y), Vec2::splat(12.0));
+                    ui.painter().rect_filled(swatch, 3.0, task_color(raw, dark, cb));
                     let c = if d.heatmap_filter.is_some() { accent } else { tk.fg };
-                    text_at(ui, r.with_min_x(r.left() + 31.0).translate(Vec2::new(0.0, -1.0)), &t.task_label(mk), reg(px), c);
+                    text_at(ui, r.with_min_x(r.left() + 31.0), &t.task_label(mk), reg(px), c);
                     let tip = format!("{raw}\nClick to Select, hover to Highlight");
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
                         clicked = Some((*mk).clone());

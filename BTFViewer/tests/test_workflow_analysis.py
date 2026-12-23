@@ -200,23 +200,24 @@ class WorkflowAnalysisFindingsTest(unittest.TestCase):
             any(f["title"].startswith("No analysis heuristics") for f in findings))
 
     def test_analysis_dialog_uses_ui_font_size(self):
-        from PySide6.QtWidgets import QApplication, QListWidgetItem
-        from btf_viewer_pkg.config import UI_FONT_SIZE, _application_ui_font
+        from PySide6.QtGui import QFontInfo
+        from PySide6.QtWidgets import QApplication, QLabel
+        from btf_viewer_pkg.config import _application_ui_font
         from btf_viewer_pkg.stats import _AnalysisFindingsDialog
+        from tests import without_app_style
 
-        if QApplication.instance() is None:
-            QApplication([])
+        app = QApplication.instance() or QApplication([])
+        without_app_style(self)
+        self.addCleanup(app.setFont, app.font())
         findings = [{"severity": "info", "title": "Tick OK", "text": "steady"}]
-        dlg = _AnalysisFindingsDialog(
-            findings, "", ai_enabled=False, ui_font_size=UI_FONT_SIZE)
-        expected = _application_ui_font(UI_FONT_SIZE)
-        item = dlg._list_w.item(0)
-        self.assertIsInstance(item, QListWidgetItem)
-        # Must track Settings → Display → UI font (not a hard-coded 11pt floor).
-        self.assertEqual(item.font().pointSize(), expected.pointSize())
-        self.assertEqual(item.font().pixelSize(), expected.pixelSize())
-        self.assertEqual(dlg.font().pointSize(), expected.pointSize())
-        self.assertEqual(dlg.font().pixelSize(), expected.pixelSize())
+        for px in (12, 20):
+            app.setFont(_application_ui_font(px))
+            dlg = _AnalysisFindingsDialog(
+                findings, "", ai_enabled=False, ui_font_size=px)
+            self.addCleanup(dlg.deleteLater)
+            for name in ("analysisFindingTitle", "analysisFindingText"):
+                label = dlg.findChild(QLabel, name)
+                self.assertEqual(QFontInfo(label.font()).pixelSize(), px, name)
 
     def test_analysis_dialog_selects_first_finding_on_open(self):
         """Web shows the first finding's detail on open; desktop must too."""
@@ -298,9 +299,9 @@ class WorkflowAnalysisFindingsTest(unittest.TestCase):
         from PySide6.QtWidgets import QApplication, QSplitter, QWidget
         from btf_viewer_pkg import stats as _stats
         from btf_viewer_pkg.stats import (
-            _AnalysisFindingsDialog, _SeamSplitterHandle,
+            _AnalysisFindingsDialog,
         )
-        from btf_viewer_pkg.view import _ResizeSplitter
+        from btf_viewer_pkg.view import _ResizeSplitter, _SeamSplitterHandle
 
         if QApplication.instance() is None:
             QApplication([])
@@ -324,7 +325,6 @@ class WorkflowAnalysisFindingsTest(unittest.TestCase):
         # target, thin accent bar on hover (resize-cursor handle).
         self.assertIsInstance(dlg._split, _ResizeSplitter)
         self.assertEqual(dlg._split.handleWidth(), 8)
-        self.assertIn("transparent", dlg._split.styleSheet())
         # Handle paints its own hover bar (Qt ::handle:hover QSS is unreliable).
         handle = dlg._split.handle(1)
         self.assertIsInstance(handle, _SeamSplitterHandle)
@@ -345,8 +345,7 @@ class WorkflowAnalysisFindingsTest(unittest.TestCase):
         from PySide6.QtCore import Qt
         from PySide6.QtWidgets import QApplication
         from btf_viewer_pkg.stats import (
-            _AnalysisFindingsDialog, _CiComboBox, _CI_FIELD_H,
-            _ci_combo_widget_qss,
+            _AnalysisFindingsDialog, _CiComboBox,
         )
 
         if QApplication.instance() is None:
@@ -356,8 +355,7 @@ class WorkflowAnalysisFindingsTest(unittest.TestCase):
         QApplication.processEvents()
         for combo in (dlg._sev_combo, dlg._ev_combo, dlg._cat_combo, dlg._sort_combo):
             self.assertIsInstance(combo, _CiComboBox)
-            self.assertEqual(combo.styleSheet(), _ci_combo_widget_qss(combo))
-            self.assertGreaterEqual(combo.minimumHeight(), _CI_FIELD_H)
+            self.assertEqual(combo.styleSheet(), "")   # as the application has it
         combo = dlg._sev_combo
         combo.showPopup()
         QApplication.processEvents()
@@ -383,8 +381,8 @@ class WorkflowAnalysisFindingsTest(unittest.TestCase):
         findings = [{"severity": "warning", "title": "Load imbalance", "text": "σ high"}]
         dlg = _AnalysisFindingsDialog(findings, " (scoped)", ai_enabled=True)
         tool_labels = [b.text().replace("&", "") for b in dlg.findChildren(QToolButton)]
-        self.assertIn("Ask AI ▾", tool_labels)
-        self.assertIn("More ▾", tool_labels)
+        self.assertIn("Ask AI", tool_labels)
+        self.assertIn("More", tool_labels)
         ask_btn = next(
             b for b in dlg.findChildren(QToolButton)
             if "Ask AI" in b.text().replace("&", "")
@@ -422,11 +420,12 @@ class WorkflowAnalysisFindingsTest(unittest.TestCase):
         body = dlg.findChild(QLabel, "analysisFindingText")
         self.assertIsNotNone(body)
         self.assertIn("steady", body.text())
-        self.assertIn("color: #1E1E1E", body.styleSheet())
-        self.assertNotIn("#c5d0dc", body.styleSheet())
         row_title = dlg.findChild(QLabel, "analysisFindingTitle")
         self.assertIsNotNone(row_title)
-        self.assertIn("color: #1E1E1E", row_title.styleSheet())
+        # The ink of the application's theme: no color of their own.
+        for label in (body, row_title):
+            self.assertEqual(label.styleSheet(), "")
+            self.assertIn(label.property("tone"), (None, ""))
 
     def test_analysis_dialog_balance_ok_shows_metrics_and_light_ok_ink(self):
         from PySide6.QtWidgets import QApplication, QLabel
@@ -448,9 +447,8 @@ class WorkflowAnalysisFindingsTest(unittest.TestCase):
         self.assertIsNotNone(body)
         self.assertIn("Core Utilization balance", title.text())
         self.assertIn("Load Balance Score 100%", body.text())
-        self.assertIn("color: #166534", body.styleSheet())
-        self.assertNotIn("#c5d0dc", body.styleSheet())
-        self.assertNotIn("#d68910", body.styleSheet())
+        self.assertEqual(title.property("tone"), "ok")
+        self.assertEqual(body.styleSheet(), "")
 
     def test_analysis_dialog_auto_investigate_button(self):
         from PySide6.QtWidgets import QApplication, QToolButton

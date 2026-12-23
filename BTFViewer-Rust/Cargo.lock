@@ -198,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "btf-core"
-version = "0.1.0"
+version = "1.0.2"
 dependencies = [
  "bzip2",
  "chrono",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "btf-viewer"
-version = "0.1.0"
+version = "1.0.2"
 dependencies = [
  "btf-core",
  "chrono",

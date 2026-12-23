@@ -32,8 +32,8 @@ EMPTY_STATES: Dict[str, Dict[str, Any]] = {
         "action": None,
     },
     "no_marks": {
-        "message": "No bookmarks or annotations yet.",
-        "hint": "Right-click the Timeline or press B / A to add one.",
+        "message": "No bookmarks or annotations yet, and no measurements.",
+        "hint": "Right-click the Timeline or press B / A to add a mark; Ctrl+drag to measure.",
         "action": None,
     },
     "no_ai": {

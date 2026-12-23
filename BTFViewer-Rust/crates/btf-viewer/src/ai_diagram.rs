@@ -146,7 +146,7 @@ impl Zoom {
         let w = crate::win::Client { id: egui::Id::unique("ai_diagram"), title: "Diagram", size, min: Vec2::new(200.0, 260.0), modal: true, fill: tk.win_bg };
         let (mut open, mut close, mut link) = (true, false, None);
         crate::win::client(ctx, w, &mut open, |ui, r| {
-            let mut r = r.shrink(11.0);
+            let mut r = r.shrink(16.0);
             let mut take = |h: f32, bottom: bool| {
                 let (a, b) = if bottom { r.split_top_bottom_at_y(r.bottom() - h) } else { r.split_top_bottom_at_y(r.top() + h) };
                 let (part, rest) = if bottom { (b, a.with_max_y(a.bottom() - 6.0)) } else { (a, b.with_min_y(b.top() + 6.0)) };
@@ -154,19 +154,18 @@ impl Zoom {
                 part
             };
             let hint = take(label_h(ui, base), false);
-            text_at(ui, hint, "Scroll to zoom. Click a task/core in the figure or a name below.", reg(base), if tk.dark { hex(0x8b98a8) } else { hex(0x555555) });
-            let foot = take(28.0, true);
+            text_at(ui, hint, "Scroll to zoom. Click a task/core in the figure or a name below.", reg(base), tk.fg_dim);
+            let foot = take(crate::theme::control_h(base), true);
             let b = Rect::from_min_max(Pos2::new(foot.right() - btn_w(ui, base, "Close"), foot.top()), foot.max);
             close = qbtn_at(ui, tk, base, b, "Close", true, ui.scope_id().with("close")).clicked();
             if !mermaid_link_targets(&self.source).is_empty() {
                 let r = take(80.0, true);
-                let (bg, ink) = if tk.dark { (hex(0x12161d), hex(0xdbe2ea)) } else { (hex(0xF7F9FC), hex(0x1E1E1E)) };
-                ui.painter().rect(r.shrink(0.5), 3.0, bg, Stroke::new(1.0, tk.control_border), StrokeKind::Middle);
-                let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink(4.0)));
+                ui.painter().rect(r, crate::theme::R_MD, tk.win_base, Stroke::new(1.0, tk.sep), StrokeKind::Inside);
+                let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink(8.0)));
                 qt_scroll(&mut inner, |ui, look| {
                     egui::ScrollArea::vertical().id_salt("links").auto_shrink(false).show(ui, |ui| {
                         ui.set_style(look);
-                        diagram_links(ui, &self.source, &MdStyle::new(tk.dark, ink, base), &mut link);
+                        diagram_links(ui, &self.source, &MdStyle::new(tk.dark, tk.fg, base), &mut link);
                     })
                 });
             }

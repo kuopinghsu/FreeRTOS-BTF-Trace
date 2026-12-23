@@ -208,6 +208,7 @@ pub fn extract(path: &Path, dest: &Path) -> Result<Vec<String>, String> {
     let c = zip_container::read_file(path, CONTAINER_DESC)?;
     std::fs::create_dir_all(dest).map_err(|e| super::os_error(&e, dest))?;
     let root = dest.canonicalize().map_err(|e| super::os_error(&e, dest))?;
+    let shown = crate::demo::realpath(dest).unwrap_or(root.clone());
     let mut written = vec![];
     for (name, data) in &c.members {
         let target = root.join(name);
@@ -219,7 +220,7 @@ pub fn extract(path: &Path, dest: &Path) -> Result<Vec<String>, String> {
             return Err(format!("refusing to extract outside destination: {}", crate::compare::pyfmt::str_repr(name)));
         }
         std::fs::write(&target, data).map_err(|e| super::os_error(&e, &target))?;
-        written.push(target.to_string_lossy().into_owned());
+        written.push(crate::demo::abspath(&shown.join(name)).to_string_lossy().into_owned());
     }
     Ok(written)
 }
@@ -388,7 +389,9 @@ mod tests {
     #[test]
     fn hostile_trace_name_stays_a_file_name() {
         let mut w = Workspace { trace_bytes: Some(b"BZh9".to_vec()), ..Default::default() };
-        for (name, want) in [("../../etc/passwd.btf", "passwd.btf.bz2"), ("..", "trace.btf.bz2"), ("a\\..\\b", "trace.btf.bz2")] {
+        // `\` parts folders on Windows only; elsewhere the name is refused.
+        let back = if cfg!(windows) { "b.btf.bz2" } else { "trace.btf.bz2" };
+        for (name, want) in [("../../etc/passwd.btf", "passwd.btf.bz2"), ("..", "trace.btf.bz2"), ("a\\..\\b", back)] {
             w.manifest = json!({"trace": {"name": name}});
             assert_eq!(staged_trace_name(&w, Path::new("p.btfw")), want);
         }

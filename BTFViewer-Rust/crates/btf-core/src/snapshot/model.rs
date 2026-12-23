@@ -582,7 +582,23 @@ pub fn inspector_dims(s: &Shape) -> String {
     if s.kind.is_line() {
         return format!("{} px", round_int(hypot(w, h)));
     }
-    format!("{} x {}", round_int(w), round_int(h))
+    format!("{} × {}", round_int(w), round_int(h))
+}
+
+/// `_size_text`: "1,184 × 759 px"
+pub fn size_text(w: f64, h: f64) -> String {
+    let grouped = |v: f64| {
+        let digits = round_int(v).to_string();
+        let mut out = String::new();
+        for (i, d) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                out.push(',');
+            }
+            out.push(d);
+        }
+        out
+    };
+    format!("{} × {} px", grouped(w), grouped(h))
 }
 
 /// `_shape_label_anchor` → (x, y, angle, font_size, colour)

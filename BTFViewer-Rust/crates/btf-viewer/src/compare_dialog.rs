@@ -4,7 +4,8 @@
 //! Data comes from `btf_core::compare` (port of `_build_trace_compare_rows`,
 //! `compare_summary_strip`, the chart-row helpers and the CSV/HTML builders).
 
-use crate::theme::{hex, Tokens};
+use crate::notebook_dialog::{adv, bld, btn_w, combo_w, label_h, qbtn_at, qcheck_text, qcombo_at, qprimary_at, semi, spaced_galley};
+use crate::theme::{control_h, mix, readable_on, row_h, Tokens, R_LG, R_MD};
 use btf_core::compare::{self as cmp, ChartRow, CompareTables, Rows, SortKey};
 use btf_core::model::BtfTrace;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
@@ -12,28 +13,16 @@ use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// `self.resize(980, 560)`.
-const DLG_W: f32 = 980.0;
-const DLG_H: f32 = 560.0;
-/// Qt dialog layout margin / spacing (Fusion).
-const MARGIN: f32 = 11.0;
-const SPACING: f32 = 6.0;
-const UI_PX: f32 = 11.0;
-/// Table text centre below the row (or header band) top — matches Qt's
-/// item text placement.
-const CELL_TEXT_DY: f32 = 13.0;
+/// Its content at first.
+const DLG_W: f32 = 1120.0;
+const DLG_H: f32 = 700.0;
+/// Around the content, and between its parts.
+const MARGIN: f32 = 16.0;
+const SPACING: f32 = 8.0;
 /// egui window title bar height (outer size − client size).
-const TITLE_H: f32 = 44.7;
-/// `QListWidget#compareRail` fixed width.
-const RAIL_W: f32 = 178.0;
-const COMBO_H: f32 = 31.0;
-const BTN_H: f32 = 32.0;
-/// Header / row heights of the Qt compare tables (QSS `padding:4px 6px`).
-const HDR_H: f32 = 28.0;
-const ROW_FIT_H: f32 = 27.0;
-const ROW_H: f32 = 30.0;
-/// `QAbstractScrollArea::sizeHint()` height of the never-fitted paired tables.
-const FIXED_TABLE_H: f32 = 192.0;
+const TITLE_H: f32 = crate::win::TITLE_H;
+/// The height of the paired tables, which scroll.
+const FIXED_TABLE_H: f32 = 260.0;
 
 /// `set_ai_enabled(False)` tooltip (AI is always off in the Rust port).
 const AI_TIP: &str = "Enable AI Assistant in Settings → AI";
@@ -278,71 +267,47 @@ impl Table {
     }
 }
 
-/// Theme colours used by the dialog (Python tokens + `_compare_btn_css`).
+/// The colours of the window.
 struct Pal {
-    dark: bool,
+    tk: Tokens,
     text: Color32,
     ink: Color32,
     muted: Color32,
-    brd: Color32,
     win_bg: Color32,
     win_base: Color32,
     mid: Color32,
     sep: Color32,
-    ctrl: Color32,
-    focus: Color32,
     accent: Color32,
-    combo_bg: Color32,
-    input_bg: Color32,
-    cb_border: Color32,
-    cb_bg: Color32,
-    band: Color32,
     hover: Color32,
-    sb_bg: Color32,
     sb_handle: Color32,
     sb_handle_hov: Color32,
 }
 
 fn pal(tk: &Tokens) -> Pal {
-    let d = tk.dark;
     Pal {
-        sb_bg: tk.sb_bg,
+        tk: *tk,
         sb_handle: tk.sb_handle,
         sb_handle_hov: tk.sb_handle_hov,
-        dark: d,
-        // Application palette WindowText (what unstyled dialog labels,
-        // table items and the bar charts use).
-        text: if d { hex(0xE6EDF5) } else { hex(0x182230) },
-        ink: if d { hex(0xC5D0DC) } else { hex(0x1E1E1E) },
-        muted: if d { hex(0x9A9A9A) } else { hex(0x555555) },
-        brd: if d { hex(0x3A4658) } else { hex(0xC0C0C0) },
-        win_bg: if d { hex(0x1E1E1E) } else { hex(0xF5F5F5) },
-        win_base: if d { hex(0x121212) } else { hex(0xFFFFFF) },
-        mid: if d { hex(0x2D2D2D) } else { hex(0xE0E0E0) },
-        sep: if d { hex(0x444444) } else { hex(0xC0C0C0) },
-        ctrl: if d { hex(0x6B7C93) } else { hex(0x7A8799) },
-        focus: if d { hex(0x78A9FF) } else { hex(0x2563EB) },
-        accent: if d { hex(0x0E4D80) } else { hex(0x005A9E) },
-        combo_bg: if d { hex(0x2D2D2D) } else { hex(0xF5F5F5) },
-        input_bg: if d { hex(0x2D2D2D) } else { hex(0xFFFFFF) },
-        cb_border: if d { hex(0x555555) } else { hex(0xAAAAAA) },
-        cb_bg: if d { hex(0x2D2D2D) } else { hex(0xFFFFFF) },
-        band: if d {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 20)
-        } else {
-            Color32::from_rgba_unmultiplied(0, 0, 0, 15)
-        },
-        hover: Color32::from_rgba_unmultiplied(127, 127, 127, 36),
+        text: tk.fg,
+        ink: tk.fg,
+        muted: tk.fg_dim,
+        win_bg: tk.win_bg,
+        win_base: tk.win_base,
+        mid: tk.view_alt,
+        sep: tk.sep,
+        accent: tk.accent_ui,
+        hover: tk.hover,
     }
 }
 
-/// Qt parses an 8-digit `#rrggbbaa` stylesheet colour as `#AARRGGBB`
-/// (the verdict banner's `{accent}1f`), so reproduce that reading.
-fn qt_argb(rgb: u32, suffix: u8) -> Color32 {
-    let a = (rgb >> 16) as u8;
-    let r = (rgb >> 8) as u8;
-    let g = rgb as u8;
-    Color32::from_rgba_unmultiplied(r, g, suffix, a)
+/// The text size of the window: that of the interface.
+fn upx(ui: &egui::Ui) -> f32 {
+    crate::fonts::px(ui)
+}
+
+/// The colours of Trace A and Trace B, on `bg`.
+fn trace_colors(tk: &Tokens, bg: Color32) -> (Color32, Color32) {
+    (readable_on(bg, tk.accent_ui, 4.5), readable_on(bg, tk.sem_warn, 4.5))
 }
 
 fn font(px: f32) -> FontId {
@@ -698,7 +663,6 @@ impl CompareDialog {
         self.focus_a = true;
     }
 
-
     /// Test hook: the tabs picked as Trace A and Trace B.
     #[cfg(test)]
     pub fn picked(&self) -> (usize, usize) {
@@ -893,29 +857,16 @@ impl CompareDialog {
         }
         let p = pal(tk);
         let mut open = true;
-        // egui window sizes are outer sizes: client (980×560 incl. the 11 px
-        // margins) + 1 px frame stroke each side + the title bar.
+        // Outer size: the content, the frame and the title bar.
         let client = self.test_size.unwrap_or(Vec2::new(DLG_W, DLG_H));
-        let size = client + Vec2::new(2.0, TITLE_H + self.title_fix + 1.0);
-        let mut win = egui::Window::new("Trace Compare")
-            .id(id)
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .fade_in(false)
-            .fade_out(false)
-            .frame(
-                egui::Frame::window(&ctx.global_style())
-                    .fill(p.win_bg)
-                    .inner_margin(MARGIN),
-            )
-            .default_size(size)
-            .min_size(Vec2::new(640.0, 400.0));
+        let size = client + Vec2::new(2.0, TITLE_H + self.title_fix + 2.0);
+        let mut win = crate::win::framed(ctx, id, "Trace Compare", p.win_bg)
+            .default_size(crate::win::fit(ctx, size))
+            .min_size(crate::win::fit(ctx, Vec2::new(860.0, 480.0)));
         if self.reposition {
-            let sr = ctx.content_rect();
-            let sz = Vec2::new(size.x.min(sr.width() - 40.0), size.y.min(sr.height() - 60.0));
+            let sz = crate::win::fit(ctx, size);
             let o = crate::win::opening(ctx, egui::Order::Middle, id, "Trace Compare", None, sz);
-            self.title_checked |= o.resized; // else its height is not the one to check
+            self.title_checked |= o.resized || sz.y < size.y; // else its height is not the one to check
             win = o.apply(win);
             self.reposition = false;
             ctx.request_repaint();
@@ -923,31 +874,27 @@ impl CompareDialog {
         let mut close = false;
         let mut client_h = None;
         let shown = win.show(ctx, |ui| {
-            // The egui title bar has a fractional height: start the client
-            // content on a whole point so 1 px lines stay crisp.
-            let top = ui.max_rect().top();
-            let pad = top.ceil() - top;
-            if pad > 0.01 {
-                ui.add_space(pad);
-            }
-            let r = ui.max_rect().expand(MARGIN);
-            client_h = Some(r.height() - pad);
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let c = crate::win::title(ui, "Trace Compare", &mut open);
+            client_h = Some(c.height());
             if std::env::var_os("BTF_VIEWER_TEST_COMPARE").is_some() {
-                eprintln!("COMPARE_RECT {} {} {} {}", r.left(), r.top() + pad, r.width(), r.height() - pad);
+                eprintln!("COMPARE_RECT {} {} {} {}", c.left(), c.top(), c.width(), c.height());
             }
+            ui.allocate_rect(c, Sense::hover());
+            let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(c.shrink2(Vec2::new(MARGIN, 14.0))));
+            ui.style_mut().override_text_style = None;
             ui.spacing_mut().item_spacing = Vec2::new(SPACING, SPACING);
             self.header_ui(ui, &p);
             self.scope_ui(ui, &p);
             wrap_label(
                 ui,
                 cmp::COMPARE_DELTA_FORMULA,
-                UI_PX,
-                hex(0x8A8A8A),
+                (upx(ui) * 0.92).round(),
+                p.muted,
                 ui.available_width(),
-                // `padding: 0 8px` + QLabel's automatic indent (styled frame).
-                [0.0, 8.0, 0.0, 10.0],
+                [0.0, 0.0, 2.0, 0.0],
             );
-            let foot_h = 6.0 + BTN_H + 8.0;
+            let foot_h = foot_h(ui, ui.available_width());
             // Text rows have fractional heights: snap the page area to a whole point.
             let snap = ui.cursor().top().ceil() - ui.cursor().top();
             if snap > 0.01 {
@@ -982,53 +929,46 @@ impl CompareDialog {
         ev
     }
 
-    /// Trace A / Trace B combos.
+    /// The two traces to compare.
     fn header_ui(&mut self, ui: &mut egui::Ui, p: &Pal) {
-        let w = ui.available_width();
-        let (row, _) = ui.allocate_exact_size(Vec2::new(w, COMBO_H), Sense::hover());
-        let la = "Trace A (Baseline):";
-        let lb = "Trace B (Candidate):";
-        let (wa, wb) = (text_w(ui, la, UI_PX), text_w(ui, lb, UI_PX));
-        let combo_w = ((w - wa - wb - 3.0 * SPACING) / 2.0).max(60.0);
+        let (w, px) = (ui.available_width(), upx(ui));
+        let h = control_h(px);
+        let (row, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+        let la = "Trace A (Baseline)";
+        let lb = "Trace B (Candidate)";
+        let (wa, wb) = (adv(ui, la, &semi(px)).ceil(), adv(ui, lb, &semi(px)).ceil());
+        let combo_w = ((w - wa - wb - 2.0 * 10.0 - 20.0) / 2.0).max(60.0);
+        let (ca, cb) = trace_colors(&p.tk, p.win_bg);
         let pa = ui.painter().clone();
-        qt_text(ui, &pa, row.left(), row, egui::Align::Min, la, font(UI_PX), hex(0x4F8BFF));
-        let ra = Rect::from_min_size(Pos2::new(row.left() + wa + SPACING, row.top()), Vec2::new(combo_w, COMBO_H));
-        let xb = ra.right() + SPACING;
-        qt_text(ui, &pa, xb, row, egui::Align::Min, lb, font(UI_PX), hex(0xE0A34E));
-        let rb = Rect::from_min_size(Pos2::new(xb + wb + SPACING, row.top()), Vec2::new(combo_w, COMBO_H));
+        qt_text(ui, &pa, row.left(), row, egui::Align::Min, la, semi(px), ca);
+        let ra = Rect::from_min_size(Pos2::new(row.left() + wa + 10.0, row.top()), Vec2::new(combo_w, h));
+        let xb = ra.right() + 20.0;
+        qt_text(ui, &pa, xb, row, egui::Align::Min, lb, semi(px), cb);
+        let rb = Rect::from_min_size(Pos2::new(xb + wb + 10.0, row.top()), Vec2::new(combo_w, h));
         let names = self.names.clone();
+        let (ida, idb) = (ui.scope_id().with("cmp_combo_a"), ui.scope_id().with("cmp_combo_b"));
         // Keep asking until it sticks (the window's first, sizing pass
         // does not take focus).
         if self.focus_a {
-            let fid = ui.scope_id().with("cmp_combo_a");
-            if ui.memory(|m| m.has_focus(fid)) {
+            if ui.memory(|m| m.has_focus(ida)) {
                 self.focus_a = false;
             } else {
-                ui.memory_mut(|m| m.request_focus(fid));
+                ui.memory_mut(|m| m.request_focus(ida));
             }
         }
-        if let Some(i) = qt_combo(ui, "cmp_combo_a", ra, &names, self.idx_a, p) {
+        if let Some(i) = qcombo_at(ui, &p.tk, px, ra, &names, self.idx_a, ida) {
             self.idx_a = i;
         }
-        if let Some(i) = qt_combo(ui, "cmp_combo_b", rb, &names, self.idx_b, p) {
+        if let Some(i) = qcombo_at(ui, &p.tk, px, rb, &names, self.idx_b, idb) {
             self.idx_b = i;
         }
     }
 
-    /// "Compare Scope — …" checkbox (14 px indicator, 1.5 px border).
+    /// The check box that limits both to their cursors.
     fn scope_ui(&mut self, ui: &mut egui::Ui, p: &Pal) {
-        let label = "Compare Scope — limit to each tab's cursor range (C1–Cn, when 2+ cursors placed)";
-        let tw = text_w(ui, label, UI_PX);
-        let (r, resp) = ui.allocate_exact_size(Vec2::new(18.0 + 6.0 + tw + 2.0, 18.0), Sense::click());
-        let ind = Rect::from_min_size(r.min, Vec2::splat(18.0));
-        let pa = ui.painter().clone();
-        if self.scope {
-            pa.rect_filled(ind, 4.0, p.accent);
-        } else {
-            pa.rect(ind.shrink(0.75), 4.0, p.cb_bg, Stroke::new(1.5, p.cb_border), StrokeKind::Middle);
-        }
-        qt_text(ui, &pa, ind.right() + 6.0, r, egui::Align::Min, label, font(UI_PX), p.text);
-        if resp.clicked() {
+        let label = "Limit to each tab's cursor range (C1–Cn, when 2+ cursors are placed)";
+        let px = upx(ui);
+        if qcheck_text(ui, &p.tk, label, p.text, self.scope, px).clicked() {
             self.scope = !self.scope;
         }
     }
@@ -1041,16 +981,19 @@ impl CompareDialog {
         ev: &mut Vec<CompareEvent>,
         close: &mut bool,
     ) {
-        let w = ui.available_width();
-        let (row, _) = ui.allocate_exact_size(Vec2::new(w, 6.0 + BTN_H + 8.0), Sense::hover());
-        let y = row.top() + 6.0;
-        let left = row.left() + 8.0;
-        // Qt's size hint for the icon button: text + 16 px icon + 4 px gap +
-        // padding/border, and 5 px more from the style (113 px in Python).
-        let export_w = text_w(ui, "Export HTML", UI_PX).ceil() + 16.0 + 4.0 + 26.0 + 5.0;
-        let r = Rect::from_min_size(Pos2::new(left, y), Vec2::new(export_w, BTN_H));
-        let resp = flat_button(ui, r, "Export HTML", true, false, p, true)
+        let (w, px) = (ui.available_width(), upx(ui));
+        let h = control_h(px);
+        let two = foot_h(ui, w) > h + 4.0;
+        let (row, _) = ui.allocate_exact_size(Vec2::new(w, foot_h(ui, w)), Sense::hover());
+        let mut y = row.bottom() - h;
+        let button = |ui: &mut egui::Ui, r: Rect, s: &str, main: bool| {
+            let id = ui.scope_id().with(("cmp_btn", s));
+            if main { qprimary_at(ui, &p.tk, px, r, s, true, id) } else { qbtn_at(ui, &p.tk, px, r, s, true, id) }
+        };
+        let r = Rect::from_min_size(Pos2::new(row.left(), row.top() + 4.0), Vec2::new(btn_w(ui, px, FOOT[0]), h));
+        let resp = button(ui, r, "Export HTML", false)
             .on_hover_text("Export compare report as HTML (tables include Search / Show all / CSV)");
+        crate::win::mark(ui.ctx(), "compare/Export HTML", r);
         if resp.clicked() || std::mem::take(&mut self.test_export) {
             ev.push(self.export_event(tabs));
         }
@@ -1058,21 +1001,24 @@ impl CompareDialog {
         let ai_on = crate::ai_panel::ai_enabled();
         let ask_tip = if ai_on { "Open the AI Assistant and walk through these Trace Compare tables" } else { AI_TIP };
         let val_tip = if ai_on { "Score expected vs actual deltas from this Trace Compare" } else { AI_TIP };
-        let btns: [(&str, &str, bool, bool); 5] = [
-            ("Close", "Close", true, false),
-            ("Ask AI about this", ask_tip, true, true),
-            ("Validate experiment…", val_tip, true, false),
-            ("Score vs baseline", "Z-score Trace A metrics against the stored baseline", true, false),
-            ("Save baseline", "Store Trace A per-task metrics as the regression baseline", true, false),
+        let btns: [(&str, &str); 5] = [
+            ("Ask AI about this", ask_tip),
+            ("Close", "Close"),
+            ("Validate experiment…", val_tip),
+            ("Score vs baseline", "Z-score Trace A metrics against the stored baseline"),
+            ("Save baseline", "Store Trace A per-task metrics as the regression baseline"),
         ];
-        let mut x = row.right() - 8.0;
-        for (label, tip, enabled, primary) in btns {
-            let bw = qt_button_w(ui, label, primary);
-            let r = Rect::from_min_size(Pos2::new(x - bw, y), Vec2::new(bw, BTN_H));
+        let mut x = row.right();
+        for (label, tip) in btns {
+            let main = label == "Ask AI about this";
+            let bw = btn_w(ui, px, label) + if main { 6.0 } else { 0.0 };
+            if two && label == FOOT[4] {
+                (x, y) = (row.right(), row.top() + 4.0);
+            }
+            let r = Rect::from_min_size(Pos2::new(x - bw, y), Vec2::new(bw, h));
+            crate::win::mark(ui.ctx(), &format!("compare/{label}"), r);
             x -= bw + 8.0;
-            let resp = flat_button(ui, r, label, enabled, primary, p, false);
-            let resp = if enabled { resp.on_hover_text(tip) } else { resp.on_disabled_hover_text(tip) };
-            if resp.clicked() {
+            if button(ui, r, label, main).on_hover_text(tip).clicked() {
                 match label {
                     "Close" => *close = true,
                     // `_query_with_ai` / `_validate_with_ai`: accept, then the
@@ -1105,10 +1051,12 @@ impl CompareDialog {
     }
 
     fn pages_ui(&mut self, ui: &mut egui::Ui, area: Rect, p: &Pal, ev: &mut Vec<CompareEvent>) {
-        let rail = Rect::from_min_size(area.min, Vec2::new(RAIL_W, area.height()));
+        let px = upx(ui);
+        let rail_w = PAGES.iter().map(|s| adv(ui, s, &semi(px))).fold(0.0, f32::max).ceil() + 38.0;
+        let rail = Rect::from_min_size(area.min, Vec2::new(rail_w, area.height()));
         let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(rail).id_salt("cmp_rail"));
         rui.set_clip_rect(rail.intersect(ui.clip_rect()));
-        qt_scroll_style(&mut rui, p);
+        qt_scroll_style(&mut rui);
         let mut rail_sa = egui::ScrollArea::vertical().id_salt("cmp_rail_scroll").auto_shrink([false, false]);
         if self.first_scroll(31) {
             rail_sa = rail_sa.scroll_offset(Vec2::ZERO);
@@ -1119,44 +1067,26 @@ impl CompareDialog {
                 let items = rail_items();
                 let w = ui.available_width();
                 for it in items {
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::click());
+                    let h = match it {
+                        RailItem::Header(_) => label_h(ui, px) + 14.0,
+                        RailItem::Page(_) => row_h(px) + 2.0,
+                    };
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
                     let pa = ui.painter();
                     match it {
                         RailItem::Header(g) => {
-                            let band = Rect::from_min_size(r.min + Vec2::new(0.0, 6.0), Vec2::new(w, 16.0));
-                            pa.rect_filled(band, 0.0, p.band);
-                            // `padding: 4px 16px`, item font set bold.
-                            qt_text(
-                                ui,
-                                pa,
-                                band.left() + 19.0,
-                                band,
-                                egui::Align::Min,
-                                &g.to_uppercase(),
-                                crate::fonts::bold(UI_PX),
-                                p.muted,
-                            );
+                            let small = (px * 0.82).round();
+                            let g = spaced_galley(ui, &g.to_uppercase(), bld(small), p.muted, 0.06);
+                            pa.galley(Pos2::new(r.left() + 10.0, r.bottom() - 4.0 - g.size().y), g, p.muted);
                         }
                         RailItem::Page(i) => {
-                            let ir = Rect::from_min_max(
-                                Pos2::new(r.left() + 6.0, r.top() + 2.0),
-                                Pos2::new(r.right() - 6.0, r.bottom() - 2.0),
-                            );
+                            let ir = Rect::from_min_max(r.min + Vec2::new(0.0, 1.0), Pos2::new(r.right() - 8.0, r.bottom() - 1.0));
                             let sel = self.page == i;
-                            if resp.hovered() && !sel {
-                                pa.rect_filled(ir, 4.0, p.hover);
+                            if sel || resp.hovered() {
+                                pa.rect_filled(ir, R_MD, if sel { p.tk.selected } else { p.hover });
                             }
-                            if sel {
-                                let bar = Rect::from_min_size(ir.min, Vec2::new(2.0, ir.height()));
-                                pa.rect_filled(bar, 1.0, hex(0x4A9EFF));
-                            }
-                            pa.text(
-                                Pos2::new(ir.left() + 13.0, ir.center().y),
-                                Align2::LEFT_CENTER,
-                                PAGES[i],
-                                font(UI_PX),
-                                if sel { hex(0x4A9EFF) } else { p.ink },
-                            );
+                            let (f, ink) = if sel { (semi(px), p.tk.on_selected) } else { (font(px), p.ink) };
+                            qt_text(ui, pa, ir.left() + 10.0, ir, egui::Align::Min, PAGES[i], f, ink);
                             if resp.clicked() {
                                 self.page = i;
                             }
@@ -1164,11 +1094,11 @@ impl CompareDialog {
                     }
                 }
             });
-        qt_scroll_bars(&rui, &rail_out, p, Some(24.0));
-        let stack = Rect::from_min_max(Pos2::new(rail.right(), area.top()), area.max);
+        qt_scroll_bars(&rui, &rail_out, p, None);
+        let stack = Rect::from_min_max(Pos2::new(rail.right() + 8.0, area.top()), area.max);
         let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(stack).id_salt(("cmp_page", self.page)));
         sui.set_clip_rect(stack.intersect(ui.clip_rect()));
-        sui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        sui.spacing_mut().item_spacing = Vec2::new(4.0, 8.0);
         match self.page {
             7 => {
                 sui.add_space(0.0);
@@ -1177,17 +1107,17 @@ impl CompareDialog {
             }
             8 => {
                 sui.add_space(4.0);
-                let note_h = 22.0;
+                let note_h = label_h(ui, upx(ui)) + 6.0;
                 let h = (stack.height() - 4.0 - note_h - 4.0).max(60.0);
                 table_ui(&mut sui, self.t.get_mut(&Tid::Sync).unwrap(), TMode::Fill(h), p, "cmp_t_sync");
-                page_note(&mut sui, cmp::COMPARE_NOTE_STI);
+                page_note(&mut sui, cmp::COMPARE_NOTE_STI, p);
             }
             11 => {
                 let h = stack.height();
                 table_ui(&mut sui, self.t.get_mut(&Tid::Trends).unwrap(), TMode::Fill(h), p, "cmp_t_trends");
             }
             _ => {
-                qt_scroll_style(&mut sui, p);
+                qt_scroll_style(&mut sui);
                 let mut page_sa = egui::ScrollArea::both().id_salt(("cmp_page_scroll", self.page)).auto_shrink([false, false]);
                 if self.first_scroll(self.page as u32) {
                     page_sa = page_sa.scroll_offset(Vec2::ZERO);
@@ -1195,8 +1125,7 @@ impl CompareDialog {
                 let out = page_sa
                     .show(&mut sui, |ui| {
                         // `_make_compare_scroll_page`: margins (0, 4, 0, 0), spacing 4.
-                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                        ui.add_space(4.0);
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 8.0);
                         self.scroll_page(ui, p, ev);
                     });
                 qt_scroll_bars(&sui, &out, p, None);
@@ -1210,7 +1139,10 @@ impl CompareDialog {
         };
         let spec = cmp::COMPARE_EVIDENCE[i];
         let w = ui.available_width();
-        wrap_label(ui, spec.title, UI_PX, p.text, w, [0.0; 4]);
+        ui.add_space(8.0);
+        let px = upx(ui);
+        let (r, _) = ui.allocate_exact_size(Vec2::new(w, label_h(ui, px)), Sense::hover());
+        qt_text(ui, ui.painter(), r.left(), r, egui::Align::Min, spec.title, semi(px), p.text);
         let tb = self.t.get_mut(&Tid::Ev(i)).unwrap();
         if search_field(ui, &mut tb.query, &format!("Search {}", spec.title), ("cmp_ev_q", i), p) {
             tb.refilter();
@@ -1228,7 +1160,7 @@ impl CompareDialog {
                 chart_ui(ui, ChartKind::Summary, "", "", &self.charts.summary, p);
                 self.evidence_block(ui, "relative_changes", p);
                 table_ui(ui, self.t.get_mut(&Tid::Summary).unwrap(), TMode::Fit, p, "cmp_t_sum");
-                page_note(ui, cmp::COMPARE_NOTE_SIGMA);
+                page_note(ui, cmp::COMPARE_NOTE_SIGMA, p);
             }
             2 => {
                 chart_ui(ui, ChartKind::Util, "Core Utilization", "%", &self.charts.core_util, p);
@@ -1238,14 +1170,14 @@ impl CompareDialog {
                 self.mig_controls(ui, p);
                 chart_ui(ui, ChartKind::Heatmap, "", "", &self.charts.mig_heat, p);
                 table_ui(ui, self.t.get_mut(&Tid::Mig).unwrap(), TMode::Fit, p, "cmp_t_mig");
-                page_note(ui, cmp::COMPARE_NOTE_MIGRATION);
+                page_note(ui, cmp::COMPARE_NOTE_MIGRATION, p);
                 self.evidence_block(ui, "core_distribution", p);
                 self.evidence_block(ui, "migration_concentration", p);
             }
             9 => {
                 chart_ui(ui, ChartKind::P99, "", "", &self.charts.response, p);
                 table_ui(ui, self.t.get_mut(&Tid::Response).unwrap(), TMode::Fit, p, "cmp_t_resp");
-                page_note(ui, cmp::COMPARE_NOTE_P99);
+                page_note(ui, cmp::COMPARE_NOTE_P99, p);
                 self.evidence_block(ui, "timing_change_candidates", p);
             }
             pg => {
@@ -1267,7 +1199,9 @@ impl CompareDialog {
     /// Migrations view / filter / sort / family combos + "N of M tasks".
     fn mig_controls(&mut self, ui: &mut egui::Ui, p: &Pal) {
         let w = ui.available_width();
-        let (row, _) = ui.allocate_exact_size(Vec2::new(w, COMBO_H), Sense::hover());
+        let px = upx(ui);
+        let h = control_h(px);
+        let (row, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
         let mut x = row.left();
         let mut changed = false;
         let fams: Vec<String> = std::iter::once("All families".to_string())
@@ -1281,12 +1215,10 @@ impl CompareDialog {
             (fams.clone(), fam_idx, "cmp_mig_family"),
         ];
         for (k, (items, sel, id)) in lists.iter().enumerate() {
-            // QComboBox (AdjustToContentsOnFirstShow): widest item + padding,
-            // drop-down and frame (31 px under the compare QSS).
-            let cw = items.iter().map(|s| text_w(ui, s, UI_PX)).fold(0.0, f32::max).ceil() + 31.0;
-            let r = Rect::from_min_size(Pos2::new(x, row.top()), Vec2::new(cw, COMBO_H));
-            x += cw + SPACING;
-            if let Some(i) = qt_combo(ui, id, r, items, *sel, p) {
+            let r = Rect::from_min_size(Pos2::new(x, row.top()), Vec2::new(combo_w(ui, px, items), h));
+            x = r.right() + SPACING;
+            let id = ui.scope_id().with(*id);
+            if let Some(i) = qcombo_at(ui, &p.tk, px, r, items, *sel, id) {
                 changed = true;
                 match k {
                     0 => self.mig_view = i,
@@ -1296,13 +1228,7 @@ impl CompareDialog {
                 }
             }
         }
-        ui.painter().text(
-            Pos2::new(x, row.center().y),
-            Align2::LEFT_CENTER,
-            &self.mig_hint,
-            font(UI_PX),
-            hex(0x8A8A8A),
-        );
+        qt_text(ui, ui.painter(), x + 4.0, row, egui::Align::Min, &self.mig_hint, font(px), p.muted);
         if changed {
             self.apply_mig_view();
         }
@@ -1318,14 +1244,17 @@ impl CompareDialog {
         let name_a = self.names.get(self.idx_a).cloned().unwrap_or_else(|| "Trace".into());
         let name_b = self.names.get(self.idx_b).cloned().unwrap_or_else(|| "Trace".into());
         let w = ui.available_width();
-        let inner_w = w - 16.0;
+        let inner_w = w - 28.0;
+        let px = upx(ui);
+        let small = (px * 0.9).round();
         let frame_resp = egui::Frame::NONE
-            .fill(Color32::from_rgba_unmultiplied(52, 152, 219, 26))
-            .corner_radius(6)
-            .inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 6 })
+            .fill(p.win_base)
+            .stroke(Stroke::new(1.0, p.sep))
+            .corner_radius(R_LG)
+            .inner_margin(egui::Margin { left: 13, right: 13, top: 13, bottom: 11 })
             .show(ui, |ui| {
                 ui.set_width(inner_w);
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                 // Cards: Regressions | Improvements | Warnings | Biggest mover (2×).
                 let n_reg = if n.cards.regressions > 0 { n.cards.regressions } else { strip.regressions.len() };
                 let n_imp = if n.cards.improvements > 0 { n.cards.improvements } else { strip.improvements.len() };
@@ -1333,27 +1262,32 @@ impl CompareDialog {
                 let mover = strip.regressions.first().or(strip.improvements.first());
                 let mover_txt = mover.map(|m| format!("{}: {}", m.label, m.change)).unwrap_or_else(|| "—".into());
                 let unit = (inner_w - 3.0 * 8.0) / 5.0;
-                // QFrame: 1 px frame + 9 px layout margins, title (12) + 6 + value (15).
-                let (cards, _) = ui.allocate_exact_size(Vec2::new(inner_w, 53.0), Sense::hover());
+                let value = semi((px * 1.35).round());
+                let card_h = label_h(ui, small) + label_h(ui, value.size) + 22.0;
+                let (cards, _) = ui.allocate_exact_size(Vec2::new(inner_w, card_h), Sense::hover());
                 let mut x = cards.left();
                 let defs: [(&str, String, Option<Color32>, f32); 4] = [
-                    ("Regressions", n_reg.to_string(), Some(hex(0xE11D48)), 1.0),
-                    ("Improvements", n_imp.to_string(), Some(hex(0x10B981)), 1.0),
-                    ("Warnings", n_warn.to_string(), Some(hex(0xD97706)), 1.0),
+                    ("Regressions", n_reg.to_string(), Some(p.tk.sem_err), 1.0),
+                    ("Improvements", n_imp.to_string(), Some(p.tk.sem_ok), 1.0),
+                    ("Warnings", n_warn.to_string(), Some(p.tk.sem_warn), 1.0),
                     ("Biggest mover", mover_txt, None, 2.0),
                 ];
-                for (title, value, color, stretch) in defs {
+                for (title, text, color, stretch) in defs {
                     let cw = unit * stretch + if stretch > 1.0 { 8.0 } else { 0.0 };
-                    let r = Rect::from_min_size(Pos2::new(x, cards.top()), Vec2::new(cw, 53.0));
+                    let r = Rect::from_min_size(Pos2::new(x, cards.top()), Vec2::new(cw, card_h));
                     x += cw + 8.0;
                     let pa = ui.painter();
-                    // QFrame StyledPanel border (Qt style frame colour).
-                    let frame_c = if p.dark { hex(0x171717) } else { hex(0xBDBDBD) };
-                    pa.rect_stroke(r, 0.0, Stroke::new(1.0, frame_c), StrokeKind::Inside);
-                    pa.text(r.min + Vec2::new(10.0, 10.0), Align2::LEFT_TOP, title, font(10.0), p.text);
-                    let vc = color.unwrap_or(p.text);
-                    let vtxt = elide_f(ui, &value, crate::fonts::semibold(12.0), cw - 20.0);
-                    pa.text(r.min + Vec2::new(10.0, 28.0), Align2::LEFT_TOP, &vtxt, crate::fonts::semibold(12.0), vc);
+                    // One with nothing to tell stays grey.
+                    let color = color.map(|c| if text == "0" { p.muted } else { c });
+                    let bg = p.tk.wash(color.unwrap_or(p.muted));
+                    pa.rect(r, R_MD, bg, Stroke::new(1.0, p.tk.wash_border(color.unwrap_or(p.muted))), StrokeKind::Inside);
+                    let top = Rect::from_min_size(r.min + Vec2::new(12.0, 9.0), Vec2::new(cw - 24.0, label_h(ui, small)));
+                    let title = elide_f(ui, title, font(small), top.width());
+                    qt_text(ui, pa, top.left(), top, egui::Align::Min, &title, font(small), readable_on(bg, p.muted, 4.5));
+                    let f = if color.is_some() { value.clone() } else { semi(px) };
+                    let low = Rect::from_min_max(Pos2::new(top.left(), top.bottom() + 4.0), Pos2::new(top.right(), r.bottom() - 9.0));
+                    let shown = elide_f(ui, &text, f.clone(), low.width());
+                    qt_text(ui, pa, low.left(), low, egui::Align::Min, &shown, f, readable_on(bg, color.unwrap_or(p.text), 4.5));
                     if color.is_none() {
                         let resp = ui.interact(r, ui.scope_id().with("cmp_mover"), Sense::click());
                         if !strip.regressions.is_empty() {
@@ -1375,46 +1309,43 @@ impl CompareDialog {
                     }
                 }
                 // Verdict banner.
-                let (accent_rgb, glyph) = match n.verdict_tone.as_str() {
-                    "regressed" => (0xE74C3Cu32, "▲"),
-                    "improved" => (0x27AE60, "▼"),
-                    "mixed" => (0xE67E22, "◆"),
-                    _ => (0x95A5A6, "●"),
+                let accent = match n.verdict_tone.as_str() {
+                    "regressed" => p.tk.sem_err,
+                    "improved" => p.tk.sem_ok,
+                    "mixed" => p.tk.sem_warn,
+                    _ => p.muted,
                 };
-                let accent = hex(accent_rgb);
+                let bg = p.tk.wash(accent);
                 let label = if n.verdict_label.is_empty() { "SIMILAR".to_string() } else { n.verdict_label.clone() };
                 let sentence = n.verdict.strip_prefix("Overall:").unwrap_or(&n.verdict).trim().to_string();
-                let head = format!("{glyph} {label}");
-                let head_g = qt_layout_f(ui, &head, crate::fonts::bold(12.0), accent, f32::INFINITY, 0.6);
-                let sent_g = (!sentence.is_empty())
-                    .then(|| qt_layout(ui, &sentence, 12.0, hex(0xCFD8DC), inner_w - 3.0 - 20.0, 0.0));
-                let vh = 6.0 + head_g.size().y + sent_g.as_ref().map(|g| 4.0 + g.size().y).unwrap_or(0.0) + 6.0;
+                let ink = readable_on(bg, accent, 4.5);
+                let head_g = qt_layout_f(ui, &label, bld(px), ink, f32::INFINITY, 0.6);
+                let head_h = head_g.size().y;
+                let sent_g = (!sentence.is_empty()).then(|| qt_layout(ui, &sentence, px, p.text, inner_w - 24.0, 0.0));
+                let vh = 9.0 + head_h + sent_g.as_ref().map(|g| 4.0 + g.size().y).unwrap_or(0.0) + 9.0;
                 let (vr, _) = ui.allocate_exact_size(Vec2::new(inner_w, vh), Sense::hover());
                 let pa = ui.painter();
-                pa.rect_filled(vr, 4.0, qt_argb(accent_rgb, 0x1F));
-                pa.rect_filled(Rect::from_min_size(vr.min, Vec2::new(3.0, vr.height())), 0.0, accent);
-                // border 3 + padding 10 + QLabel's automatic indent (half an
-                // 'x' advance when the label has a frame).
-                let indent = (text_w(ui, "x", 12.0) / 2.0).floor();
-                let tp = vr.min + Vec2::new(3.0 + 10.0 + indent, 6.0 - qt_text_dy(ui, 12.0));
-                pa.galley(tp, head_g.clone(), accent);
+                pa.rect(vr, R_MD, bg, Stroke::new(1.0, p.tk.wash_border(accent)), StrokeKind::Inside);
+                let tp = vr.min + Vec2::new(12.0, 9.0 - qt_text_dy(ui, px));
+                pa.circle_filled(Pos2::new(tp.x + 4.0, vr.top() + 9.0 + head_h / 2.0), 4.0, ink);
+                pa.galley(tp + Vec2::new(15.0, 0.0), head_g, ink);
                 if let Some(g) = sent_g {
-                    pa.galley(tp + Vec2::new(0.0, head_g.size().y + 4.0), g, hex(0xCFD8DC));
+                    pa.galley(tp + Vec2::new(0.0, head_h + 4.0), g, p.text);
                 }
                 let nxt = n.next_investigation.trim();
                 if !nxt.is_empty() {
-                    wrap_label(ui, nxt, UI_PX, hex(0xB0BEC5), inner_w, [0.0; 4]);
+                    wrap_label(ui, nxt, px, p.text, inner_w, [0.0; 4]);
                 }
                 if !n.comparability_warnings.is_empty() {
-                    comparability_ui(ui, &n.comparability_warnings, inner_w);
+                    comparability_ui(ui, &n.comparability_warnings, inner_w, p);
                 }
                 let scope_a = if n.identity_a.span.is_empty() { "Full Trace".to_string() } else { n.identity_a.span.clone() };
                 let scope_b = if n.identity_b.span.is_empty() { "Full Trace".to_string() } else { n.identity_b.span.clone() };
                 wrap_label(
                     ui,
-                    &format!("Baseline: {name_a} · Scope {scope_a}    |    Candidate: {name_b} · Scope {scope_b}"),
-                    UI_PX,
-                    hex(0x9A9A9A),
+                    &format!("Baseline: {name_a} · Scope {scope_a}   |   Candidate: {name_b} · Scope {scope_b}"),
+                    small,
+                    p.muted,
                     inner_w,
                     [0.0; 4],
                 );
@@ -1422,8 +1353,8 @@ impl CompareDialog {
                     wrap_label(
                         ui,
                         "Showing engineering-significant deltas only (small changes omitted)",
-                        10.0,
-                        hex(0x7A8690),
+                        small,
+                        p.muted,
                         inner_w,
                         [0.0; 4],
                     );
@@ -1433,197 +1364,53 @@ impl CompareDialog {
     }
 }
 
-/// `_dec_comparability`: amber banner with the shape warnings.
-fn comparability_ui(ui: &mut egui::Ui, warnings: &[String], w: f32) {
-    let fg = hex(0xE8C9A0);
-    let tw = w - 3.0 - 16.0;
-    // Qt sizes the title line from the ⚠ glyph's fallback (emoji) font: 19 px.
-    const TITLE_H: f32 = 19.0;
-    let title = qt_layout_f(ui, "⚠ Traces may not be directly comparable", crate::fonts::bold(UI_PX), fg, tw, 0.0);
-    let bullets: Vec<_> = warnings
-        .iter()
-        .map(|t| qt_layout(ui, &format!("• {t}"), UI_PX, fg, tw - 5.0, 0.0))
-        .collect();
-    let h = 4.0 + TITLE_H + bullets.iter().map(|g| 2.0 + g.size().y).sum::<f32>() + 4.0;
+/// Why the traces may not be comparable.
+fn comparability_ui(ui: &mut egui::Ui, warnings: &[String], w: f32, p: &Pal) {
+    let px = upx(ui);
+    let bg = p.tk.wash(p.tk.sem_warn);
+    let (fg, tw) = (readable_on(bg, p.text, 4.5), w - 24.0);
+    let title = qt_layout_f(ui, "⚠ Traces may not be directly comparable", semi(px), readable_on(bg, p.tk.sem_warn, 4.5), tw, 0.0);
+    let bullets: Vec<_> = warnings.iter().map(|t| qt_layout(ui, &format!("• {t}"), px, fg, tw - 5.0, 0.0)).collect();
+    let h = 9.0 + title.size().y + bullets.iter().map(|g| 3.0 + g.size().y).sum::<f32>() + 9.0;
     let (r, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     let pa = ui.painter();
-    pa.rect_filled(r, 3.0, Color32::from_rgba_unmultiplied(200, 122, 18, 46));
-    pa.rect_filled(Rect::from_min_size(r.min, Vec2::new(3.0, h)), 0.0, hex(0xC87A12));
-    let mut y = r.top() + 4.0;
-    let x = r.left() + 3.0 + 8.0;
-    // ⚠ title: QLabel's automatic indent; bullets sit 1 px in.
-    let ty = y - qt_text_dy(ui, UI_PX);
-    pa.galley(Pos2::new(x + 2.0, ty), title, fg);
-    y += TITLE_H;
-    for g in bullets {
-        y += 2.0;
+    pa.rect(r, R_MD, bg, Stroke::new(1.0, p.tk.wash_border(p.tk.sem_warn)), StrokeKind::Inside);
+    let mut at = r.min + Vec2::new(12.0, 9.0 - qt_text_dy(ui, px));
+    for g in std::iter::once(title).chain(bullets) {
         let gh = g.size().y;
-        pa.galley(Pos2::new(x + 1.0, y - qt_text_dy(ui, UI_PX)), g, fg);
-        y += gh;
+        pa.galley(at, g, fg);
+        at.y += gh + 3.0;
     }
 }
 
-/// `_pagenote`: grey 11 px note, `padding: 2px 8px 0`.
-fn page_note(ui: &mut egui::Ui, text: &str) {
-    let w = ui.available_width();
-    wrap_label(ui, text, UI_PX, hex(0x8A8A8A), w, [2.0, 8.0, 0.0, 8.0]);
+/// The buttons at the bottom; the first one is at the left.
+const FOOT: [&str; 6] = ["Export HTML", "Ask AI about this", "Close", "Validate experiment…", "Score vs baseline", "Save baseline"];
+
+/// The height of the buttons at the bottom: two rows where one is too narrow.
+fn foot_h(ui: &egui::Ui, w: f32) -> f32 {
+    let px = upx(ui);
+    let need = FOOT.iter().map(|s| btn_w(ui, px, s) + 8.0).sum::<f32>() + 6.0;
+    let h = control_h(px) + 4.0;
+    if need > w { 2.0 * h + 4.0 } else { h }
 }
 
-/// Flat outlined footer button (`_compare_btn_css` / `_primary_css`).
-fn flat_button(
-    ui: &mut egui::Ui,
-    r: Rect,
-    label: &str,
-    enabled: bool,
-    primary: bool,
-    p: &Pal,
-    html_icon: bool,
-) -> egui::Response {
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let id = ui.scope_id().with(("cmp_btn", label));
-    let resp = ui.interact(r, id, sense);
-    let pa = ui.painter();
-    if enabled && resp.hovered() {
-        pa.rect_filled(r, 6.0, Color32::from_rgba_unmultiplied(127, 127, 127, 31));
-    }
-    let blue = hex(0x4A9EFF);
-    let border = if primary { blue } else { p.brd };
-    pa.rect_stroke(r, 6.0, Stroke::new(1.0, border), StrokeKind::Inside);
-    let color = if !enabled {
-        p.muted
-    } else if primary {
-        blue
-    } else {
-        p.ink
-    };
-    let f = if primary { crate::fonts::semibold(UI_PX) } else { font(UI_PX) };
-    // QSS `padding: 4px 12px` + 1 px border: text centred in the content box.
-    let content = r.shrink2(Vec2::new(13.0, 5.0));
-    if html_icon {
-        // `<rect x=2.5 y=2 w=11 h=12 rx=1/>` + `</>` chevrons, #9E9E9E 1.2 px.
-        let tw = text_w(ui, label, UI_PX);
-        // Qt's icon + text group: icon, then the text 18 px further on.
-        let x0 = r.center().x - (16.0 + 4.0 + tw) / 2.0 - 1.0;
-        let o = Pos2::new(x0, r.center().y - 8.0);
-        let ic = hex(0x9E9E9E);
-        let s = Stroke::new(1.2, ic);
-        pa.rect_stroke(
-            Rect::from_min_size(o + Vec2::new(2.5, 2.0), Vec2::new(11.0, 12.0)),
-            1.0,
-            s,
-            StrokeKind::Middle,
-        );
-        pa.line(vec![o + Vec2::new(5.5, 6.5), o + Vec2::new(3.5, 8.5), o + Vec2::new(5.5, 10.5)], s);
-        pa.line(vec![o + Vec2::new(10.5, 6.5), o + Vec2::new(12.5, 8.5), o + Vec2::new(10.5, 10.5)], s);
-        qt_text(ui, pa, x0 + 18.0, content.translate(Vec2::new(0.0, 1.0)), egui::Align::Min, label, f, color);
-    } else {
-        qt_text(ui, pa, content.center().x, content, egui::Align::Center, label, f, color);
-    }
-    resp
+/// A note under a table.
+fn page_note(ui: &mut egui::Ui, text: &str, p: &Pal) {
+    let (w, px) = (ui.available_width(), (upx(ui) * 0.92).round());
+    wrap_label(ui, text, px, p.muted, w, [2.0, 4.0, 4.0, 2.0]);
 }
 
-/// `QPushButton::sizeHint` width for the compare QSS: text width rounded
-/// up + 2 × 12 px padding + 2 × 1 px border (weight 600 for the default button).
-fn qt_button_w(ui: &egui::Ui, label: &str, primary: bool) -> f32 {
-    let f = if primary { crate::fonts::semibold(UI_PX) } else { font(UI_PX) };
-    ui.painter().layout_no_wrap(label.to_string(), f, Color32::WHITE).size().x.ceil() + 26.0
-}
-
-/// Qt-styled `QComboBox` (theme QSS: combo_bg, control border, radius 6,
-/// `padding:4px 8px`) with a popup list. Returns the newly picked index.
-fn qt_combo(ui: &mut egui::Ui, id: &str, r: Rect, items: &[String], sel: usize, p: &Pal) -> Option<usize> {
-    let resp = ui.interact(r, ui.scope_id().with(id), Sense::click());
-    let popup_id = egui::Popup::default_response_id(&resp);
-    let is_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
-    let pa = ui.painter();
-    pa.rect(
-        r.shrink(0.5),
-        6.0,
-        p.combo_bg,
-        Stroke::new(1.0, if is_open || resp.has_focus() { p.focus } else { p.ctrl }),
-        StrokeKind::Middle,
-    );
-    let text = items.get(sel).map(|s| s.as_str()).unwrap_or("");
-    // Text from x+9 up to the 20 px drop-down area (Qt's font is narrower,
-    // so the content-sized Migrations combos must not elide here).
-    let shown = elide(ui, text, UI_PX, r.width() - 9.0 - 20.0);
-    pa.text(Pos2::new(r.left() + 9.0, r.center().y), Align2::LEFT_CENTER, &shown, font(UI_PX), p.text);
-    // Fusion drop-down sub-control: 1 px divider 16 px in from the right,
-    // a sunken 2 px right/bottom edge and a small filled arrow.
-    let (div_c, edge_in, edge_out, arrow_c) = if p.dark {
-        (hex(0x343434), hex(0x1E1E1E), hex(0x0F0F0F), hex(0xA1A6AB))
-    } else {
-        (hex(0xFFFFFF), hex(0xA3A3A3), hex(0x525252), hex(0x6A7079))
-    };
-    let (l, t, rt, b) = (r.left(), r.top(), r.right(), r.bottom());
-    let px = |x0: f32, y0: f32, x1: f32, y1: f32, c: Color32| {
-        pa.rect_filled(Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)), 0.0, c);
-    };
-    let _ = l;
-    px(rt - 16.0, t + 2.0, rt - 15.0, b - 3.0, div_c);
-    px(rt - 3.0, t + 2.0, rt - 2.0, b - 2.0, edge_in);
-    px(rt - 16.0, b - 3.0, rt - 2.0, b - 2.0, edge_in);
-    px(rt - 2.0, t + 1.0, rt - 1.0, b - 1.0, edge_out);
-    px(rt - 17.0, b - 2.0, rt - 1.0, b - 1.0, edge_out);
-    pa.add(egui::Shape::convex_polygon(
-        vec![
-            Pos2::new(rt - 13.0, t + 14.0),
-            Pos2::new(rt - 5.0, t + 14.0),
-            Pos2::new(rt - 9.0, t + 18.0),
-        ],
-        arrow_c,
-        Stroke::NONE,
-    ));
-    let mut out = None;
-    egui::Popup::menu(&resp).width(r.width()).show(|ui| {
-        ui.set_min_width(r.width() - 8.0);
-        for (i, it) in items.iter().enumerate() {
-            if ui
-                .add(egui::Button::selectable(i == sel, egui::RichText::new(it).size(UI_PX)))
-                .clicked()
-                && i != sel
-            {
-                out = Some(i);
-            }
-        }
-    });
-    out
-}
-
-/// `QLineEdit` search box (`Search <title>` placeholder). Returns true when
-/// the text changed.
+/// The search box over a table. Returns true when the text changed.
 fn search_field(ui: &mut egui::Ui, text: &mut String, hint: &str, id: (&str, usize), p: &Pal) -> bool {
-    let w = ui.available_width();
-    let (r, _) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::hover());
-    let te_id = egui::Id::unique(id);
-    let focused = ui.memory(|m| m.has_focus(te_id));
-    ui.painter().rect(
-        r.shrink(0.5),
-        6.0,
-        p.input_bg,
-        Stroke::new(1.0, if focused { p.focus } else { p.ctrl }),
-        StrokeKind::Middle,
-    );
-    let row_h = ui.fonts_mut(|f| f.row_height(&font(UI_PX)));
-    // QLineEdit: 1 px border + 8 px QSS padding + 2 px text margin.
-    let inner = Rect::from_center_size(r.center(), Vec2::new(r.width() - 22.0, row_h));
-    let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-    let out = cui.add(
-        egui::TextEdit::singleline(text)
-            .id(te_id)
-            .frame(egui::Frame::NONE)
-            .hint_text(egui::RichText::new(hint).color(p.muted).size(UI_PX))
-            .font(font(UI_PX))
-            .text_color(p.text)
-            .desired_width(r.width() - 22.0),
-    );
-    out.changed()
+    let px = upx(ui);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().min(380.0), control_h(px)), Sense::hover());
+    crate::form::search_at(ui, &p.tk, px, r, egui::Id::unique(id), text, hint).changed()
 }
 
 /// Qt QSS scroll bars for the ScrollAreas below: egui keeps the interaction
 /// (a 10 px bar, no margins) but draws it in the track colour; the handle
 /// is then painted by [`qt_scroll_bars`].
-fn qt_scroll_style(ui: &mut egui::Ui, p: &Pal) {
+fn qt_scroll_style(ui: &mut egui::Ui) {
     let sc = &mut ui.spacing_mut().scroll;
     sc.floating = false;
     sc.bar_width = 10.0;
@@ -1632,9 +1419,9 @@ fn qt_scroll_style(ui: &mut egui::Ui, p: &Pal) {
     sc.handle_min_length = 20.0;
     sc.foreground_color = false;
     let v = ui.visuals_mut();
-    v.extreme_bg_color = p.sb_bg;
+    v.extreme_bg_color = Color32::TRANSPARENT;
     for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
-        w.bg_fill = p.sb_bg;
+        w.bg_fill = Color32::TRANSPARENT;
         w.corner_radius = egui::CornerRadius::ZERO;
     }
 }
@@ -1660,8 +1447,7 @@ fn qt_scroll_bars<R>(ui: &egui::Ui, out: &egui::scroll_area::ScrollAreaOutput<R>
         } else {
             Rect::from_min_max(Pos2::new(vp.left(), vp.bottom()), Pos2::new(vp.right(), vp.bottom() + 10.0))
         };
-        pa.rect_filled(track, 0.0, p.sb_bg);
-        let inner = track.shrink(1.0);
+        let inner = track.shrink(2.0);
         let (len, view, content, o) = if d == 1 {
             (inner.height(), vp.height(), cs.y, off.y)
         } else {
@@ -1683,14 +1469,18 @@ fn qt_scroll_bars<R>(ui: &egui::Ui, out: &egui::scroll_area::ScrollAreaOutput<R>
             Rect::from_min_size(Pos2::new(inner.left() + pos, inner.top()), Vec2::new(hl, inner.height()))
         };
         let hot = hover.is_some_and(|h| handle.contains(h));
-        pa.rect_filled(handle, 4.0, if hot { p.sb_handle_hov } else { p.sb_handle });
+        pa.rect_filled(handle, 3.0, if hot { p.sb_handle_hov } else { p.sb_handle });
     }
 }
+
+/// Beside the text of a cell.
+const CELL_PAD: f32 = 10.0;
 
 /// Column widths: Stretch divides the viewport; the Migrations table sizes
 /// to contents (header + indicator, widest cell) and stretches the last.
 fn column_widths(ui: &egui::Ui, t: &Table, width: f32) -> Vec<f32> {
     let n = t.headers.len().max(1);
+    let px = upx(ui);
     let inner = width - 2.0;
     if !t.wide || t.headers.is_empty() {
         // QHeaderView::Stretch: equal whole-pixel sections, the leftover
@@ -1706,12 +1496,12 @@ fn column_widths(ui: &egui::Ui, t: &Table, width: f32) -> Vec<f32> {
         .headers
         .iter()
         // QHeaderView::sectionSizeHint (text + padding + sort indicator).
-        .map(|h| text_w(ui, h, UI_PX) + 38.5)
+        .map(|h| adv(ui, h, &semi(px)).ceil() + 38.0)
         .collect();
     for row in &t.cells {
         for (ci, (txt, _)) in row.iter().enumerate().take(n) {
             // sizeHintForColumn: text + item margins.
-            v[ci] = v[ci].max(text_w(ui, txt, UI_PX) + 15.5);
+            v[ci] = v[ci].max(text_w(ui, txt, px).ceil() + 2.0 * CELL_PAD + 1.0);
         }
     }
     let sum: f32 = v.iter().sum();
@@ -1733,34 +1523,28 @@ fn table_min_width(ui: &egui::Ui, t: &Table) -> f32 {
 fn table_ui(ui: &mut egui::Ui, t: &mut Table, mode: TMode, p: &Pal, id: &str) {
     let width = ui.available_width().max(table_min_width(ui, t));
     let n_rows = t.visible.len();
-    let row_h = if mode == TMode::Fit { ROW_FIT_H } else { ROW_H };
+    let px = upx(ui);
+    let (hdr_h, row_h) = (row_h(px) + 3.0, row_h(px));
     let height = match mode {
-        // `_fit_compare_embedded_table`: header (27 = 26 + 1 px border) +
-        // rows + frame (2) + 2; empty: max(header + 8, 28).
-        TMode::Fit => {
-            if n_rows == 0 {
-                (HDR_H - 1.0 + 8.0).max(28.0)
-            } else {
-                HDR_H - 1.0 + n_rows as f32 * row_h + 2.0 + 2.0
-            }
-        }
-        TMode::Fixed => FIXED_TABLE_H,
+        // As high as its rows; without any, it says so.
+        TMode::Fit => hdr_h + n_rows.max(1) as f32 * row_h + 1.0,
+        TMode::Fixed => FIXED_TABLE_H.min(hdr_h + n_rows.max(1) as f32 * row_h + 1.0),
         TMode::Fill(h) => h,
     };
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     // A Fill table whose rows overflow gets a Qt scroll bar inside the frame,
     // beside header and body (the columns stretch over the rest).
-    let body_h = height - HDR_H - 1.0;
+    let body_h = height - hdr_h - 1.0;
     let content_h = n_rows as f32 * row_h;
     let sb_w = if matches!(mode, TMode::Fill(_)) && content_h > body_h + 0.5 { 10.0 } else { 0.0 };
     let cols = column_widths(ui, t, width - sb_w);
     let pa = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-    pa.rect_filled(rect, 6.0, p.win_base);
+    pa.rect_filled(rect, R_MD, p.win_base);
     // Header: 26 px band + 1 px separator under the 1 px frame.
-    let hdr = Rect::from_min_size(rect.min + Vec2::splat(1.0), Vec2::new(width - 2.0 - sb_w, HDR_H - 2.0));
+    let hdr = Rect::from_min_size(rect.min + Vec2::splat(1.0), Vec2::new(width - 2.0 - sb_w, hdr_h - 2.0));
     pa.rect_filled(
         hdr,
-        egui::CornerRadius { nw: 5, ne: if sb_w > 0.0 { 0 } else { 5 }, sw: 0, se: 0 },
+        egui::CornerRadius { nw: 6, ne: if sb_w > 0.0 { 0 } else { 6 }, sw: 0, se: 0 },
         p.mid,
     );
     pa.hline(hdr.x_range(), hdr.bottom() + 0.5, Stroke::new(1.0, p.sep));
@@ -1771,17 +1555,15 @@ fn table_ui(ui: &mut egui::Ui, t: &mut Table, mode: TMode, p: &Pal, id: &str) {
         let cr = Rect::from_min_size(Pos2::new(x, hdr.top()), Vec2::new(cw, hdr.height()));
         let resp = ui.interact(cr, ui.scope_id().with((id, "hdr", ci)), Sense::click());
         let arrow = t.sort_col == Some(ci);
-        let avail = cw - 12.0 - if arrow { 16.0 } else { 0.0 };
-        let label = elide(ui, h, UI_PX, avail.max(8.0));
-        pa.text(Pos2::new(cr.center().x, cr.top() + CELL_TEXT_DY), Align2::CENTER_CENTER, &label, font(UI_PX), p.text);
+        let avail = cw - 2.0 * CELL_PAD - if arrow { 14.0 } else { 0.0 };
+        let label = elide_f(ui, h, semi(px), avail.max(8.0));
+        // It stands over the text of its column.
+        let left = ci < t.left_cols;
+        let ink = if resp.hovered() { p.text } else { p.muted };
+        let said = if left { qt_text(ui, &pa, cr.left() + CELL_PAD, cr, egui::Align::Min, &label, semi(px), ink) } else { qt_text(ui, &pa, cr.right() - CELL_PAD, cr, egui::Align::Max, &label, semi(px), ink) };
         if arrow {
-            let c = Pos2::new(cr.right() - 10.0, cr.center().y);
-            let pts = if t.desc {
-                vec![c + Vec2::new(-4.0, -2.0), c + Vec2::new(4.0, -2.0), c + Vec2::new(0.0, 2.5)]
-            } else {
-                vec![c + Vec2::new(-4.0, 2.5), c + Vec2::new(4.0, 2.5), c + Vec2::new(0.0, -2.0)]
-            };
-            pa.add(egui::Shape::convex_polygon(pts, p.text, Stroke::NONE));
+            let x = if left { said.right() + 9.0 } else { said.left() - 9.0 };
+            crate::notebook_dialog::chevron(&pa, Pos2::new(x, cr.center().y), 8.0, if t.desc { 0.0 } else { 0.5 }, p.accent);
         }
         if resp.clicked() {
             hdr_click = Some(ci);
@@ -1804,26 +1586,25 @@ fn table_ui(ui: &mut egui::Ui, t: &mut Table, mode: TMode, p: &Pal, id: &str) {
         for vi in first..last {
             let di = t.visible[vi];
             let y = origin.y + vi as f32 * row_h;
+            if vi % 2 == 1 {
+                pa.rect_filled(Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(cols.iter().sum(), row_h)), 0.0, mix(p.win_base, p.mid, 0.6));
+            }
             let mut x = origin.x;
             for (ci, cw) in cols.iter().enumerate() {
                 let cr = Rect::from_min_size(Pos2::new(x, y), Vec2::new(*cw, row_h));
                 let txt = t.cells[di].get(ci).map(|c| c.0.clone()).unwrap_or_default();
                 let selected = t.sel == Some((di, ci));
                 if selected {
-                    pa.rect_filled(cr, 0.0, p.accent);
+                    pa.rect_filled(cr, 0.0, p.tk.selected);
                 }
-                let color = if selected { Color32::WHITE } else { p.text };
+                let color = if selected { p.tk.on_selected } else { p.text };
                 let left = ci < t.left_cols;
-                let shown = elide(ui, &txt, UI_PX, cw - 15.0);
-                // Qt draws item text at a fixed offset from the row top (same
-                // in 27 and 30 px rows), not centred.
-                let ty = cr.top() + CELL_TEXT_DY;
+                let shown = elide(ui, &txt, px, cw - 2.0 * CELL_PAD);
                 if left {
-                    pa.text(Pos2::new(cr.left() + 7.0, ty), Align2::LEFT_CENTER, &shown, font(UI_PX), color);
+                    qt_text(ui, &pa, cr.left() + CELL_PAD, cr, egui::Align::Min, &shown, font(px), color);
                 } else {
-                    pa.text(Pos2::new(cr.right() - 8.0, ty), Align2::RIGHT_CENTER, &shown, font(UI_PX), color);
+                    qt_text(ui, &pa, cr.right() - CELL_PAD, cr, egui::Align::Max, &shown, font(px), color);
                 }
-                pa.vline(cr.right() - 0.5, cr.y_range(), Stroke::new(1.0, p.sep));
                 let resp = ui.interact(cr.intersect(clip), ui.scope_id().with((id, "cell", di, ci)), Sense::click());
                 if resp.clicked() {
                     clicked = Some((di, ci));
@@ -1833,12 +1614,17 @@ fn table_ui(ui: &mut egui::Ui, t: &mut Table, mode: TMode, p: &Pal, id: &str) {
                 }
                 x += cw;
             }
-            pa.hline(origin.x..=x, y + row_h - 0.5, Stroke::new(1.0, p.sep));
+            if vi + 1 < t.visible.len() {
+                pa.hline(origin.x..=x, y + row_h - 0.5, Stroke::new(1.0, mix(p.win_base, p.sep, 0.6)));
+            }
         }
         if let Some(c) = clicked {
             t.sel = Some(c);
         }
     };
+    if n_rows == 0 {
+        qt_text(ui, &pa, body.left() + CELL_PAD, body, egui::Align::Min, "Nothing to show", font(px), p.muted);
+    }
     match mode {
         TMode::Fit => {
             let clip = body.intersect(ui.clip_rect());
@@ -1856,7 +1642,7 @@ fn table_ui(ui: &mut egui::Ui, t: &mut Table, mode: TMode, p: &Pal, id: &str) {
                     Pos2::new(rect.right() - 1.0 - sb_w, rect.top() + 1.0),
                     Pos2::new(rect.right() - 1.0, rect.bottom() - 1.0),
                 );
-                let inner = track.shrink(1.0);
+                let inner = track.shrink(2.0);
                 let len = inner.height();
                 let hl = (len * view / content_h).max(18.0).min(len);
                 let pos_of = |o: f32| (len - hl) * if max_off > 0.0 { (o / max_off).clamp(0.0, 1.0) } else { 0.0 };
@@ -1885,9 +1671,8 @@ fn table_ui(ui: &mut egui::Ui, t: &mut Table, mode: TMode, p: &Pal, id: &str) {
                 }
                 let shown = set_off.unwrap_or(off);
                 let handle = Rect::from_min_size(Pos2::new(inner.left(), inner.top() + pos_of(shown)), Vec2::new(inner.width(), hl));
-                pa.rect_filled(track, 0.0, p.sb_bg);
                 let hot = resp.hovered() && ui.ctx().pointer_hover_pos().is_some_and(|h| handle.contains(h));
-                pa.rect_filled(handle, 4.0, if hot || t.drag.is_some() { p.sb_handle_hov } else { p.sb_handle });
+                pa.rect_filled(handle, 3.0, if hot || t.drag.is_some() { p.sb_handle_hov } else { p.sb_handle });
             }
             let mut area = egui::ScrollArea::vertical()
                 .id_salt((id, "scroll"))
@@ -1904,7 +1689,7 @@ fn table_ui(ui: &mut egui::Ui, t: &mut Table, mode: TMode, p: &Pal, id: &str) {
             t.scroll_y = out.state.clamped_offset().y;
         }
     }
-    pa.rect_stroke(rect.shrink(0.5), 6.0, Stroke::new(1.0, p.ctrl), StrokeKind::Middle);
+    pa.rect_stroke(rect, R_MD, Stroke::new(1.0, p.sep), StrokeKind::Inside);
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1922,53 +1707,54 @@ fn chart_ui(ui: &mut egui::Ui, kind: ChartKind, title: &str, unit: &str, rows: &
     }
     let util = kind == ChartKind::Util;
     let n = rows.len() as f32;
-    let h = if util { 26.0 + n * 32.0 + 8.0 } else { 44.0 + n * 22.0 + 8.0 };
+    let px = upx(ui);
+    let line = label_h(ui, px);
+    let (row_step, bar) = if util { (2.0 * line + 8.0, 8.0) } else { (line + 8.0, 10.0) };
+    let header_h = 10.0 + line + if util { 6.0 } else { line + 8.0 };
+    let h = header_h + n * row_step + 8.0;
     let w = ui.available_width();
     let (r, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     let pa = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+    pa.rect(r, R_LG, p.win_base, Stroke::new(1.0, p.sep), StrokeKind::Inside);
     let o = r.min;
     let ink = p.text;
-    let muted = Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 170);
-    let (base, cand) = if p.dark {
-        (hex(0x60A5FA), hex(0xFBBF24))
-    } else {
-        (hex(0x2563EB), hex(0xB45309))
-    };
-    let pad = 8.0;
-    let label_w = if util { 78.0 } else { 96.0 };
-    let right_w = if util { 52.0 } else { 88.0 };
+    let muted = p.muted;
+    let (base, cand) = trace_colors(&p.tk, p.win_base);
+    let pad = 14.0;
+    let label_w = 11.0 * px;
+    let right_w = if util { 5.0 * px } else { 8.0 * px };
     let plot_x = pad + label_w;
     let plot_w = (w - plot_x - right_w - pad).max(40.0);
-    let header_h = if util { 22.0 } else { 40.0 };
-    let f = font(UI_PX);
+    let f = font(px);
     let title = match kind {
         ChartKind::Util => title,
         ChartKind::Summary => "Summary changes",
         ChartKind::Heatmap => "Migration Δ",
         ChartKind::P99 => "Response P99 change",
     };
-    // drawText(pad, 16, title): baseline at y = 16.
-    pa.text(o + Vec2::new(pad, 16.0 - 10.5), Align2::LEFT_TOP, title, f.clone(), ink);
+    let mid_of_title = 10.0 + line / 2.0;
+    pa.text(o + Vec2::new(pad, mid_of_title), Align2::LEFT_CENTER, title, semi(px), ink);
     let right_label = |text: &str| {
-        pa.text(o + Vec2::new(w - pad, 10.0), Align2::RIGHT_CENTER, text, f.clone(), muted);
+        pa.text(o + Vec2::new(w - pad, mid_of_title), Align2::RIGHT_CENTER, text, f.clone(), muted);
     };
     let left_vc = |x: f32, y: f32, hh: f32, text: &str, c: Color32| {
         pa.text(o + Vec2::new(x, y + hh / 2.0), Align2::LEFT_CENTER, text, f.clone(), c);
     };
-    let trunc = |s: &str, nmax: usize| s.chars().take(nmax).collect::<String>();
+    let name = |s: &str| elide(ui, s, px, label_w - 8.0);
     if util {
         right_label("Baseline A · Candidate B");
         let max_v = rows.iter().map(|r| r.a.max(r.b)).fold(f64::NEG_INFINITY, f64::max).max(1.0);
         for (i, row) in rows.iter().enumerate() {
-            let y = header_h + 4.0 + i as f32 * 32.0;
-            left_vc(pad, y, 28.0, &trunc(&row.label, 18), ink);
+            let y = header_h + i as f32 * row_step;
+            left_vc(pad, y, row_step - 4.0, &name(&row.label), ink);
             let a_v = row.a.max(0.0);
             let b_v = row.b.max(0.0);
             let bw = |v: f64| ((plot_w as f64 * v / max_v) as f32).max(2.0);
-            pa.rect_filled(Rect::from_min_size(o + Vec2::new(plot_x, y + 2.0), Vec2::new(bw(a_v), 10.0)), 5.0, base);
-            pa.rect_filled(Rect::from_min_size(o + Vec2::new(plot_x, y + 14.0), Vec2::new(bw(b_v), 10.0)), 5.0, cand);
-            left_vc(plot_x + plot_w + 6.0, y, 12.0, &format!("{}{unit}", py_fmt1(a_v)), base);
-            left_vc(plot_x + plot_w + 6.0, y + 12.0, 12.0, &format!("{}{unit}", py_fmt1(b_v)), cand);
+            for (k, (v, c)) in [(a_v, base), (b_v, cand)].into_iter().enumerate() {
+                let y = y + k as f32 * line;
+                pa.rect_filled(Rect::from_min_size(o + Vec2::new(plot_x, y + (line - bar) / 2.0), Vec2::new(bw(v), bar)), bar / 2.0, c);
+                left_vc(plot_x + plot_w + 8.0, y, line, &format!("{}{unit}", py_fmt1(v)), c);
+            }
         }
     } else {
         right_label(if kind == ChartKind::Heatmap { "Δ = A − B" } else { "Candidate B − Baseline A" });
@@ -1982,18 +1768,19 @@ fn chart_ui(ui: &mut egui::Ui, kind: ChartKind, title: &str, unit: &str, rows: &
         }
         let mid = plot_x + plot_w / 2.0;
         let half = plot_w / 2.0;
-        left_vc(plot_x, 22.0, 14.0, "Negative Δ", base);
-        pa.text(o + Vec2::new(plot_x + plot_w, 29.0), Align2::RIGHT_CENTER, "Positive Δ", f.clone(), cand);
+        let y = 10.0 + line + 2.0;
+        left_vc(plot_x, y, line, "Negative Δ", base);
+        pa.text(o + Vec2::new(plot_x + plot_w, y + line / 2.0), Align2::RIGHT_CENTER, "Positive Δ", f.clone(), cand);
         let mx = o.x + mid.floor() + 0.5;
-        pa.vline(mx, (o.y + header_h)..=(o.y + h - 6.0), Stroke::new(1.0, hex(0x888888)));
+        pa.vline(mx, (o.y + header_h)..=(o.y + h - 6.0), Stroke::new(1.0, p.tk.control_border));
         for (i, row) in rows.iter().enumerate() {
-            let y = header_h + 4.0 + i as f32 * 22.0;
-            left_vc(pad, y, 18.0, &trunc(&row.label, 16), ink);
+            let y = header_h + i as f32 * row_step;
+            left_vc(pad, y, row_step, &name(&row.label), ink);
             let c = if row.cand.is_some() { row.cand.unwrap_or(0.0) } else { row.delta };
             let bar_w = (c.abs() / max_v) as f32 * half;
             let color = if c > 0.0 { cand } else { base };
             let x = if c >= 0.0 { mid } else { mid - bar_w };
-            pa.rect_filled(Rect::from_min_size(o + Vec2::new(x, y + 3.0), Vec2::new(bar_w.max(2.0), 10.0)), 5.0, color);
+            pa.rect_filled(Rect::from_min_size(o + Vec2::new(x, y + (row_step - bar) / 2.0), Vec2::new(bar_w.max(2.0), bar)), bar / 2.0, color);
             let mut change = row.change.clone();
             if change.is_empty() && kind == ChartKind::Heatmap {
                 let d = row.delta;
@@ -2003,7 +1790,7 @@ fn chart_ui(ui: &mut egui::Ui, kind: ChartKind, title: &str, unit: &str, rows: &
                     "0".into()
                 };
             }
-            left_vc(plot_x + plot_w + 6.0, y, 18.0, &change, color);
+            left_vc(plot_x + plot_w + 8.0, y, row_step, &change, color);
         }
     }
 }

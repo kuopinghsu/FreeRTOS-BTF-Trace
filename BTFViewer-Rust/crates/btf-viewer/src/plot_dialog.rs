@@ -4,14 +4,39 @@
 //! Drawing goes through [`Canvas`] so the same code paints the egui widget
 //! and writes the SVG export (`_export_svg` renders the content widget).
 
-use crate::theme::{hex, with_alpha, Tokens};
+use crate::notebook_dialog::{btn_w, combo_w, qbtn_at, qcombo_at, qprimary_at, reg, text_at};
+use crate::theme::{control_h, hex, readable_on, with_alpha, Tokens, R_MD};
 use btf_core::plot::{self, hist, misc, Payload, PlotColor, PlotData, PlotRequest};
 use btf_core::stats::StatsCtx;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 
-/// Qt `QFont().setPointSize(7)` axis labels and `8` for hover tips.
-const SF: f32 = 7.5;
-const TF: f32 = 8.5;
+/// The size of the texts on the axes, and in the hover tip.
+const SF: f32 = 11.0;
+const TF: f32 = 12.0;
+/// Around the content of the window, and the splitter between its charts.
+const MARGIN: f32 = 16.0;
+const HANDLE_H: f32 = 13.0;
+
+/// The colours of a chart.
+struct Look {
+    bg: Color32,
+    grid: Color32,
+    txt: Color32,
+    axis: Color32,
+    /// One and the other hint in a chart: the pointer, the running total.
+    accent: Color32,
+    band: Color32,
+}
+
+fn look(dark: bool) -> Look {
+    let tk = crate::theme::tokens(dark);
+    Look { bg: tk.win_base, grid: tk.sep, txt: tk.fg_dim, axis: tk.control_border, accent: tk.accent_ui, band: with_alpha(ref_color(0xCE93D8, tk.win_base), 34) }
+}
+
+/// The colour of a line at a statistic, to be read on `bg`.
+fn ref_color(rgb: u32, bg: Color32) -> Color32 {
+    readable_on(bg, hex(rgb), 3.6)
+}
 
 /// What the dialog asks the main window to do.
 pub enum PlotEvent {
@@ -210,23 +235,11 @@ impl PlotDialog {
         let mut open = true;
         let id = egui::Id::unique("metrics_plot_dialog");
         crate::win::activate(ctx, egui::Order::Middle, id, false);
-        let mut win = egui::Window::new(egui::RichText::new(&title).strong())
-            .id(id)
-            .open(&mut open)
-            // Qt dialogs appear and close without fading (and Export PNG
-            // must never grab a half-transparent frame).
-            .fade_in(false)
-            .fade_out(false)
-            .collapsible(false)
-            .resizable(true)
-            .default_size([820.0, 620.0])
-            .min_size([500.0, 400.0]);
+        let mut win = crate::win::framed(ctx, id, "Metrics plot", tk.win_bg)
+            .default_size(crate::win::fit(ctx, Vec2::new(900.0, 700.0)))
+            .min_size(crate::win::fit(ctx, Vec2::new(600.0, 480.0)));
         if self.reposition {
-            let sr = ctx.content_rect();
-            let size = Vec2::new(
-                820.0f32.min(sr.width() - 64.0).max(500.0),
-                620.0f32.min(sr.height() - 64.0).max(420.0),
-            );
+            let size = crate::win::fit(ctx, Vec2::new(900.0, 700.0));
             win = crate::win::opening(ctx, egui::Order::Middle, id, "Metrics plot", None, size).apply(win);
             self.reposition = false;
             ctx.request_repaint();
@@ -234,7 +247,19 @@ impl PlotDialog {
         let mut close_clicked = crate::win::esc(ctx, id);
         let mut tab_click: Option<String> = None;
         win.show(ctx, |ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let c = crate::win::title(ui, &title, &mut open);
+            ui.allocate_rect(c, Sense::hover());
+            let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(c.shrink2(Vec2::new(MARGIN, 14.0))));
+            ui.style_mut().override_text_style = None;
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
+            let px = crate::fonts::px(ui);
+            let btn_h = control_h(px);
+            let button = |ui: &mut egui::Ui, s: &str, enabled: bool, main: bool| {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(btn_w(ui, px, s) + if main { 4.0 } else { 0.0 }, btn_h), Sense::hover());
+                let id = ui.scope_id().with(("plot_button", s));
+                if main { qprimary_at(ui, tk, px, r, s, enabled, id) } else { qbtn_at(ui, tk, px, r, s, enabled, id) }
+            };
             let d_kind = self
                 .data
                 .as_ref()
@@ -244,32 +269,29 @@ impl PlotDialog {
                 ui.horizontal(|ui| {
                     ui.label("Representation");
                     let format = self.tag_prefs.as_ref().map_or("", |p| &p.format);
-                    let r = crate::tag_menu::button(ui, &format!("{} ▾", misc::tag_format_label(format)));
+                    let r = crate::tag_menu::button(ui, &misc::tag_format_label(format));
                     if r.clicked() {
                         ev.push(PlotEvent::TagMenu { channel: self.req.mk.clone(), at: r.rect.left_bottom() });
                     }
                 });
             }
             if let Some(tabs) = plot::tabs(&d_kind) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for (k, label) in tabs {
-                        if tab_button(ui, tk, label, *k == d_kind)
-                            .on_hover_text(format!("Show the {label} distribution"))
-                            .clicked()
-                        {
-                            tab_click = Some(k.to_string());
-                        }
-                    }
-                });
+                let names: Vec<&str> = tabs.iter().map(|t| t.1).collect();
+                let w = crate::form::segmented_w(ui, px, &names).min(ui.available_width());
+                let (r, _) = ui.allocate_exact_size(Vec2::new(w, btn_h), Sense::hover());
+                let sel = tabs.iter().position(|t| *t.0 == d_kind).unwrap_or(0);
+                let id = ui.scope_id().with("plot_tabs");
+                let tips: Vec<String> = names.iter().map(|n| format!("Show the {n} distribution")).collect();
+                if let Some(i) = crate::form::segmented_tips_at(ui, tk, px, r, &names, &tips, sel, id) {
+                    tab_click = Some(tabs[i].0.to_string());
+                }
             }
             scope_banner(ui, tk, &self.banner);
             // ---- content: scatter / splitter / histogram panel
-            let btn_h = 30.0;
             let avail = ui.available_size();
             let content = Rect::from_min_size(
                 ui.cursor().min,
-                Vec2::new(avail.x, (avail.y - btn_h).max(300.0)),
+                Vec2::new(avail.x, (avail.y - btn_h - 12.0).max(300.0)),
             );
             ui.allocate_rect(content, Sense::hover());
             self.content_ui(ui, content, tk, colorblind, &mut ev);
@@ -295,16 +317,16 @@ impl PlotDialog {
                 });
             }
             // ---- button row
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
-                if ui.button("Export PNG").clicked() {
+                if button(ui, "Export PNG", true, false).clicked() {
                     ev.push(PlotEvent::ExportPng {
                         rect: content,
                         title: title.clone(),
                         path: None,
                     });
                 }
-                if ui.button("Export SVG").clicked() {
+                if button(ui, "Export SVG", true, false).clicked() {
                     let svg = self.render_svg(ui.ctx(), content.size(), tk, colorblind);
                     ev.push(PlotEvent::ExportSvg {
                         svg,
@@ -317,8 +339,7 @@ impl PlotDialog {
                     .then(|| misc_pair(&self.req.mk))
                     .flatten()
                 {
-                    if ui
-                        .button("Open Heatmap")
+                    if button(ui, "Open Heatmap", true, false)
                         .on_hover_text(
                             "Open the Migration & Corridor Inspector focused on this core pair",
                         )
@@ -330,8 +351,7 @@ impl PlotDialog {
                             chord: false,
                         });
                     }
-                    if ui
-                        .button("Open Chord")
+                    if button(ui, "Open Chord", true, false)
                         .on_hover_text(
                             "Open the Migration & Corridor Inspector with this pair highlighted",
                         )
@@ -345,15 +365,11 @@ impl PlotDialog {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Close").clicked() {
-                        close_clicked = true;
-                    }
                     // `_query_plot_distribution_ai`.
-                    if ui
-                        .add_enabled(crate::ai_panel::ai_enabled(), egui::Button::new("Query with AI…"))
-                        .on_disabled_hover_text("Enable the AI Assistant in Settings → AI")
-                        .clicked()
-                    {
+                    let ai_on = crate::ai_panel::ai_enabled();
+                    let ask = button(ui, "Ask AI about this", ai_on, true);
+                    let ask = if ai_on { ask } else { ask.on_hover_text("Enable the AI Assistant in Settings → AI") };
+                    if ask.clicked() {
                         ev.push(PlotEvent::QueryAi {
                             extra: format!(
                                 "Explain this statistics distribution: metric={} task={} title={}. \
@@ -362,9 +378,11 @@ impl PlotDialog {
                             ),
                         });
                     }
+                    if button(ui, "Close", true, false).clicked() {
+                        close_clicked = true;
+                    }
                 });
             });
-            ui.expand_to_include_rect(ui.max_rect());
         });
         // `_format_plot_point_note` for a clicked point.
         if let (Some(cx), Some(d), Some(i)) = (cx, self.data.as_ref(), self.highlight) {
@@ -399,7 +417,7 @@ impl PlotDialog {
         colorblind: bool,
         ev: &mut Vec<PlotEvent>,
     ) {
-        let handle_h = 7.0;
+        let handle_h = HANDLE_H;
         let total = content.height() - handle_h;
         let hist_min = 180.0;
         let scatter_min = 160.0;
@@ -427,29 +445,12 @@ impl PlotDialog {
         if hr.hovered() || hr.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
         }
-        let grip = if tk.dark {
-            hex(0x6A6A6A)
-        } else {
-            hex(0x9A9A9A)
-        };
-        for i in 0..6 {
-            let x = handle.center().x - 7.5 + i as f32 * 3.0;
-            ui.painter().rect_filled(
-                Rect::from_center_size(Pos2::new(x, handle.center().y), Vec2::splat(1.5)),
-                0.0,
-                grip,
-            );
-        }
+        let hot = hr.hovered() || hr.dragged();
+        ui.painter().rect_filled(Rect::from_center_size(handle.center(), Vec2::new(36.0, 3.0)), 1.5, if hot { tk.accent_ui } else { tk.control_border });
         self.scatter_ui(ui, sc_rect, tk, colorblind, ev);
         // histogram toolbar + histogram
-        let tb = Rect::from_min_size(hp_rect.min, Vec2::new(hp_rect.width(), 26.0));
-        let mut tbui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(tb)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        );
-        tbui.spacing_mut().item_spacing.x = 8.0;
-        tbui.label("Histogram scale");
+        let px = crate::fonts::px(ui);
+        let tb = Rect::from_min_size(hp_rect.min, Vec2::new(hp_rect.width(), control_h(px)));
         let y_time = self
             .data
             .as_ref()
@@ -461,18 +462,15 @@ impl PlotDialog {
             "p5–p95",
             if y_time { "Log duration" } else { "Log scale" },
         ];
-        let before = self.hist_mode;
-        egui::ComboBox::from_id_salt("plot_hist_scale")
-            .selected_text(labels[self.hist_mode])
-            .show_ui(&mut tbui, |ui| {
-                for (i, l) in labels.iter().enumerate() {
-                    ui.selectable_value(&mut self.hist_mode, i, *l);
-                }
-            });
-        if before != self.hist_mode {
+        let said = text_at(ui, tb, "Histogram scale", reg(px), tk.fg_dim);
+        let items: Vec<String> = labels.iter().map(|s| s.to_string()).collect();
+        let r = Rect::from_min_size(Pos2::new(said.right() + 10.0, tb.top()), Vec2::new(combo_w(ui, px, &items), tb.height()));
+        let id = ui.scope_id().with("plot_hist_scale");
+        if let Some(i) = qcombo_at(ui, tk, px, r, &items, self.hist_mode, id) {
+            self.hist_mode = i;
             self.hist_hover = None;
         }
-        let h_rect = Rect::from_min_max(Pos2::new(hp_rect.left(), tb.bottom() + 2.0), hp_rect.max);
+        let h_rect = Rect::from_min_max(Pos2::new(hp_rect.left(), tb.bottom() + 8.0), hp_rect.max);
         self.hist_ui(ui, h_rect, tk, colorblind);
     }
 
@@ -483,7 +481,7 @@ impl PlotDialog {
             Some(PlotColor::Interval(id)) => crate::theme::interval_color(id),
             Some(PlotColor::Tag(ch)) => tag_color(ch),
             Some(PlotColor::Hex(v)) => hex(*v),
-            None => hex(0x64B5F6),
+            None => crate::theme::tokens(dark).accent_ui,
         }
     }
 
@@ -501,6 +499,7 @@ impl PlotDialog {
             let mut c = EguiCanvas {
                 p: ui.painter_at(r),
                 ctx: &fonts_ctx,
+                k: crate::fonts::px(ui) / crate::app::UI_FONT_PX,
             };
             self.paint_scatter(&mut c, r, tk.dark, colorblind, true)
         };
@@ -557,33 +556,30 @@ impl PlotDialog {
         interactive: bool,
     ) -> Option<ScatterGeo> {
         let d = self.data.as_ref()?;
+        let (sf, tf) = text_sizes(c);
         let (w, h) = (r.width(), r.height());
         let y_time = plot::y_as_time(&d.kind);
-        let ml = if y_time { 56.0 } else { 96.0 };
-        let (mt, mb) = (14.0, 36.0);
-        let bg = if dark { hex(0x1E1E1E) } else { hex(0xF8F8F8) };
-        let grid = if dark { hex(0x2E2E2E) } else { hex(0xE0E0E0) };
-        let txt = if dark { hex(0xAAAAAA) } else { hex(0x555555) };
-        let axln = if dark { hex(0x555555) } else { hex(0xAAAAAA) };
-        c.rect(r, bg);
+        let Look { bg, grid, txt, axis: axln, accent, band } = look(dark);
+        c.rrect(r, R_MD, bg, Stroke::new(1.0, grid));
         if d.points.is_empty() {
             c.text(
                 r.center(),
                 Align2::CENTER_CENTER,
                 "No data in selected range",
-                12.0,
+                tf + 1.0,
                 txt,
             );
             return None;
         }
         let (st, ax) = self.sstats.as_ref()?;
+        let ml = ax.ylabels.iter().map(|l| c.text_width(l, sf)).fold(30.0f32, f32::max).round() + 18.0;
+        let (mt, mb) = (16.0, sf + 20.0);
         let mr = ["min", "avg", "p5", "p50", "p95", "max"]
             .iter()
-            .map(|l| c.text_width(l, SF))
+            .map(|l| c.text_width(l, sf))
             .fold(0.0f32, f32::max)
             .round()
-            + 12.0;
-        let mr = mr.max(14.0);
+            + 18.0;
         let pw = w - ml - mr;
         let ph = h - mt - mb;
         let x0 = d.points.iter().map(|p| p.x).min().unwrap_or(0);
@@ -636,20 +632,20 @@ impl PlotDialog {
         for (fi, lbl) in ax.ylabels.iter().enumerate() {
             let gy = t + mt + ph - ((fi as f32 / 4.0 * ph) as i64) as f32;
             c.text(
-                Pos2::new(l + ml - 4.0, gy),
+                Pos2::new(l + ml - 8.0, gy),
                 Align2::RIGHT_CENTER,
                 lbl,
-                SF,
+                sf,
                 txt,
             );
         }
         for (fi, lbl) in ax.xlabels.iter().enumerate() {
             let gx = sx(x0 as f64 + xspan * fi as f64 / 2.0);
             c.text(
-                Pos2::new(gx, t + mt + ph + 4.0),
+                Pos2::new(gx, t + mt + ph + 6.0),
                 Align2::CENTER_TOP,
                 lbl,
-                SF,
+                sf,
                 txt,
             );
         }
@@ -659,28 +655,27 @@ impl PlotDialog {
             let (top, bot) = (sy(hi), sy(lo));
             c.rect(
                 Rect::from_min_size(Pos2::new(l + ml, top), Vec2::new(pw, (bot - top).max(1.0))),
-                with_alpha(hex(0xCE93D8), if dark { 38 } else { 30 }),
+                band,
             );
         }
-        for (val, lbl, col) in [
-            (st.avg, "avg", 0xCE93D8),
-            (st.p5, "p5", 0x29B6F6),
-            (st.p50, "p50", 0x4CAF50),
-            (st.p95, "p95", 0xFF9800),
-        ] {
+        let refs = [(st.avg, "avg", 0xCE93D8), (st.p5, "p5", 0x29B6F6), (st.p50, "p50", 0x4CAF50), (st.p95, "p95", 0xFF9800)];
+        let mut names = refs.map(|v| sy(v.0));
+        spread(&mut names, sf + 2.0, t + mt + ph);
+        for ((val, lbl, col), name) in refs.into_iter().zip(names) {
             let gy = sy(val);
+            let col = ref_color(col, bg);
             c.line(
                 Pos2::new(l + ml, gy),
                 Pos2::new(l + ml + pw, gy),
-                Stroke::new(1.0, hex(col)),
+                Stroke::new(1.0, col),
                 Dash::Dash,
             );
             c.text(
-                Pos2::new(l + ml + pw + 2.0, gy + 4.0),
-                Align2::LEFT_BOTTOM,
+                Pos2::new(l + ml + pw + 6.0, name),
+                Align2::LEFT_CENTER,
                 lbl,
-                SF,
-                hex(col),
+                sf,
+                col,
             );
         }
         let pts: Vec<Pos2> = d
@@ -691,17 +686,16 @@ impl PlotDialog {
         if interactive {
             if let Some(i) = self.cross {
                 let p = pts[i];
-                let acc = if dark { hex(0xFFA03C) } else { hex(0xC8460A) };
                 c.grad_line(
                     Pos2::new(p.x, t + mt),
                     Pos2::new(p.x, t + mt + ph),
-                    acc,
+                    accent,
                     210,
                 );
                 c.grad_line(
                     Pos2::new(l + ml, p.y),
                     Pos2::new(l + ml + pw, p.y),
-                    acc,
+                    accent,
                     210,
                 );
             }
@@ -709,7 +703,8 @@ impl PlotDialog {
         let base = self.base_color(dark, colorblind);
         for (i, (p, pt)) in pts.iter().zip(&d.points).enumerate() {
             if interactive && self.highlight == Some(i) {
-                c.circle(*p, 5.0, Color32::WHITE);
+                c.circle(*p, 6.0, accent);
+                c.circle(*p, 3.0, bg);
             } else {
                 let col = pt.color.map(hex).unwrap_or(base);
                 c.circle(*p, 3.0, with_alpha(col, 200));
@@ -801,7 +796,7 @@ impl PlotDialog {
             ctx,
             out: String::new(),
         };
-        let handle_h = 7.0;
+        let handle_h = HANDLE_H;
         let total = size.y - handle_h;
         let frac = self
             .split
@@ -908,9 +903,10 @@ struct HitSlot {
 }
 
 fn tip_box(c: &mut dyn Canvas, anchor: Pos2, r: Rect, line1: &str, line2: &str, dark: bool) {
-    let tw = c.text_width(line1, TF).max(c.text_width(line2, TF));
-    let lh = TF + 4.0;
-    let pad = 6.0;
+    let (_, tf) = text_sizes(c);
+    let tw = c.text_width(line1, tf).max(c.text_width(line2, tf));
+    let lh = tf + 4.0;
+    let pad = 9.0;
     let bw = tw + pad * 2.0;
     let bh = lh * 2.0 + 6.0 + pad * 2.0;
     let mut bx = anchor.x + 10.0;
@@ -924,73 +920,22 @@ fn tip_box(c: &mut dyn Canvas, anchor: Pos2, r: Rect, line1: &str, line2: &str, 
     if by + bh > r.bottom() - 2.0 {
         by = r.bottom() - bh - 2.0;
     }
-    let bg = with_alpha(if dark { hex(0x2A2A2A) } else { hex(0xF0F0F0) }, 230);
-    let border = if dark { hex(0x555555) } else { hex(0xBBBBBB) };
-    c.rrect(
-        Rect::from_min_size(Pos2::new(bx, by), Vec2::new(bw, bh)),
-        4.0,
-        bg,
-        Stroke::new(1.0, border),
-    );
+    let tk = crate::theme::tokens(dark);
+    c.rrect(Rect::from_min_size(Pos2::new(bx, by), Vec2::new(bw, bh)), R_MD, tk.menu_bg, Stroke::new(1.0, tk.control_border));
     c.text(
         Pos2::new(bx + pad, by + pad),
         Align2::LEFT_TOP,
         line1,
-        TF,
-        if dark { hex(0xEEEEEE) } else { hex(0x222222) },
+        tf,
+        tk.fg,
     );
     c.text(
         Pos2::new(bx + pad, by + pad + lh + 3.0),
         Align2::LEFT_TOP,
         line2,
-        TF,
-        if dark { hex(0xAAAAAA) } else { hex(0x666666) },
+        tf,
+        tk.fg_dim,
     );
-}
-
-/// `_tab_button_stylesheet`: segmented metric tab.
-fn tab_button(ui: &mut egui::Ui, tk: &Tokens, label: &str, checked: bool) -> egui::Response {
-    let font = FontId::proportional(13.0);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font, Color32::WHITE);
-    let size = Vec2::new(galley.size().x + 24.0, galley.size().y + 10.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let (border, hover) = if tk.dark {
-        (hex(0x5A5A5A), hex(0x3A3A3A))
-    } else {
-        (hex(0xC0C0C0), hex(0xE8E8E8))
-    };
-    let p = ui.painter();
-    let (fill, edge, bottom, fg) = if checked {
-        (hex(0x1976D2), hex(0x1976D2), hex(0x0D47A1), Color32::WHITE)
-    } else if resp.hovered() {
-        (hover, border, border, tk.fg)
-    } else {
-        (Color32::TRANSPARENT, border, border, tk.fg)
-    };
-    p.rect(
-        rect,
-        4.0,
-        fill,
-        Stroke::new(1.0, edge),
-        egui::StrokeKind::Inside,
-    );
-    p.line_segment(
-        [
-            Pos2::new(rect.left() + 3.0, rect.bottom() - 1.0),
-            Pos2::new(rect.right() - 3.0, rect.bottom() - 1.0),
-        ],
-        Stroke::new(2.0, bottom),
-    );
-    let g = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), FontId::proportional(13.0), fg);
-    p.galley(rect.center() - g.size() / 2.0, g, fg);
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
 }
 
 /// `_apply_scope_banner`.
@@ -1023,6 +968,7 @@ pub fn hist_widget(
         let mut c = EguiCanvas {
             p: ui.painter_at(r),
             ctx: &ctx,
+            k: crate::fonts::px(ui) / crate::app::UI_FONT_PX,
         };
         paint_hist_model(&mut c, r, empty, m, base, dark, ts, y_time, *hover)
     };
@@ -1051,17 +997,15 @@ fn paint_hist_model(
     y_time: bool,
     hover: Option<usize>,
 ) -> Vec<HitSlot> {
-    let bg = if dark { hex(0x1E1E1E) } else { hex(0xF8F8F8) };
-    let grid = if dark { hex(0x2E2E2E) } else { hex(0xE0E0E0) };
-    let txt = if dark { hex(0xAAAAAA) } else { hex(0x555555) };
-    let axln = if dark { hex(0x555555) } else { hex(0xAAAAAA) };
-    c.rect(r, bg);
+    let (sf, tf) = text_sizes(c);
+    let Look { bg, grid, txt, axis: axln, accent, band } = look(dark);
+    c.rrect(r, R_MD, bg, Stroke::new(1.0, grid));
     if empty {
         c.text(
             r.center(),
             Align2::CENTER_CENTER,
             "No data in selected range",
-            12.0,
+            tf + 1.0,
             txt,
         );
         return vec![];
@@ -1069,27 +1013,32 @@ fn paint_hist_model(
     let Some(m) = m else { return vec![] };
     let (w, h) = (r.width(), r.height());
     let (l, t) = (r.left(), r.top());
-    let ml = m.margin_left as f32;
-    let mt = m.margin_top as f32;
-    let mb = m.margin_bottom as f32;
+    let ml = m.y_ticks.iter().map(|t| c.text_width(&t.1, sf)).fold(20.0f32, f32::max).round() + 18.0;
+    let (mt, mb) = (sf + 24.0, sf + 20.0);
     let mr = ["min", "avg", "p5", "p50", "p95", "max"]
         .iter()
-        .map(|s| c.text_width(s, SF))
+        .map(|s| c.text_width(s, sf))
         .fold(0.0f32, f32::max)
         .round()
         + 10.0;
-    let mr = mr.max(14.0);
+    let mr = m.cdf_ticks.iter().map(|t| c.text_width(&t.1, sf)).fold(mr, f32::max).round() + 14.0;
     let pw = w - ml - mr;
     let ph = h - mt - mb;
     let scale = pw / (m.plot_w.max(1) as f32);
     let ph_k = ph / m.plot_h.max(1) as f32;
     let vy = |gy: i64| t + ((mt + (gy - m.margin_top) as f32 * ph_k) as i64) as f32;
     let vx = |gx: i64| l + ((ml + (gx - m.margin_left) as f32 * scale) as i64) as f32;
+    // As much of the caption as there is room for.
+    let mut caption = m.caption.as_str();
+    while c.text_width(caption, sf) > w - ml - 10.0 {
+        let Some(end) = caption.rfind(" · ") else { break };
+        caption = &caption[..end];
+    }
     c.text(
-        Pos2::new(l + ml, t + 12.0),
+        Pos2::new(l + ml, t + 9.0 + sf / 2.0),
         Align2::LEFT_CENTER,
-        &m.caption,
-        SF,
+        caption,
+        sf,
         txt,
     );
     for (gy, _) in &m.y_ticks {
@@ -1119,30 +1068,39 @@ fn paint_hist_model(
         Stroke::new(1.0, axln),
         Dash::Dash,
     );
-    for (gy, lbl) in &m.y_ticks {
+    let ys: Vec<f32> = m.y_ticks.iter().map(|t| vy(t.0)).collect();
+    for ((gy, lbl), _) in m.y_ticks.iter().zip(with_room(&ys, sf + 1.0)).filter(|t| t.1) {
         c.text(
-            Pos2::new(l + ml - 4.0, vy(*gy)),
+            Pos2::new(l + ml - 8.0, vy(*gy)),
             Align2::RIGHT_CENTER,
             lbl,
-            SF,
+            sf,
             txt,
         );
     }
-    for (gy, lbl) in &m.cdf_ticks {
+    let ys: Vec<f32> = m.cdf_ticks.iter().map(|t| vy(t.0)).collect();
+    for ((gy, lbl), _) in m.cdf_ticks.iter().zip(with_room(&ys, sf + 1.0)).filter(|t| t.1) {
         c.text(
-            Pos2::new(l + ml + pw + 4.0, vy(*gy)),
+            Pos2::new(l + ml + pw + 8.0, vy(*gy)),
             Align2::LEFT_CENTER,
             lbl,
-            SF,
+            sf,
             txt,
         );
     }
+    // Labels that would touch the one before are left out.
+    let mut used = f32::MIN;
     for (gx, lbl) in &m.x_ticks {
+        let half = c.text_width(lbl, sf) / 2.0;
+        if vx(*gx) - half < used + 6.0 {
+            continue;
+        }
+        used = vx(*gx) + half;
         c.text(
-            Pos2::new(vx(*gx), t + mt + ph + 4.0),
+            Pos2::new(vx(*gx), t + mt + ph + 6.0),
             Align2::CENTER_TOP,
             lbl,
-            SF,
+            sf,
             txt,
         );
     }
@@ -1150,7 +1108,7 @@ fn paint_hist_model(
         let (x0, x1) = (vx(b0), vx(b1));
         c.rect(
             Rect::from_min_size(Pos2::new(x0, t + mt), Vec2::new((x1 - x0).max(1.0), ph)),
-            with_alpha(hex(0xCE93D8), if dark { 38 } else { 30 }),
+            band,
         );
     }
     let mut slots = vec![];
@@ -1184,22 +1142,34 @@ fn paint_hist_model(
             .iter()
             .map(|(gx, gy)| Pos2::new(vx(*gx), vy(*gy)))
             .collect();
-        c.polyline(&pts, Stroke::new(1.5, hex(0x90CAF9)));
+        c.polyline(&pts, Stroke::new(1.5, accent));
     }
+    // Names that would touch stand below each other.
+    let mut names: Vec<Rect> = vec![];
     for (gx, lbl, col) in &m.ref_lines {
         let x = vx(*gx);
+        let nw = c.text_width(lbl, sf) + 2.0;
+        // Before its line where there is no room behind it.
+        let nx = if x + 4.0 + nw > l + ml + pw { x - 4.0 - nw } else { x + 4.0 };
+        let mut name = Rect::from_min_size(Pos2::new(nx, t + mt + 3.0), Vec2::new(nw, sf));
+        while names.iter().any(|n| n.intersects(name)) {
+            name = name.translate(Vec2::new(0.0, sf + 3.0));
+        }
+        names.push(name);
+        c.rrect(name.expand2(Vec2::new(2.0, 1.5)), 3.0, with_alpha(bg, 200), Stroke::NONE);
+        let col = ref_color(*col, bg);
         c.line(
             Pos2::new(x, t + mt),
             Pos2::new(x, t + mt + ph),
-            Stroke::new(2.0, hex(*col)),
+            Stroke::new(1.5, col),
             Dash::Dash,
         );
         c.text(
-            Pos2::new(x + 3.0, t + mt + 12.0),
+            name.left_bottom(),
             Align2::LEFT_BOTTOM,
             lbl,
-            SF,
-            hex(*col),
+            sf,
+            col,
         );
     }
     if let Some(i) = hover.filter(|&i| i < m.bars.len() && i < slots.len()) {
@@ -1215,6 +1185,34 @@ fn paint_hist_model(
         );
     }
     slots
+}
+
+/// Which of the labels at `ys` have `gap` for themselves: the first and the
+/// last, then those between them that fit.
+fn with_room(ys: &[f32], gap: f32) -> Vec<bool> {
+    let mut show = vec![false; ys.len()];
+    let n = ys.len();
+    for i in [0, n.saturating_sub(1)].into_iter().chain(0..n) {
+        if i < n && !show[i] && !(0..n).any(|k| show[k] && (ys[k] - ys[i]).abs() < gap) {
+            show[i] = true;
+        }
+    }
+    show
+}
+
+/// Moves the names at `ys` apart, so that each has `gap` for itself and none
+/// is below `bottom`.
+fn spread(ys: &mut [f32], gap: f32, bottom: f32) {
+    let mut order: Vec<usize> = (0..ys.len()).collect();
+    order.sort_by(|a, b| ys[*a].total_cmp(&ys[*b]));
+    for w in order.windows(2) {
+        ys[w[1]] = ys[w[1]].max(ys[w[0]] + gap);
+    }
+    let mut room = bottom;
+    for i in order.into_iter().rev() {
+        ys[i] = ys[i].min(room);
+        room = ys[i] - gap;
+    }
 }
 
 // ------------------------------------------------------------------ canvas
@@ -1236,6 +1234,10 @@ trait Canvas {
     fn polyline(&mut self, pts: &[Pos2], s: Stroke);
     fn text(&mut self, pos: Pos2, align: Align2, text: &str, size: f32, color: Color32);
     fn text_width(&self, text: &str, size: f32) -> f32;
+    /// So many times its usual size is the text; 1 in exported pictures.
+    fn text_scale(&self) -> f32 {
+        1.0
+    }
     /// A line whose alpha fades 0 → `peak` → 0 along its length.
     fn grad_line(&mut self, a: Pos2, b: Pos2, color: Color32, peak: u8);
 }
@@ -1251,9 +1253,19 @@ fn dash_pattern(dash: Dash, width: f32) -> Option<(f32, f32)> {
 struct EguiCanvas<'a> {
     p: egui::Painter,
     ctx: &'a egui::Context,
+    k: f32,
+}
+
+/// The sizes of the small text of a plot and of its notes.
+fn text_sizes(c: &dyn Canvas) -> (f32, f32) {
+    let k = c.text_scale();
+    ((SF * k).round(), (TF * k).round())
 }
 
 impl Canvas for EguiCanvas<'_> {
+    fn text_scale(&self) -> f32 {
+        self.k
+    }
     fn rect(&mut self, r: Rect, fill: Color32) {
         self.p.rect_filled(r, 0.0, fill);
     }

@@ -11,6 +11,7 @@ from .view import *  # noqa: F403,F401
 from .stats import *  # noqa: F403,F401
 from .stats import _RcSettings
 from .mainwindow import *  # noqa: F403,F401
+from .mainwindow import _app_palette, _app_stylesheet
 from .perfetto_export import export_perfetto
 from .btf_slice import filter_btf_file_to_range, reconstruct_btf_slice, write_btf_text
 from .platform import *  # noqa: F403,F401
@@ -1917,7 +1918,7 @@ def _cli_snapshot_timeline(trace: "BtfTrace",
         cpu_graph.set_trace(trace)
         if mk is not None:
             cpu_graph.set_task(mk, True)
-        cpu_h = max(cpu_graph.preferred_pane_height(), CPU_LOAD_ROW_H + 22)
+        cpu_h = max(cpu_graph.preferred_pane_height(), CPU_LOAD_ROW_H + CPU_LOAD_TITLE_H)
         cpu_graph.setFixedSize(view.width(), cpu_h)
         cpu_graph.show()
         _process_ui_events_safely()
@@ -1928,7 +1929,7 @@ def _cli_snapshot_timeline(trace: "BtfTrace",
     return view, None, cpu_graph
 
 def _cli_apply_theme_chrome(app: "QApplication", is_dark: bool) -> None:
-    """Apply the dark/light palette + minimal QSS for headless snapshot dialogs.
+    """Apply the palette and the stylesheet of the app for headless snapshots.
 
     ``_MetricsPlotDialog`` and friends paint their scatter/histogram canvases
     directly (respecting ``is_dark``), but plain Qt chrome around them
@@ -1943,26 +1944,8 @@ def _cli_apply_theme_chrome(app: "QApplication", is_dark: bool) -> None:
     # Fusion avoids macOS QMacStyle + QSvgGenerator failures
     # (Unsupported paint engine type 8 / nullptr graphics context).
     _force_fusion_style(app)
-    c = MainWindow._theme_tokens(is_dark)
-    palette = QPalette()
-    palette.setColor(QPalette.Window,          QColor(c['win_bg']))
-    palette.setColor(QPalette.WindowText,      QColor(c['text']))
-    palette.setColor(QPalette.Base,            QColor(c['win_base']))
-    palette.setColor(QPalette.AlternateBase,   QColor(c['mid']))
-    palette.setColor(QPalette.Text,            QColor(c['text']))
-    palette.setColor(QPalette.Button,          QColor(c['mid']))
-    palette.setColor(QPalette.ButtonText,      QColor(c['text']))
-    palette.setColor(QPalette.Highlight,       QColor(c['accent']))
-    palette.setColor(QPalette.HighlightedText, QColor("#FFFFFF"))
-    app.setPalette(palette)
-    app.setStyleSheet(f"""
-        QComboBox {{ background:{c['combo_bg']}; color:{c['text']};
-                     border:1px solid {c['input_border']}; border-radius:3px;
-                     padding:2px 6px; min-height:1.6em; }}
-        QComboBox QAbstractItemView {{ background:{c['combo_view_bg']}; color:{c['text']};
-                     selection-background-color:{c['accent']}; selection-color:#FFFFFF; }}
-        QLabel {{ color:{c['text']}; }}
-    """)
+    app.setPalette(_app_palette(MainWindow._theme_tokens(is_dark)))
+    app.setStyleSheet(_app_stylesheet(is_dark, UI_FONT_SIZE))
 
 
 # Core path / Rate / Count stay in the snapshot pane. Ping…Share remain in the
@@ -1978,6 +1961,10 @@ def _cli_snapshot_fit_inspector_tree(dlg: "_CorridorInspectorDialog") -> None:
     tree.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     for col in range(tree.columnCount()):
         tree.setColumnHidden(col, col >= n_keep)
+    for col in range(1, n_keep):
+        # No number is cut in a picture.
+        tree.setColumnWidth(col, max(tree.columnWidth(col), tree.sizeHintForColumn(col),
+                                     tree.header().sectionSizeHint(col)))
     cols_w = sum(tree.columnWidth(i) for i in range(n_keep))
     vbar_w = tree.verticalScrollBar().sizeHint().width()
     need = cols_w + vbar_w + tree.frameWidth() * 2 + 8
@@ -2196,7 +2183,7 @@ def _cli_snapshot_plot(trace: "BtfTrace",
             "irq_latency"),
         parent=None,
     )
-    want = QSize(args.width or dlg.width(), args.height or dlg.height())
+    want = QSize(args.width or dlg.width(), args.height or dlg.height()).expandedTo(dlg.minimumSize())
     dlg.resize(want)
     dlg.show()
     _process_ui_events_safely()
@@ -2205,7 +2192,16 @@ def _cli_snapshot_plot(trace: "BtfTrace",
         # 800 pixels wide, which would cut the picture.
         dlg.resize(want)
         _process_ui_events_safely()
-        dlg.share_plot_panes()
+    # The picture is that of the plots: 16 pixels less wide and 82 less high
+    # than asked for, whatever the margins and buttons of the window take.
+    lacks = want - QSize(16, 82) - dlg._content.size()
+    if not lacks.isNull():
+        dlg.resize(dlg.size() + lacks)
+        _process_ui_events_safely()
+    dlg.share_plot_panes()
+    focused = dlg.focusWidget()
+    if focused is not None:
+        focused.clearFocus()
     _process_ui_events_safely()
     return dlg, None
 
@@ -2659,14 +2655,19 @@ def main() -> None:
     _platform_preflight()
     app = _bootstrap_qt_app(sys.argv)
     _install_macos_stderr_filter()
+    # No display name: Windows and Linux would add it to every title once more.
     app.setApplicationName("BTFViewer")
-    app.setApplicationDisplayName("BTFViewer")
     app.setOrganizationName("btf_viewer")
     app.setWindowIcon(app_icon())
 
     win = MainWindow()
     win.show()
     _process_ui_events_safely()  # ensure the window is painted before any file open
+    if sys.platform == "win32":
+        # The taskbar asks for the icon at once and takes a plain one when the
+        # window is too busy to answer. It asks again when the icon is set.
+        for ms in (1000, 5000):
+            QTimer.singleShot(ms, win, lambda: win.setWindowIcon(app_icon()))
     if cli_paths:
         win._session_restore_active_idx = 0
         win._session_restore_queue = cli_paths[1:]
@@ -2690,4 +2691,5 @@ def main() -> None:
         sys.stderr.flush()
     except Exception:
         pass
+    _drop_qss_images()
     os._exit(rc)

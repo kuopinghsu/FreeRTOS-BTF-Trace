@@ -30,7 +30,7 @@ BTFViewer helps you move from a timing symptom to evidence that others can revie
 
 | Area | Capabilities |
 |---|---|
-| **Timeline and measurement** | Task or CPU-core views, horizontal or vertical layouts, zoom, pan, search, cursors, bookmarks, and annotations |
+| **Timeline and measurement** | Task or CPU-core views, horizontal or vertical layouts, zoom, pan, search, cursors, bookmarks, annotations, and time measurements |
 | **Statistics and diagnostics** | Utilisation, execution, blocking, dispatch latency, interrupt latency, jitter, preemption, migration, mutex, semaphore, queue, deadline, and anomaly analysis |
 | **Trace comparison** | Multi-tab sessions, before-and-after deltas, distribution comparisons, saved baselines, and experiment validation |
 | **AI Assistant** | Finding triage, focused investigation, evidence verification, what-if analysis, and comparison explanations |
@@ -275,16 +275,23 @@ Cursors mark timestamps and can define a measurement Scope. BTFViewer supports f
 
 Place at least two cursors around the period you want to inspect. Enable **Limit to C1–Cn** in Statistics, from the toolbar **C1–Cn** chip, or from the command palette so calculations use the earliest–latest span. The chip uses the Scope colour when Limit is on and a muted colour when it is off. The status-bar Scope line updates immediately. **Fit Cursors** (`Ctrl+R`) displays only this period. **Save cursor range as BTF** exports it as a smaller trace.
 
-### Marks, bookmarks, annotations, and Find
+### Marks, bookmarks, annotations, measurements, and Find
 
 | Tool | Purpose |
 |---|---|
 | **Cursor** | Temporary measurement / investigation point |
 | **Bookmark** | Saved location for later return |
 | **Annotation** | Human-written note tied to a Trace timestamp |
+| **Measurement** | Time between two points, drawn on the timeline as an arrow with its duration |
 | **Find** | Locate tasks, migrations, STI events, intervals, lifecycle events, and synchronization objects |
 
-The Marks panel lists cursors, the cursor range, bookmarks, and annotations. Use **Export Marks** / **Import Marks** or **Export Session** / **Import Session** to share them.
+The Marks panel lists cursors, the cursor range, bookmarks, annotations, and measurements. Use **Export Marks** / **Import Marks** or **Export Session** / **Import Session** to share them. Bookmarks, annotations, and measurements are also saved in workspaces.
+
+To measure, hold `Ctrl` and drag with the left mouse button from one point to the other, then release the mouse button. The measurement stays on the row where you started. To discard it while dragging, release `Ctrl` before the mouse button.
+
+To move a measurement, drag its line or its badge along the time or to another row. To change where it starts or ends, drag that end of the line. Hold `Shift` while dragging to snap to an event boundary.
+
+In the Marks panel, measurements have an **M** badge: click one to show it on the timeline, type a label for it, or select **×** to delete it. **Clear M** deletes all measurements. Undo brings deleted ones back.
 
 Use `Ctrl+F` to open Find. Status shows **`k of N matches`**. Use Previous/Next, `F3`, and `Shift+F3` to move between results without changing Scope or Filters. Match Mode details live in tooltips. Right-click the timeline for cursor and mark actions.
 
@@ -501,7 +508,7 @@ BTFViewer provides the following export actions.
 
 | Output | Action |
 |---|---|
-| Annotated PNG or clipboard image | Open the **Snapshot editor**, add annotations if needed, then select **Save PNG** or **Copy** |
+| Annotated PNG or clipboard image | Open the **Snapshot editor**, add annotations if needed, then select **Save PNG…** or **Copy to Clipboard** |
 | Timeline SVG | **Save SVG** |
 | Perfetto JSON | **Export Perfetto** |
 | Selected BTF range | Place at least two cursors, then select **Save cursor range as BTF** |
@@ -513,20 +520,19 @@ Statistics and Trace Compare use a single **Export HTML** action. In the saved r
 
 ### Snapshot editor
 
-Press `Ctrl+S` (or the activity-rail camera) to capture the current timeline view and open the annotation editor. It is the same design on Desktop and Web: a vertical tool rail, a properties panel that follows the selection, and a slim bar for history and zoom, so the canvas keeps the room and every control sits where the work is.
+Press `Ctrl+S` (or the activity-rail camera) to capture the current timeline view and open the annotation editor. It is the same design on Desktop and Web: the tools on the left, the settings on the right, and slim bars for history, zoom, and saving, so that nothing covers the picture.
 
 ![Snapshot editor](../images/btfviewer-web-snapshot.png)
 
 | # | Area | What it does |
 |---|---|---|
-| 1 | **Tool rail** | **Select** first, then the annotation tools: arrow, double-arrow, line, rectangle, ellipse, text, highlighter, numbered badge, blur / redact, crop. Icon-only, one active tool; each has a single-key shortcut shown in its tooltip. |
-| 2 | **Default style** | Colour, stroke width (`−` / `+`), and dash for the **next** shape drawn. Number keys `1`–`9`, `0` also set the width. Editing an existing shape is done in the inspector (5). |
-| 3 | **History** | Full undo / redo — draw, move, resize, restyle, delete and crop are all steps (`Ctrl+Z`, `Ctrl+Shift+Z`). |
-| 4 | **Zoom & pan** | Zoom-out and zoom-in (magnifier buttons), a percentage readout, and **Fit**. Pinch with two fingers, or hold `Ctrl` and turn the mouse wheel, to zoom toward the pointer; hold `Space` and drag to pan. The view opens fitted. |
-| 5 | **Floating inspector** | Appears on the selected shape and tracks it: colour (with recent colours and an image eyedropper), stroke, dash, opacity, label / text, font, z-order, duplicate, and a trash button to delete the shape. |
-| 6 | **Footer** | **Copy to Clipboard**, **Save PNG…**, **Close**. When a crop is set, only the cropped region is exported. |
+| 1 | **Tool rail** | **Select** first, then the annotation tools: arrow, double arrow, line, rectangle, ellipse, text, highlighter, number, blur, and crop. Each has a single-key shortcut, shown in its tooltip. **Number** and **Text** also move what they placed: drag an existing number or text to move it, or click beside it to add another. |
+| 2 | **Settings** | Those of the selected shape, or of the next one when nothing is selected: color (20 swatches, **Custom…**, or **Pick** to take one from the picture), thickness, solid or dashed line, opacity, label, text size, the size of a number, and the strength of a blur. Below them are the drawing order, **Duplicate**, and **Delete**. Keys `1`–`9` and `0` (10) set the thickness. |
+| 3 | **History** | Undo and redo for every step: draw, move, resize, restyle, delete, and crop (`Ctrl+Z`, `Ctrl+Shift+Z`). **Clear All** removes all annotations, and can be undone too. |
+| 4 | **Zoom & pan** | Zoom out, zoom in, a percentage readout, and **Fit**. Pinch with two fingers, or hold `Ctrl` and turn the mouse wheel, to zoom toward the pointer; hold `Space` and drag to pan. The view opens fitted. |
+| 5 | **Footer** | The size of the saved picture, **Close**, **Save PNG…**, and **Copy to Clipboard**. When a crop is set, only the cropped region is exported. |
 
-`?` opens the keyboard-shortcuts panel. `Esc` peels back one step at a time — close a panel, deselect the shape, then return to the Select tool — it never closes the editor.
+`?` opens the list of keyboard shortcuts. `Esc` goes back one step at a time: it closes a panel, deselects the shape, returns to the Select tool, and then closes the editor. Before annotations that are neither saved nor copied are lost, the editor asks.
 
 <a id="desktop-command-line" name="desktop-command-line">&#x200B;</a>
 <a id="headless-cli-desktop-only" name="headless-cli-desktop-only">&#x200B;</a>
@@ -569,12 +575,12 @@ Open **Settings** from the toolbar or press `Ctrl+,`.
 
 | Area | Options |
 |---|---|
-| **Appearance** | Theme, fonts, and colorblind-safe palette |
+| **Appearance** | Light or dark theme, text sizes, and colorblind-safe palette. On the desktop the theme can follow the system, and the text of the interface and of the timeline each has its own size: type it or pick it from the list (9 to 28 px), or move the slider, which stops at 0.9×, 1×, 1.1×, 1.2×, and 1.5×. The arrow button brings the usual size back |
 | **Display** | Panels, timeline overlays (including optional incident markers), **Link A/B timeline zoom** when switching compare tabs, CPU budget, and task deadlines |
 | **Layout** | Label width, row height, zoom density, cursor limit, time precision, and chart sizes |
 | **AI** | Enablement, context level, privacy, provider, model, authentication, and reply language |
 
-Desktop stores settings in `btf_viewer.rc` next to the viewer. Web stores them in browser `localStorage`. Changes are previewed immediately; select **OK** to save or **Cancel** to restore the previous values.
+Desktop stores settings in `btf_viewer.rc` next to the viewer. Web stores them in browser `localStorage`. Changes are previewed immediately; select **OK** to save or **Cancel** to restore the previous values. On the desktop, the search field above the list of pages finds an option on any of them.
 
 <a id="keyboard-and-mouse" name="keyboard-and-mouse">&#x200B;</a>
 
@@ -609,9 +615,9 @@ Desktop stores settings in `btf_viewer.rc` next to the viewer. Web stores them i
 | Ctrl+wheel / pinch | Zoom the timeline |
 | Left-drag the background | Pan |
 | Middle-drag | Zoom to a selected range |
-| Ctrl+left-drag | Measure the time between two points |
+| Ctrl+left-drag | Measure the time between two points and keep it as a measurement (release `Ctrl` first to discard it) |
 | Click the timeline | Place a cursor |
-| Drag a cursor or mark | Move it |
+| Drag a cursor, bookmark, annotation, or measurement | Move it. Drag an end of a measurement to move only that end |
 | Right-click | Open the context menu |
 
 <a id="build-and-test" name="build-and-test">&#x200B;</a>
@@ -631,6 +637,7 @@ Most users can ignore this section.
 | Run all tests | `make -C BTFViewer test-all` |
 | Lightweight CI gate (tests + builds + docs) | `make -C BTFViewer ci-gate` |
 | Build documentation PDFs | `make -C BTFViewer doc` |
+| Build documentation PDFs with Docker (no pandoc or TeX needed) | `make -C BTFViewer user-guide-pdf` |
 | Run from source | `python -m btf_viewer_pkg trace.btf` from `BTFViewer/` |
 
 On Windows, `make` runs its recipes with Git for Windows' `sh.exe` (`C:/Program Files/Git/bin/sh.exe`), so it works from PowerShell or cmd. If Git is installed elsewhere, pass `GIT_SH=D:/path/to/Git/bin/sh.exe`.

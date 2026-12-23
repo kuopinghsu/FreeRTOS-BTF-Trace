@@ -9,7 +9,7 @@
 
 use crate::app::ViewCfg;
 use crate::doc::Doc;
-use crate::theme::{hex, sti_color};
+use crate::theme::sti_color;
 use crate::timeline::{ColorCache, Row, RowKind};
 use btf_core::plot::misc;
 use btf_core::TaskSegment;
@@ -62,6 +62,25 @@ fn fixed(v: f64) -> i32 {
 #[derive(Clone)]
 struct Canvas(Vec<Px>);
 
+/// The colours of the map, but those of the tasks.
+struct Ink {
+    back: Px,
+    /// The events of an open channel, and of a closed one.
+    wave: Px,
+    dot: Px,
+    /// The line around the part in view, and its fill.
+    pen: Px,
+    fill: Px,
+}
+
+impl Ink {
+    fn new(dark: bool) -> Ink {
+        let tk = crate::theme::tokens(dark);
+        let line = premul(tk.accent_ui, 255);
+        Ink { back: premul(tk.menu_bg, 240), wave: line, dot: line, pen: line, fill: premul(tk.accent_ui, 46) }
+    }
+}
+
 impl Canvas {
     fn put(&mut self, x: i32, y: i32, c: Px) {
         if (0..W as i32).contains(&x) && (0..H as i32).contains(&y) {
@@ -77,17 +96,6 @@ impl Canvas {
         for row in clip(y, H)..clip(y + h, H) {
             for p in &mut self.0[row * W + x1.min(x2)..row * W + x2] {
                 *p = over(*p, c);
-            }
-        }
-    }
-
-    /// The 1 pixel border along the edge.
-    fn border(&mut self, c: Px) {
-        for y in 0..H {
-            for x in 0..W {
-                if x == 0 || y == 0 || x == W - 1 || y == H - 1 {
-                    self.0[y * W + x] = c;
-                }
             }
         }
     }
@@ -154,12 +162,11 @@ impl Canvas {
         }
     }
 
-    /// `drawRect` with the orange pen of 1.5 pixels and its light fill.
-    fn frame(&mut self, r: [f64; 4]) {
+    /// The part in view: a line of 1.5 pixels, lightly filled.
+    fn frame(&mut self, r: [f64; 4], ink: &Ink) {
         const PEN: i32 = 48;
         let (x1, y1, x2, y2) = (fixed(r[0]), fixed(r[1]), fixed(r[0] + r[2]), fixed(r[1] + r[3]));
-        let pen = premul(hex(0xFF8C00), 255);
-        let fill = premul(hex(0xFF8C00), 35);
+        let (pen, fill) = (ink.pen, ink.fill);
         for y in 0..H as i32 {
             for x in 0..W as i32 {
                 let (cx, cy) = (x * 64 + 32, y * 64 + 32);
@@ -183,10 +190,9 @@ impl Canvas {
 
 /// `_build_nav_bg`: every row of the timeline and its events, without the
 /// frame.
-fn background(doc: &Doc, rows: &[Row], colors: &mut ColorCache, cfg: &ViewCfg, dark: bool) -> Canvas {
+fn background(doc: &Doc, rows: &[Row], colors: &mut ColorCache, cfg: &ViewCfg, ink: &Ink) -> Canvas {
     let t = &doc.trace;
-    let (bg, line) = if dark { ((30, 230), 70) } else { ((245, 235), 170) };
-    let mut img = Canvas(vec![premul(Color32::from_gray(bg.0), bg.1); W * H]);
+    let mut img = Canvas(vec![ink.back; W * H]);
     let x_of = |ns: i64| (ns - t.time_min) as f64 / doc.span() * W as f64;
 
     enum Paint<'a> {
@@ -259,14 +265,13 @@ fn background(doc: &Doc, rows: &[Row], colors: &mut ColorCache, cfg: &ViewCfg, d
                 }
                 pts.push(p);
             }
-            img.polyline(&pts, premul(hex(0x5BC8FF), 255));
+            img.polyline(&pts, ink.wave);
         } else {
             for e in *evs {
-                img.dot(x_of(e.time), y + h / 2.0, premul(hex(0x80DFFF), 255));
+                img.dot(x_of(e.time), y + h / 2.0, ink.dot);
             }
         }
     }
-    img.border(premul(Color32::from_gray(line), 255));
     img
 }
 
@@ -494,12 +499,12 @@ impl Nav {
 
         let key = key(doc, rows, cfg, dark);
         if self.bg.as_ref().is_none_or(|b| b.0 != key) {
-            self.bg = Some((key, background(doc, rows, colors, cfg, dark)));
+            self.bg = Some((key, background(doc, rows, colors, cfg, &Ink::new(dark))));
         }
         let f = indicator(doc, sp.total_h);
         if self.tex.as_ref().is_none_or(|t| (t.1, t.2) != (key, f)) {
             let mut img = self.bg.as_ref().unwrap().1.clone();
-            img.frame(f);
+            img.frame(f, &Ink::new(dark));
             let img = image(&img);
             match &mut self.tex {
                 Some(t) => {
@@ -511,7 +516,11 @@ impl Nav {
         }
         let a = (self.opacity(now) * 255.0).round() as u8;
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-        ui.painter_at(sp.canvas).image(self.tex.as_ref().unwrap().0.id(), self.rect(ui, sp.canvas), uv, Color32::from_rgba_premultiplied(a, a, a, a));
+        let (r, tint) = (self.rect(ui, sp.canvas), Color32::from_rgba_premultiplied(a, a, a, a));
+        let p = ui.painter_at(sp.canvas);
+        p.add(egui::epaint::RectShape::filled(r, crate::theme::R_MD, tint).with_texture(self.tex.as_ref().unwrap().0.id(), uv));
+        let line = crate::theme::tokens(dark).control_border.gamma_multiply(self.opacity(now) as f32);
+        p.rect_stroke(r, crate::theme::R_MD, egui::Stroke::new(1.0, line), egui::StrokeKind::Inside);
     }
 }
 
@@ -522,6 +531,8 @@ fn image(c: &Canvas) -> ColorImage {
 /// All that the background depends on.
 fn key(doc: &Doc, rows: &[Row], cfg: &ViewCfg, dark: bool) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
+    let tk = crate::theme::tokens(dark);
+    (tk.menu_bg, tk.accent_ui).hash(&mut h);
     (doc.trace.uid(), dark, doc.core_view, doc.task_filter_active()).hash(&mut h);
     (cfg.show_sti, cfg.sti_step, cfg.colorblind).hash(&mut h);
     [cfg.row_h, cfg.row_gap, cfg.sti_row_h, cfg.sti_waveform_h].map(f32::to_bits).hash(&mut h);
@@ -554,13 +565,23 @@ pub(crate) fn test_move(doc: &mut Doc, total_h: f32, grab: Option<Vec2>, q: Vec2
     }
 }
 
-/// The map with its frame, as RGBA with premultiplied alpha.
+/// The map with its frame in the colours of the Python app, as RGBA with
+/// premultiplied alpha.
 #[cfg(test)]
 pub(crate) fn test_map(doc: &Doc, cfg: &ViewCfg, dark: bool, total_h: f32) -> Vec<Px> {
     let mut colors = ColorCache::default();
     colors.reset_if(dark, cfg.colorblind);
     let (rows, _) = crate::timeline::build_rows(doc, cfg);
-    let mut img = background(doc, &rows, &mut colors, cfg, dark);
-    img.frame(indicator(doc, total_h));
+    let hex = crate::theme::hex;
+    let (gray, alpha) = if dark { (30, 230) } else { (245, 235) };
+    let ink = Ink {
+        back: premul(Color32::from_gray(gray), alpha),
+        wave: premul(hex(0x5BC8FF), 255),
+        dot: premul(hex(0x80DFFF), 255),
+        pen: premul(hex(0xFF8C00), 255),
+        fill: premul(hex(0xFF8C00), 35),
+    };
+    let mut img = background(doc, &rows, &mut colors, cfg, &ink);
+    img.frame(indicator(doc, total_h), &ink);
     img.0
 }

@@ -15,6 +15,7 @@ use btf_core::demo::audio::{Audio, SystemAudio};
 use btf_core::demo::runner::{Control, Host, Outcome, Runner};
 use btf_core::demo;
 use btf_core::names::task_merge_key;
+use crate::theme::{control_h, Tokens, R_MD};
 use egui::{Align, Color32, Event, Id, Key, LayerId, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -24,10 +25,6 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const FG: Color32 = Color32::from_rgb(0xcd, 0xef, 0xff);
-const BG: Color32 = Color32::from_rgb(0x1b, 0x3a, 0x4a);
-const COMBO_BG: Color32 = Color32::from_rgb(0x16, 0x30, 0x3c);
-const LINE: Color32 = Color32::from_rgb(0x2a, 0x5a, 0x70);
 /// `_DEMO_MESSAGE_FADE_MS`
 const FADE: f64 = 0.25;
 /// `_ai_zoom_to_range` animation.
@@ -1255,23 +1252,26 @@ impl BtfApp {
         let Some(ctl) = self.demo.run.as_ref().map(|r| r.ctl.clone()) else { return };
         let s = ctl.shown();
         let armed = self.demo.armed();
-        let h = if ctl.languages.list.len() > 1 { 34.0 } else { 30.0 };
-        let pt = self.ui_font_pt();
-        let px = |n: f32| (n * pt / 8.0).round_ties_even().max(9.0);
+        let px = self.ui_font_px();
+        let h = control_h(px) + 8.0;
+        let tk = self.tokens();
+        let fill = tk.wash(tk.accent_ui);
+        let ink = crate::theme::readable_on(fill, tk.fg, 4.5);
         let mut nav = 0i8;
         let mut voice = None;
         let mut pause = false;
-        egui::Panel::top("demo_banner").frame(egui::Frame::new().fill(BG)).show_separator_line(false).resizable(false).exact_size(h).show(root, |ui| {
+        egui::Panel::top("demo_banner").frame(egui::Frame::new().fill(fill)).show_separator_line(false).resizable(false).exact_size(h).show(root, |ui| {
             let bar = ui.max_rect();
             self.demo.banner = bar;
             let mid = bar.center().y;
+            ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, tk.wash_border(tk.accent_ui)));
             let button = |i: usize, name, data, tip: &str, enabled: bool| {
-                let r = Rect::from_min_size(Pos2::new(bar.left() + 10.0 + 26.0 * i as f32, mid - 11.0), Vec2::splat(22.0));
+                let r = Rect::from_min_size(Pos2::new(bar.left() + 8.0 + 30.0 * i as f32, mid - 14.0), Vec2::splat(28.0));
                 let resp = ui.interact(r, ui.scope_id().with(("demo_nav", i)), if enabled { Sense::click() } else { Sense::hover() });
                 if enabled && resp.hovered() {
-                    ui.painter().rect_filled(r, 6.0, Color32::from_rgba_unmultiplied(255, 255, 255, 36));
+                    ui.painter().rect_filled(r, R_MD, crate::theme::mix(fill, tk.accent_ui, 0.18));
                 }
-                let c = if enabled { FG } else { FG.gamma_multiply(0.5) };
+                let c = if enabled { ink } else { ink.gamma_multiply(0.45) };
                 crate::icons::ic(name, data, c, 14.0).paint_at(ui, Rect::from_center_size(r.center(), Vec2::splat(14.0)));
                 resp.on_hover_text(tip).clicked() && enabled
             };
@@ -1286,23 +1286,23 @@ impl BtfApp {
             let row = bar.shrink2(Vec2::new(10.0, 4.0));
             let line = |ui: &Ui, x: f32, right: f32, t: &str, size: f32| {
                 let p = ui.painter().with_clip_rect(Rect::from_x_y_ranges(x..=right, bar.y_range()));
-                crate::compare_dialog::qt_text(ui, &p, x, row, Align::Min, t, reg(size), FG);
+                crate::compare_dialog::qt_text(ui, &p, x, row, Align::Min, t, reg(size), ink);
             };
             let hint = if s.paused { "Paused · Esc twice to stop" } else { "Esc twice to stop" };
-            let mut right = row.right() - adv(ui, hint, &reg(px(11.0))).ceil();
-            line(ui, right, row.right(), hint, px(11.0));
+            let mut right = row.right() - adv(ui, hint, &reg(px)).ceil();
+            line(ui, right, row.right(), hint, px);
             right -= 4.0;
             if ctl.languages.list.len() > 1 {
-                let f = reg(px(11.0));
+                let f = reg(px);
                 let widest = ctl.languages.list.iter().map(|l| adv(ui, &l.label, &f)).fold(8.0 * adv(ui, "X", &f), f32::max);
                 let w = widest.ceil() + COMBO_EXTRA;
-                let r = Rect::from_min_size(Pos2::new(right - w, row.top()), Vec2::new(w, 26.0));
-                voice = voice_combo(ui, r, &ctl, &s.lang, px(11.0));
+                let r = Rect::from_min_size(Pos2::new(right - w - 8.0, row.top()), Vec2::new(w, row.height()));
+                voice = voice_combo(ui, &tk, r, &ctl, &s.lang, px);
                 let lw = adv(ui, "Voice", &f).ceil();
-                line(ui, r.left() - 4.0 - lw, r.left(), "Voice", px(11.0));
-                right = r.left() - 4.0 - lw - 6.0 - 4.0;
+                line(ui, r.left() - 8.0 - lw, r.left(), "Voice", px);
+                right = r.left() - lw - 18.0;
             }
-            line(ui, row.left() + 78.0, right, &s.status, px(12.0));
+            line(ui, row.left() + 94.0, right, &s.status, px);
         });
         if pause {
             ctl.toggle_pause();
@@ -1342,33 +1342,14 @@ fn needs_still_view(p: &Value) -> bool {
     matches!(op.as_str(), "zoom_view" | "full_view" | "zoom_full" | "fit" | "zoom_1to1" | "1to1" | "zoom_in" | "zoom_out")
 }
 
-/// `QComboBox::sizeHint` beyond its text (measured: 88 px for 8 × "X").
-const COMBO_EXTRA: f32 = 32.0;
+/// What the box of the voices has beside its text.
+const COMBO_EXTRA: f32 = 40.0;
 
-fn voice_combo(ui: &mut Ui, r: Rect, ctl: &Control, cur: &str, px: f32) -> Option<String> {
-    let resp = ui.interact(r, ui.scope_id().with("demo_voice"), Sense::click());
-    ui.painter().rect(r.shrink(0.5), 3.5, COMBO_BG, Stroke::new(1.0, LINE), StrokeKind::Middle);
-    let label = ctl.languages.list.iter().find(|l| l.id == cur).map_or("", |l| l.label.as_str());
-    let tr = Rect::from_min_max(Pos2::new(r.left() + 7.0, r.top()), Pos2::new(r.right() - 17.0, r.bottom()));
-    crate::compare_dialog::qt_text(ui, &ui.painter().with_clip_rect(tr), tr.left(), tr, Align::Min, label, reg(px), FG);
-    let mut picked = None;
-    let frame = egui::Frame::new().fill(COMBO_BG).stroke(Stroke::new(1.0, LINE)).inner_margin(2);
-    egui::Popup::menu(&resp).frame(frame).gap(0.0).width(r.width()).show(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::ZERO;
-        for l in &ctl.languages.list {
-            let (ir, item) = ui.allocate_exact_size(Vec2::new(r.width() - 6.0, (1.7 * px).round() + 8.0), Sense::click());
-            let hot = item.hovered() || (l.id == cur && !ui.rect_contains_pointer(ui.max_rect()));
-            if hot {
-                ui.painter().rect_filled(ir, 0.0, LINE);
-            }
-            let c = if hot { Color32::WHITE } else { FG };
-            crate::compare_dialog::qt_text(ui, ui.painter(), ir.left() + 8.0, ir, Align::Min, &l.label, reg(px), c);
-            if item.clicked() {
-                picked = Some(l.id.clone());
-            }
-        }
-    });
-    picked.filter(|l| l != cur)
+fn voice_combo(ui: &mut Ui, tk: &Tokens, r: Rect, ctl: &Control, cur: &str, px: f32) -> Option<String> {
+    let list = &ctl.languages.list;
+    let names: Vec<String> = list.iter().map(|l| l.label.clone()).collect();
+    let (_, picked) = crate::form::combo_at(ui, tk, px, r, "demo_voice", &names, list.iter().position(|l| l.id == cur));
+    picked.map(|i| list[i].id.clone())
 }
 
 /// The lines of a caption, as wide as a word-wrapped `QLabel` makes itself.
@@ -1392,8 +1373,7 @@ fn caption_lines(ui: &Ui, text: &str, max_w: f32) -> (Vec<String>, f32) {
     out
 }
 
-/// `font-size: 14pt` at 72 dpi.
-const CAPTION_PX: f32 = 14.0;
+const CAPTION_PX: f32 = 15.0;
 
 fn paint_caption(ui: &Ui, p: &egui::Painter, host: Rect, text: &str, opacity: f32) {
     let max_w = (host.width() - 48.0).clamp(120.0, 640.0);
@@ -1402,7 +1382,7 @@ fn paint_caption(ui: &Ui, p: &egui::Painter, host: Rect, text: &str, opacity: f3
     let size = Vec2::new(w.ceil() + 40.0, lines.len() as f32 * lh + 32.0);
     let r = Rect::from_min_size((host.center() - size / 2.0).round(), size);
     let c = |r, g, b, a: f32| Color32::from_rgba_unmultiplied(r, g, b, (a * opacity * 255.0).round() as u8);
-    p.rect(r, 9.0, c(20, 28, 38, 0.88), Stroke::new(1.0, c(0x4a, 0x6a, 0x8a, 1.0)), StrokeKind::Inside);
+    p.rect(r, crate::theme::R_WIN, c(20, 28, 38, 0.92), Stroke::new(1.0, c(0x4a, 0x6a, 0x8a, 1.0)), StrokeKind::Inside);
     let mid = r.left() + 16.0 + w.ceil() / 2.0;
     for (i, l) in lines.iter().enumerate() {
         let row = Rect::from_min_size(Pos2::new(r.left(), r.top() + 16.0 + i as f32 * lh), Vec2::new(size.x, lh));

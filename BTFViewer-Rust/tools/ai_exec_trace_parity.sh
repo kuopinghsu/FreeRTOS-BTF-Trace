@@ -14,9 +14,9 @@ HERE="$(cd "$(dirname "$0")/.." && pwd)"
 TD="${TRACEDATA:-$HERE/../tracedata}"
 OUT="${AI_EXEC_PARITY_OUT:-$(mktemp -d "${TMPDIR:-/tmp}/btf-ai-exec-parity.XXXXXX")}"
 mkdir -p "$OUT"
-[ -n "${SKIP_BUILD:-}" ] || cargo build --release -q -p btf-core --bin btf-ai-exec-dump --bin btf-stats-csv --manifest-path "$HERE/Cargo.toml" || exit 1
-RS="$HERE/target/release/btf-ai-exec-dump"
-CSV="$HERE/target/release/btf-stats-csv"
+[ -n "${SKIP_BUILD:-}" ] || cargo build --profile tools -q -p btf-core --features parity-tools --bin btf-ai-exec-dump --bin btf-stats-csv --manifest-path "$HERE/Cargo.toml" || exit 1
+RS="$HERE/target/tools/btf-ai-exec-dump"
+CSV="$HERE/target/tools/btf-stats-csv"
 if [ $# -gt 0 ]; then TRACES=("$@"); else
   TRACES=(); for f in "$TD"/*.btf "$TD"/*.btf.gz "$TD"/*.zip; do [ -f "$f" ] && TRACES+=("$f"); done
   if [ "${SYNTH:-1}" != 0 ]; then

@@ -5,6 +5,7 @@
 //! swapped on the way in (the pointer) and out ([`Ink`]); only text needs a
 //! branch of its own.
 
+use crate::measure::{self, Measurement};
 use crate::app::ViewCfg;
 use crate::doc::*;
 use crate::theme::*;
@@ -426,7 +427,23 @@ pub enum Drag {
     },
     Measure {
         press_ns: f64,
-        y: f32,
+        row: String,
+    },
+    /// A kept measurement, as it was, and what of it is held. It moves once
+    /// the pointer went a little: a click is one on the timeline.
+    Held {
+        was: Measurement,
+        part: measure::Part,
+        press: Pos2,
+        /// Where that is in the rows, scrolled or not.
+        press_row: f32,
+        moves: bool,
+    },
+    /// A bookmark or an annotation.
+    Mark {
+        id: u64,
+        press: Pos2,
+        moves: bool,
     },
     Middle {
         press_ns: f64,
@@ -465,6 +482,7 @@ pub enum TlAction {
     ClearAllMarks,
     ClearBookmarks,
     ClearAnnotations,
+    ClearMeasurements,
     /// "Ask AI about this event": the segment, and the time clicked on.
     AskAi { seg: TaskSegment, ns: i64 },
     /// "Explain this region with AI", between the cursors.
@@ -489,9 +507,9 @@ fn tag_pill(vert: bool, open: bool, yt: f32, h: f32, x0: f32, lw: f32) -> Rect {
         let w = 88f32.min(h - 4.0);
         return Rect::from_min_size(Pos2::new(yt + h - w - 2.0, right - 22.0), Vec2::new(w, 20.0));
     }
-    let w = 88f32.min(lw - 4.0);
+    let w = 88f32.min(lw - 8.0);
     let top = yt + h - 22.0 + if open { 0.0 } else { 3.0 };
-    Rect::from_min_size(Pos2::new(right - w - 2.0, top), Vec2::new(w, 20f32.min(h - 2.0)))
+    Rect::from_min_size(Pos2::new(right - w - 6.0, top), Vec2::new(w, 20f32.min(h - 2.0)))
 }
 
 /// Main entry: paint + interact with the timeline inside `rect`.
@@ -550,7 +568,7 @@ pub fn show(
         use RevealHow as How;
         let how = std::mem::replace(&mut doc.reveal_how, How::Center);
         let (top, bottom) = (doc.scroll_y + ruler_h, doc.scroll_y + canvas.height());
-        let row = reveal_row(&rows, &rv, doc.core_view).filter(|r| match how {
+        let row = reveal_row(&rows, &rv, doc).filter(|r| match how {
             How::Center => true,
             How::IfCut => r.y < top || r.y + r.h > bottom,
             How::IfHidden => r.y + r.h <= top || r.y >= bottom,
@@ -572,12 +590,12 @@ pub fn show(
     let row_top = |r: &Row| y0 + r.y - sy;
 
     let p = Ink { p: ui.painter_at(turn_rect(vert, canvas)), vertical: vert };
-    let font = FontId::monospace(cfg.font_px);
-    let font_big = crate::fonts::mono_bold(cfg.font_px + 1.0);
+    let font = FontId::proportional(cfg.font_px);
+    let font_big = crate::notebook_dialog::semi(cfg.font_px + 1.0);
     // Points below the timeline's font size, and the least they may be. The
     // desktop app counts in points: 8 of them are 11 pixels.
     let smaller = |by: f32, least: f32| (((cfg.font_px * 8.0 / 11.0).round() - by).max(least) * 11.0 / 8.0).round_ties_even();
-    let font_sm = FontId::monospace(smaller(1.0, 6.0));
+    let font_sm = FontId::proportional(smaller(1.0, 6.0));
     let ts = doc.trace.time_scale.clone();
     let dec = cfg.time_decimals;
     let fmt = |v: f64| format_time(v, &ts, dec);
@@ -693,7 +711,7 @@ pub fn show(
                         Pos2::new(x, y0 + ruler_h),
                         Pos2::new(x, canvas.bottom()),
                     ],
-                    if vert { Stroke::new(0.5, hex(0x3A3A3A)) } else { Stroke::new(0.8, hex(0x555555)) },
+                    Stroke::new(if vert { 0.5 } else { 0.8 }, mix(tk.c_sep, tk.fg, if tk.dark { 0.1 } else { 0.14 })),
                 );
             }
         }
@@ -808,24 +826,26 @@ pub fn show(
                                         && k.core == *s.core
                                 })
                                 .unwrap_or(false));
+                    // Only wide bars have room for round corners.
+                    let round = if w > 8.0 { 2.5 } else { 0.0 };
                     if highlighted {
                         let c = rc.center().y;
                         rc = Rect::from_min_max(
                             Pos2::new(rc.left(), c - hl_h / 2.0),
                             Pos2::new(rc.right(), c + hl_h / 2.0),
                         );
-                        pt.rect_filled(rc, 0.0, fill);
+                        pt.rect_filled(rc, round, fill);
                         pt.rect_stroke(
                             rc,
-                            0.0,
+                            round,
                             Stroke::new(2.5, complementary(row_color)),
                             StrokeKind::Middle,
                         );
                     } else {
-                        pt.rect_filled(rc, 0.0, fill);
+                        pt.rect_filled(rc, round, fill);
                         pt.rect_stroke(
                             rc,
-                            0.0,
+                            round,
                             Stroke::new(0.7, darker(base, 130.0)),
                             StrokeKind::Middle,
                         );
@@ -998,8 +1018,7 @@ pub fn show(
                     let Some((lo, hi)) = bounds else { continue };
                     let base = misc::tag_transform(lo, &prefs);
                     let range = misc::tag_transform(hi, &prefs) - base;
-                    let format = misc::tag_format_label(&prefs.format).to_string();
-                    let axis = Color32::from_rgba_unmultiplied(255, 255, 255, 28);
+                    let axis = with_alpha(tk.fg, 40);
                     for yy in [top, bot] {
                         pt.extend(Shape::dashed_line(
                             &[Pos2::new(tl_left, yy), Pos2::new(canvas.right(), yy)],
@@ -1008,19 +1027,17 @@ pub fn show(
                             3.0,
                         ));
                     }
-                    let tc = Color32::from_rgb(160, 170, 180);
-                    let f8 = FontId::monospace(10.0);
+                    let tc = tk.fg_dim;
+                    let f8 = FontId::proportional(10.0);
                     // Text, its place and its anchor.
                     let notes = if vert {
                         let end = canvas.right() - 16.0;
                         [
-                            (format, Pos2::new((top + bot) / 2.0, tl_left + 9.0), Align2::CENTER_CENTER),
                             (misc::format_tag_value(lo), Pos2::new(top, end), Align2::LEFT_TOP),
                             (misc::format_tag_value(hi), Pos2::new(bot, end), Align2::RIGHT_TOP),
                         ]
                     } else {
                         [
-                            (format, Pos2::new(tl_left + 4.0, top), Align2::LEFT_TOP),
                             (misc::format_tag_value(hi), Pos2::new(canvas.right() - 4.0, top), Align2::RIGHT_TOP),
                             (misc::format_tag_value(lo), Pos2::new(canvas.right() - 4.0, bot), Align2::RIGHT_BOTTOM),
                         ]
@@ -1050,14 +1067,14 @@ pub fn show(
                         // The vertical chart goes on to the end of the trace.
                         let end = line.last().filter(|q| vert && q.x < canvas.right()).map(|q| Pos2::new(canvas.right(), q.y));
                         let line = line.into_iter().chain(end).collect();
-                        pt.add(Shape::line(line, Stroke::new(1.5, hex(0x5BC8FF))));
+                        pt.add(Shape::line(line, Stroke::new(1.5, tk.accent_ui)));
                     }
                     for q in &pts {
                         pt.circle(
                             *q,
                             2.5,
-                            hex(0x80DFFF),
-                            Stroke::new(0.5, darker(hex(0x80DFFF), 130.0)),
+                            tk.accent_ui,
+                            Stroke::new(0.5, tk.c_sti_bg),
                         );
                     }
                 } else {
@@ -1153,21 +1170,21 @@ pub fn show(
     for &t in &ticks {
         let x = doc.time_to_x(t as f64, x0);
         if vert {
-            pr.line_segment([Pos2::new(x, y0 + ruler_h - 6.0), Pos2::new(x, y0 + ruler_h)], Stroke::new(1.0, hex(0x888888)));
-            pr.text(Pos2::new(y0 + 2.0, x - 2.0), Align2::LEFT_TOP, format_time(t as f64, &ts, 3), font.clone(), hex(0xAAAAAA));
+            pr.line_segment([Pos2::new(x, y0 + ruler_h - 6.0), Pos2::new(x, y0 + ruler_h)], Stroke::new(1.0, tk.tb_disabled));
+            pr.text(Pos2::new(y0 + 2.0, x - 2.0), Align2::LEFT_TOP, format_time(t as f64, &ts, 3), font.clone(), tk.c_header_txt);
             continue;
         }
         // A label may begin left of the axis.
         pr.line_segment(
             [Pos2::new(x, y0 + 34.0), Pos2::new(x, y0 + 40.0)],
-            Stroke::new(1.0, hex(0x888888)),
+            Stroke::new(1.0, tk.tb_disabled),
         );
         pr.text(
             Pos2::new(x + 2.0, y0 + 2.0),
             Align2::LEFT_TOP,
             format_time(t as f64, &ts, 3),
             font.clone(),
-            hex(0xAAAAAA),
+            tk.c_header_txt,
         );
     }
     // TICK band
@@ -1206,6 +1223,61 @@ pub fn show(
                 0.0,
                 TICK_COLOR,
             );
+        }
+    }
+
+    // ---------------- measurements
+    // The kept ones, and the one being drawn on top of them.
+    let draft = match (&ix.drag, ix.measure_cur) {
+        (Drag::Measure { press_ns, row }, Some(cur)) => Some(Measurement {
+            id: 0,
+            ns: press_ns.min(cur).round() as i64,
+            end: press_ns.max(cur).round() as i64,
+            label: String::new(),
+            row: row.clone(),
+        }),
+        _ => None,
+    };
+    let mut kept: Vec<measure::Shown> = vec![];
+    if draft.is_some() || !doc.measurements.is_empty() {
+        let by_key = measure::Rows::new(&rows);
+        let view = measure::View { vertical: vert, lo: tl_left, hi: canvas.right(), rows_from: y0 + ruler_h };
+        for (list, is_kept) in [(doc.measurements.as_slice(), true), (draft.as_slice(), false)] {
+            let texts: Vec<_> = list
+                .iter()
+                .map(|m| p.layout_no_wrap(measure::badge_text(fmt((m.end - m.ns) as f64), &m.label), crate::notebook_dialog::semi(cfg.font_px), Color32::BLACK))
+                .collect();
+            let items: Vec<_> = list
+                .iter()
+                .zip(&texts)
+                .map(|(m, g)| measure::Item {
+                    lo: doc.time_to_x(m.ns as f64, x0),
+                    hi: doc.time_to_x(m.end as f64, x0),
+                    badge: (g.size() + Vec2::new(12.0, 4.0)).ceil(),
+                    row: by_key.find(&m.row, &doc.trace).map(|r| row_top(r) + r.h / 2.0),
+                })
+                .collect();
+            let placed = measure::place(&items, &view);
+            if is_kept {
+                kept.extend(list.iter().zip(&items).zip(&placed).filter_map(|((m, it), at)| Some(measure::Shown { id: m.id, lo: it.lo, hi: it.hi, at: (*at)? })));
+            }
+            let shown = || items.iter().zip(&placed).filter_map(|(it, at)| Some((it, (*at)?)));
+            for (it, at) in shown() {
+                // Ends far out of view: a line of millions of pixels draws badly.
+                let (a, b) = (it.lo.max(view.lo - 50.0), it.hi.min(view.hi + 50.0));
+                pt.line_segment([Pos2::new(a, at.y), Pos2::new(b, at.y)], Stroke::new(1.6, measure::COLOR));
+                for (tip, s, on) in [(it.lo, 1.0, a == it.lo), (it.hi, -1.0, b == it.hi)] {
+                    if on {
+                        let pts = vec![Pos2::new(tip, at.y), Pos2::new(tip + s * 6.0, at.y - 3.0), Pos2::new(tip + s * 6.0, at.y + 3.0)];
+                        pt.add(Shape::convex_polygon(pts, measure::COLOR, Stroke::NONE));
+                    }
+                }
+            }
+            for ((_, at), g) in shown().zip(texts.iter().zip(&placed).filter(|(_, at)| at.is_some()).map(|(g, _)| g)) {
+                pt.rect_filled(at.badge, 4.0, measure::COLOR);
+                let r = turn_rect(vert, at.badge);
+                pt.galley(r.center() - g.size() / 2.0, g.clone(), Color32::BLACK);
+            }
         }
     }
 
@@ -1261,13 +1333,13 @@ pub fn show(
         if vert {
             // The flags are under the ruler column.
             let at = Pos2::new(y0 + ruler_h + 4.0 + (i % 3) as f32 * (tw + 6.0), x + 2.0);
-            full.p.rect_filled(Rect::from_min_size(at - Vec2::new(2.0, 1.0), Vec2::new(tw + 4.0, mark_h + 2.0)), 0.0, color);
+            full.p.rect_filled(Rect::from_min_size(at - Vec2::new(2.0, 1.0), Vec2::new(tw + 4.0, mark_h + 2.0)), 3.0, color);
             mark_labels.push((at, g));
             continue;
         }
         let lx = if x <= canvas.right() { (x + 3.0).min(canvas.right() - tw - 4.0) } else { x + 3.0 };
         let ly = y0 + 2.0 + ((i % 4) as f32 + 1.0) * (mark_h + 1.0) + ruler_h / 2.0;
-        full.rect_filled(Rect::from_min_size(Pos2::new(lx - 2.0, ly - 1.0), Vec2::new(tw + 4.0, mark_h + 2.0)), 0.0, color);
+        full.rect_filled(Rect::from_min_size(Pos2::new(lx - 2.0, ly - 1.0), Vec2::new(tw + 4.0, mark_h + 2.0)), 3.0, color);
         mark_labels.push((Pos2::new(lx, ly), g));
         let (base, tip) = (y0 + ruler_h - 8.0, y0 + ruler_h - 2.0);
         let mid = (base + tip) / 2.0;
@@ -1289,43 +1361,35 @@ pub fn show(
     if over_tl
         && matches!(
             ix.drag,
-            Drag::None | Drag::Pending { .. } | Drag::Measure { .. }
+            Drag::None | Drag::Pending { .. } | Drag::Measure { .. } | Drag::Held { .. }
         )
     {
         doc.hover_ns = pointer.map(|q| doc.x_to_time(q.x, x0) as i64);
-    } else if raw.map(|q| rect.contains(q)).unwrap_or(false) {
+    } else if !raw.is_some_and(|q| doc.load_rect.contains(turn(vert, q))) {
         doc.hover_ns = None;
     }
     if let Some(h) = doc.hover_ns {
         let x = doc.time_to_x(h as f64, x0);
         if x >= tl_left && x <= canvas.right() {
-            let (c, w) = if tk.dark {
-                (rgba(255, 255, 255, 80), 1.0)
-            } else {
-                (rgba(0, 102, 204, 200), 1.2)
-            };
+            let (c, w) = (with_alpha(tk.accent_ui, 190), 1.0);
             full.extend(Shape::dashed_line(&column(x), Stroke::new(w, c), 3.0, 3.0));
-            let hf = FontId::monospace(smaller(1.0, 8.0));
+            let hf = FontId::proportional(smaller(1.0, 8.0));
             let txt = fmt(h as f64);
             let tw = text_w(&p, &txt, &hf) + 8.0;
             let th = row_h(&hf);
             let bx = (x - tw / 2.0).min(canvas.right() - tw - 4.0).max(tl_left + 2.0);
             let by = y0 + ruler_h - th - 4.0;
-            let (bg, fg) = if tk.dark {
-                (rgba(40, 90, 200, 170), hex(0xAAC8FF))
-            } else {
-                (rgba(0, 102, 204, 230), Color32::WHITE)
-            };
+            let (bg, fg) = (tk.accent, tk.on_accent);
             if vert {
                 // On the ruler, against the timeline.
                 let y = (x - 7.0).min(scene_end - 17.0).max(doc.time_to_x(tmin as f64, x0) - lw + 3.0);
                 let badge = Rect::from_min_size(Pos2::new(y0 + ruler_h - 2.0 - tw, y), Vec2::new(tw, 14.0));
-                pr.p.rect_filled(badge, 0.0, bg);
+                pr.p.rect_filled(badge, 4.0, bg);
                 pr.text(badge.right_center() - Vec2::new(2.0, 0.0), Align2::RIGHT_CENTER, txt, hf, fg);
             } else {
                 p.rect_filled(
                     Rect::from_min_size(Pos2::new(bx, by), Vec2::new(tw, th + 2.0)),
-                    0.0,
+                    4.0,
                     bg,
                 );
                 p.text(Pos2::new(bx + 4.0, by + 1.0), Align2::LEFT_TOP, txt, hf, fg);
@@ -1365,10 +1429,10 @@ pub fn show(
             // beside it on the timeline.
             let y = (x + 2.0).min(scene_end - 16.0);
             let badge = |ink: &Ink, x: f32, pad: f32, txt: String, f: &FontId| {
-                let g = ink.layout_no_wrap(txt, f.clone(), Color32::BLACK);
+                let g = ink.layout_no_wrap(txt, f.clone(), text_on(col));
                 let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(g.size().x + pad * 2.0, 14.0));
-                ink.p.rect_filled(r, 0.0, col);
-                ink.galley(Pos2::new(x + pad, y + 7.0 - g.size().y / 2.0), g, Color32::BLACK);
+                ink.p.rect_filled(r, 4.0, col);
+                ink.galley(Pos2::new(x + pad, y + 7.0 - g.size().y / 2.0), g, text_on(col));
             };
             badge(&pr, y0 + 2.0, 4.0, format!("C{}: {}", i + 1, fmt(*ns as f64)), &font_big);
             if let Some(pv) = prev {
@@ -1379,22 +1443,22 @@ pub fn show(
         }
         if x >= tl_left && x <= canvas.right() {
             let txt = format!("C{}: {}", i + 1, fmt(*ns as f64));
-            let g = p.layout_no_wrap(txt, font_big.clone(), Color32::BLACK);
+            let g = p.layout_no_wrap(txt, font_big.clone(), text_on(col));
             let tw = g.size().x;
             let lx = (x + 3.0).min(canvas.right() - tw - 4.0);
             let oy = y0 + 2.0 + (*i as f32 + 1.0) * (th + 2.0);
             full.rect_filled(
                 Rect::from_min_size(Pos2::new(lx - 2.0, oy - 1.0), Vec2::new(tw + 4.0, th + 2.0)),
-                0.0,
+                4.0,
                 col,
             );
-            full.galley(Pos2::new(lx, oy), g, Color32::BLACK);
+            full.galley(Pos2::new(lx, oy), g, text_on(col));
         }
         if oi > 0 {
             let pv = prev.unwrap();
             let d = ns - pv;
             let txt = format!("Δ {}", fmt(d as f64));
-            let g = p.layout_no_wrap(txt, font.clone(), Color32::BLACK);
+            let g = p.layout_no_wrap(txt, font.clone(), text_on(col));
             let mid = doc.time_to_x(((ns + pv) / 2) as f64, x0);
             let yl = y0 + 2.0 + (n_cur as f32 + 1.0) * (th + 2.0);
             let dw = g.size().x;
@@ -1404,10 +1468,10 @@ pub fn show(
                     Pos2::new(mid - dw / 2.0 - 3.0, yl - 1.0),
                     Vec2::new(dw + 6.0, dh + 2.0),
                 ),
-                0.0,
+                4.0,
                 col,
             );
-            full.galley(Pos2::new(mid - dw / 2.0, yl), g, Color32::BLACK);
+            full.galley(Pos2::new(mid - dw / 2.0, yl), g, text_on(col));
         }
         prev = Some(*ns);
     }
@@ -1415,10 +1479,10 @@ pub fn show(
     if let Some(fm) = doc.find_marker {
         let x = doc.time_to_x(fm as f64, x0);
         if x >= tl_left && x <= canvas.right() {
-            full.extend(Shape::dashed_line(&column(x), Stroke::new(1.5, hex(0xFFD54F)), 1.5, 3.0));
+            full.extend(Shape::dashed_line(&column(x), Stroke::new(1.5, tk.sem_warn), 1.5, 3.0));
             if !vert {
-                let f = crate::fonts::mono_bold(smaller(1.0, 8.0));
-                full.text(Pos2::new((x + 4.0).min(canvas.right() - 36.0), y0 + 2.0), Align2::LEFT_TOP, "Find", f, hex(0xFFD54F));
+                let f = crate::notebook_dialog::semi(smaller(1.0, 8.0));
+                full.text(Pos2::new((x + 4.0).min(canvas.right() - 36.0), y0 + 2.0), Align2::LEFT_TOP, "Find", f, tk.sem_warn);
             }
         }
     }
@@ -1436,7 +1500,8 @@ pub fn show(
             rows.iter()
                 .position(|r| q.y >= row_top(r) && q.y < row_top(r) + r.h)
         });
-    let arrow_w = text_w(&p, "▼", &font);
+    // Room for the arrow of a core.
+    let arrow_w = 14.0;
     for (ri, r) in rows.iter().enumerate() {
         let yt = row_top(r);
         if yt > canvas.bottom() || yt + r.h < y0 + ruler_h {
@@ -1448,8 +1513,8 @@ pub fn show(
             let lr = Rect::from_min_size(Pos2::new(x0, yt), Vec2::new(lw, r.h));
             let is_locked = |mk: &str| locked.as_deref() == Some(mk) && locked_seg.is_none();
             let fill = |lock: bool| match (lock, hovered) {
-                (true, _) => rgba(255, 215, 0, 45),
-                (_, true) => rgba(255, 255, 255, 18),
+                (true, _) => tk.selected,
+                (_, true) => tk.hover,
                 _ => Color32::TRANSPARENT,
             };
             let stripe = |c: Color32| {
@@ -1457,42 +1522,42 @@ pub fn show(
             };
             // The text with its font and colour, the length it may have and
             // how far above the timeline it starts.
+            let mut fold = None;
             let (txt, f, col, room, gap) = match &r.kind {
                 RowKind::Task { mk } => {
                     let lock = is_locked(mk);
                     pl.rect_filled(lr, 0.0, fill(lock));
-                    let c = if lock { complementary(colors.task(doc.trace.task_repr.get(mk).unwrap_or(mk))) } else { tk.c_label_txt };
-                    let f = if lock { crate::fonts::mono_bold(cfg.font_px) } else { font.clone() };
+                    let c = if lock { tk.on_selected } else { tk.c_label_txt };
+                    let f = if lock { crate::notebook_dialog::semi(cfg.font_px) } else { font.clone() };
                     (doc.row_label(mk, true), f, c, lw - 14.0, TURNED_LABEL_GAP)
                 }
                 RowKind::CoreSum { core } => {
                     pl.rect_filled(lr, 0.0, tk.c_core_hdr_bg);
                     if hovered {
-                        pl.rect_filled(lr, 0.0, if tk.dark { rgba(100, 100, 220, 55) } else { with_alpha(lighter(tk.c_core_hdr_bg, 108.0), 160) });
+                        pl.rect_filled(lr, 0.0, tk.hover);
                     }
-                    let arrow = if doc.expanded_cores.contains(core) { "▼" } else { "▶" };
-                    (format!("{arrow} {core}"), font.clone(), tk.c_core_arrow, lw - 14.0, TURNED_LABEL_GAP)
+                    fold = Some(doc.expanded_cores.contains(core));
+                    (core.clone(), font.clone(), tk.c_core_arrow, lw - 14.0, TURNED_LABEL_GAP)
                 }
                 RowKind::CoreSub { raw, .. } => {
                     let lock = is_locked(&task_merge_key(raw));
                     pl.rect_filled(lr, 0.0, fill(lock));
                     let c = colors.task(raw);
                     stripe(c);
-                    let f = if lock { crate::fonts::mono_bold(cfg.font_px) } else { font.clone() };
-                    (doc.row_label(raw, false), f, if lock { complementary(c) } else { tk.c_core_sub_lbl }, f32::INFINITY, TURNED_LABEL_GAP)
+                    let f = if lock { crate::notebook_dialog::semi(cfg.font_px) } else { font.clone() };
+                    (doc.row_label(raw, false), f, if lock { tk.on_selected } else { tk.c_core_sub_lbl }, f32::INFINITY, TURNED_LABEL_GAP)
                 }
                 RowKind::Sti { ch } => {
                     if hovered {
-                        pl.rect_filled(lr, 0.0, rgba(100, 180, 255, 50));
+                        pl.rect_filled(lr, 0.0, tk.hover);
                     }
                     if is_tag_sti_channel(ch) {
                         let exp = doc.sti_expanded.contains(ch);
                         let pill = tag_pill(true, exp, yt, r.h, x0, lw);
                         crate::tag_menu::paint_pill(&pl.p, tk, pill, &crate::tag_menu::button_text(&doc.trace, ch));
-                        // Only the task view moves the name above the pill.
-                        let (open, shut, up) = if doc.core_view { ("v", ">", 0.0) } else { ("▼", "▶", 24.0) };
-                        let mark = if exp { open } else { shut };
-                        (format!("{mark} {}", misc::tag_alias_or(ch, &doc.trace)), font.clone(), tk.c_sti_lbl, lw - 38.0, TURNED_LABEL_GAP + up)
+                        // The name stands above the pill.
+                        fold = Some(exp);
+                        (misc::tag_alias_or(ch, &doc.trace), font.clone(), tk.c_sti_lbl, lw - 38.0, TURNED_LABEL_GAP + 24.0)
                     } else {
                         (ch.clone(), font.clone(), tk.c_sti_lbl, lw - 14.0, TURNED_LABEL_GAP)
                     }
@@ -1503,7 +1568,11 @@ pub fn show(
                     (format!("Interval {id}"), font.clone(), c, lw - 14.0, TURNED_LABEL_GAP)
                 }
             };
-            turned_text(&pl, elide(&pl, &txt, f, col, room), yc, tl_left - gap, true, col);
+            let mark = if fold.is_some() { 16.0 } else { 0.0 };
+            if let Some(open) = fold {
+                crate::notebook_dialog::chevron(&pl.p, turn(true, Pos2::new(tl_left - gap - 4.0, yc)), 9.0, if open { 0.0 } else { 0.75 }, tk.fg_dim);
+            }
+            turned_text(&pl, elide(&pl, &txt, f, col, room - mark), yc, tl_left - gap - mark, true, col);
             continue;
         }
         match &r.kind {
@@ -1511,27 +1580,13 @@ pub fn show(
                 let lr = Rect::from_min_size(Pos2::new(x0, yt), Vec2::new(lw, r.h));
                 let is_locked = locked.as_deref() == Some(mk.as_str()) && locked_seg.is_none();
                 if is_locked {
-                    pl.rect_filled(lr, 0.0, rgba(255, 215, 0, 45));
+                    pl.rect_filled(lr, 0.0, tk.selected);
                 } else if hovered {
-                    pl.rect_filled(lr, 0.0, rgba(255, 255, 255, 18));
+                    pl.rect_filled(lr, 0.0, tk.hover);
                 }
-                let rc = colors.task(
-                    doc.trace
-                        .task_repr
-                        .get(mk)
-                        .map(|s| s.as_str())
-                        .unwrap_or(mk),
-                );
-                let (col, f) = if is_locked {
-                    (
-                        complementary(rc),
-                        FontId::new(cfg.font_px, egui::FontFamily::Monospace),
-                    )
-                } else {
-                    (tk.c_label_txt, font.clone())
-                };
-                let g = elide(&pl, &doc.row_label(mk, true), f, col, lw - 8.0);
-                pl.galley(Pos2::new(x0 + 4.0, yc - g.size().y / 2.0), g, col);
+                let (col, f) = if is_locked { (tk.on_selected, crate::notebook_dialog::semi(cfg.font_px)) } else { (tk.c_label_txt, font.clone()) };
+                let g = elide(&pl, &doc.row_label(mk, true), f, col, lw - 18.0);
+                pl.galley(Pos2::new(x0 + 10.0, yc - g.size().y / 2.0), g, col);
             }
             RowKind::CoreSum { core } => {
                 let lr = Rect::from_min_size(Pos2::new(x0, yt), Vec2::new(lw, r.h));
@@ -1540,21 +1595,11 @@ pub fn show(
                     pl.rect_filled(
                         lr,
                         0.0,
-                        if tk.dark {
-                            rgba(100, 100, 220, 55)
-                        } else {
-                            with_alpha(lighter(tk.c_core_hdr_bg, 108.0), 160)
-                        },
+                        tk.hover,
                     );
                 }
                 let exp = doc.expanded_cores.contains(core);
-                pl.text(
-                    Pos2::new(x0 + 3.0, yc),
-                    Align2::LEFT_CENTER,
-                    if exp { "▼" } else { "▶" },
-                    font.clone(),
-                    tk.c_core_arrow,
-                );
+                crate::notebook_dialog::chevron(&pl.p, Pos2::new(x0 + 13.0, yc), 9.0, if exp { 0.0 } else { 0.75 }, tk.c_core_arrow);
                 pl.circle_filled(
                     Pos2::new(x0 + arrow_w + 11.0, yc),
                     5.0,
@@ -1579,7 +1624,7 @@ pub fn show(
                     Align2::LEFT_CENTER,
                     format!("{:.0}%", util),
                     font_sm.clone(),
-                    hex(0x77BB77),
+                    readable_on(tk.c_core_hdr_bg, tk.sem_ok, 4.5),
                 );
             }
             RowKind::CoreSub { raw, .. } => {
@@ -1587,18 +1632,18 @@ pub fn show(
                 let lr = Rect::from_min_size(Pos2::new(x0, yt), Vec2::new(lw, r.h));
                 let is_locked = locked.as_deref() == Some(mk.as_str()) && locked_seg.is_none();
                 if is_locked {
-                    pl.rect_filled(lr, 0.0, rgba(255, 215, 0, 45));
+                    pl.rect_filled(lr, 0.0, tk.selected);
                 } else if hovered {
-                    pl.rect_filled(lr, 0.0, rgba(255, 255, 255, 18));
+                    pl.rect_filled(lr, 0.0, tk.hover);
                 }
                 let rc = colors.task(raw);
                 pl.rect_filled(
                     Rect::from_min_size(Pos2::new(x0 + 26.0, yt + 3.0), Vec2::new(3.0, r.h - 6.0)),
-                    0.0,
+                    1.5,
                     rc,
                 );
                 let col = if is_locked {
-                    complementary(rc)
+                    tk.on_selected
                 } else {
                     tk.c_core_sub_lbl
                 };
@@ -1614,44 +1659,38 @@ pub fn show(
             RowKind::Sti { ch } => {
                 let lr = Rect::from_min_size(Pos2::new(x0, yt), Vec2::new(lw, r.h));
                 if hovered {
-                    pl.rect_filled(lr, 0.0, rgba(100, 180, 255, 50));
+                    pl.rect_filled(lr, 0.0, tk.hover);
                 }
                 if is_tag_sti_channel(ch) {
                     let exp = doc.sti_expanded.contains(ch);
-                    let txt = format!("{} {}", if exp { "▼" } else { "▶" }, misc::tag_alias_or(ch, &doc.trace));
+                    crate::notebook_dialog::chevron(&pl.p, Pos2::new(x0 + 13.0, yc), 9.0, if exp { 0.0 } else { 0.75 }, tk.fg_dim);
                     let g = elide(
                         &pl,
-                        &txt,
+                        &misc::tag_alias_or(ch, &doc.trace),
                         font.clone(),
                         tk.c_sti_lbl,
-                        if exp { lw - 8.0 } else { lw - 98.0 },
+                        (if exp { lw - 8.0 } else { lw - 98.0 }) - 22.0,
                     );
-                    pl.galley(Pos2::new(x0 + 4.0, yc - g.size().y / 2.0), g, tk.c_sti_lbl);
+                    pl.galley(Pos2::new(x0 + 22.0, yc - g.size().y / 2.0), g, tk.c_sti_lbl);
                     let pill = tag_pill(false, exp, yt, r.h, x0, lw);
                     crate::tag_menu::paint_pill(&pl.p, tk, pill, &crate::tag_menu::button_text(&doc.trace, ch));
                 } else {
-                    let g = elide(&pl, ch, font.clone(), tk.c_sti_lbl, lw - 8.0);
-                    pl.galley(Pos2::new(x0 + 4.0, yc - g.size().y / 2.0), g, tk.c_sti_lbl);
+                    let g = elide(&pl, ch, font.clone(), tk.c_sti_lbl, lw - 18.0);
+                    pl.galley(Pos2::new(x0 + 10.0, yc - g.size().y / 2.0), g, tk.c_sti_lbl);
                 }
             }
             RowKind::Interval { id } => {
                 let c = interval_color(id);
-                let sw = Rect::from_min_size(Pos2::new(x0 + 4.0, yc - 5.0), Vec2::splat(10.0));
-                pl.rect_filled(sw, 0.0, c);
-                pl.rect_stroke(
-                    sw,
-                    0.0,
-                    Stroke::new(1.0, darker(c, 140.0)),
-                    StrokeKind::Inside,
-                );
+                let sw = Rect::from_min_size(Pos2::new(x0 + 10.0, yc - 5.0), Vec2::splat(10.0));
+                pl.rect_filled(sw, 3.0, c);
                 let g = elide(
                     &pl,
                     &format!("Interval {id}"),
                     font.clone(),
                     tk.c_sti_lbl,
-                    lw - 22.0,
+                    lw - 32.0,
                 );
-                pl.galley(Pos2::new(x0 + 18.0, yc - g.size().y / 2.0), g, tk.c_sti_lbl);
+                pl.galley(Pos2::new(x0 + 26.0, yc - g.size().y / 2.0), g, tk.c_sti_lbl);
             }
         }
     }
@@ -1668,23 +1707,15 @@ pub fn show(
             turned_text(&p, g, y0 + band_y + band_h / 2.0, tl_left - TURNED_LABEL_GAP, true, TICK_COLOR);
         }
     } else {
-    p.text(
-        Pos2::new(x0 + 4.0, y0 + hdr_band / 2.0),
-        Align2::LEFT_CENTER,
-        if doc.core_view {
-            "Core / Task"
-        } else {
-            "Task / TaskID"
-        },
-        font.clone(),
-        tk.c_header_txt,
-    );
+    let head = if doc.core_view { "Core / Task" } else { "Task / TaskID" };
+    let g = elide(&p, head, font.clone(), tk.c_header_txt, lw - 18.0);
+    p.galley(Pos2::new(x0 + 10.0, y0 + hdr_band / 2.0 - g.size().y / 2.0), g, tk.c_header_txt);
     if tick_label {
         p.text(
-            Pos2::new(x0 + 4.0, y0 + ruler_h - 5.0),
+            Pos2::new(x0 + 10.0, y0 + ruler_h - 5.0),
             Align2::LEFT_CENTER,
             "TICK",
-            FontId::monospace(smaller(2.0, 6.0)),
+            FontId::proportional(smaller(2.0, 6.0)),
             TICK_COLOR,
         );
     }
@@ -1694,55 +1725,23 @@ pub fn show(
         .map(|q| (q.x - tl_left).abs() <= 10.0 && canvas.contains(q))
         .unwrap_or(false)
         || matches!(ix.drag, Drag::LabelResize { .. });
-    let grip_c = if grip_hot {
-        hex(0x4a9eff)
-    } else if tk.dark {
-        hex(0x666666)
-    } else {
-        hex(0xCCCCCC)
-    };
     if !vert {
         p.line_segment(
             [Pos2::new(tl_left, y0), Pos2::new(tl_left, canvas.bottom())],
-            Stroke::new(2.0, grip_c),
+            if grip_hot { Stroke::new(2.0, tk.accent_ui) } else { Stroke::new(1.0, tk.sep) },
         );
     }
 
-    // measure + middle band overlays
-    if let (Drag::Measure { press_ns, y }, Some(cur)) = (&ix.drag, ix.measure_cur) {
-        let a = doc.time_to_x(*press_ns, x0);
-        let b = doc.time_to_x(cur, x0);
-        let mc = hex(0xFFB300);
-        full.line_segment([Pos2::new(a, *y), Pos2::new(b, *y)], Stroke::new(1.6, mc));
-        let dir = if b >= a { 1.0 } else { -1.0 };
-        for (tip, s) in [(a, -dir), (b, dir)] {
-            full.add(Shape::convex_polygon(
-                vec![
-                    Pos2::new(tip, *y),
-                    Pos2::new(tip - s * 6.0, *y - 3.0),
-                    Pos2::new(tip - s * 6.0, *y + 3.0),
-                ],
-                mc,
-                Stroke::NONE,
-            ));
-        }
-        let txt = format!("Δ {}", fmt((cur - press_ns).abs()));
-        let g = p.layout_no_wrap(txt, crate::fonts::mono_bold(cfg.font_px), Color32::BLACK);
-        let size = g.size();
-        let mid = (a + b) / 2.0;
-        let at = if vert { Pos2::new(*y + 12.0, mid - size.y / 2.0) } else { Pos2::new(mid - size.x / 2.0, *y - size.y - 6.0) };
-        full.p.rect_filled(Rect::from_min_size(at, size).expand2(Vec2::new(4.0, 2.0)), 0.0, mc);
-        full.galley(at, g, Color32::BLACK);
-    }
+    // middle band overlay
     if let (Drag::Middle { press_ns }, Some(cur)) = (&ix.drag, ix.middle_cur) {
         let a = doc.time_to_x(press_ns.min(cur), x0);
         let b = doc.time_to_x(press_ns.max(cur), x0);
         let band = Rect::from_min_max(Pos2::new(a, y0), Pos2::new(b, canvas.bottom()));
-        full.rect_filled(band, 0.0, rgba(180, 180, 180, 55));
+        full.rect_filled(band, 0.0, with_alpha(tk.accent, 45));
         full.rect_stroke(
             band,
             0.0,
-            Stroke::new(1.0, rgba(220, 220, 220, 120)),
+            Stroke::new(1.0, with_alpha(tk.accent, 160)),
             StrokeKind::Inside,
         );
     }
@@ -1753,7 +1752,7 @@ pub fn show(
         Pos2::new(rect.right(), cfg.vbar_to.unwrap_or(canvas.bottom())),
     );
     let sbp = Ink { p: ui.painter_at(screen.union(turn_rect(vert, vsb))), vertical: vert };
-    sbp.rect_filled(vsb, 0.0, tk.sb_bg);
+    sbp.rect_filled(vsb, 0.0, tk.win_bg);
     let vhandle = if total_h > 0.0 {
         let h = (vsb.height() * canvas.height() / total_h)
             .max(20.0)
@@ -1775,7 +1774,7 @@ pub fn show(
     let vhot = pointer.map(|q| vhandle.contains(q)).unwrap_or(false)
         || matches!(ix.drag, Drag::VScroll { .. });
     sbp.rect_filled(
-        vhandle,
+        vhandle.shrink2(Vec2::new(if vhot { 0.5 } else { 2.0 }, 2.0)),
         4.0,
         if vhot { tk.sb_handle_hov } else { tk.sb_handle },
     );
@@ -1786,7 +1785,7 @@ pub fn show(
             Pos2::new(x0, canvas.bottom()),
             Pos2::new(canvas.right(), rect.bottom()),
         );
-        sbp.rect_filled(hsb, 0.0, tk.sb_bg);
+        sbp.rect_filled(hsb, 0.0, tk.win_bg);
         let total_px = doc.span() / doc.tpp;
         let page = doc.time_px() as f64;
         let frac = (page / total_px).min(1.0);
@@ -1800,7 +1799,7 @@ pub fn show(
         let hhot = pointer.map(|q| hhandle.contains(q)).unwrap_or(false)
             || matches!(ix.drag, Drag::HScroll { .. });
         sbp.rect_filled(
-            hhandle,
+            hhandle.shrink2(Vec2::new(2.0, if hhot { 0.5 } else { 2.0 })),
             4.0,
             if hhot { tk.sb_handle_hov } else { tk.sb_handle },
         );
@@ -1904,14 +1903,21 @@ pub fn show(
             } else if q.x > tl_left && (mods.ctrl || mods.command) {
                 ix.drag = Drag::Measure {
                     press_ns: doc.x_to_time(q.x, x0),
-                    y: q.y,
+                    row: measure::row_at(&rows, q.y - y0 + sy),
                 };
                 ix.measure_cur = Some(doc.x_to_time(q.x, x0));
             } else if q.x > tl_left {
                 let ns = doc.x_to_time(q.x, x0);
-                if let Some(ci) = doc.nearest_cursor(ns, 8.0) {
+                // Before the cursors and marks: their lines can be held elsewhere too.
+                let held = measure::part_at(&kept, q).filter(|_| q.y >= y0 + ruler_h);
+                let held = held.and_then(|(id, part)| Some((doc.measurements.iter().find(|m| m.id == id)?.clone(), part)));
+                if let Some((was, part)) = held {
+                    ix.drag = Drag::Held { was, part, press: q, press_row: q.y - y0 + sy, moves: false };
+                } else if let Some(ci) = doc.nearest_cursor(ns, 8.0) {
                     doc.push_undo();
                     ix.drag = Drag::Cursor { idx: ci };
+                } else if let Some(id) = doc.nearest_mark(ns, 6.0) {
+                    ix.drag = Drag::Mark { id, press: q, moves: false };
                 } else {
                     ix.drag = Drag::Pending { start: q };
                 }
@@ -1929,10 +1935,11 @@ pub fn show(
         }
     }
     let mut was_click: Option<Pos2> = None;
+    let went = |from: Pos2, to: Pos2| (to.x - from.x).abs() + (to.y - from.y).abs() > 6.0;
     if let Some(q) = pointer {
         match ix.drag.clone() {
             Drag::Pending { start } if primary_down => {
-                if (q.x - start.x).abs() + (q.y - start.y).abs() > 6.0 {
+                if went(start, q) {
                     ix.drag = Drag::Pan {
                         start,
                         t0: doc.t0,
@@ -1957,6 +1964,33 @@ pub fn show(
                     doc.cursors[idx] = ns;
                 }
                 ui.ctx().set_cursor_icon(along_time);
+            }
+            Drag::Held { was, part, press, press_row, moves } if primary_down && (moves || went(press, q)) => {
+                if !moves {
+                    doc.push_undo();
+                    ix.drag = Drag::Held { was: was.clone(), part, press, press_row, moves: true };
+                }
+                let by = (doc.x_to_time(q.x, x0) - doc.x_to_time(press.x, x0)).round() as i64;
+                let (ns, end) = was.moved(part, by, (doc.trace.time_min, doc.trace.time_max), |t| if mods.shift { snap_to_boundary(doc, t) } else { t });
+                let row = if part == measure::Part::Body { measure::moved_row(&rows, &was.row, &doc.trace, press_row, q.y - y0 + sy) } else { was.row };
+                if let Some(m) = doc.measurements.iter_mut().find(|m| m.id == was.id) {
+                    (m.ns, m.end, m.row) = (ns, end, row);
+                }
+                doc.measurements.sort_by_key(|m| m.ns);
+                ui.ctx().set_cursor_icon(if part == measure::Part::Body { CursorIcon::Move } else { along_time });
+            }
+            Drag::Mark { id, press, moves } if primary_down && (moves || went(press, q)) => {
+                if !moves {
+                    doc.push_undo();
+                    ix.drag = Drag::Mark { id, press, moves: true };
+                }
+                doc.move_mark(id, doc.x_to_time(q.x, x0) as i64, cfg.time_decimals);
+                ui.ctx().set_cursor_icon(along_time);
+            }
+            // Letting go of Ctrl before the button discards it.
+            Drag::Measure { .. } if primary_down && !(mods.ctrl || mods.command) => {
+                ix.drag = Drag::None;
+                ix.measure_cur = None;
             }
             Drag::Measure { .. } if primary_down => {
                 ix.measure_cur = Some(doc.x_to_time(q.x, x0));
@@ -1989,7 +2023,7 @@ pub fn show(
     }
     if any_released {
         match std::mem::take(&mut ix.drag) {
-            Drag::Pending { start } => was_click = Some(start),
+            Drag::Pending { start: at } | Drag::Held { press: at, moves: false, .. } | Drag::Mark { press: at, moves: false, .. } => was_click = Some(at),
             Drag::Middle { press_ns } => {
                 if let Some(cur) = ix.middle_cur.take() {
                     if (cur - press_ns).abs() > 0.0 {
@@ -1997,7 +2031,12 @@ pub fn show(
                     }
                 }
             }
-            Drag::Measure { .. } => ix.measure_cur = None,
+            Drag::Measure { press_ns, row } => {
+                let cur = ix.measure_cur.take().unwrap_or(press_ns);
+                if (cur - press_ns).abs() >= 4.0 * doc.tpp {
+                    doc.add_measurement(press_ns.round() as i64, cur.round() as i64, row);
+                }
+            }
             _ => {}
         }
     }
@@ -2007,7 +2046,9 @@ pub fn show(
         if matches!(ix.drag, Drag::None) {
             if (q.x - tl_left).abs() <= 10.0 {
                 ui.ctx().set_cursor_icon(along_rows);
-            } else if q.x > tl_left && doc.nearest_cursor(doc.x_to_time(q.x, x0), 8.0).is_some() {
+            } else if let Some((_, part)) = measure::part_at(&kept, q).filter(|_| q.x > tl_left && q.y >= y0 + ruler_h) {
+                ui.ctx().set_cursor_icon(if part == measure::Part::Body { CursorIcon::Move } else { along_time });
+            } else if q.x > tl_left && (doc.nearest_cursor(doc.x_to_time(q.x, x0), 8.0).is_some() || doc.nearest_mark(doc.x_to_time(q.x, x0), 6.0).is_some()) {
                 ui.ctx().set_cursor_icon(along_time);
             } else if q.x < tl_left
                 && row_at(q.y)
@@ -2218,8 +2259,9 @@ pub fn zoom_to_segment(doc: &mut Doc, s: &TaskSegment) {
 }
 
 /// The row a [`Reveal`](crate::doc::Reveal) refers to.
-fn reveal_row<'a>(rows: &'a [Row], rv: &crate::doc::Reveal, core_view: bool) -> Option<&'a Row> {
+fn reveal_row<'a>(rows: &'a [Row], rv: &crate::doc::Reveal, doc: &Doc) -> Option<&'a Row> {
     use crate::doc::Reveal;
+    let core_view = doc.core_view;
     match rv {
         Reveal::Task { mk, core } => {
             if core_view {
@@ -2238,6 +2280,7 @@ fn reveal_row<'a>(rows: &'a [Row], rv: &crate::doc::Reveal, core_view: bool) -> 
         Reveal::Sti(ch) => rows
             .iter()
             .find(|r| matches!(&r.kind, RowKind::Sti { ch: c } if c == ch)),
+        Reveal::Key(k) => measure::Rows::new(rows).find(k, &doc.trace),
     }
 }
 
@@ -2414,28 +2457,25 @@ fn sti_tooltip(
 
 /// `_InfoPopup`: custom tooltip at mouse + (16, 8). A leading `<b>` marks a bold first line.
 pub fn info_popup(ui: &Ui, tk: &Tokens, pos: Pos2, lines: &[String]) {
-    let (bg, fg, border) = if tk.dark {
-        (hex(0x252526), hex(0xE0E0E0), hex(0x666666))
-    } else {
-        (hex(0xFFFFCC), hex(0x1E1E1E), hex(0xAAAAAA))
-    };
+    let fg = tk.fg;
     egui::Area::new(egui::Id::unique("tl_info_popup"))
         .order(egui::Order::Tooltip)
         .fixed_pos(pos)
         .interactable(false)
         .show(ui.ctx(), |ui| {
             egui::Frame::new()
-                .fill(bg)
-                .stroke(Stroke::new(1.0, border))
-                .corner_radius(4)
-                .inner_margin(8)
+                .fill(tk.menu_bg)
+                .stroke(Stroke::new(1.0, tk.sep))
+                .corner_radius(R_MD)
+                .inner_margin(egui::Margin::symmetric(12, 9))
+                .shadow(ui.visuals().popup_shadow)
                 .show(ui, |ui| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     for l in lines {
                         if let Some(b) = l.strip_prefix("<b>") {
-                            ui.label(egui::RichText::new(b).font(crate::fonts::mono_bold(egui::TextStyle::Monospace.resolve(ui.style()).size)).color(fg));
+                            ui.label(egui::RichText::new(b).font(crate::notebook_dialog::semi(egui::TextStyle::Monospace.resolve(ui.style()).size)).color(fg));
                         } else {
-                            ui.label(egui::RichText::new(l).monospace().color(fg));
+                            ui.label(egui::RichText::new(l).color(tk.fg_dim));
                         }
                     }
                 });

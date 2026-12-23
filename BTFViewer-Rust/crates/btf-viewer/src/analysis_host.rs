@@ -120,7 +120,7 @@ impl BtfApp {
         }
         let Some(mut dlg) = self.analysis.dlg.take() else { return };
         let mut triage = std::mem::take(&mut self.analysis.triage);
-        let events = dlg.show(ctx, &self.tokens(), self.ui_font_px(), self.ui_font_pt(), self.ai_feature_enabled(), &mut triage);
+        let events = dlg.show(ctx, &self.tokens(), self.ui_font_px(), self.ai_feature_enabled(), &mut triage);
         self.analysis.triage = triage;
         self.analysis.dlg = Some(dlg);
         for e in events {

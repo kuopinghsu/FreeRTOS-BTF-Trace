@@ -102,12 +102,12 @@ class ToolbarIconParityTests(unittest.TestCase):
         # C1–Cn badge hides when Limit is off (no longer a greyed always-on chip).
         upd = mw[mw.index("def _update_limit_badge"):mw.index("def _update_filter_badge")]
         self.assertIn("btn.setVisible(on)", upd)
-        self.assertIn('stats_meta_chip_colors("scope"', upd)
+        self.assertIn('_style_toolbar_badge(btn, "accent")', upd)
         # Filtered badge is driven by the shared filter summary + clears all.
         fbadge = mw[mw.index("def _update_filter_badge"):mw.index("def _clear_all_filters")]
         self.assertIn("_active_filter_summary_label()", fbadge)
         self.assertIn("btn.setVisible(bool(label))", fbadge)
-        self.assertIn('stats_meta_chip_colors("filtered"', fbadge)
+        self.assertIn('_style_toolbar_badge(btn, "warning")', fbadge)
         clr = mw[mw.index("def _clear_all_filters"):mw.index("def _on_limit_badge_clicked")]
         self.assertIn("_clear_core_filter()", clr)
         self.assertIn("_clear_heatmap_task_filter()", clr)

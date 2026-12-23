@@ -14,19 +14,20 @@
           :class="{ selected: selectedId === m.id }"
           :data-mark-id="m.id"
           tabindex="0"
-          @click="emit('jumpTo', m.ns); emit('selectMark', m.id); selectedId = m.id"
+          @click="jumpTo(m)"
           @keydown.delete.stop="emit('deleteMark', m.id)"
         >
           <span
             class="mark-kind"
-            :class="m.type === 'annotation' ? 'annotation' : 'bookmark'"
+            :class="markKind(m)"
           >
-            {{ m.type === 'annotation' ? 'A' : 'B' }}
+            {{ KIND_BADGE[markKind(m)] }}
           </span>
           <span
             class="mark-time"
-            :style="{ color: markColor(m) }"
-          >{{ fmt(m.ns) }}</span>
+            :style="{ color: KIND_COLOR[markKind(m)] }"
+            :title="m.type === 'measurement' ? `Measurement: ${fmt(m.ns)} → ${fmt(m.end)}` : null"
+          >{{ m.type === 'measurement' ? `Δ ${fmt(m.end - m.ns)}` : fmt(m.ns) }}</span>
           <input
             class="mark-label"
             data-inline-edit
@@ -68,14 +69,14 @@
       <button
         class="action-btn"
         :disabled="marks.length === 0"
-        title="Export Marks (bookmarks + annotations) as CSV"
+        title="Export Marks (bookmarks + annotations + measurements) as CSV"
         @click="exportCsv"
       >
         Export Marks
       </button>
       <button
         class="action-btn"
-        title="Import Marks (bookmarks + annotations) from CSV"
+        title="Import Marks (bookmarks + annotations + measurements) from CSV"
         @click="triggerImport"
       >
         Import Marks
@@ -95,6 +96,14 @@
         @click="emit('clearAnnotations')"
       >
         Clear A
+      </button>
+      <button
+        class="action-btn"
+        :disabled="!hasMeasurements"
+        title="Clear all measurements"
+        @click="emit('clearMeasurements')"
+      >
+        Clear M
       </button>
       <button
         class="action-btn"
@@ -132,6 +141,11 @@
 import { computed, nextTick, ref } from 'vue'
 import { formatTime } from '../renderer/TimelineRenderer.js'
 import { emptyStateMessage } from '../utils/emptyState.js'
+import { markKind } from '../utils/marks.js'
+import { marksFromCsv, marksToCsv } from '../utils/marksCsv.js'
+
+const KIND_BADGE = { bookmark: 'B', annotation: 'A', measurement: 'M' }
+const KIND_COLOR = { bookmark: '#FFD700', annotation: '#FF8C00', measurement: '#FFB300' }
 
 const props = defineProps({
   marks:        { type: Array, default: () => [] },
@@ -140,19 +154,19 @@ const props = defineProps({
 })
 
 const emit = defineEmits([
-  'deleteMark', 'jumpTo', 'updateLabel',
-  'importMarks', 'clearBookmarks', 'clearAnnotations', 'selectMark',
+  'deleteMark', 'jumpTo', 'jumpToMeasurement', 'updateLabel',
+  'importMarks', 'clearBookmarks', 'clearAnnotations', 'clearMeasurements', 'selectMark',
   'exportSession', 'importSession',
 ])
 
-const hasBookmarks = computed(() => props.marks.some(m => m.type !== 'annotation'))
+const hasBookmarks = computed(() => props.marks.some(m => markKind(m) === 'bookmark'))
 const hasAnnotations = computed(() => props.marks.some(m => m.type === 'annotation'))
+const hasMeasurements = computed(() => props.marks.some(m => m.type === 'measurement'))
 
 const selectedId    = ref(null)
 const listEl          = ref(null)
 const importInputEl = ref(null)
 const sessionImportEl = ref(null)
-const MAX_MARKS_CSV_ROWS = 100_000
 const editingId     = ref(null)
 const editingLabel  = ref('')
 
@@ -163,41 +177,11 @@ function onLabelBlur(mark) {
   }
 }
 
-/**
- * Parse a single CSV row, correctly handling quoted fields (including embedded
- * commas and escaped double-quotes "").
- */
-function parseCSVRow(line) {
-  const fields = []
-  let i = 0
-  while (i <= line.length) {
-    if (i === line.length) { fields.push(''); break }
-    if (line[i] === '"') {
-      i++ // skip opening quote
-      let val = ''
-      while (i < line.length) {
-        if (line[i] === '"') {
-          if (line[i + 1] === '"') { val += '"'; i += 2 } // escaped quote
-          else { i++; break }                              // closing quote
-        } else {
-          val += line[i++]
-        }
-      }
-      fields.push(val)
-      if (line[i] === ',') i++ // skip field separator
-      else break               // last quoted field – stop without extra empty entry
-    } else {
-      const end = line.indexOf(',', i)
-      if (end === -1) { fields.push(line.slice(i)); break }
-      fields.push(line.slice(i, end))
-      i = end + 1
-    }
-  }
-  return fields
-}
-
-function markColor(mark) {
-  return mark?.type === 'annotation' ? '#FF8C00' : '#FFD700'
+function jumpTo(mark) {
+  if (mark.type === 'measurement') emit('jumpToMeasurement', mark)
+  else emit('jumpTo', mark.ns)
+  emit('selectMark', mark.id)
+  selectedId.value = mark.id
 }
 
 function fmt(ns) {
@@ -206,11 +190,7 @@ function fmt(ns) {
 
 function exportCsv() {
   if (props.marks.length === 0) return
-  const rows = [['type', 'time', props.timeScale, 'label']]
-  for (const m of props.marks) {
-    rows.push([m.type === 'annotation' ? 'annotation' : 'bookmark', fmt(m.ns), m.ns, m.label || ''])
-  }
-  const csv = rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n')
+  const csv = marksToCsv(props.marks, props.timeScale, props.timeDecimals)
   const blob = new Blob([csv], { type: 'text/csv' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
@@ -235,43 +215,12 @@ function onSessionImportFile(e) {
   e.target.value = ''
 }
 
-/** Convert a value from one timescale to another (both in { 'ns','us','ms','s' }). */
-function convertTimeScale(value, fromScale, toScale) {
-  if (fromScale === toScale) return value
-  // Convert to nanoseconds first, then to target
-  const toNs = { ns: 1, us: 1e3, ms: 1e6, s: 1e9 }
-  const fromNs = toNs[fromScale] ?? 1
-  const destNs = toNs[toScale]  ?? 1
-  return value * fromNs / destNs
-}
-
 function onImportFile(e) {
   const file = e.target.files[0]
   if (!file) return
   const reader = new FileReader()
   reader.onload = (ev) => {
-    const text = ev.target.result
-    const lines = text.split(/\r?\n/).filter(l => l.trim())
-    const imported = []
-    // Detect header row and read its timescale (3rd column)
-    const headerCols = parseCSVRow(lines[0] || '')
-    const hasHeader = headerCols[0]?.toLowerCase() === 'type'
-    const csvScale = hasHeader ? (headerCols[2]?.toLowerCase() || props.timeScale) : props.timeScale
-    const startIdx = hasHeader ? 1 : 0
-    const maxRows = Math.min(lines.length, startIdx + MAX_MARKS_CSV_ROWS)
-    if (lines.length - startIdx > MAX_MARKS_CSV_ROWS) {
-      console.warn(`Marks CSV truncated to ${MAX_MARKS_CSV_ROWS} rows`)
-    }
-    for (let i = startIdx; i < maxRows; i++) {
-      const cols = parseCSVRow(lines[i])
-      // Expected cols: type, time, <scale>, label
-      const type = (cols[0] || '').trim().toLowerCase() === 'annotation' ? 'annotation' : 'bookmark'
-      const raw = parseFloat(cols[2])
-      if (!isNaN(raw)) {
-        const ns = convertTimeScale(raw, csvScale, props.timeScale)
-        imported.push({ ns, label: cols[3] || '', type })
-      }
-    }
+    const imported = marksFromCsv(ev.target.result, props.timeScale)
     if (imported.length > 0) {
       emit('importMarks', imported)
     }
@@ -349,6 +298,10 @@ defineExpose({ focusAnnotation })
 
 .mark-kind.annotation {
   background: #FF8C00;
+}
+
+.mark-kind.measurement {
+  background: #FFB300;
 }
 .mark-item:hover {
   background: var(--app-hover-bg, var(--tb-btn-hover));

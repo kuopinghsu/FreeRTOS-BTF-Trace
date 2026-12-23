@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Trace Compare parity: Python `python -m btf_viewer_pkg compare` vs Rust
-# `btf-viewer-rs compare` (CSV + HTML byte for byte), and tools/compare_dump.py vs
+# `btf-viewer compare` (CSV + HTML byte for byte), and tools/compare_dump.py vs
 # `btf-compare-dump` (every table cell / str() / sort key, evidence, charts,
 # Notable Changes, summary strip, chart rows, migration view filters, trend
 # rows), for a matrix of trace pairs, full span and a cursor scope (each
@@ -28,9 +28,9 @@ PY_ROOT="${PY_ROOT:-$HERE/../BTFViewer}"
 export PY_ROOT
 OUT="${COMPARE_PARITY_OUT:-$(mktemp -d "${TMPDIR:-/tmp}/btf-compare-parity.XXXXXX")}"
 mkdir -p "$OUT"
-[ -n "${SKIP_BUILD:-}" ] || cargo build --release -q -p btf-core -p btf-viewer --bin btf-viewer-rs --bin btf-compare-dump --manifest-path "$HERE/Cargo.toml" || exit 1
-RS=("$HERE/target/release/btf-viewer-rs" compare)
-RSD="$HERE/target/release/btf-compare-dump"
+[ -n "${SKIP_BUILD:-}" ] || { cargo build --release -q -p btf-viewer --manifest-path "$HERE/Cargo.toml" && cargo build --profile tools -q -p btf-core --features parity-tools --bin btf-compare-dump --manifest-path "$HERE/Cargo.toml"; } || exit 1
+RS=("$HERE/target/release/btf-viewer" compare)
+RSD="$HERE/target/tools/btf-compare-dump"
 if [ $# -gt 0 ]; then PAIRS=("$@"); else
   PAIRS=(
     "tickless-8cores.zip"
@@ -71,10 +71,10 @@ for pair in "${PAIRS[@]}"; do
     args=(); [ "$scope" = scoped ] && args=(--lo-a "$LOA" --hi-a "$HIA" --lo-b "$LOB" --hi-b "$HIB")
     base="$OUT/$tag.$scope"
     t0=$(date +%s)
-    (cd "$PY_ROOT" && python3 -m btf_viewer_pkg compare "${traces[@]}" -o "$base.py" --format both "${args[@]}" >/dev/null) \
+    (cd "$PY_ROOT" && python3 -m btf_viewer_pkg compare "${traces[@]}" -o "$base.py" --format both ${args[@]+"${args[@]}"} >/dev/null) \
       || { ko "$tag [$scope]: python compare failed"; continue; }
     t1=$(date +%s)
-    "${RS[@]}" "${traces[@]}" -o "$base.rs" --format both "${args[@]}" >/dev/null || { ko "$tag [$scope]: rust compare failed"; continue; }
+    "${RS[@]}" "${traces[@]}" -o "$base.rs" --format both ${args[@]+"${args[@]}"} >/dev/null || { ko "$tag [$scope]: rust compare failed"; continue; }
     t2=$(date +%s)
     for ext in csv html; do
       if cmp -s "$base.py.$ext" "$base.rs.$ext"; then
@@ -84,7 +84,7 @@ for pair in "${PAIRS[@]}"; do
       seed_ok=""
       for seed in $(seq 1 "$SEEDS"); do
         [ -f "$base.py.s$seed.$ext" ] || (cd "$PY_ROOT" && PYTHONHASHSEED=$seed python3 -m btf_viewer_pkg compare \
-          "${traces[@]}" -o "$base.py.s$seed" --format both "${args[@]}" >/dev/null) || break
+          "${traces[@]}" -o "$base.py.s$seed" --format both ${args[@]+"${args[@]}"} >/dev/null) || break
         if cmp -s "$base.py.s$seed.$ext" "$base.rs.$ext"; then seed_ok=$seed; break; fi
       done
       if [ -n "$seed_ok" ]; then
@@ -93,16 +93,16 @@ for pair in "${PAIRS[@]}"; do
         ko "$tag [$scope] $ext differs"; show_byte_diff "$base.py.$ext" "$base.rs.$ext"
       fi
     done
-    python3 "$HERE/tools/compare_dump.py" "${traces[@]}" "$base.py.jsonl" "${args[@]}" || { ko "$tag [$scope]: python dump failed"; continue; }
-    "$RSD" "${traces[@]}" "$base.rs.jsonl" "${args[@]}" || { ko "$tag [$scope]: rust dump failed"; continue; }
-    if python3 "$HERE/tools/compare_diff.py" "$base.py.jsonl" "$base.rs.jsonl" "$tag [$scope] dump" "${vargs[@]}" >"$base.diff.txt"; then
+    python3 "$HERE/tools/compare_dump.py" "${traces[@]}" "$base.py.jsonl" ${args[@]+"${args[@]}"} || { ko "$tag [$scope]: python dump failed"; continue; }
+    "$RSD" "${traces[@]}" "$base.rs.jsonl" ${args[@]+"${args[@]}"} || { ko "$tag [$scope]: rust dump failed"; continue; }
+    if python3 "$HERE/tools/compare_diff.py" "$base.py.jsonl" "$base.rs.jsonl" "$tag [$scope] dump" ${vargs[@]+"${vargs[@]}"} >"$base.diff.txt"; then
       cat "$base.diff.txt"; oks=$((oks + 1)); continue
     fi
     alts=()
     for seed in $(seq 1 "$SEEDS"); do
-      PYTHONHASHSEED=$seed python3 "$HERE/tools/compare_dump.py" "${traces[@]}" "$base.py.s$seed.jsonl" "${args[@]}" && alts+=("$base.py.s$seed.jsonl")
+      PYTHONHASHSEED=$seed python3 "$HERE/tools/compare_dump.py" "${traces[@]}" "$base.py.s$seed.jsonl" ${args[@]+"${args[@]}"} && alts+=("$base.py.s$seed.jsonl")
     done
-    if python3 "$HERE/tools/compare_diff.py" "$base.py.jsonl" "$base.rs.jsonl" "$tag [$scope] dump" "${vargs[@]}" --alt "${alts[@]}"; then
+    if python3 "$HERE/tools/compare_diff.py" "$base.py.jsonl" "$base.rs.jsonl" "$tag [$scope] dump" ${vargs[@]+"${vargs[@]}"} --alt ${alts[@]+"${alts[@]}"}; then
       oks=$((oks + 1))
     else
       bad=$((bad + 1)); fail=1

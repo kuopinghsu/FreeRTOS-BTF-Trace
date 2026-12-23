@@ -26,3 +26,92 @@ roxmltree = "0.20"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[features]
+# The programs in src/bin, which only the checks in tools/ need:
+#   cargo build --profile tools -p btf-core --features parity-tools
+parity-tools = []
+
+[[bin]]
+name = "btf-ai-dump"
+required-features = ["parity-tools"]
+
+[[bin]]
+name = "btf-ai-evidence-dump"
+required-features = ["parity-tools"]
+
+[[bin]]
+name = "btf-ai-exec-dump"
+required-features = ["parity-tools"]
+
+[[bin]]
+name = "btf-ai-investigation-dump"
+required-features = ["parity-tools"]
+
+[[bin]]
+name = "btf-ai-query-tools-dump"
+required-features = ["parity-tools"]
+
+[[bin]]
+name = "btf-ai-report-dump"
+required-features = ["parity-tools"]
+
+[[bin]]
+name = "btf-ai-session-dump"
+required-features = ["parity-tools"]
+
+[[bin]]
+name = "btf-ai-settings-dump"
+required-features = ["parity-tools"]
+
+[[bin]]
+name = "btf-ai-test-dump"
+required-features = ["parity-tools"]
+
+[[bin]]
+name = "btf-analysis-dump"
+required-features = ["parity-tools"]
+
+[[bin]]
+name = "btf-compare-dump"
+required-features = ["parity-tools"]
+
+[[bin]]
+name = "btf-corridor-dump"
+required-features = ["parity-tools"]
+
+[[bin]]
+name = "btf-dump"
+required-features = ["parity-tools"]
+
+[[bin]]
+name = "btf-evidence-package-dump"
+required-features = ["parity-tools"]
+
+[[bin]]
+name = "btf-export"
+required-features = ["parity-tools"]
+
+[[bin]]
+name = "btf-hist-check"
+required-features = ["parity-tools"]
+
+[[bin]]
+name = "btf-html-report"
+required-features = ["parity-tools"]
+
+[[bin]]
+name = "btf-notebook-dump"
+required-features = ["parity-tools"]
+
+[[bin]]
+name = "btf-plot-dump"
+required-features = ["parity-tools"]
+
+[[bin]]
+name = "btf-snapshot-dump"
+required-features = ["parity-tools"]
+
+[[bin]]
+name = "btf-stats-csv"
+required-features = ["parity-tools"]

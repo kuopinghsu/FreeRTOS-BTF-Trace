@@ -9,6 +9,10 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
+from btf_viewer_pkg._bootstrap import install
+
+install()
+
 BTF_ROOT = Path(__file__).resolve().parents[1]
 MW = (BTF_ROOT / "btf_viewer_pkg" / "mainwindow.py").read_text(encoding="utf-8")
 VUE = (BTF_ROOT / "web" / "src" / "components"
@@ -360,7 +364,7 @@ class NotebookDialogRuntimeTests(unittest.TestCase):
     def _add_evidence_menu(self, dlg):
         from PySide6.QtWidgets import QToolButton
         for btn in dlg._main_host.findChildren(QToolButton):
-            if not btn.isHidden() and btn.text() == "Add evidence ▾":
+            if not btn.isHidden() and btn.text() == "Add evidence":
                 return btn
         return None
 

@@ -171,6 +171,7 @@ if sys.platform.startswith("linux") and not os.environ.get("BTFVIEWER_NO_GL_FALL
     del _dri_nodes
 
 import argparse
+import atexit
 import base64
 import configparser
 import csv
@@ -210,13 +211,15 @@ from contextlib import contextmanager
 from pathlib import Path
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from copy import deepcopy
 from operator import attrgetter as _attrgetter
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
 import xml.etree.ElementTree as ET
 
 from PySide6.QtCore import (
-    QBuffer, QByteArray, QEasingCurve, QEvent, QEventLoop, QIODevice, QLineF, QMimeData,
+    QLoggingCategory,
+    QBuffer, QByteArray, QDir, QEasingCurve, QEvent, QEventLoop, QIODevice, QLineF, QMimeData,
     QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QThread, QTimer, QUrl,
     QPropertyAnimation, QVariantAnimation, Property, Signal, Slot,
 )
@@ -235,7 +238,7 @@ from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QDockWidget, QFileDialog, QFormLayout, QFrame, QGridLayout, QInputDialog,
     QGraphicsEllipseItem, QGraphicsItem, QGraphicsLineItem, QGraphicsOpacityEffect,
-    QGraphicsPolygonItem, QGraphicsRectItem, QGraphicsScene, QGraphicsTextItem, QGraphicsView,
+    QGraphicsPolygonItem, QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsTextItem, QGraphicsView,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListView, QMainWindow, QMenu, QMessageBox, QProgressBar,
     QProgressDialog, QCompleter,
     QListWidget, QListWidgetItem,
@@ -420,8 +423,9 @@ def _read_docstring(monolith: Path) -> str:
     src = _docstring_source(monolith)
     if src.is_file():
         text = _strip_bundle_preamble(src.read_text(encoding="utf-8"))
-        mod = ast.parse(text)
-        doc = ast.get_docstring(mod, clean=False)
+        # Only its start: the rest may need a newer Python than this one.
+        head = re.match(r'\s*""".*?"""', text, re.S)
+        doc = ast.get_docstring(ast.parse(head.group(0).lstrip()), clean=False) if head else None
         if doc:
             return f'"""{doc}"""\n\n'
     return '"""\nbtf_viewer.py - BTFViewer: portable BTF trace analysis (PySide6).\n"""\n\n'

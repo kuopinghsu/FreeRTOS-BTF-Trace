@@ -24,7 +24,7 @@ def _num_format_time_trim(value: float, scale: str) -> str:
     except NameError:
         pass
     try:
-        from .timeline_util import _format_time_trim as _impl  # noqa: WPS433
+        from .timeline_util import _format_time_trim as _impl
 
         return _impl(value, scale)
     except Exception:

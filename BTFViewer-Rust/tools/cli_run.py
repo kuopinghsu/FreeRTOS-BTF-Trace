@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The command line of the Python app for `cli_parity.py`: called
-`btf-viewer-rs`, and with the settings file named in BTF_VIEWER_RC."""
+`btf-viewer`, and with the settings file named in BTF_VIEWER_RC."""
 import argparse
 import os
 import sys
@@ -23,7 +23,7 @@ _init = argparse.ArgumentParser.__init__
 
 def init(self, *a, **k):
     if k.get("prog"):
-        k["prog"] = k["prog"].replace("btf_viewer.py", "btf-viewer-rs")
+        k["prog"] = k["prog"].replace("btf_viewer.py", "btf-viewer")
     _init(self, *a, **k)
 
 

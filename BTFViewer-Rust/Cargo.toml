@@ -3,13 +3,19 @@ resolver = "2"
 members = ["crates/btf-core", "crates/btf-viewer"]
 
 [workspace.package]
-version = "0.1.0"
+# The same as the Python and web apps (BTFViewer/web/package.json).
+version = "1.0.2"
 edition = "2021"
 license = "MIT"
 
 [profile.release]
 opt-level = 3
 lto = "thin"
+
+# The programs that compare with the Python app: they go to target/tools, so
+# that target/release has btf-viewer only.
+[profile.tools]
+inherits = "release"
 
 [profile.dev.package."*"]
 opt-level = 2

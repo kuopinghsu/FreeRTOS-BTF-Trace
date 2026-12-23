@@ -29,7 +29,10 @@
         </button>
       </div>
 
-      <div class="settings-body">
+      <div
+        class="settings-body"
+        @change="onFieldDone"
+      >
         <nav
           class="settings-nav"
           role="tablist"
@@ -761,7 +764,10 @@ import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from
 import DomSelect from './DomSelect.vue'
 import {
   formatDeadlinesText,
+  finishedNumbers,
   normalizeSettings,
+  settingsWhileTyping,
+  unfinishedNumbers,
   parseDeadlinesText,
   shouldReplaceDeadlinesText,
 } from '../utils/settingsStore.js'
@@ -1223,7 +1229,9 @@ const aiTestClass = computed(() => {
 
 watch(() => props.modelValue, (v) => {
   suppressPreview.value = true
-  Object.assign(draft, normalizeSettings(v))
+  const next = normalizeSettings(v)
+  for (const key of unfinishedNumbers(draft)) delete next[key]
+  Object.assign(draft, next)
   // Live preview round-trips parse incomplete lines to {}. Replacing the
   // textarea with that empty result made typing impossible — only sync when
   // the parsed deadlines actually changed (Reset / external load).
@@ -1247,8 +1255,8 @@ watch(draft, () => {
   if (suppressPreview.value) return
   clearTimeout(previewTimer)
   previewTimer = setTimeout(() => {
-    const next = normalizeSettings({ ...draft, taskDeadlines: parseDeadlinesText(deadlinesText.value) })
-    emit('preview', next)
+    emit('preview', settingsWhileTyping(
+      { ...draft, taskDeadlines: parseDeadlinesText(deadlinesText.value) }, props.modelValue))
   }, 50)
 }, { deep: true })
 
@@ -1256,10 +1264,15 @@ watch(deadlinesText, () => {
   if (suppressPreview.value) return
   clearTimeout(previewTimer)
   previewTimer = setTimeout(() => {
-    const next = normalizeSettings({ ...draft, taskDeadlines: parseDeadlinesText(deadlinesText.value) })
-    emit('preview', next)
+    emit('preview', settingsWhileTyping(
+      { ...draft, taskDeadlines: parseDeadlinesText(deadlinesText.value) }, props.modelValue))
   }, 50)
 })
+
+/** Return, or the next field: what was no number of the range goes. */
+function onFieldDone(ev) {
+  if (ev.target?.type === 'number') Object.assign(draft, finishedNumbers(draft, props.modelValue))
+}
 
 const suppressPreview = ref(true)
 let previewTimer = null
@@ -1522,7 +1535,7 @@ async function onTestAi() {
 }
 .settings-form-row {
   display: grid;
-  grid-template-columns: 110px var(--ai-control-width, 480px);
+  grid-template-columns: 110px minmax(0, var(--ai-control-width, 480px));
   column-gap: var(--sp-3);
   align-items: center;
   width: 100%;
@@ -1533,7 +1546,7 @@ async function onTestAi() {
 }
 .settings-form-row--check {
   align-items: center;
-  grid-template-columns: 110px var(--ai-control-width, 480px);
+  grid-template-columns: 110px minmax(0, var(--ai-control-width, 480px));
 }
 .settings-form-row--span {
   grid-template-columns: 1fr;

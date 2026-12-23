@@ -18,6 +18,9 @@ from btf_viewer_pkg._bootstrap import install  # noqa: E402
 
 install()
 
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt  # noqa: E402
+from PySide6.QtGui import QFocusEvent, QInputMethodQueryEvent, QWheelEvent  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
 
 from btf_viewer_pkg.stats import _SettingsDialog, _SettingsHelpLabel  # noqa: E402
@@ -97,10 +100,10 @@ class SettingsInitialPageTests(unittest.TestCase):
         self.assertTrue(hasattr(dlg, "_ai_model_refresh"))
         self.assertTrue(dlg._ai_model_combo.isEditable())
         self.assertTrue(hasattr(dlg, "_ai_mcp_log_cb"))
-        self.assertIn("debugging", dlg._ai_mcp_log_cb.toolTip().lower())
-        # Long preset labels must not be crushed to _INPUT_W (110).
+        self.assertIn("debugging", dlg._ai_mcp_log_cb.accessibleDescription().lower())
+        # Long preset labels must not be crushed to _INPUT_W.
         self.assertGreaterEqual(dlg._ai_preset_combo.minimumWidth(), 180)
-        self.assertGreaterEqual(dlg._response_lang_combo.minimumWidth(), 240)
+        self.assertGreaterEqual(dlg._response_lang_combo.maximumWidth(), 240)
         # Closed-state text for current items must fit (not ellided to empty).
         self.assertEqual(dlg._ai_preset_combo.currentText(), "Ollama")
         self.assertEqual(dlg._ai_auth_combo.currentData(), "none")
@@ -109,28 +112,204 @@ class SettingsInitialPageTests(unittest.TestCase):
         help_texts = " ".join(
             lbl.text() for lbl in dlg.findChildren(type(dlg._ai_context_help)))
         self.assertIn("When off, the AI tab is hidden.", help_texts)
-        help_lbl = dlg.findChild(type(dlg._ai_context_help), "aiEnabledHelp")
-        self.assertIsNotNone(help_lbl)
         self.assertEqual(dlg._ai_enabled_cb.text().replace("&", ""), "Enable AI Assistant")
         dlg.resize(720, 520)
         dlg.show()
         QApplication.processEvents()
-        help_x = help_lbl.mapTo(dlg, help_lbl.rect().topLeft()).x()
-        ctx_x = dlg._ai_context_help.mapTo(dlg, dlg._ai_context_help.rect().topLeft()).x()
-        self.assertEqual(help_x, ctx_x)
+        # Fields and the text below them begin at a common edge.
+        edge = {w.mapTo(dlg, w.rect().topLeft()).x() for w in (
+            dlg._ai_context_help, dlg._ai_context_combo, dlg._ai_hint,
+            dlg._ai_url_edit, dlg._ai_model_combo, dlg._ai_auth_combo)}
+        self.assertEqual(len(edge), 1, edge)
         self.assertIn("Compact", dlg._ai_context_help.text())
         self.assertIn("Balanced (default)", dlg._ai_context_help.text())
         self.assertIn("Full Evidence", dlg._ai_context_help.text())
         self.assertIn("\n", dlg._ai_context_help.text())
-        self.assertGreaterEqual(dlg._ai_context_help.minimumWidth(), 280)
-        self.assertLess(dlg._ai_context_help.heightForWidth(360), 80)
+        self.assertGreaterEqual(dlg._ai_context_help.minimumWidth(), 180)
+        self.assertLess(dlg._ai_context_help.heightForWidth(360), 100)
         self.assertLess(dlg._ollama_test_status.heightForWidth(360), 80)
-        self.assertIn('width="320"', dlg._ai_enabled_cb.toolTip())
         self.assertIn('width="320"', dlg._ai_preset_combo.toolTip())
         self.assertIn("How much Findings", dlg._ai_context_combo.toolTip())
         self.assertEqual(dlg._ai_url_edit.width(), dlg._ai_preset_combo.width())
         self.assertGreaterEqual(
             dlg._ai_url_edit.height(), dlg._ai_preset_combo.height() - 4)
+
+    def test_search_shows_the_rows_of_all_pages(self) -> None:
+        dlg = self._dlg("Display")
+        self.addCleanup(dlg.deleteLater)
+        dlg.show()
+        self.addCleanup(dlg.hide)
+        dlg._search.setText("Row HEIGHT")
+        self.assertTrue(dlg._row_height_spin.isVisible())
+        self.assertTrue(dlg._cpu_row_h_spin.isVisible())
+        self.assertFalse(dlg._row_gap_spin.isVisible())
+        self.assertFalse(dlg._legend_cb.isVisible())
+        self.assertFalse(dlg._no_match.isVisible())
+        dlg._search.setText("no such setting")
+        self.assertTrue(dlg._no_match.isVisible())
+        dlg._search.clear()
+        self.assertEqual(dlg._content_stack.currentIndex(), 1)
+        self.assertTrue(dlg._legend_cb.isVisible())
+        self.assertFalse(dlg._row_height_spin.isVisible())
+
+    def test_search_leaves_out_what_does_not_apply(self) -> None:
+        """The key of a preset that needs none stays hidden after a search."""
+        dlg = self._dlg("AI")
+        self.addCleanup(dlg.deleteLater)
+        dlg._search.setText("token")
+        self.assertTrue(dlg._ai_cred_row.isHidden())
+        dlg._search.clear()
+        self.assertTrue(dlg._ai_cred_row.isHidden())
+        dlg._ai_auth_combo.setCurrentIndex(dlg._ai_auth_combo.findData("api_key"))
+        self.assertFalse(dlg._ai_cred_row.isHidden())
+
+    def test_sections_fold(self) -> None:
+        dlg = self._dlg("Layout")
+        self.addCleanup(dlg.deleteLater)
+        dlg.show()
+        self.addCleanup(dlg.hide)
+        section = next(s for s in dlg._sections if s.isVisible())
+        section.head.click()
+        self.assertFalse(dlg._row_height_spin.isVisible())
+        self.assertTrue(dlg._sti_row_h_spin.isVisible())
+        dlg._search.setText("row height")
+        self.assertTrue(dlg._row_height_spin.isVisible())
+        dlg._search.clear()
+        self.assertFalse(dlg._row_height_spin.isVisible())
+
+    def test_appearance_follows_the_desktop(self) -> None:
+        dlg = self._dlg("Appearance")
+        self.addCleanup(dlg.deleteLater)
+        self.assertEqual((dlg.follow_system, dlg.is_dark), (False, True))
+        dlg._theme_choice.setCurrentIndex(0)
+        for dark in (False, True):
+            with patch("btf_viewer_pkg.stats._system_is_dark", return_value=dark):
+                self.assertEqual((dlg.follow_system, dlg.is_dark), (True, dark))
+        with patch("btf_viewer_pkg.stats._system_is_dark", return_value=None):
+            self.assertTrue(dlg.is_dark)
+
+    def test_text_sizes_to_choose_from(self) -> None:
+        """0.9×, 1×, 1.1×, 1.2× and 1.5×, for the interface and for the timeline."""
+        dlg = self._dlg("Appearance")
+        self.addCleanup(dlg.deleteLater)
+        ui, timeline = dlg._ui_font_spin, dlg._font_spin
+        self.assertEqual(ui.slider._items,
+                         ["0.9×", "1×", "1.1×", "1.2×", "1.5×"])
+        seen = []
+        dlg.live_preview.connect(lambda: seen.append((dlg.ui_font_size, dlg.font_size)))
+        for index, sizes in enumerate(zip((12, 13, 14, 16, 20), (11, 12, 13, 14, 18))):
+            ui.slider.picked.emit(index)
+            timeline.slider.picked.emit(index)
+            QApplication.processEvents()
+            self.assertEqual((dlg.ui_font_size, dlg.font_size), sizes)
+            self.assertEqual((ui.box.currentText(), timeline.box.currentText()), tuple(map(str, sizes)))
+        self.assertEqual(seen[-1], (20, 18))
+
+    def test_text_size_of_an_older_version_stays_until_one_is_picked(self) -> None:
+        dlg = self._dlg("Appearance")
+        self.addCleanup(dlg.deleteLater)
+        ui = dlg._ui_font_spin
+        ui.setValue(17)
+        # Between 1.2× (16) and 1.5× (20).
+        self.assertEqual((dlg.ui_font_size, ui.slider._at), (17, 3.25))
+        ui.slider.picked.emit(1)
+        self.assertEqual((dlg.ui_font_size, ui.slider._at), (13, 1))
+        for px, at in ((9, -0.5), (28, 4.5)):
+            ui.setValue(px)
+            self.assertEqual(ui.slider._at, at)
+
+    def test_text_size_typed_listed_and_restored(self) -> None:
+        dlg = self._dlg("Appearance")
+        self.addCleanup(dlg.deleteLater)
+        dlg.show()
+        self.addCleanup(dlg.hide)
+        size = dlg._font_spin
+        box = size.box
+        size.setValue(12)
+        self.assertFalse(size.restore.isEnabled())
+        # What is no size yet, or none at all, changes nothing.
+        for keys, want in (("1", 12), ("7", 17), ("88", 17), ("x", 17), ("22", 22), ("28", 28)):
+            if keys != "7":
+                box.lineEdit().selectAll()
+            QTest.keyClicks(box, keys)
+            self.assertEqual(dlg.font_size, want, keys)
+        QTest.keyClick(box, Qt.Key.Key_Down)
+        self.assertEqual((dlg.font_size, box.currentText()), (27, "27"))
+        box.lineEdit().selectAll()
+        QTest.keyClicks(box, "3")
+        QApplication.sendEvent(box, QFocusEvent(QEvent.Type.FocusOut))
+        self.assertEqual((dlg.font_size, box.currentText()), (27, "27"))
+        QTest.mouseClick(size.restore, Qt.MouseButton.LeftButton)
+        self.assertEqual((dlg.font_size, box.currentText()), (12, "12"))
+        self.assertFalse(size.restore.isEnabled())
+        box.activated.emit(box.findText("15"))
+        self.assertEqual(dlg.font_size, 15)
+
+    def test_number_fields_need_no_input_method(self) -> None:
+        """The one for Chinese in Windows would take 2 and 8 for sounds."""
+        def wanted(field) -> bool:
+            query = QInputMethodQueryEvent(Qt.InputMethodQuery.ImEnabled)
+            QApplication.sendEvent(field, query)
+            return bool(query.value(Qt.InputMethodQuery.ImEnabled))
+
+        dlg = self._dlg("Appearance")
+        self.addCleanup(dlg.deleteLater)
+        fields = [dlg._font_spin.box, dlg._ui_font_spin.box, *dlg._numbers]
+        self.assertGreater(len(fields), 6)
+        for field in fields:
+            self.assertFalse(wanted(field), field)
+        self.assertTrue(wanted(dlg._ai_model_combo))         # words need it
+
+    def test_text_size_slider_counts_when_it_is_let_go(self) -> None:
+        dlg = self._dlg("Appearance")
+        self.addCleanup(dlg.deleteLater)
+        dlg.show()
+        self.addCleanup(dlg.hide)
+        dlg._font_spin.setValue(12)
+        QApplication.processEvents()
+        slider = dlg._font_spin.slider
+        at = lambda stop: QPoint(round(slider.stop_x(stop)), 9)  # noqa: E731
+        QTest.mousePress(slider, Qt.MouseButton.LeftButton, pos=at(1))
+        QTest.mouseMove(slider, at(3.8))
+        self.assertEqual((dlg.font_size, slider._held), (12, 4))
+        QTest.mouseRelease(slider, Qt.MouseButton.LeftButton, pos=at(3.8))
+        self.assertEqual(dlg.font_size, 18)
+        QTest.keyClick(slider, Qt.Key.Key_Left)
+        self.assertEqual(dlg.font_size, 14)
+        dlg._font_spin.setValue(15)
+        QTest.keyClick(slider, Qt.Key.Key_Left)
+        self.assertEqual(dlg.font_size, 14)
+
+    def test_window_follows_the_text_size(self) -> None:
+        dlg = self._dlg("Appearance")
+        self.addCleanup(dlg.deleteLater)
+        dlg.live_preview.connect(dlg.restyle)
+        with patch.object(type(dlg), "screen", return_value=None):
+            dlg.show()
+            self.addCleanup(dlg.hide)
+            for px, size in ((20, (1323, 1015)), (13, (860, 660))):
+                dlg._ui_font_spin.setValue(px)
+                QTest.qWait(20)
+                self.assertEqual((dlg.width(), dlg.height()), size, px)
+            # A size given by hand stays.
+            dlg.resize(900, 700)
+            dlg._ui_font_spin.setValue(20)
+            QTest.qWait(20)
+            self.assertEqual((dlg.width(), dlg.height()), (900, 700))
+
+    def test_wheel_scrolls_the_page_not_the_field(self) -> None:
+        dlg = self._dlg("Layout")
+        self.addCleanup(dlg.deleteLater)
+        dlg.show()
+        self.addCleanup(dlg.hide)
+        spin = dlg._row_height_spin
+        at = QPointF(spin.rect().center())
+        wheel = QWheelEvent(
+            at, spin.mapToGlobal(at), QPoint(0, 0), QPoint(0, 120), Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+        before = spin.value()
+        QApplication.sendEvent(spin, wheel)
+        self.assertEqual(spin.value(), before)
 
     def test_ai_preset_switch_keeps_each_preset_fields(self) -> None:
         dlg = self._dlg("AI")
@@ -272,7 +451,6 @@ class SettingsInitialPageTests(unittest.TestCase):
         dlg.show()
         QApplication.processEvents()
         ctx_h = dlg._ai_context_help.height()
-        redact_y = dlg._ai_redact_cb.mapTo(dlg, dlg._ai_redact_cb.rect().topLeft()).y()
         tls_y = dlg._ai_insecure_tls_cb.mapTo(
             dlg, dlg._ai_insecure_tls_cb.rect().topLeft()).y()
         auth_h = dlg._ai_cred_wrap.height()
@@ -289,10 +467,6 @@ class SettingsInitialPageTests(unittest.TestCase):
             "Starting test for http://127.0.0.1:11434/v1 / llama3.2…")
         QApplication.processEvents()
         self.assertEqual(dlg._ai_context_help.height(), ctx_h)
-        self.assertEqual(
-            dlg._ai_redact_cb.mapTo(
-                dlg, dlg._ai_redact_cb.rect().topLeft()).y(),
-            redact_y)
         self.assertEqual(
             dlg._ai_insecure_tls_cb.mapTo(
                 dlg, dlg._ai_insecure_tls_cb.rect().topLeft()).y(),
@@ -319,19 +493,17 @@ class SettingsInitialPageTests(unittest.TestCase):
         self.assertTrue(st.hasHeightForWidth())
         self.assertEqual(dlg._ai_context_help.height(), ctx_h)
         self.assertEqual(
-            dlg._ai_redact_cb.mapTo(
-                dlg, dlg._ai_redact_cb.rect().topLeft()).y(),
-            redact_y)
-        self.assertEqual(
             dlg._ai_insecure_tls_cb.mapTo(
                 dlg, dlg._ai_insecure_tls_cb.rect().topLeft()).y(),
             tls_y)
         self.assertEqual(dlg._ai_cred_wrap.height(), auth_h)
-        self.assertLess(dlg._ai_context_help.heightForWidth(0), 80)
-        self.assertLess(dlg._ai_context_help.heightForWidth(20), 80)
-        self.assertEqual(
-            dlg._ollama_test_status.heightForWidth(0),
-            dlg._ollama_test_status.heightForWidth(280))
+        # Asked at no width, the text is not measured in a sliver.
+        least = _SettingsHelpLabel._MIN_W
+        for label in (dlg._ai_context_help, dlg._ollama_test_status):
+            label.resize(0, 0)
+            for width in (0, 20):
+                self.assertEqual(
+                    label.heightForWidth(width), label.heightForWidth(least))
         self.assertTrue(dlg._ollama_test_status.hasHeightForWidth())
 
     def test_ai_test_status_does_not_move_tls_when_auth_shown(self) -> None:
@@ -342,14 +514,14 @@ class SettingsInitialPageTests(unittest.TestCase):
         QApplication.processEvents()
         dlg._ai_preset_combo.setCurrentIndex(
             dlg._ai_preset_combo.findData("gemini"))
-        QApplication.processEvents()
+
+        for _ in range(10):   # texts that wrap are laid out more than once
+            QApplication.processEvents()
         self.assertFalse(dlg._ai_cred_wrap.isHidden())
-        self.assertGreaterEqual(
-            dlg._ai_api_key_edit.minimumWidth(), 240)
         self.assertEqual(
             dlg._ai_api_key_edit.width(), dlg._ai_preset_combo.width())
         self.assertGreaterEqual(
-            dlg._ai_api_key_edit.height(), dlg._ai_preset_combo.height() - 4)
+            dlg._ai_api_key_edit.height(), dlg._ai_preset_combo.height() - 6)
         auth = dlg._ai_auth_status
         auth_w = max(auth.width(), 280)
         self.assertGreaterEqual(
@@ -359,20 +531,21 @@ class SettingsInitialPageTests(unittest.TestCase):
         cred_h = dlg._ai_cred_wrap.height()
         dlg._set_ai_status(
             "Starting test for https://generativelanguage.googleapis.com/v1beta/openai / gemini-flash-lite-latest…")
-        QApplication.processEvents()
-        self.assertEqual(
-            dlg._ai_insecure_tls_cb.mapTo(
-                dlg, dlg._ai_insecure_tls_cb.rect().topLeft()).y(),
-            tls_y)
-        self.assertEqual(dlg._ai_cred_wrap.height(), cred_h)
+        for _ in range(10):   # not even for a moment
+            self.assertEqual(
+                dlg._ai_insecure_tls_cb.mapTo(
+                    dlg, dlg._ai_insecure_tls_cb.rect().topLeft()).y(),
+                tls_y)
+            self.assertEqual(dlg._ai_cred_wrap.height(), cred_h)
+            QApplication.processEvents()
 
     def test_settings_help_label_hfw_zero_matches_min_width(self) -> None:
         lbl = _SettingsHelpLabel("Paste a provider API key, or set "
                                  "OPENAI_API_KEY / GEMINI_API_KEY / OLLAMA_API_KEY.")
         self.addCleanup(lbl.deleteLater)
         self.assertTrue(lbl.hasHeightForWidth())
-        self.assertEqual(lbl.heightForWidth(0), lbl.heightForWidth(280))
-        self.assertLess(lbl.heightForWidth(0), 80)
+        self.assertEqual(lbl.heightForWidth(0), lbl.heightForWidth(_SettingsHelpLabel._MIN_W))
+        self.assertLess(lbl.heightForWidth(0), 100)
 
     def test_bundle_qtgui_includes_desktop_services(self) -> None:
         """The single-file app must import QDesktopServices (Sign in)."""

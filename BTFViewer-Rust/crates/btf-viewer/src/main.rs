@@ -26,17 +26,20 @@ mod help_ref;
 mod doc;
 mod fonts;
 mod form;
+mod kde;
 mod icons;
 #[allow(dead_code)]
 mod icons_gen;
 mod loader;
 mod marks_panel;
+mod measure;
 mod navigator;
 mod emoji;
 mod export_host;
 mod notebook_dialog;
 mod notebook_host;
 mod outside;
+mod snapshot_canvas;
 mod snapshot_editor;
 mod palette;
 mod panels;
@@ -50,6 +53,8 @@ mod status_bar;
 mod svg_export;
 mod tag_menu;
 mod theme;
+mod theme_editor;
+mod themes;
 mod timeline;
 mod timeline_menu;
 mod trace_memory;
@@ -108,6 +113,8 @@ fn main() -> eframe::Result<()> {
         viewport: vp,
         // A test run's window size is not worth remembering.
         persist_window: std::env::var_os("BTF_VIEWER_TEST_SIZE").is_none(),
+        // The first one is in the middle, the next ones are where it was.
+        centered: eframe::storage_dir("BTFViewer").is_none_or(|d| !d.join("app.ron").exists()),
         ..Default::default()
     };
     eframe::run_native(

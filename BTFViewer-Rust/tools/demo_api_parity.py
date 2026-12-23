@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-RUST = os.path.join(ROOT, "target", "release", "btf-viewer-rs")
+RUST = os.path.join(ROOT, "target", "release", "btf-viewer")
 DEFAULT = os.path.join(ROOT, "..", "tracedata", "example-4cores.btf.gz")
 SIZE = "1600x1000"
 

@@ -1,4 +1,4 @@
-"""Desktop Qt stylesheets use the shared corner-radius scale (web --app-r-* parity)."""
+"""Desktop Qt stylesheets use the corner-radius scale of the desktop apps (Rust theme.rs)."""
 from __future__ import annotations
 
 import ast
@@ -31,15 +31,15 @@ def _config_consts() -> dict[str, int]:
 
 
 class RadiusScaleTests(unittest.TestCase):
-    def test_scale_matches_web_tokens(self) -> None:
+    def test_scale_matches_the_rust_app(self) -> None:
         consts = _config_consts()
-        app = (BTF_ROOT / "web/src/App.vue").read_text(encoding="utf-8")
-        for name in ("XS", "SM", "MD", "LG", "XL", "PILL"):
-            px = consts[f"UI_RADIUS_{name}"]
-            self.assertRegex(app, rf"--app-r-{name.lower()}:\s*{px}px;")
+        theme = (BTF_ROOT.parent / "BTFViewer-Rust/crates/btf-viewer/src/theme.rs").read_text(encoding="utf-8")
+        for name, rust in (("SM", "R_SM"), ("MD", "R_MD"), ("LG", "R_LG"), ("XL", "R_WIN")):
+            self.assertRegex(theme, rf"const {rust}: f32 = {consts[f'UI_RADIUS_{name}']}\.0;")
 
     def test_qt_stylesheet_radii_are_on_the_scale(self) -> None:
-        allowed = {0, *_config_consts().values()}
+        # Also half the height of what is round: grips, bars, boxes and handles.
+        allowed = {0, 2, 4, 8, 15, *_config_consts().values()}
         offenders = []
         for name in QT_MODULES:
             src = (PKG / name).read_text(encoding="utf-8")

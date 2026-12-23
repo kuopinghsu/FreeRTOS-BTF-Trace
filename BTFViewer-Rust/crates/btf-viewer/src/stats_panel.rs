@@ -6,7 +6,7 @@
 use crate::stats_catalog as cat;
 use crate::theme::*;
 use crate::compare_dialog::qt_text;
-use crate::notebook_dialog::{adv, bld, btn_w, check_box_at, combo_w, label_h, line_edit_at, paint_wrapped, qbtn_at, qt_scroll, qwrap, reg, semi, text_at, wrap_galley};
+use crate::notebook_dialog::{adv, chevron, bld, btn_w, check_box_at, combo_w, label_h, line_edit_at, paint_wrapped, qbtn_at, qt_scroll, qwrap, reg, semi, text_at, wrap_galley};
 use egui::{Align, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -235,11 +235,9 @@ pub enum Block {
         chunk: Color32,
         pct_color: Color32,
     },
-    /// Rounded badge (bg, fg, border) with tooltip.
-    /// The tick mode, with the button for the tick distribution.
+    /// The tick mode in a rounded badge of the colour `fg`, with the button for the tick distribution.
     Badge {
         text: String,
-        bg: Color32,
         fg: Color32,
         tip: String,
         tick_dist: bool,
@@ -334,7 +332,7 @@ pub struct StatsPanelState {
     cache_thresholds: crate::settings::Thresholds,
     cache: HashMap<String, Arc<Vec<Block>>>,
     /// The columns of the tables shown, at a font size.
-    widths: HashMap<String, (f32, Vec<f32>)>,
+    widths: HashMap<String, (f32, Vec<f32>, Vec<bool>)>,
     /// The labels beside the bars, at a font size.
     util_label_w: Option<(f32, f32)>,
     /// How high the table was whose grip is held.
@@ -410,7 +408,7 @@ impl Default for StatsPanelState {
 
 /// `_section_height_bounds`
 fn height_bounds(id: &str) -> (f32, f32) {
-    (if matches!(id, "cores" | "tasks") { 18.0 } else { 80.0 }, 480.0)
+    (if matches!(id, "cores" | "tasks") { 24.0 } else { 80.0 }, 640.0)
 }
 
 /// Which sections are pinned, in what order, open and how high.
@@ -467,7 +465,7 @@ impl StatsPanelState {
         self.cache[sid].clone()
     }
 
-    fn height(&self, key: &str) -> f32 {
+    pub(crate) fn height(&self, key: &str) -> f32 {
         self.heights.get(key).copied().unwrap_or_else(|| cat::default_height(key))
     }
 
@@ -523,8 +521,12 @@ impl StatsPanelState {
         for id in cat::HEIGHT_IDS {
             let h = rc.get_int("stats", &format!("table_height_{id}"), -1);
             if h >= 0 {
-                // Old sessions kept the height of Core Utilization without its gauge.
-                let h = if *id == "cores" && (h as f32) < cat::LB_GAUGE_H { cat::default_height(id) } else { h as f32 };
+                let h = h as f32;
+                // All heights are written, also those nobody chose. And old
+                // sessions kept that of Core Utilization without its gauge.
+                if h == cat::default_height(id) || h == cat::python_height(id) || *id == "cores" && h < cat::LB_GAUGE_H {
+                    continue;
+                }
                 let (lo, hi) = height_bounds(id);
                 s.heights.insert(id.to_string(), h.clamp(lo, hi));
             }
@@ -612,14 +614,16 @@ impl StatsPanelState {
 /// "Tick Distribution…" (`_make_tick_dist_button`). True when pressed.
 fn tick_dist_button(ui: &mut Ui, px: f32, dark: bool, at: Pos2, h: f32) -> bool {
     const NAME: &str = "Tick Distribution…";
-    let c = if dark { [0xFFCC80, 0xFFB74D, 0x3A2E15, 0x4A3820] } else { [0xBF360C, 0xE65100, 0xFFF4E5, 0xFFE8CC] };
-    let [fg, line, bg, hover] = c.map(hex);
+    let tk = tokens(dark);
+    let warn = tk.sem_warn;
+    let (line, bg, hover) = (tk.wash_border(warn), tk.wash(warn), mix(tk.wash(warn), warn, 0.15));
+    let fg = readable_on(bg, warn, 4.5);
     let r = Rect::from_min_size(at, Vec2::new(adv(ui, NAME, &semi(px)).ceil() + 38.0, h));
     let resp = ui.interact(r, ui.scope_id().with("tick_dist"), Sense::click());
     crate::demo_host::mark(ui.ctx(), "stats:tick_dist", r);
-    ui.painter().rect(r.shrink(0.5), 4.0, if resp.hovered() { hover } else { bg }, Stroke::new(1.0, line), egui::StrokeKind::Middle);
+    ui.painter().rect(r, R_MD, if resp.hovered() { hover } else { bg }, Stroke::new(1.0, line), egui::StrokeKind::Inside);
     let icon = Rect::from_min_size(Pos2::new(r.left() + 8.0, r.center().y - 7.0), Vec2::splat(14.0));
-    crate::icons::ic("tick_dist", crate::icons_gen::IC_TICK_DIST, line, 14.0).paint_at(ui, icon);
+    crate::icons::ic("tick_dist", crate::icons_gen::IC_TICK_DIST, fg, 14.0).paint_at(ui, icon);
     text_at(ui, r.with_min_x(r.left() + 28.0), NAME, semi(px), fg);
     resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Open tick interval distribution chart").clicked()
 }
@@ -653,49 +657,20 @@ pub struct StatsInput<'a> {
 }
 
 pub(crate) fn sep_color(dark: bool) -> Color32 {
-    if dark {
-        hex(0x3C3C3C)
-    } else {
-        hex(0xDDDDDD)
-    }
+    tokens(dark).sep
 }
 
-/// Behind the rows, and behind the header.
 fn table_colors(dark: bool) -> (Color32, Color32) {
-    if dark {
-        (hex(0x121212), hex(0x2D2D2D))
-    } else {
-        (hex(0xFFFFFF), hex(0xE0E0E0))
-    }
+    let tk = tokens(dark);
+    (tk.win_base, mix(tk.win_base, tk.fg, 0.07))
 }
 
-/// `pt` points in pixels, as Qt draws them here.
-fn pt(v: f32) -> f32 {
-    if cfg!(target_os = "macos") {
-        v
-    } else {
-        v * 96.0 / 72.0
-    }
-}
-
-const GREY: Color32 = Color32::from_rgb(0x88, 0x88, 0x88);
-
-/// The blue of links, and of what the pointer is over.
 fn link_color(dark: bool) -> Color32 {
-    if dark {
-        hex(0x5B9BD5)
-    } else {
-        hex(0x2A6FB2)
-    }
+    tokens(dark).accent_ui
 }
 
-/// The frame of the pills, cards and the list of found sections.
 fn line_color(dark: bool) -> Color32 {
-    if dark {
-        hex(0x3A4658)
-    } else {
-        hex(0xC0C0C0)
-    }
+    tokens(dark).sep
 }
 
 /// One line of text on the baseline Qt would use, cut with "…" at `w`.
@@ -704,6 +679,9 @@ fn line_at(ui: &Ui, r: Rect, s: &str, f: FontId, c: Color32) {
     let shown = cut.rows.first().map(|r| r.row.text()).unwrap_or_default();
     text_at(ui, r, &shown, f, c);
 }
+
+/// Free room at the sides of the page.
+const SIDE: f32 = 12.0;
 
 /// The Statistics page. Returns actions for the main window.
 pub fn show(
@@ -714,40 +692,41 @@ pub fn show(
     tk: &Tokens,
 ) -> Vec<StatsAction> {
     let mut actions = vec![];
-    let dark = tk.dark;
     let px = crate::fonts::px(ui);
     let l = label_h(ui, px);
     let page = ui.max_rect();
-    let (x0, x1) = (page.left() + 8.0, (page.right() - 8.0).max(page.left() + 48.0));
-    let mut y = page.top() + 6.0;
+    let (x0, x1) = (page.left() + SIDE, (page.right() - SIDE).max(page.left() + 48.0));
+    let mut y = page.top() + 10.0;
     // ---- scope row --------------------------------------------------------
     let two = inp.as_ref().map(|i| i.has_two_cursors).unwrap_or(false);
-    let guide_h = l + if px > 13.0 { 7.0 } else { 6.0 };
-    let row_h = guide_h.max(26.0);
+    let guide_h = control_h(px) - 2.0;
+    let row_h = guide_h;
     let cy = y + (row_h / 2.0).floor();
     let limit = "Limit to C1–Cn";
-    let check = Rect::from_min_size(Pos2::new(x0, cy - 9.0), Vec2::new(24.0 + adv(ui, limit, &reg(px)).ceil(), 18.0));
+    let check = Rect::from_min_size(Pos2::new(x0, cy - 9.0), Vec2::new(26.0 + adv(ui, limit, &reg(px)).ceil(), 18.0));
     let resp = ui.interact(check, ui.scope_id().with("stats_limit"), if two { Sense::click() } else { Sense::hover() });
     check_box_at(ui, tk, check.min, *limit_to_cursors);
-    text_at(ui, check.with_min_x(x0 + 24.0), limit, reg(px), tk.fg);
+    text_at(ui, check.with_min_x(x0 + 26.0), limit, reg(px), if two { tk.fg } else { tk.fg_dim });
     if resp.on_hover_text("Limit statistics to the time window from C1 through the last cursor").clicked() {
         *limit_to_cursors = !*limit_to_cursors;
     }
-    let guide = if st.guide_open { "Where should I start?  ▴" } else { "Where should I start?  ▾" };
+    let guide = if x1 - 3.0 * 30.0 - 6.0 - (check.right() + 12.0) < adv(ui, "Where to start?", &reg(px)).ceil() + 40.0 { "Start" } else { "Where to start?" };
     // Shorter than its text when there is no room before the three buttons.
-    let room = x1 - 90.0 - 6.0 - (check.right() + 6.0);
-    let gw = (adv(ui, guide, &reg(px)).ceil() + 18.0).min(room.max(24.0));
-    let gr = Rect::from_min_size(Pos2::new(check.right() + 6.0, y + ((row_h - guide_h) / 2.0).floor()), Vec2::new(gw, guide_h));
+    let room = x1 - 3.0 * 30.0 - 6.0 - (check.right() + 12.0);
+    let gw = (adv(ui, guide, &reg(px)).ceil() + 40.0).min(room.max(24.0));
+    let gr = Rect::from_min_size(Pos2::new(check.right() + 12.0, y), Vec2::new(gw, guide_h));
     let resp = ui.interact(gr, ui.scope_id().with("stats_guide"), Sense::click());
-    let edge = if resp.hovered() { link_color(dark) } else { line_color(dark) };
-    ui.painter().rect(gr.shrink(0.5), 3.5, tk.mid, Stroke::new(1.0, edge), egui::StrokeKind::Middle);
-    qt_text(ui, &ui.painter().with_clip_rect(gr.shrink(1.0).intersect(ui.clip_rect())), gr.center().x, gr, Align::Center, guide, reg(px), link_color(dark));
+    let fill = if st.guide_open { tk.selected } else if resp.hovered() { tk.hover } else { tk.mid };
+    ui.painter().rect(gr, R_MD, fill, Stroke::new(1.0, tk.control_border), egui::StrokeKind::Inside);
+    let text = Rect::from_min_max(gr.min + Vec2::new(11.0, 0.0), gr.max - Vec2::new(23.0, 0.0));
+    line_at(ui, text, guide, reg(px), if st.guide_open { tk.on_selected } else { tk.fg });
+    chevron(ui.painter(), Pos2::new(gr.right() - 14.0, gr.center().y), 9.0, if st.guide_open { 0.5 } else { 0.0 }, tk.fg_dim);
     if resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Open a symptom shortcut to the first Statistics section").clicked() {
         st.guide_open = !st.guide_open;
     }
     let default_order = st.order.iter().map(|s| s.as_str()).eq(cat::SECTIONS.iter().copied());
-    let tint = if dark { hex(0x9E9E9E) } else { hex(0x666666) };
-    let at = |i: f32| Rect::from_min_size(Pos2::new(x1 - 26.0 - 32.0 * i, y), Vec2::splat(26.0));
+    let tint = tk.fg_dim;
+    let at = |i: f32| Rect::from_center_size(Pos2::new(x1 - 13.0 - 30.0 * i, y + row_h / 2.0), Vec2::splat(28.0));
     if icon_btn(ui, tk, at(2.0), "st_exp", crate::icons_gen::IC_SECTIONS_EXPAND, tint, true, "Expand all statistics sections") {
         for s in cat::SECTIONS {
             st.collapsed.insert(s.to_string(), false);
@@ -758,12 +737,11 @@ pub fn show(
             st.collapsed.insert(s.to_string(), true);
         }
     }
-    let faded = if dark { hex(0x555555) } else { hex(0xB0B0B0) }.gamma_multiply(0.5);
-    let c = if default_order { faded } else { tint };
+    let c = if default_order { tk.tb_disabled } else { tint };
     if icon_btn(ui, tk, at(0.0), "st_reset", crate::icons_gen::IC_SECTIONS_RESET_ORDER, c, !default_order, "Reset statistics section order to default") {
         st.order = cat::SECTIONS.iter().map(|s| s.to_string()).collect();
     }
-    y += row_h + 4.0;
+    y += row_h + 8.0;
     let Some(inp) = inp else {
         st.needs_defaults = true;
         text_at(ui, Rect::from_min_max(Pos2::new(x0, y + 4.0), Pos2::new(x1, y + 4.0 + l)), "Open a trace file to view statistics.", reg(px), tk.fg_dim);
@@ -799,19 +777,19 @@ pub fn show(
         None if inp.has_two_cursors => "Not limited to cursors".into(),
         None => "Place 2+ cursors to measure a time window".into(),
     };
-    let filter = inp.filter_label.as_ref().map(|f| (format!("Filtered: {f}"), hex(0x5B9BD5)));
-    for (s, c) in std::iter::once((scope_text, GREY)).chain(filter) {
+    let filter = inp.filter_label.as_ref().map(|f| (format!("Filtered: {f}"), tk.accent_ui));
+    for (s, c) in std::iter::once((scope_text, tk.fg_dim)).chain(filter) {
         let g = wrap_galley(ui, &s, reg(px), c, x1 - x0, 0.0);
         let h = g.size().y.max(l).round();
         paint_wrapped(ui, Pos2::new(x0, y), g, px, c);
-        y += h + 4.0;
+        y += h + 8.0;
     }
     y = categories(ui, st, tk, px, l, Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, page.bottom())));
     // ---- scrolling body ---------------------------------------------------
     let mut cx = btf_core::stats::StatsCtx::new(t, inp.scope, inp.n_cursors);
     cx.cpu_budget_pct = inp.thresholds.cpu_budget_pct;
     cx.task_deadlines_ns = inp.thresholds.task_deadlines_ns.clone();
-    let view = Rect::from_min_max(Pos2::new(page.left(), (y + 6.0).min(page.bottom())), page.max);
+    let view = Rect::from_min_max(Pos2::new(page.left(), (y + 10.0).min(page.bottom())), page.max);
     let mut area = egui::ScrollArea::vertical().id_salt("stats_scroll").auto_shrink([false, false]);
     if std::mem::take(&mut st.scroll_top) {
         area = area.vertical_scroll_offset(0.0);
@@ -820,7 +798,7 @@ pub fn show(
     qt_scroll(&mut body, |ui, look| {
         area.show(ui, |ui| {
             ui.set_style(look);
-            egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 0 }).show(ui, |ui| {
+            egui::Frame::new().inner_margin(egui::Margin { left: SIDE as i8, right: SIDE as i8, top: 2, bottom: 0 }).show(ui, |ui| {
                 sections(ui, st, &cx, &inp, tk, view.height(), &mut actions);
             });
         })
@@ -830,14 +808,11 @@ pub fn show(
 
 /// The cards of "Where should I start?"; returns where the next row starts.
 fn symptom_guide(ui: &mut Ui, st: &mut StatsPanelState, t: &btf_core::BtfTrace, tk: &Tokens, px: f32, l: f32, area: Rect) -> f32 {
-    let dark = tk.dark;
     let has_sti = !t.sti_events.is_empty();
     let single = t.core_names.len() <= 1;
-    let card = Vec2::new((area.width() - 8.0) / 2.0, 2.0 * l + 18.0);
+    let card = Vec2::new((area.width() - 8.0) / 2.0, 2.0 * l + 20.0);
     let rows = cat::SYMPTOM_CARDS.len().div_ceil(2) as f32;
-    let panel = Rect::from_min_size(area.min, Vec2::new(area.width(), 4.0 + rows * (card.y + 8.0) - 8.0 + 6.0));
-    ui.painter().rect_filled(panel, 0.0, if dark { hex(0x1A1A1A) } else { hex(0xF0F0F0) });
-    ui.painter().rect_filled(panel.with_min_y(panel.bottom() - 1.0), 0.0, line_color(dark));
+    let panel = Rect::from_min_size(area.min, Vec2::new(area.width(), rows * (card.y + 8.0)));
     for (i, c) in cat::SYMPTOM_CARDS.iter().enumerate() {
         let off = (c.requires_sti && !has_sti) || (c.id == "migration" && single);
         let tip = if c.requires_sti && !has_sti {
@@ -847,17 +822,19 @@ fn symptom_guide(ui: &mut Ui, st: &mut StatsPanelState, t: &btf_core::BtfTrace, 
         } else {
             c.path.join(" → ")
         };
-        let at = panel.min + Vec2::new((i % 2) as f32 * (card.x + 8.0), 4.0 + (i / 2) as f32 * (card.y + 8.0));
+        let at = panel.min + Vec2::new((i % 2) as f32 * (card.x + 8.0), (i / 2) as f32 * (card.y + 8.0));
         let r = Rect::from_min_size(at, card);
         let resp = ui.interact(r, ui.scope_id().with(("stats_card", i)), if off { Sense::hover() } else { Sense::click() });
-        let edge = if resp.hovered() && !off { hex(0x5B9BD5) } else { line_color(dark) };
-        ui.painter().rect(r.shrink(0.5), 5.5, tk.mid, Stroke::new(1.0, edge), egui::StrokeKind::Middle);
+        let hot = resp.hovered() && !off;
+        ui.painter().rect(r, R_LG, if hot { tk.hover } else { tk.menu_bg }, Stroke::new(1.0, if hot { tk.control_border } else { tk.sep }), egui::StrokeKind::Inside);
         let fg = if off { tk.tb_disabled } else { tk.fg };
-        let inner = r.shrink(9.0);
+        let inner = r.shrink2(Vec2::new(12.0, 10.0));
         let clip = ui.painter().with_clip_rect(inner.intersect(ui.clip_rect()));
         for (n, line) in [c.title.to_string(), c.path[..c.path.len().min(2)].join(" → ")].into_iter().enumerate() {
             let row = Rect::from_min_size(inner.min + Vec2::new(0.0, n as f32 * l), Vec2::new(inner.width(), l));
-            qt_text(ui, &clip, row.left(), row, Align::Min, &line, reg(px), fg);
+            let (font, ink) = if n == 0 { (semi(px), fg) } else { (reg(px), if off { fg } else { tk.fg_dim }) };
+            let line = crate::compare_dialog::elide_f(ui, &line, font.clone(), inner.width());
+            qt_text(ui, &clip, row.left(), row, Align::Min, &line, font, ink);
         }
         let resp = if off { resp } else { resp.on_hover_cursor(CursorIcon::PointingHand) };
         if resp.on_hover_text(tip).clicked() {
@@ -870,18 +847,17 @@ fn symptom_guide(ui: &mut Ui, st: &mut StatsPanelState, t: &btf_core::BtfTrace, 
 
 /// The category pills with "Find section…"; returns where they end.
 fn categories(ui: &mut Ui, st: &mut StatsPanelState, tk: &Tokens, px: f32, l: f32, area: Rect) -> f32 {
-    const GAP: f32 = 5.0;
+    const GAP: f32 = 6.0;
     let dark = tk.dark;
-    let f = semi(px);
+    let f = semi((px * 0.94).round());
     let (x0, x1) = (area.left(), area.right());
     let (mut x, mut y) = (x0, area.top());
-    let pill_h = l + 13.0;
-    let space = adv(ui, " ", &f);
+    let pill_h = control_h(px) - 3.0;
     for c in cat::CATEGORIES {
         let n = cat::SECTIONS.iter().filter(|s| cat::category(s) == *c).count();
         let name = cat::category_label(c);
         let text = format!("{name}  {n}");
-        let w = (adv(ui, &text, &f) + 2.0 * space).ceil() + 21.0;
+        let w = adv(ui, &text, &f).ceil() + 24.0;
         if x > x0 && x + w > x1 {
             (x, y) = (x0, y + pill_h + GAP);
         }
@@ -892,9 +868,9 @@ fn categories(ui: &mut Ui, st: &mut StatsPanelState, tk: &Tokens, px: f32, l: f3
             let (bg, fg, edge) = cat::badge_colors(c, dark);
             (hex(bg), hex(fg), hex(edge))
         } else {
-            (Color32::TRANSPARENT, if dark { hex(0x9AA0A6) } else { hex(0x5F6368) }, line_color(dark))
+            (Color32::TRANSPARENT, tk.fg_dim, line_color(dark))
         };
-        ui.painter().rect(r.shrink(0.5), 8.5, bg, Stroke::new(1.0, edge), egui::StrokeKind::Middle);
+        ui.painter().rect(r, pill_h / 2.0, bg, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
         qt_text(ui, ui.painter(), r.center().x, r, Align::Center, &text, f.clone(), fg);
         let resp = ui.interact(r, ui.scope_id().with(("stats_cat", *c)), Sense::click());
         let tip = format!("{} {name} sections", if on { "Hide" } else { "Show" });
@@ -909,14 +885,14 @@ fn categories(ui: &mut Ui, st: &mut StatsPanelState, tk: &Tokens, px: f32, l: f3
     // The field takes what is left of the line; "Show all" stays beside it.
     let all_w = if st.hidden_cats.is_empty() { 0.0 } else { adv(ui, "Show all", &f).ceil() + 14.0 };
     let beside = if all_w > 0.0 { all_w + GAP } else { 0.0 };
-    let edit_h = px + 15.0;
+    let edit_h = pill_h;
     let mut line_h = pill_h;
-    if x > x0 && x + 40.0 + beside > x1 {
+    if x > x0 && x + 120.0 + beside > x1 {
         (x, y) = (x0, y + pill_h + GAP);
         line_h = edit_h.max(if all_w > 0.0 { l + 11.0 } else { 0.0 });
     }
     let edit = Rect::from_min_max(Pos2::new(x, y + ((line_h - edit_h) / 2.0).floor()), Pos2::new((x1 - beside).max(x + 40.0), y + ((line_h - edit_h) / 2.0).floor() + edit_h));
-    find_field(ui, st, tk, px, l, edit);
+    find_field(ui, st, tk, px, edit);
     if all_w > 0.0 {
         let h = l + 11.0;
         let r = Rect::from_min_size(Pos2::new(x1 - all_w, y + ((line_h - h) / 2.0).floor()), Vec2::new(all_w, h));
@@ -933,7 +909,7 @@ fn categories(ui: &mut Ui, st: &mut StatsPanelState, tk: &Tokens, px: f32, l: f3
 }
 
 /// "Find section…" and the list of what it finds.
-fn find_field(ui: &mut Ui, st: &mut StatsPanelState, tk: &Tokens, px: f32, l: f32, r: Rect) {
+fn find_field(ui: &mut Ui, st: &mut StatsPanelState, tk: &Tokens, px: f32, r: Rect) {
     use egui::{Key, Modifiers};
     let id = ui.scope_id().with("stats_find");
     let focused = ui.memory(|m| m.has_focus(id));
@@ -972,11 +948,9 @@ fn find_field(ui: &mut Ui, st: &mut StatsPanelState, tk: &Tokens, px: f32, l: f3
     }
     let entered = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
     if !st.find.is_empty() {
-        let c = Pos2::new(r.right() - 15.0, r.center().y);
-        let hit = ui.interact(Rect::from_center_size(c, Vec2::new(22.0, 18.0)), id.with("clear"), Sense::click());
-        let p = ui.painter();
-        p.rect_filled(Rect::from_center_size(c, Vec2::new(20.0, 18.0)), 0.0, tk.input_bg);
-        crate::panels::clear_mark(p, c);
+        let c = Pos2::new(r.right() - 14.0, r.center().y);
+        ui.painter().rect_filled(Rect::from_center_size(c, Vec2::splat(22.0)), 0.0, tk.input_bg);
+        let hit = crate::win::close_at(ui, tk, Rect::from_center_size(c, Vec2::splat(20.0)), id.with("clear"));
         if hit.clicked() {
             st.find.clear();
             resp.request_focus();
@@ -997,16 +971,16 @@ fn find_field(ui: &mut Ui, st: &mut StatsPanelState, tk: &Tokens, px: f32, l: f3
     if !st.find_open || hits.is_empty() {
         return;
     }
-    let row = l + 10.0;
-    let size = Vec2::new(r.width().max(200.0), (row * hits.len().min(12) as f32 + 4.0).min(280.0));
-    let (bg, fg, sel) = if tk.dark { (hex(0x252526), hex(0xDDDDDD), hex(0x2A4A6A)) } else { (Color32::WHITE, hex(0x222222), hex(0xD0E4F7)) };
+    let row = row_h(px);
+    let size = Vec2::new(r.width().max(260.0), (row * hits.len().min(12) as f32 + 10.0).min(300.0));
     let mut picked = None;
     let screen = ui.ctx().content_rect();
-    let at = Pos2::new(r.left().min(screen.right() - size.x), r.bottom() - 1.0);
+    let at = Pos2::new(r.left().min(screen.right() - size.x), r.bottom() + 4.0);
     let list = egui::Area::new(id.with("list")).order(egui::Order::Foreground).fixed_pos(at).constrain(false).show(ui.ctx(), |ui| {
         let (all, _) = ui.allocate_exact_size(size, Sense::click());
-        ui.painter().rect(all.shrink(0.5), 0.0, bg, Stroke::new(1.0, line_color(tk.dark)), egui::StrokeKind::Middle);
-        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(all.shrink(1.0)));
+        ui.painter().add(ui.visuals().popup_shadow.as_shape(all, R_LG));
+        ui.painter().rect(all, R_LG, tk.menu_bg, Stroke::new(1.0, tk.sep), egui::StrokeKind::Inside);
+        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(all.shrink(5.0)));
         inner.spacing_mut().item_spacing = Vec2::ZERO;
         let moved = std::mem::take(&mut st.find_moved);
         qt_scroll(&mut inner, |ui, look| {
@@ -1019,9 +993,9 @@ fn find_field(ui: &mut Ui, st: &mut StatsPanelState, tk: &Tokens, px: f32, l: f3
                         ui.scroll_to_rect_animation(ir, None, egui::style::ScrollAnimation::none());
                     }
                     if i == st.find_sel || item.hovered() {
-                        ui.painter().rect_filled(ir, 0.0, sel);
+                        ui.painter().rect_filled(ir, R_SM, if i == st.find_sel { tk.selected } else { tk.hover });
                     }
-                    text_at(ui, ir.with_min_x(ir.left() + 8.0), title, reg(px), fg);
+                    line_at(ui, ir.shrink2(Vec2::new(8.0, 0.0)), title, reg(px), if i == st.find_sel { tk.on_selected } else { tk.fg });
                     if item.on_hover_cursor(CursorIcon::PointingHand).is_pointer_button_down_on() {
                         picked = Some(i);
                     }
@@ -1040,7 +1014,7 @@ fn find_field(ui: &mut Ui, st: &mut StatsPanelState, tk: &Tokens, px: f32, l: f3
 fn sections(ui: &mut Ui, st: &mut StatsPanelState, cx: &btf_core::stats::StatsCtx, inp: &StatsInput, tk: &Tokens, view_h: f32, actions: &mut Vec<StatsAction>) {
     ui.spacing_mut().item_spacing.y = 2.0;
     let top = ui.cursor().min;
-    summary(ui, cx);
+    summary(ui, tk, cx);
     crate::demo_host::mark(ui.ctx(), "stats:summary", Rect::from_min_max(top, Pos2::new(top.x + ui.available_width(), ui.cursor().top())));
     let order = st.order.clone();
     let over = std::mem::take(&mut st.drop_on);
@@ -1083,14 +1057,11 @@ fn sections(ui: &mut Ui, st: &mut StatsPanelState, cx: &btf_core::stats::StatsCt
 
 /// The section a dragged one would be dropped on (`_refresh_section_drag_chrome`).
 fn drop_mark(r: Rect, dark: bool) -> egui::Shape {
-    let (accent, fill) = if dark {
-        (hex(0x7EC8E3), Color32::from_rgba_unmultiplied(126, 200, 227, 40))
-    } else {
-        (hex(0x2A6FB2), Color32::from_rgba_unmultiplied(42, 111, 178, 35))
-    };
+    let accent = tokens(dark).accent_ui;
+    let fill = with_alpha(accent, 38);
     let r = r.shrink(0.5);
     let edge = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
-    let mut shapes = vec![egui::Shape::rect_filled(r, 4.0, fill)];
+    let mut shapes = vec![egui::Shape::rect_filled(r, R_MD, fill)];
     shapes.extend(egui::Shape::dashed_line(&edge, Stroke::new(1.0, accent), 4.0, 2.0));
     egui::Shape::Vec(shapes)
 }
@@ -1119,40 +1090,73 @@ fn drag_sections(ui: &mut Ui, st: &mut StatsPanelState) {
     }
 }
 
-/// A 26 px button with a 14 px icon.
+/// A button with an icon.
 #[allow(clippy::too_many_arguments)]
 fn icon_btn(ui: &mut Ui, tk: &Tokens, r: Rect, name: &'static str, data: &'static str, color: Color32, enabled: bool, tip: &str) -> bool {
     let resp = ui.interact(r, ui.scope_id().with(name), if enabled { Sense::click() } else { Sense::hover() });
     if enabled && resp.is_pointer_button_down_on() {
-        ui.painter().rect_filled(r, 3.0, tk.tb_pressed);
+        ui.painter().rect_filled(r, R_MD, tk.pressed);
     } else if enabled && resp.hovered() {
-        ui.painter().rect_filled(r, 3.0, tk.tb_hover);
+        ui.painter().rect_filled(r, R_MD, tk.hover);
     }
-    crate::icons::ic(name, data, color, 14.0).paint_at(ui, Rect::from_center_size(r.center(), Vec2::splat(14.0)));
+    crate::icons::ic(name, data, color, 16.0).paint_at(ui, Rect::from_center_size(r.center(), Vec2::splat(16.0)));
     enabled & resp.on_hover_text(tip).clicked()
 }
 
-fn summary(ui: &mut Ui, cx: &btf_core::stats::StatsCtx) {
+/// "1.5 / 3.0 µs": one unit is enough when both times have the same.
+fn with_one_unit(a: &str, b: &str) -> String {
+    match (a.rsplit_once(' '), b.rsplit_once(' ')) {
+        (Some((n, u)), Some((_, v))) if u == v => format!("{n} / {b}"),
+        _ => format!("{a} / {b}"),
+    }
+}
+
+fn summary(ui: &mut Ui, tk: &Tokens, cx: &btf_core::stats::StatsCtx) {
+    use btf_core::stats::common::{int_mean, py_round};
     let sc = btf_core::stats::summary_counts(cx);
-    let num = |v: usize| btf_core::io::fmt_thousands(v as i64);
-    let px = crate::fonts::px(ui);
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.y = 1.0;
-        qwrap(ui, &format!("Span: {} | Tasks: {}", sc.span_str, num(sc.task_count)), reg(px), GREY);
-        qwrap(ui, &format!("Segments: {} | STI events: {}", num(sc.seg_count), num(sc.sti_count)), reg(px), GREY);
-        let (ctx, gaps) = btf_core::parser::scheduling_stats(cx.t, cx.lo, cx.hi);
-        if ctx == 0 {
-            return;
-        }
-        sep_line(ui, ui.visuals().dark_mode);
-        let mut parts = vec![format!("Context switches: {}", btf_core::io::fmt_thousands(ctx))];
+    let num = |v: i64| btf_core::io::fmt_thousands(v);
+    let mut items = vec![
+        ("Span", sc.span_str.to_string(), ""),
+        ("Tasks", num(sc.task_count as i64), ""),
+        ("Segments", num(sc.seg_count as i64), ""),
+        ("STI events", num(sc.sti_count as i64), ""),
+    ];
+    let (ctx, gaps) = btf_core::parser::scheduling_stats(cx.t, cx.lo, cx.hi);
+    if ctx > 0 {
+        items.push(("Switches", num(ctx), "Context switches"));
         if let Some(max) = gaps.iter().max() {
-            let avg = btf_core::stats::common::py_round(btf_core::stats::common::int_mean(&gaps));
-            parts.push(format!("Core gap avg: {}", btf_core::timefmt::format_time(avg as f64, cx.ts(), 3)));
-            parts.push(format!("max: {}", btf_core::timefmt::format_time(*max as f64, cx.ts(), 3)));
+            let time = |v: i64| btf_core::timefmt::format_time(v as f64, cx.ts(), 1);
+            let (avg, max) = (time(py_round(int_mean(&gaps)) as i64), time(*max));
+            items.push(("Core gap", with_one_unit(&avg, &max), "Gap between two tasks on a core: average / maximum"));
         }
-        qwrap(ui, &parts.join(" | "), reg(px), GREY);
-    });
+    }
+    let px = crate::fonts::px(ui);
+    let row = label_h(ui, px) + 5.0;
+    let w = ui.available_width();
+    const GAP: f32 = 20.0;
+    let mut cols = ((w / (13.5 * px)) as usize).clamp(1, items.len());
+    // As many columns as show every number whole.
+    let need = items.iter().map(|(name, value, _)| adv(ui, name, &reg(px)).ceil() + 9.0 + adv(ui, value, &semi(px)).ceil()).fold(0.0, f32::max);
+    while cols > 1 && (w - 24.0 - GAP * (cols - 1) as f32) / (cols as f32) < need {
+        cols -= 1;
+    }
+    let rows = items.len().div_ceil(cols);
+    let (card, _) = ui.allocate_exact_size(Vec2::new(w, rows as f32 * row + 16.0), Sense::hover());
+    ui.painter().rect(card, R_LG, tk.win_base, Stroke::new(1.0, tk.sep), egui::StrokeKind::Inside);
+    let inner = card.shrink2(Vec2::new(12.0, 8.0));
+    let cw = (inner.width() - GAP * (cols - 1) as f32) / cols as f32;
+    for (i, (name, value, tip)) in items.iter().enumerate() {
+        let at = inner.min + Vec2::new((i % cols) as f32 * (cw + GAP), (i / cols) as f32 * row);
+        let r = Rect::from_min_size(at, Vec2::new(cw, row));
+        let t = text_at(ui, r, name, reg(px), tk.fg_dim);
+        let room = r.with_min_x(t.right() + 8.0);
+        let shown = crate::compare_dialog::elide_f(ui, value, semi(px), room.width());
+        qt_text(ui, ui.painter(), r.right(), r, Align::Max, &shown, semi(px), tk.fg);
+        if !tip.is_empty() {
+            ui.interact(r, ui.scope_id().with(("stats_summary", i)), Sense::hover()).on_hover_text(*tip);
+        }
+    }
+    ui.add_space(8.0);
 }
 
 fn sep_line(ui: &mut Ui, dark: bool) {
@@ -1160,15 +1164,30 @@ fn sep_line(ui: &mut Ui, dark: bool) {
     ui.painter().rect_filled(r, 0.0, sep_color(dark));
 }
 
-/// A rounded tag in a section's header, its right edge at `right`.
-fn tag(ui: &Ui, right: f32, row: Rect, s: &str, [bg, fg, edge]: [u32; 3]) -> Rect {
-    let f = bld(pt(7.0));
-    let g = crate::compare_dialog::qt_layout_f(ui, s, f, hex(fg), f32::INFINITY, 0.4);
-    let r = Rect::from_min_size(Pos2::new(right, row.center().y - 10.0), Vec2::ZERO);
-    let r = Rect::from_min_size(r.min - Vec2::new(g.size().x.ceil() + 14.0, 0.0), Vec2::new(g.size().x.ceil() + 14.0, 20.0));
-    ui.painter().rect(r.shrink(0.5), 8.5, hex(bg), Stroke::new(1.0, hex(edge)), egui::StrokeKind::Middle);
-    ui.painter().galley(Pos2::new(r.left() + 7.0, r.center().y - g.size().y / 2.0), g, hex(fg));
+fn tag_font(px: f32) -> FontId {
+    bld((px * 0.76).round().max(9.0))
+}
+
+/// The width of a [`tag`].
+fn tag_w(ui: &Ui, px: f32, s: &str) -> f32 {
+    crate::compare_dialog::qt_layout_f(ui, s, tag_font(px), Color32::WHITE, f32::INFINITY, 0.3).size().x.ceil() + 12.0
+}
+
+/// A tag in a section's header, its right edge at `right`.
+fn tag(ui: &Ui, px: f32, right: f32, row: Rect, s: &str, bg: Color32, fg: Color32) -> Rect {
+    let g = crate::compare_dialog::qt_layout_f(ui, s, tag_font(px), fg, f32::INFINITY, 0.3);
+    let size = Vec2::new(g.size().x.ceil() + 12.0, (px * 1.4).round());
+    let r = Rect::from_min_size(Pos2::new(right - size.x, (row.center().y - size.y / 2.0).round()), size);
+    ui.painter().rect_filled(r, R_SM, bg);
+    ui.painter().galley(Pos2::new(r.left() + 6.0, r.center().y - g.size().y / 2.0), g, fg);
     r
+}
+
+/// The "i" in a circle that opens the reference of a section.
+fn info_mark(p: &egui::Painter, c: Pos2, ink: Color32) {
+    p.circle_stroke(c, 6.5, Stroke::new(1.2, ink));
+    p.circle_filled(c - Vec2::new(0.0, 2.8), 0.9, ink);
+    p.line_segment([c - Vec2::new(0.0, 0.7), c + Vec2::new(0.0, 3.2)], Stroke::new(1.4, ink));
 }
 
 fn section(
@@ -1186,7 +1205,7 @@ fn section(
     let pinned = st.pins.iter().any(|p| p == sid);
     let px = crate::fonts::px(ui);
     let l = label_h(ui, px);
-    let (row, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), (l + 4.0).max(22.0) + 4.0), Sense::click_and_drag());
+    let (row, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), (l + 18.0).round()), Sense::click_and_drag());
     if st.scroll_to.as_deref() == Some(sid) {
         st.scroll_rect = Some(row.translate(Vec2::new(0.0, -8.0)));
     }
@@ -1195,25 +1214,26 @@ fn section(
     }
     let p = ui.painter().clone();
     let hovered = resp.hovered();
+    if hovered {
+        p.rect_filled(row.shrink2(Vec2::new(0.0, 2.0)), R_MD, tk.hover);
+    }
     // "⠿", painted: not every system font has it.
     let grip = Rect::from_min_size(row.min + Vec2::new(2.0, 0.0), Vec2::new(14.0, row.height()));
     for gx in [-1.25f32, 1.25] {
         for gy in [-2.6f32, 0.0, 2.6] {
-            p.circle_filled(grip.center() + Vec2::new(gx * px / 11.0 - 1.5, gy * px / 11.0 - 0.7), 0.8 * px / 11.0, GREY);
+            p.circle_filled(grip.center() + Vec2::new(gx * px / 11.0 - 1.5, gy * px / 11.0 - 0.7), 0.9 * px / 11.0, if hovered { tk.fg_dim } else { tk.tb_disabled });
         }
     }
     let c = Pos2::new(row.left() + 25.0, row.center().y);
-    let arrow = [Vec2::new(-1.875, -3.125), Vec2::new(1.875, 0.0), Vec2::new(-1.875, 3.125)];
-    let pts = arrow.map(|v| c + if collapsed { v } else { Vec2::new(v.y, v.x) });
-    p.add(egui::Shape::line(pts.to_vec(), Stroke::new(0.94, if dark { hex(0x9E9E9E) } else { hex(0x666666) })));
+    chevron(&p, c, 9.0, if collapsed { 0.75 } else { 0.0 }, tk.fg_dim);
     // From the right: the pin, the help, the category and the chips.
-    let mut x = row.right() - 2.0;
-    let pin_r = Rect::from_center_size(Pos2::new(x - 7.0, row.center().y), Vec2::new(14.0, 22.0));
-    x -= 16.0;
+    let mut x = row.right() - 4.0;
+    let pin_r = Rect::from_center_size(Pos2::new(x - 10.0, row.center().y), Vec2::new(20.0, 22.0));
+    x -= 22.0;
     if pinned || hovered {
-        let fg = tk.fg;
+        let fg = if pinned { tk.accent_ui } else { tk.fg_dim };
         if ui.rect_contains_pointer(pin_r) {
-            p.rect_filled(pin_r.shrink(1.0), 3.0, Color32::from_rgba_unmultiplied(128, 128, 128, 70));
+            p.rect_filled(pin_r, R_SM, tk.pressed);
         }
         let (name, data) = if pinned { ("pin_f", crate::icons_gen::IC_PIN_FILLED) } else { ("pin", crate::icons_gen::IC_PIN) };
         crate::icons::ic(name, data, fg, 14.0).paint_at(ui, Rect::from_center_size(pin_r.center(), Vec2::splat(14.0)));
@@ -1221,29 +1241,32 @@ fn section(
     let help = cat::help(sid);
     let mut help_r = Rect::NOTHING;
     if !help.is_empty() {
-        let w = adv(ui, "ⓘ", &reg(px)).ceil() + 8.0;
+        let w = 22.0;
         help_r = Rect::from_min_max(Pos2::new(x - w, row.top()), Pos2::new(x, row.bottom()));
-        let c = if ui.rect_contains_pointer(help_r) { link_color(dark) } else { GREY };
-        qt_text(ui, &p, help_r.center().x, help_r, Align::Center, "ⓘ", reg(px), c);
+        let c = if ui.rect_contains_pointer(help_r) { link_color(dark) } else { tk.fg_dim };
+        info_mark(&p, help_r.center(), c);
+        crate::win::mark(ui.ctx(), &format!("info/{sid}"), help_r);
         x -= w + 2.0;
     }
     let catg = cat::category(sid);
-    let (bg, fg, bd) = cat::badge_colors(catg, dark);
-    let badge = tag(ui, x, row, catg, [bg, fg, bd]);
-    x = badge.left() - 2.0;
     if inp.filter_label.is_some() {
-        let c = if dark { [0x3A3420, 0xE0C070, 0x8A7040] } else { [0xF9E79F, 0x7D6608, 0xD4AC0D] };
-        x = tag(ui, x, row, "Filtered", c).left() - 2.0;
+        let bg = tk.wash(tk.sem_warn);
+        x = tag(ui, px, x, row, "Filtered", bg, readable_on(bg, tk.sem_warn, 4.5)).left() - 4.0;
     }
     if inp.scope.is_some() {
-        let c = if dark { [0x283A47, 0x9EC5E8, 0x3A6A8A] } else { [0xD6EAF8, 0x1A5276, 0x85C1E9] };
-        x = tag(ui, x, row, &format!("C1–C{}", inp.n_cursors), c).left() - 2.0;
+        let bg = tk.wash(tk.accent_ui);
+        x = tag(ui, px, x, row, &format!("C1–C{}", inp.n_cursors), bg, readable_on(bg, tk.accent_ui, 4.5)).left() - 4.0;
     }
-    let title_r = Rect::from_min_max(Pos2::new(row.left() + 34.0, row.top()), Pos2::new(x.max(row.left() + 44.0), row.bottom()));
-    let tcol = if hovered && ui.rect_contains_pointer(title_r) { link_color(dark) } else { tk.fg };
-    // A QLabel with a style has an indent of half an "x".
-    let indent = (adv(ui, "x", &reg(px)).round() / 2.0).floor();
-    line_at(ui, title_r.with_min_x(title_r.left() + 2.0 + indent), &crate::stats_view::section_title(sid, cx), semi(px), tcol);
+    let title = crate::stats_view::section_title(sid, cx);
+    // The category goes before the title is cut.
+    let mut badge = Rect::NOTHING;
+    if row.left() + 36.0 + adv(ui, &title, &semi(px)) + tag_w(ui, px, catg) + 10.0 <= x {
+        let (bg, fg, _) = cat::badge_colors(catg, dark);
+        badge = tag(ui, px, x, row, catg, hex(bg), hex(fg));
+        x = badge.left() - 4.0;
+    }
+    let title_r = Rect::from_min_max(Pos2::new(row.left() + 36.0, row.top()), Pos2::new((x - 2.0).max(row.left() + 46.0), row.bottom()));
+    line_at(ui, title_r, &title, semi(px), tk.fg);
     // interactions
     let ptr = ui.input(|i| i.pointer.interact_pos());
     // Where it was pressed: a drag only starts some points further on.
@@ -1284,35 +1307,20 @@ fn section(
     let blocks = st.blocks(sid, cx, dark);
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        let mut tables = 0;
         for (bi, b) in blocks.iter().enumerate() {
             if bi > 0 {
-                ui.add_space(gap_between(sid, &blocks[bi - 1], b));
+                ui.add_space(gap_between(&blocks[bi - 1], b));
             }
-            let nth = tables;
-            tables += matches!(b, Block::Table(_)) as usize;
-            block(ui, st, sid, (bi, nth), b, cx, tk, actions);
+            block(ui, st, sid, bi, b, cx, tk, actions);
         }
+        ui.add_space(6.0);
     });
 }
 
-/// The room between two parts of a section.
-fn gap_between(sid: &str, above: &Block, below: &Block) -> f32 {
+fn gap_between(above: &Block, below: &Block) -> f32 {
     match (above, below) {
-        _ if matches!(sid, "priority" | "sync") => 6.0,
-        (Block::TaskCore, _) => 4.0,
-        (Block::Table(_), Block::Note(s)) if s.starts_with("Small samples") => 4.0,
-        _ => 2.0,
-    }
-}
-
-/// The room between a table and the grip below it.
-fn grip_gap(sid: &str, nth: usize) -> f32 {
-    match sid {
-        "priority" | "sync" => 6.0,
-        "core_time" | "core_pairs" | "affinity" | "concurrency" | "queue" | "core_breakdown" | "switch_overhead" | "lifecycle" => 2.0,
-        "preempt_matrix" if nth == 1 => 2.0,
-        _ => 4.0,
+        (Block::Note(_), Block::Note(_)) => 4.0,
+        _ => 8.0,
     }
 }
 
@@ -1321,7 +1329,7 @@ fn block(
     ui: &mut Ui,
     st: &mut StatsPanelState,
     sid: &str,
-    (bi, nth): (usize, usize),
+    bi: usize,
     b: &Block,
     cx: &btf_core::stats::StatsCtx,
     tk: &Tokens,
@@ -1331,23 +1339,23 @@ fn block(
     let px = crate::fonts::px(ui);
     match b {
         Block::Note(s) => {
-            qwrap(ui, s, reg(px), GREY);
+            qwrap(ui, s, reg(px), tk.fg_dim);
         }
         Block::Link(before, link, after, action) => {
-            if link_line(ui, px, before, link, after) {
+            if link_line(ui, tk, px, before, link, after) {
                 actions.push(action.clone());
             }
         }
         Block::Colored(s, c) => {
-            qwrap(ui, s, reg(px), *c);
+            qwrap(ui, s, reg(px), ink(tk, tk.win_bg, *c));
         }
         Block::Label(s) => {
-            qwrap(ui, s, bld(px), tk.fg);
+            qwrap(ui, s, semi(px), tk.fg);
         }
         Block::Distrib(m) => distrib_block(ui, &mut st.distrib, m, tk, actions),
         Block::Strip { text, color, buttons } => {
             let names: Vec<(&str, bool, &str)> = buttons.iter().map(|b| (b.0.as_str(), true, b.1.as_str())).collect();
-            if let Some(i) = strip(ui, tk, px, text, *color, &names, 8.0, (2.0, 4.0)) {
+            if let Some(i) = strip(ui, tk, px, text, ink(tk, tk.win_bg, *color), &names, 8.0, (0.0, 0.0)) {
                 actions.push(buttons[i].2.clone());
             }
         }
@@ -1356,33 +1364,37 @@ fn block(
             const NAMES: [&str; 3] = ["Show Events", "Filter Timeline", "Open Statistics"];
             let sel = st.pair_sel.as_ref().and_then(|s| pairs.iter().find(|p| (&p.0, &p.1) == (&s.0, &s.1)));
             let text = sel.map_or("Select a core pair for investigation actions", |p| p.2.as_str());
-            let hit = strip(ui, tk, px, text, GREY, &NAMES.map(|n| (n, sel.is_some(), "")), 6.0, (0.0, 2.0));
+            let hit = strip(ui, tk, px, text, tk.fg_dim, &NAMES.map(|n| (n, sel.is_some(), "")), 6.0, (0.0, 0.0));
             if let (Some(i), Some(p)) = (hit, sel) {
                 actions.extend(crate::stats_view::pair_action(cx, &p.0, &p.1, i));
             }
         }
         Block::Button { label, action, tip } => {
-            let size = Vec2::new(adv(ui, label, &reg(px)).ceil() + 18.0, label_h(ui, px) + 10.0);
+            let size = Vec2::new(btn_w(ui, px, label), control_h(px));
             let (r, _) = ui.allocate_exact_size(size, Sense::hover());
             let resp = tool_btn(ui, tk, px, r, label, action.is_some()).on_hover_text(tip.as_str());
             if let (true, Some(a)) = (resp.clicked(), action) {
                 actions.push(a.clone());
             }
         }
-        Block::Badge { text, bg, fg, tip, tick_dist } => {
-            let h = label_h(ui, px) + 8.0;
+        Block::Badge { text, fg, tip, tick_dist } => {
+            let h = control_h(px) - 3.0;
             let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
-            let w = adv(ui, text, &bld(px)).ceil() + 10.0;
+            let w = adv(ui, text, &semi(px)).ceil() + 20.0;
             let r = Rect::from_min_size(row.min, Vec2::new(w, h));
-            ui.painter().rect(r.shrink(0.5), 2.5, *bg, Stroke::new(1.0, *fg), egui::StrokeKind::Middle);
-            qt_text(ui, ui.painter(), r.center().x, r, Align::Center, text, bld(px), *fg);
+            let bg = tk.wash(*fg);
+            ui.painter().rect(r, R_MD, bg, Stroke::new(1.0, tk.wash_border(*fg)), egui::StrokeKind::Inside);
+            qt_text(ui, ui.painter(), r.center().x, r, Align::Center, text, semi(px), readable_on(bg, *fg, 4.5));
             ui.interact(r, ui.scope_id().with("tick_mode"), Sense::hover()).on_hover_text(tip);
-            if *tick_dist && tick_dist_button(ui, px, dark, Pos2::new(r.right() + 6.0, r.top()), h) {
+            if *tick_dist && tick_dist_button(ui, px, dark, Pos2::new(r.right() + 8.0, r.top()), h) {
                 actions.push(StatsAction::Plot { kind: "tick".into(), key: "__tick_dist__".into() });
             }
         }
         Block::Util { rows, height_key, gauge, chunk, pct_color } => {
-            let h = st.height(height_key);
+            // No higher than its rows, unless it was made so.
+            let rows_h = (cat::UTIL_ROW_H.max(label_h(ui, px) + 4.0) + cat::UTIL_ROW_GAP) * rows.len() as f32;
+            let all = rows_h + if gauge.is_some() { gauge_h(ui.available_width()) + 8.0 } else { 0.0 };
+            let h = if st.heights.contains_key(height_key.as_str()) { st.height(height_key) } else { st.height(height_key).min(all) };
             let (outer, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
             let label_w = st.util_label_width(ui, cx, dark, px);
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(outer).id_salt((sid, bi, "util")));
@@ -1392,6 +1404,7 @@ fn block(
                     ui.spacing_mut().item_spacing.y = cat::UTIL_ROW_GAP;
                     if let Some(g) = gauge {
                         gauge_widget(ui, g, tk);
+                        ui.add_space(6.0);
                     }
                     for r in rows {
                         if let Some(a) = util_row(ui, tk, px, label_w, r, *chunk, *pct_color) {
@@ -1400,42 +1413,46 @@ fn block(
                     }
                 })
             });
-            ui.add_space(2.0);
-            grip_resizer(ui, st, height_key, h, dark);
+            grip_resizer(ui, st, height_key, h, tk);
         }
-        Block::Table(tb) => table(ui, st, sid, (bi, nth), tb, tk, actions),
+        Block::Table(tb) => table(ui, st, sid, bi, tb, tk, actions),
     }
+}
+
+/// `c`, made readable on `bg` in every theme.
+fn ink(tk: &Tokens, bg: Color32, c: Color32) -> Color32 {
+    if c == crate::stats_view::common::LINK { tk.accent_ui } else { readable_on(bg, c, 4.5) }
 }
 
 /// One bar of Core Utilization or Top Tasks.
 fn util_row(ui: &mut Ui, tk: &Tokens, px: f32, label_w: f32, u: &UtilRow, chunk: Color32, pct_color: Color32) -> Option<StatsAction> {
     let w = ui.available_width();
     let sense = if u.action.is_some() { Sense::click() } else { Sense::hover() };
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, cat::UTIL_ROW_H), sense);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, cat::UTIL_ROW_H.max(label_h(ui, px) + 4.0)), sense);
     let label_w = label_w.min(w - cat::UTIL_PCT_W - 12.0 - cat::UTIL_BAR_MIN_W).max(cat::UTIL_LABEL_MIN_W);
     if resp.hovered() {
-        ui.painter().rect_filled(Rect::from_min_size(r.min, r.size() - Vec2::splat(1.0)), 2.0, if tk.dark { hex(0x3A3A50) } else { hex(0xE0E0EC) });
+        ui.painter().rect_filled(r, R_SM, tk.hover);
     }
-    line_at(ui, Rect::from_min_size(r.min, Vec2::new(label_w - 2.0, r.height())), &u.label, reg(px), if tk.dark { hex(0xD4D4D4) } else { hex(0x1E1E1E) });
-    let bar = Rect::from_min_max(Pos2::new(r.left() + label_w + 6.0, r.top() + 3.0), Pos2::new(r.right() - cat::UTIL_PCT_W - 6.0, r.top() + 3.0 + cat::UTIL_BAR_H));
-    ui.painter().rect(bar.shrink(0.5), 2.5, tk.win_base, Stroke::new(1.0, GREY), egui::StrokeKind::Middle);
-    let full = bar.shrink(1.0);
+    line_at(ui, Rect::from_min_size(r.min + Vec2::new(4.0, 0.0), Vec2::new(label_w - 4.0, r.height())), &u.label, reg(px), tk.fg);
+    let bar = Rect::from_min_max(Pos2::new(r.left() + label_w + 8.0, r.center().y - cat::UTIL_BAR_H / 2.0), Pos2::new(r.right() - cat::UTIL_PCT_W - 6.0, r.center().y + cat::UTIL_BAR_H / 2.0));
+    let round = cat::UTIL_BAR_H / 2.0;
+    ui.painter().rect_filled(bar, round, mix(tk.win_bg, tk.fg, 0.13));
     let part = (u.pct.clamp(0.0, 100.0) * 10.0).round_ties_even() as f32 / 1000.0;
-    let done = full.with_max_x(full.left() + (full.width() * part).round());
+    let done = bar.with_max_x(bar.left() + (bar.width() * part).round());
     if done.width() > 0.0 {
-        ui.painter().rect_filled(done, 3.0f32.min(done.width() / 2.0), chunk);
+        ui.painter().rect_filled(done, round.min(done.width() / 2.0), chunk);
     }
-    text_at(ui, r.with_min_x(r.right() - cat::UTIL_PCT_W), &format!("{:.1}%", u.pct), reg(px), pct_color);
+    qt_text(ui, ui.painter(), r.right() - 4.0, r, Align::Max, &format!("{:.1}%", u.pct), reg(px), ink(tk, tk.win_bg, pct_color));
     let action = u.action.as_ref()?;
     let tip = format!("Click to highlight ‘{}’ in the timeline", u.label.trim());
     resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip).clicked().then(|| action.clone())
 }
 
 /// A muted sentence with a link in it. True when the link is clicked.
-fn link_line(ui: &mut Ui, px: f32, before: &str, link: &str, after: &str) -> bool {
+fn link_line(ui: &mut Ui, tk: &Tokens, px: f32, before: &str, link: &str, after: &str) -> bool {
     let w = ui.available_width();
     let mut job = egui::text::LayoutJob::default();
-    for (s, c) in [(before, GREY), (link, hex(0x5B9BD5)), (after, GREY)] {
+    for (s, c) in [(before, tk.fg_dim), (link, tk.accent_ui), (after, tk.fg_dim)] {
         job.append(s, 0.0, egui::TextFormat { font_id: reg(px), color: c, line_height: Some(label_h(ui, px)), ..Default::default() });
     }
     job.wrap.max_width = w;
@@ -1457,7 +1474,7 @@ fn link_line(ui: &mut Ui, px: f32, before: &str, link: &str, after: &str) -> boo
             hit.push(part);
         }
     }
-    paint_wrapped(ui, r.min, g, px, GREY);
+    paint_wrapped(ui, r.min, g, px, tk.fg_dim);
     let mut clicked = false;
     for (i, h) in hit.into_iter().enumerate() {
         clicked |= ui.interact(h, ui.scope_id().with(("stats_link", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).clicked();
@@ -1465,18 +1482,39 @@ fn link_line(ui: &mut Ui, px: f32, before: &str, link: &str, after: &str) -> boo
     clicked
 }
 
-/// A small button of a section (`_stats_tool_button_style`).
+/// A small button of a section.
 fn tool_btn(ui: &mut Ui, tk: &Tokens, px: f32, r: Rect, s: &str, enabled: bool) -> egui::Response {
-    let resp = ui.interact(r, ui.scope_id().with(("stats_tool", s)), if enabled { Sense::click() } else { Sense::hover() });
-    let (fg, edge) = if tk.dark { (hex(0xD4D4D4), hex(0x3C3C3C)) } else { (hex(0x1E1E1E), hex(0xC8C8C8)) };
-    let fill = match (enabled && resp.hovered(), tk.dark) {
-        (false, _) => Color32::TRANSPARENT,
-        (_, true) => Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-        (_, false) => Color32::from_rgba_unmultiplied(0, 0, 0, 15),
-    };
-    ui.painter().rect(r.shrink(0.5), 3.5, fill, Stroke::new(1.0, edge), egui::StrokeKind::Middle);
-    qt_text(ui, ui.painter(), r.center().x, r, Align::Center, s, reg(px), if enabled { fg } else { hex(0x858585) });
-    resp.on_hover_cursor(CursorIcon::PointingHand)
+    let id = ui.scope_id().with(("stats_tool", s));
+    qbtn_at(ui, tk, px, r, s, enabled, id)
+}
+
+/// [`strip`] where there is little room: the buttons are below the sentence.
+fn strip_below(ui: &mut Ui, tk: &Tokens, px: f32, text: &str, color: Color32, btns: &[(&str, bool, &str)]) -> Option<usize> {
+    const GAP: f32 = 6.0;
+    qwrap(ui, text, reg(px), color);
+    ui.add_space(6.0);
+    let (w, h) = (ui.available_width(), control_h(px) - 2.0);
+    let small = (px * 0.94).round();
+    let mut at = vec![];
+    let (mut x, mut y) = (0.0, 0.0);
+    for b in btns {
+        let bw = (btn_w(ui, small, b.0) - 8.0).min(w);
+        if x > 0.0 && x + bw > w {
+            (x, y) = (0.0, y + h + GAP);
+        }
+        at.push(Rect::from_min_size(Pos2::new(x, y), Vec2::new(bw, h)));
+        x += bw + GAP;
+    }
+    let (all, _) = ui.allocate_exact_size(Vec2::new(w, y + h), Sense::hover());
+    let mut hit = None;
+    for (i, (b, r)) in btns.iter().zip(at).enumerate() {
+        let resp = qbtn_at(ui, tk, small, r.translate(all.min.to_vec2()), b.0, b.1, ui.scope_id().with(("stats_strip", b.0)));
+        let resp = if b.2.is_empty() { resp } else { resp.on_hover_text(b.2) };
+        if resp.clicked() {
+            hit = Some(i);
+        }
+    }
+    hit
 }
 
 /// A sentence with buttons `(text, enabled, tip)` to its right; the sentence
@@ -1485,6 +1523,10 @@ fn tool_btn(ui: &mut Ui, tk: &Tokens, px: f32, r: Rect, s: &str, enabled: bool) 
 fn strip(ui: &mut Ui, tk: &Tokens, px: f32, text: &str, color: Color32, btns: &[(&str, bool, &str)], gap: f32, (top, bottom): (f32, f32)) -> Option<usize> {
     let w = ui.available_width();
     let l = label_h(ui, px);
+    let wide: f32 = btns.iter().map(|b| btn_w(ui, px, b.0) + gap).sum();
+    if !btns.is_empty() && w - wide < 16.0 * px {
+        return strip_below(ui, tk, px, text, color, btns);
+    }
     let mut widths: Vec<f32> = btns.iter().map(|b| btn_w(ui, px, b.0)).collect();
     let word = text.split_whitespace().map(|s| adv(ui, s, &reg(px)).ceil()).fold(0.0, f32::max);
     let room = w - gap * btns.len() as f32;
@@ -1502,7 +1544,7 @@ fn strip(ui: &mut Ui, tk: &Tokens, px: f32, text: &str, color: Color32, btns: &[
     }
     let label_w = (room - widths.iter().sum::<f32>()).max(10.0);
     let g = wrap_galley(ui, text, reg(px), color, label_w, 0.0);
-    let bh = l + 14.0;
+    let bh = control_h(px) - 2.0;
     let h = g.size().y.round().max(if btns.is_empty() { l } else { bh });
     let (r, _) = ui.allocate_exact_size(Vec2::new(w, top + h + bottom), Sense::hover());
     let mid = r.top() + top + h / 2.0;
@@ -1524,150 +1566,85 @@ fn strip(ui: &mut Ui, tk: &Tokens, px: f32, text: &str, color: Color32, btns: &[
     hit
 }
 
-/// `_LoadBalanceGaugeWidget` — Load Balance Score + σ gauges in one card.
-fn gauge_widget(ui: &mut Ui, g: &LbMetrics, tk: &Tokens) {
-    const SIGMA_SCALE: f64 = 60.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), cat::LB_GAUGE_H), Sense::hover());
-    resp.on_hover_text("Load Balance Score = 100% × (1 − Gini); σ = population stddev of core util %. Score red when < 70%. σ amber when > 30%.");
-    let score = g.score.clamp(0.0, 100.0);
-    let zone = |red: bool, amber: bool| if red { "red" } else if amber { "amber" } else { "ok" };
-    let all = zone(score < 70.0, g.stddev > 30.0);
-    let bg = tk.win_bg;
-    let muted = tk.fg.gamma_multiply(150.0 / 255.0);
-    let mut border = hex(0x151515);
-    let mut card = bg;
-    if all == "red" {
-        border = hex(0xE57373);
-        let mix = |c: u8, t: f32| (c as f32 * 0.94 + t * 0.06).min(255.0) as u8;
-        card = Color32::from_rgb(mix(bg.r(), 198.0), mix(bg.g(), 40.0), mix(bg.b(), 40.0));
-    } else if all == "amber" {
-        border = hex(0xE0A020);
-    }
-    ui.painter().rect(rect.shrink(0.5), 8.0, card, Stroke::new(1.0, border), egui::StrokeKind::Middle);
-    let footer_h = if all == "red" { 34.0 } else { 18.0 };
-    let body = Rect::from_min_size(rect.min + Vec2::splat(6.0), Vec2::new(rect.width() - 12.0, rect.height() - footer_h - 10.0));
-    let half = Vec2::new((body.width() - 8.0) / 2.0, body.height());
-    let look = GaugeLook { border, card, fg: tk.fg, muted };
-    one_gauge(
-        ui,
-        &look,
-        Rect::from_min_size(body.min, half),
-        score / 100.0,
-        zone(score < 70.0, false),
-        ["Load Balance Score", &format!("{score:.0}%"), "100 = evenly distributed · 0 = highly uneven"],
-    );
-    one_gauge(
-        ui,
-        &look,
-        Rect::from_min_size(Pos2::new(body.left() + half.x + 8.0, body.top()), half),
-        g.stddev / SIGMA_SCALE,
-        zone(g.stddev > 50.0, g.stddev > 30.0),
-        ["Std Deviation (σ)", &format!("{:.1}%", g.stddev), &format!("0–{SIGMA_SCALE:.0}% · warn > 30%")],
-    );
-    let mut y = rect.bottom() - footer_h;
-    if all == "red" {
-        let alert = Rect::from_min_size(Pos2::new(rect.left() + 8.0, y), Vec2::new(rect.width() - 16.0, 14.0));
-        ui.painter().rect(alert, 5.0, hex(0xFDECEA), Stroke::new(1.0, hex(0xE57373)), egui::StrokeKind::Middle);
-        qt_text(ui, ui.painter(), alert.center().x, alert, Align::Center, "Red zone: score < 70% — load is unbalanced", bld(pt(8.0)), hex(0xC62828));
-        y += 16.0;
-    }
-    let foot = Rect::from_min_size(Pos2::new(rect.left(), y), Vec2::new(rect.width(), 14.0));
-    qt_text(ui, ui.painter(), foot.center().x, foot, Align::Center, &format!("G={:.3} · Score = 100 × (1 − Gini)", g.gini), FontId::monospace(pt(8.0)), muted);
+/// The radius of a gauge in a card `w` wide.
+fn gauge_radius(w: f32) -> f32 {
+    ((w - 40.0) * 0.17).clamp(34.0, 84.0)
 }
 
-struct GaugeLook {
-    border: Color32,
-    card: Color32,
-    fg: Color32,
-    muted: Color32,
+/// The height of the card with the gauges.
+fn gauge_h(w: f32) -> f32 {
+    gauge_radius(w) + 90.0
+}
+
+/// Load Balance Score and σ in one card.
+fn gauge_widget(ui: &mut Ui, g: &LbMetrics, tk: &Tokens) {
+    const SIGMA_SCALE: f64 = 60.0;
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, gauge_h(w)), Sense::hover());
+    resp.on_hover_text("Load Balance Score = 100% × (1 − Gini); σ = population stddev of core util %. Score red when < 70%. σ amber when > 30%.");
+    let score = g.score.clamp(0.0, 100.0);
+    let color = |bad: bool, warn: bool| if bad { tk.sem_err } else if warn { tk.sem_warn } else { tk.sem_ok };
+    let all = color(score < 70.0, g.stddev > 30.0);
+    let line = if all == tk.sem_ok { tk.sep } else { tk.wash_border(all) };
+    ui.painter().rect(rect, R_LG, tk.win_base, Stroke::new(1.0, line), egui::StrokeKind::Inside);
+    let small = (crate::fonts::px(ui) * 0.86).round();
+    let half = Vec2::new((w - 24.0) / 2.0, rect.height() - 26.0);
+    let left = Rect::from_min_size(rect.min + Vec2::new(12.0, 6.0), half);
+    let right = left.translate(Vec2::new(half.x, 0.0));
+    one_gauge(ui, tk, left, score / 100.0, color(score < 70.0, false), ["Load Balance Score", &format!("{score:.0}%"), "100 = even · 0 = uneven"]);
+    one_gauge(ui, tk, right, g.stddev / SIGMA_SCALE, color(g.stddev > 50.0, g.stddev > 30.0), ["Std Deviation (σ)", &format!("{:.1}%", g.stddev), &format!("0–{SIGMA_SCALE:.0}% · warn > 30%")]);
+    let foot = Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 24.0), rect.max - Vec2::new(0.0, 4.0));
+    let (text, c) = if all == tk.sem_err {
+        ("Load is unbalanced: score below 70%".to_string(), tk.sem_err)
+    } else {
+        (format!("Score = 100 × (1 − Gini), G = {:.3}", g.gini), tk.fg_dim)
+    };
+    qt_text(ui, ui.painter(), foot.center().x, foot, Align::Center, &text, reg(small), readable_on(tk.win_base, c, 4.5));
 }
 
 /// Half a dial: `frac` of it is filled. `texts` = title, value and caption.
-fn one_gauge(ui: &Ui, look: &GaugeLook, r: Rect, frac: f64, zone: &str, texts: [&str; 3]) {
+fn one_gauge(ui: &Ui, tk: &Tokens, r: Rect, frac: f64, color: Color32, texts: [&str; 3]) {
+    const LINE: f32 = 9.0;
     let p = ui.painter();
-    let line = |x: f32, y: f32, w: f32, h: f32, align: Align, s: &str, f: FontId, c: Color32| {
-        let b = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h));
-        qt_text(ui, p, if align == Align::Center { b.center().x } else { b.left() }, b, align, s, f, c);
-    };
-    line(r.left() + 4.0, r.top(), r.width() - 8.0, 16.0, Align::Min, texts[0], bld(pt(8.0)), look.fg);
-    let chip = match zone {
-        "red" => Some((74.0, "Unbalanced", 0xE57373, 0xFDECEA, 0xC62828)),
-        "amber" => Some((58.0, "σ > 30%", 0xE0A020, 0xFFF6E5, 0xC47F00)),
-        _ => None,
-    };
-    if let Some((w, s, edge, fill, fg)) = chip {
-        let c = Rect::from_min_size(Pos2::new(r.right() - w - 4.0, r.top() + 1.0), Vec2::new(w, 16.0));
-        p.rect(c, 8.0, hex(fill), Stroke::new(1.0, hex(edge)), egui::StrokeKind::Middle);
-        line(c.left(), c.top(), w, 16.0, Align::Center, s, bld(pt(8.0)), hex(fg));
-    }
-    let hub = Pos2::new(r.center().x, r.bottom() - 22.0);
-    let rad = (r.width() * 0.38).min((r.height() - 48.0).max(28.0));
-    let on_arc = |f: f32, len: f32| {
-        let a = std::f32::consts::PI * (1.0 - f);
-        hub + Vec2::new(len * a.cos(), -len * a.sin())
-    };
-    let arc = |to: f32| -> Vec<Pos2> { (0..=90).map(|k| on_arc(to * k as f32 / 90.0, rad)).collect() };
-    let track = arc(1.0);
-    for q in [track[0], track[90]] {
-        p.circle_filled(q, 4.0, look.border);
-    }
-    p.add(egui::Shape::line(track, Stroke::new(8.0, look.border)));
-    let lerp = |a: Color32, b: Color32, t: f32| {
-        let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-        Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
-    };
-    let [c0, c1, c2] = match zone {
-        "red" => [0xEF5350, 0xE53935, 0xC62828],
-        "amber" => [0x3B82F6, 0x14B8A6, 0xE0A020],
-        _ => [0x3B82F6, 0x14B8A6, 0x22C55E],
-    }
-    .map(hex);
-    let shade = |x: f32| {
-        let t = ((x - (hub.x - rad)) / (2.0 * rad)).clamp(0.0, 1.0);
-        if t < 0.55 { lerp(c0, c1, t / 0.55) } else { lerp(c1, c2, (t - 0.55) / 0.45) }
-    };
-    let frac = frac.clamp(0.0, 1.0) as f32;
-    let done = arc(frac);
-    for q in [done[0], done[90]] {
-        p.circle_filled(q, 4.0, shade(q.x));
-    }
-    if frac > 0.0 {
-        let mut mesh = egui::Mesh::default();
-        for k in 0..=90 {
-            let f = frac * k as f32 / 90.0;
-            for len in [rad - 4.0, rad + 4.0] {
-                mesh.colored_vertex(on_arc(f, len), shade(on_arc(f, rad).x));
-            }
-            if k > 0 {
-                let i = 2 * k as u32;
-                mesh.add_triangle(i - 2, i - 1, i);
-                mesh.add_triangle(i - 1, i, i + 1);
-            }
+    let px = crate::fonts::px(ui);
+    let small = (px * 0.86).round();
+    let line = |y: f32, h: f32, s: &str, mut f: FontId, c: Color32| {
+        let b = Rect::from_min_size(Pos2::new(r.left(), y), Vec2::new(r.width(), h));
+        // Smaller where there is no room for it.
+        while f.size > 11.0 && adv(ui, s, &f) > r.width() - 6.0 {
+            f.size -= 1.0;
         }
-        // Its edge, smoothed.
-        for w in done.windows(2) {
-            p.line_segment([w[0], w[1]], Stroke::new(8.0, shade((w[0].x + w[1].x) / 2.0)));
+        let s = crate::compare_dialog::elide_f(ui, s, f.clone(), r.width());
+        qt_text(ui, p, b.center().x, b, Align::Center, &s, f, c);
+    };
+    line(r.top(), 20.0, texts[0], semi(px), tk.fg);
+    let rad = gauge_radius(2.0 * r.width() + 24.0);
+    let hub = Pos2::new(r.center().x, r.top() + 28.0 + rad);
+    let arc = |to: f32| -> Vec<Pos2> {
+        let at = |k: i32| std::f32::consts::PI * (1.0 + to * k as f32 / 64.0);
+        (0..=64).map(|k| hub + rad * Vec2::angled(at(k))).collect()
+    };
+    let draw = |to: f32, c: Color32| {
+        let points = arc(to);
+        for q in [points[0], points[64]] {
+            p.circle_filled(q, LINE / 2.0, c);
         }
-        p.add(egui::Shape::mesh(mesh));
-    }
-    p.line_segment([hub, on_arc(frac, rad * 0.68)], Stroke::new(2.0, look.fg));
-    p.circle_filled(on_arc(frac, rad * 0.68), 1.0, look.fg);
-    // egui draws the line outside the circle.
-    p.circle(hub, 2.625, look.card, Stroke::new(1.75, look.fg));
-    let vc = hex(match zone {
-        "red" => 0xC62828,
-        "amber" => 0xC47F00,
-        _ => 0x1A8A2A,
-    });
-    line(hub.x - 40.0, hub.y - rad * 0.42, 80.0, 20.0, Align::Center, texts[1], bld(pt(11.0)), vc);
-    line(r.left() + 2.0, r.bottom() - 14.0, r.width() - 4.0, 12.0, Align::Center, texts[2], reg(pt(8.0)), look.muted);
+        if to > 0.0 {
+            p.add(egui::Shape::line(points, Stroke::new(LINE, c)));
+        }
+    };
+    draw(1.0, mix(tk.win_base, tk.fg, 0.13));
+    draw(frac.clamp(0.0, 1.0) as f32, color);
+    let big = (px * 1.55).round();
+    line(hub.y - big, big * 1.2, texts[1], semi(big), readable_on(tk.win_base, color, 4.5));
+    line(hub.y + 7.0, 16.0, texts[2], reg(small), tk.fg_dim);
 }
 
-/// The line below a table that changes its height.
-fn grip_resizer(ui: &mut Ui, st: &mut StatsPanelState, key: &str, cur_h: f32, dark: bool) {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::drag());
-    let c = if resp.hovered() || resp.dragged() { hex(0x6688CC) } else { sep_color(dark) };
-    ui.painter().rect_filled(Rect::from_min_size(Pos2::new(r.left(), r.center().y), Vec2::new(r.width(), 1.0)), 0.0, c);
+/// The handle below a table that changes its height.
+fn grip_resizer(ui: &mut Ui, st: &mut StatsPanelState, key: &str, cur_h: f32, tk: &Tokens) {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 10.0), Sense::drag());
+    let hot = resp.hovered() || resp.dragged();
+    ui.painter().rect_filled(Rect::from_center_size(r.center(), Vec2::new(36.0, 3.0)), 1.5, if hot { tk.accent_ui } else { tk.sep });
     if resp.drag_started() {
         st.grip_from = cur_h;
     }
@@ -1679,10 +1656,23 @@ fn grip_resizer(ui: &mut Ui, st: &mut StatsPanelState, key: &str, cur_h: f32, da
     resp.on_hover_and_drag_cursor(CursorIcon::ResizeVertical).on_hover_text("Drag to resize table height");
 }
 
-/// How wide a cell's text is; emoji come from their own font.
+/// "✓" or "✕" of a table cell, `d` from its centre each way.
+fn verdict_mark(p: &egui::Painter, c: Pos2, d: f32, good: bool, tk: &Tokens) {
+    let d = d * 0.82;
+    if good {
+        let points = [Vec2::new(-d, 0.1 * d), Vec2::new(-0.3 * d, 0.8 * d), Vec2::new(d, -0.75 * d)].map(|v| c + v);
+        p.add(egui::Shape::line(points.to_vec(), Stroke::new(1.8, tk.sem_ok)));
+    } else {
+        for v in [Vec2::splat(d), Vec2::new(d, -d)] {
+            p.line_segment([c - v, c + v], Stroke::new(1.8, tk.sem_err));
+        }
+    }
+}
+
+/// How wide a cell's text is; "✅" and "❌" are painted as marks.
 fn cell_adv(ui: &Ui, s: &str, f: &FontId) -> f32 {
     match emoji_of(s) {
-        Some(e) => crate::emoji::advance(ui.ctx(), e, f.size).unwrap_or(f.size * 1.25),
+        Some(_) => f.size * 1.25,
         None => adv(ui, s, f),
     }
 }
@@ -1693,11 +1683,40 @@ fn emoji_of(s: &str) -> Option<char> {
     it.next().filter(|c| matches!(c, '\u{274C}' | '\u{2705}') && it.next().is_none())
 }
 
+/// Whether `s` is a number, with or without its unit.
+fn is_number(s: &str) -> bool {
+    let mut words = s.split(' ');
+    let first = words.next().unwrap_or_default();
+    first.contains(|c: char| c.is_ascii_digit())
+        && first.chars().all(|c| c.is_ascii_digit() || ".,%/+-−±~×".contains(c))
+        && words.next().is_none_or(|unit| matches!(unit, "ns" | "µs" | "us" | "ms" | "s" | "%" | "Hz" | "kHz" | "MHz"))
+        && words.next().is_none()
+}
+
+/// The columns that hold numbers, but for the first: these are aligned at
+/// the right. A dash stands for no value.
+fn number_columns(tb: &STable) -> Vec<bool> {
+    let rows = || tb.rows.iter().take(cat::TABLE_ROW_CAP);
+    let none = |s: &str| matches!(s, "" | "-" | "—" | "–");
+    let number = |c: usize| {
+        let cells = || rows().filter_map(move |r| r.get(c));
+        cells().any(|x| is_number(&x.text)) && cells().all(|x| !x.centered && !x.button && (none(&x.text) || is_number(&x.text)))
+    };
+    // A matrix has columns without any value as well.
+    let empty = |c: usize| rows().all(|r| r.get(c).is_some_and(|x| !x.centered && none(&x.text)));
+    let numbers: Vec<bool> = (0..tb.headers.len()).map(|c| c > 0 && number(c)).collect();
+    let matrix = numbers.iter().skip(1).any(|n| *n);
+    numbers.iter().enumerate().map(|(c, n)| *n || (c > 0 && matrix && empty(c))).collect()
+}
+
+/// Free room at the sides of a table cell.
+const CELL_PAD: f32 = 8.0;
+
 fn table(
     ui: &mut Ui,
     st: &mut StatsPanelState,
     sid: &str,
-    (bi, nth): (usize, usize),
+    bi: usize,
     tb: &STable,
     tk: &Tokens,
     actions: &mut Vec<StatsAction>,
@@ -1706,41 +1725,44 @@ fn table(
     let px = crate::fonts::px(ui);
     if tb.rows.is_empty() {
         if !tb.empty_hint.is_empty() {
-            qwrap(ui, &tb.empty_hint, reg(px), GREY);
+            qwrap(ui, &tb.empty_hint, reg(px), tk.fg_dim);
         }
         return;
     }
     let (bg, hdr_bg) = table_colors(dark);
     let l = label_h(ui, px);
-    let row_h = cat::TABLE_ROW_H.max(l + 1.0);
-    let hdr_h = cat::TABLE_HEADER_H.max(l + 1.0);
+    let row_h = cat::TABLE_ROW_H.max(l + 6.0);
+    let hdr_h = cat::TABLE_HEADER_H.max(l + 10.0);
     let ncol = tb.headers.len();
     let skey = format!("{sid}#{bi}");
     if st.widths.get(&skey).is_none_or(|w| w.0 != px) {
-        // Python adds the first and the third column to this one later, and its
-        // columns are wider.
-        let more = |h: &str| if sid != "tags" { 0.0 } else if h == "Representation" { 1.0 } else { 2.0 };
-        let mut widths: Vec<f32> = tb.headers.iter().map(|h| adv(ui, h, &bld(px)).ceil() + l + 32.0 + more(h)).collect();
+        let mut widths: Vec<f32> = tb.headers.iter().map(|h| adv(ui, h, &semi(px)).ceil() + 2.0 * CELL_PAD + if tb.sortable { 14.0 } else { 0.0 }).collect();
         for row in tb.rows.iter().take(cat::TABLE_ROW_CAP) {
             for (w, cell) in widths.iter_mut().zip(row) {
-                *w = w.max(cell_adv(ui, &cell.text, &reg(px)).ceil() + 18.0);
+                *w = w.max(cell_adv(ui, &cell.text, &reg(px)).ceil() + 2.0 * CELL_PAD + if cell.button { 26.0 } else { 0.0 });
             }
         }
-        st.widths.insert(skey.clone(), (px, widths));
+        st.widths.insert(skey.clone(), (px, widths, number_columns(tb)));
     }
-    let widths = st.widths[&skey].1.clone();
+    let (_, widths, numbers) = st.widths[&skey].clone();
     let left: Vec<f32> = widths.iter().scan(0.0, |x, w| Some(std::mem::replace(x, *x + w))).collect();
     let total_w: f32 = widths.iter().sum();
     let sort = st.sort.get(&skey).copied();
     let idx = tb.sorted(sort);
     let hkey = if tb.height_key.is_empty() { sid } else { &tb.height_key };
-    let h = st.height(hkey);
     let n = tb.rows.len().min(cat::TABLE_ROW_CAP);
-    let (outer, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
-    ui.painter().rect_filled(outer, 0.0, bg);
+    let w = ui.available_width();
+    // No higher than its rows, unless it was made so.
+    let all = hdr_h + n as f32 * row_h + 2.0 + if total_w > w - 2.0 { 12.0 } else { 0.0 };
+    let h = if st.heights.contains_key(hkey) { st.height(hkey) } else { st.height(hkey).min(all) };
+    let (frame, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    ui.painter().rect_filled(frame, R_MD, bg);
+    let border = ui.painter().clone();
+    let outer = frame.shrink(1.0);
+    let h = outer.height();
     let mut sort_click: Option<usize> = None;
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(outer).id_salt((sid, bi, "table")));
-    let out = qt_scroll(&mut child, |ui, look| {
+    qt_scroll(&mut child, |ui, look| {
         let area = egui::ScrollArea::both().auto_shrink([false, false]).max_width(outer.width()).max_height(h).min_scrolled_width(1.0).min_scrolled_height(1.0);
         area.show_viewport(ui, |ui, vp| {
             ui.set_style(look);
@@ -1754,11 +1776,13 @@ fn table(
             let cell_at = |c: usize, y: f32, h: f32| Rect::from_min_size(Pos2::new(all.left() + left[c], y), Vec2::new(widths[c], h));
             for ri in first..last {
                 let r = idx[ri];
-                let rr = Rect::from_min_size(Pos2::new(all.left(), all.top() + hdr_h + ri as f32 * row_h), Vec2::new(total_w, row_h));
+                let rr = Rect::from_min_size(Pos2::new(all.left(), all.top() + hdr_h + ri as f32 * row_h), Vec2::new(size.x, row_h));
                 let resp = ui.interact(rr.intersect(body), ui.scope_id().with(("row", ri)), Sense::click());
                 let hov = resp.hovered();
                 if hov {
-                    p.rect_filled(rr, 0.0, if dark { hex(0x3A3A50) } else { hex(0xE0E0EC) });
+                    p.rect_filled(rr, 0.0, tk.hover);
+                } else if ri % 2 == 1 {
+                    p.rect_filled(rr, 0.0, tk.view_alt);
                 }
                 let (mut act, mut tip) = (None, None);
                 for (c, cell) in tb.rows[r].iter().enumerate().take(ncol) {
@@ -1770,26 +1794,28 @@ fn table(
                         p.rect_filled(cr, 0.0, b);
                     }
                     if cell.button {
-                        p.rect_stroke(cr.shrink2(Vec2::new(4.0, 0.0)), 0.0, Stroke::new(1.0, crate::tag_menu::BORDER), egui::StrokeKind::Inside);
+                        p.rect(cr.shrink2(Vec2::new(5.0, 1.0)), R_SM, tk.mid, Stroke::new(1.0, tk.control_border), egui::StrokeKind::Inside);
                     }
-                    let color = cell.color.unwrap_or(tk.fg);
-                    let align = if cell.centered {
+                    let color = cell.color.map_or(tk.fg, |c| if cell.bg.is_some() { c } else { ink(tk, bg, c) });
+                    let align = if cell.button {
+                        chevron(&p, Pos2::new(cr.right() - 16.0, cr.center().y), 7.0, 0.0, tk.fg_dim);
+                        (cr.center().x - 6.0, Align::Center)
+                    } else if cell.centered {
                         (cr.center().x, Align::Center)
-                    } else if cell.right {
-                        (cr.right() - 3.0, Align::Max)
+                    } else if cell.right || numbers[c] {
+                        (cr.right() - CELL_PAD, Align::Max)
                     } else {
-                        (cr.left() + 3.0, Align::Min)
+                        (cr.left() + CELL_PAD, Align::Min)
                     };
                     let clip = p.with_clip_rect(cr.intersect(body));
                     if let Some(e) = emoji_of(&cell.text) {
-                        let w = cell_adv(ui, &cell.text, &reg(px));
-                        let (asc, desc) = crate::emoji::line_metrics(px);
+                        let half = px * 0.35;
                         let x = match align.1 {
-                            Align::Min => align.0,
-                            Align::Center => align.0 - w / 2.0,
-                            Align::Max => align.0 - w,
+                            Align::Min => align.0 + half,
+                            Align::Center => align.0,
+                            Align::Max => align.0 - half,
                         };
-                        crate::emoji::draw(&clip, e, px, Pos2::new(x, cr.center().y + (asc - desc) / 2.0), Color32::WHITE);
+                        verdict_mark(&clip, Pos2::new(x, cr.center().y), half, e == '\u{2705}', tk);
                     } else {
                         qt_text(ui, &clip, align.0, cr, align.1, &cell.text, reg(px), color);
                     }
@@ -1820,15 +1846,19 @@ fn table(
             // The header stays where it is.
             let head = view.with_max_y(view.top() + hdr_h);
             let p = ui.painter().with_clip_rect(head.intersect(ui.clip_rect()));
-            p.rect_filled(head, 0.0, tk.win_bg);
+            border.rect_filled(frame.with_max_y(outer.top() + hdr_h), egui::CornerRadius { nw: R_MD as u8, ne: R_MD as u8, sw: 0, se: 0 }, hdr_bg);
             for (c, name) in tb.headers.iter().enumerate() {
                 let cr = cell_at(c, head.top(), hdr_h);
-                p.rect_filled(cr, 0.0, hdr_bg);
-                qt_text(ui, &p, cr.left() + 4.0, cr, Align::Min, name, reg(px), tk.fg_dim);
+                let sorted = sort.is_some_and(|s| s.0 == c);
+                // Above its numbers.
+                let (x, align) = match tb.rows[0].get(c) {
+                    Some(cell) if cell.right || numbers[c] => (cr.right() - CELL_PAD - if sorted { 12.0 } else { 0.0 }, Align::Max),
+                    Some(cell) if cell.centered => (cr.center().x, Align::Center),
+                    _ => (cr.left() + CELL_PAD, Align::Min),
+                };
+                qt_text(ui, &p, x, cr, align, name, semi(px), tk.fg_dim);
                 if let Some((_, up)) = sort.filter(|s| s.0 == c) {
-                    let m = Pos2::new(cr.right() - 8.0, cr.center().y);
-                    let d = if up { -1.5 } else { 1.5 };
-                    p.add(egui::Shape::line(vec![m + Vec2::new(-3.0, -d), m + Vec2::new(0.0, d), m + Vec2::new(3.0, -d)], Stroke::new(1.25, tk.fg_dim)));
+                    chevron(&p, Pos2::new(cr.right() - 10.0, cr.center().y), 7.0, if up { 0.5 } else { 0.0 }, tk.fg_dim);
                 }
                 let resp = ui.interact(cr.intersect(head).intersect(ui.clip_rect()), ui.scope_id().with(("hdr", c)), Sense::click());
                 let resp = match tb.header_tips.get(c).filter(|t| !t.is_empty()) {
@@ -1841,14 +1871,13 @@ fn table(
             }
         })
     });
-    ui.painter().rect_filled(Rect::from_min_max(out.inner_rect.max, outer.max), 0.0, bg);
+    border.rect_stroke(frame, R_MD, Stroke::new(1.0, tk.sep), egui::StrokeKind::Inside);
     if tb.rows.len() > cat::TABLE_ROW_CAP {
         ui.add_space(2.0);
         let num = |v: usize| btf_core::io::fmt_thousands(v as i64);
-        qwrap(ui, &format!("Showing first {} of {} rows — use Export for the full list.", num(cat::TABLE_ROW_CAP), num(tb.rows.len())), reg(px), GREY);
+        qwrap(ui, &format!("Showing first {} of {} rows — use Export for the full list.", num(cat::TABLE_ROW_CAP), num(tb.rows.len())), reg(px), tk.fg_dim);
     }
-    ui.add_space(grip_gap(sid, nth));
-    grip_resizer(ui, st, hkey, h, dark);
+    grip_resizer(ui, st, hkey, h + 2.0, tk);
     if let Some(c) = sort_click {
         let next = match sort {
             Some((sc, asc)) if sc == c => (c, !asc),
@@ -1865,7 +1894,7 @@ fn task_core_strip(ui: &mut Ui, tk: &Tokens, px: f32, sel: Option<&CoreCell>) ->
     let name = sel.map(|c| if c.core.is_empty() { c.task.clone() } else { format!("{} @ {}", c.task, c.core) });
     let text = name.as_ref().map_or("Select a cell for investigation actions".into(), |n| format!("Selected: {n}"));
     const NAMES: [&str; 3] = ["Highlight Task", "Filter Timeline", "Show Migrations"];
-    let hit = strip(ui, tk, px, &text, GREY, &NAMES.map(|n| (n, sel.is_some(), "")), 6.0, (0.0, 2.0));
+    let hit = strip(ui, tk, px, &text, tk.fg_dim, &NAMES.map(|n| (n, sel.is_some(), "")), 6.0, (0.0, 0.0));
     let c = sel?;
     Some(match hit? {
         0 => A::SelectTask(c.mk.clone()),
@@ -1882,17 +1911,17 @@ fn distrib_block(ui: &mut Ui, d: &mut DistribUi, m: &DistribModel, tk: &Tokens, 
     }
     let px = crate::fonts::px(ui);
     let l = label_h(ui, px);
-    let combo_h = (1.8 * px + 11.2).round();
+    let combo_h = control_h(px);
     let id = ui.scope_id().with("distrib");
     let w = ui.available_width();
     d.kind = d.kind.min(m.kinds.len().saturating_sub(1));
-    let combo = |ui: &mut Ui, r: Rect, items: &[String], sel: usize, id: egui::Id| crate::notebook_dialog::qcombo_padded(ui, tk, px, r, items, sel, id, crate::notebook_dialog::Combo { pad: (9.0, 8.5), triangle: true, ..Default::default() });
+    let combo = |ui: &mut Ui, r: Rect, items: &[String], sel: usize, id: egui::Id| crate::notebook_dialog::qcombo_at(ui, tk, px, r, items, sel, id);
     // Metric and Task share the row.
     let (r, _) = ui.allocate_exact_size(Vec2::new(w, combo_h), Sense::hover());
     let label = |ui: &Ui, x: f32, r: Rect, s: &str| {
         let lw = adv(ui, s, &reg(px)).ceil();
         text_at(ui, Rect::from_min_size(Pos2::new(x, r.top()), Vec2::new(lw, r.height())), s, reg(px), tk.fg);
-        x + lw + 6.0
+        x + lw + 8.0
     };
     let labels_w = adv(ui, "Metric", &reg(px)).ceil() + adv(ui, "Task", &reg(px)).ceil() + 18.0;
     let first = ((w - labels_w) / 2.0).ceil().max(72.0);
@@ -1913,9 +1942,9 @@ fn distrib_block(ui: &mut Ui, d: &mut DistribUi, m: &DistribModel, tk: &Tokens, 
     let empty: Vec<i64> = vec![];
     let samples = m.samples.get(d.kind).and_then(|s| s.get(&mk)).filter(|_| !mk.is_empty()).unwrap_or(&empty);
     let stats = btf_core::stats::triage::duration_stats(samples);
-    ui.add_space(4.0);
-    let (r, _) = ui.allocate_exact_size(Vec2::new(w, l + 10.0), Sense::hover());
-    let half = ((w - 6.0) / 2.0).floor();
+    ui.add_space(8.0);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(w, control_h(px)), Sense::hover());
+    let half = ((w - 8.0) / 2.0).floor();
     if tool_btn(ui, tk, px, r.with_max_x(r.left() + half), "Open histogram", !mk.is_empty()).clicked() {
         // `distribution_explorer(...)["plot_kind"]`, else the metric.
         let plot_kind = if stats.is_some() && kind == "wakeup" { "block" } else { kind };
@@ -1952,14 +1981,14 @@ fn distrib_block(ui: &mut Ui, d: &mut DistribUi, m: &DistribModel, tk: &Tokens, 
             format!("n={}  min={min}  p50={p50}  p99={p99}  max={max}  CV={:.1}%  ", s.n, s.cv * 100.0)
         }
     };
-    ui.add_space(2.0);
+    ui.add_space(8.0);
     // A label of its own: the numbers can be copied. The font that has the
     // bars makes the lines higher.
     let more = if spark.is_empty() { 0.0 } else { (0.19 * px).round() };
-    let format = egui::TextFormat { line_height: Some(l + more), ..egui::TextFormat::simple(reg(px), GREY) };
+    let format = egui::TextFormat { line_height: Some(l + more), ..egui::TextFormat::simple(reg(px), tk.fg_dim) };
     let text = egui::text::LayoutJob::single_section(format!("{summary}{spark}"), format);
     ui.add(egui::Label::new(text).wrap().selectable(true));
-    ui.add_space(2.0);
+    ui.add_space(8.0);
     let (r, _) = ui.allocate_exact_size(Vec2::new(w, combo_h), Sense::hover());
     let x = label(ui, r.left(), r, "Histogram scale");
     let scales = ["Auto", "Linear", "p5–p95", "Log duration"].map(String::from);
@@ -1975,8 +2004,20 @@ fn distrib_block(ui: &mut Ui, d: &mut DistribUi, m: &DistribModel, tk: &Tokens, 
         d.model = Some((key, btf_core::plot::hist::build_model(&ys, ts, mode, true, true)));
         d.hover = None;
     }
-    ui.add_space(2.0);
+    ui.add_space(8.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 200.0), Sense::hover());
     let hm = d.model.as_ref().and_then(|x| x.1.as_ref());
-    crate::plot_dialog::hist_widget(ui, rect, id.with("hist"), samples.is_empty(), hm, hex(0x5B9BD5), tk.dark, ts, true, &mut d.hover);
+    crate::plot_dialog::hist_widget(ui, rect, id.with("hist"), samples.is_empty(), hm, tk.accent, tk.dark, ts, true, &mut d.hover);
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::with_one_unit;
+
+    #[test]
+    fn a_common_unit_shows_once() {
+        assert_eq!(with_one_unit("1.5 µs", "3.0 µs"), "1.5 / 3.0 µs");
+        assert_eq!(with_one_unit("950.0 ms", "1.2 s"), "950.0 ms / 1.2 s");
+        assert_eq!(with_one_unit("0", "3"), "0 / 3");
+    }
 }

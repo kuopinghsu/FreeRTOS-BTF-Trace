@@ -42,7 +42,7 @@ from btf_viewer_pkg.ai_assistant import (  # noqa: E402
     visible_ai_templates,
 )
 from btf_viewer_pkg.ai_mermaid import mermaid_zoom_token  # noqa: E402
-from btf_viewer_pkg.ui_theme import UI_THEME  # noqa: E402
+from btf_viewer_pkg.ui_theme import UI_THEME, wash  # noqa: E402
 
 _LIGHT_FG_DIM = str(UI_THEME["light"]["fg_dim"])
 from btf_viewer_pkg.ai_tools import (  # noqa: E402
@@ -197,7 +197,7 @@ class AiPanelUiTests(unittest.TestCase):
         self.assertIn("Japanese", lang.toolTip())
         start = panel._start_inv_btn
         self.assertTrue(start.isDefault())
-        self.assertIn("background: #2a6fb2", start.styleSheet())
+        self.assertEqual(start.property("role"), "primary")   # colored by the application
         composer = panel.findChild(QWidget, "aiComposer")
         self.assertIsNotNone(composer)
         self.assertTrue(composer.isAncestorOf(panel._send_btn))
@@ -429,8 +429,8 @@ class AiPanelUiTests(unittest.TestCase):
         self.assertRegex(text, r"Your prompt\s+Second prompt")
         html = panel._log.toHtml().lower()
         # Qt may drop custom classes; bgcolor on each bubble still survives.
-        self.assertGreaterEqual(html.count("#1e3348"), 2)
-        self.assertGreaterEqual(html.count("#1a2620"), 1)
+        prompt = wash(True, str(UI_THEME["dark"]["accent_ui"])).lower()
+        self.assertGreaterEqual(html.count(prompt), 2)
         # Second prompt must appear after the first reply in the rendered log.
         self.assertLess(text.index("Nothing much."), text.index("Second prompt"))
 
@@ -913,7 +913,7 @@ class AiPanelUiTests(unittest.TestCase):
                 self.assertNotIn("<details", html_out)
                 self.assertIn("btffold:open/", html_out)
                 self.assertNotIn("×2", html_out)
-                self.assertIn("#2a2418" if dark else "#fff8e8", html_out)
+                self.assertIn(str(UI_THEME["dark" if dark else "light"]["divider"]), html_out)
             fold_id = re.search(r"btffold:open/([^\"]+)", closed[1]).group(1)
             opened = mod._tool_usage_summary_fold_html(
                 tools, labels, is_dark=dark, open_folds={fold_id})
@@ -923,7 +923,7 @@ class AiPanelUiTests(unittest.TestCase):
         self.assertIn('<details class="ai-tool-fold">', page)
 
     def test_chat_style_is_what_qt_follows(self) -> None:
-        """The prompt stands on the right, the line between turns is dim, and
+        """The prompt stands on the right, no line stands between turns, and
         a fold's title is not smaller than that of a fold inside it."""
         from PySide6.QtGui import QFontInfo, QTextFormat, QTextTable
 
@@ -954,7 +954,7 @@ class AiPanelUiTests(unittest.TestCase):
                 rules.append(fmt.background().color().name())
             block = block.next()
         self.assertGreater(x["why?"], 0.18 * panel._log.viewport().width())
-        self.assertEqual(rules, ["#3a4658"])
+        self.assertEqual(rules, [])   # space parts the turns, as in the Rust app
         self.assertEqual(size["Outer"], size["Text"])
         self.assertLess(size["Inner"], size["Outer"])
 
@@ -1810,43 +1810,31 @@ class AiPanelUiTests(unittest.TestCase):
         self.assertEqual(panel._usage.text(), "Context: Balanced")
 
     def test_disabled_template_chips_use_muted_color(self) -> None:
-        from btf_viewer_pkg.ai_assistant import (
-            _AI_MORE_MENU_STYLE, _AI_TPL_BTN_STYLE, _AI_TPL_DISABLED_COLOR,
-        )
+        from btf_viewer_pkg.ai_assistant import _ai_more_menu_style
 
         panel = self._panel()
-        self.assertEqual(_AI_TPL_DISABLED_COLOR, UI_THEME["dark"]["fg_dim"])
-        self.assertIn("QPushButton:disabled", _AI_TPL_BTN_STYLE)
-        self.assertIn(_AI_TPL_DISABLED_COLOR, _AI_TPL_BTN_STYLE)
-        self.assertIn("QPushButton#aiMoreItem:disabled", _AI_MORE_MENU_STYLE)
-        self.assertIn(_AI_TPL_DISABLED_COLOR, _AI_MORE_MENU_STYLE)
-        self.assertIn("background: #1a2230", _AI_MORE_MENU_STYLE)
-        self.assertNotIn("background: transparent", _AI_MORE_MENU_STYLE)
-        from btf_viewer_pkg.ai_assistant import _ai_more_menu_style
-        light = _ai_more_menu_style(False)
-        self.assertIn("background: #F5F5F5", light)
-        self.assertNotIn("background: #1a2230", light)
+        dim = str(UI_THEME["dark"]["fg_dim"])
+        for dark in (True, False):
+            t = UI_THEME["dark" if dark else "light"]
+            style = _ai_more_menu_style(dark)
+            self.assertIn(f"QPushButton#aiMoreItem:disabled {{ color: {t['fg_dim']}; }}", style)
+            self.assertIn(f"background: {t['surface']}", style)
         panel.apply_theme(False)
-        self.assertIn("background: #F5F5F5", panel._more_menu.styleSheet())
-        item = panel._more_menu.findChild(QPushButton, "aiMoreItem")
-        self.assertIsNotNone(item)
-        self.assertIn("background: #F5F5F5", item.styleSheet())
+        self.assertEqual(panel._more_menu.styleSheet(), _ai_more_menu_style(False))
+        self.assertIsNotNone(panel._more_menu.findChild(QPushButton, "aiMoreItem"))
         heading = panel._more_menu.findChild(QLabel, "aiMoreHeading")
         self.assertIsNotNone(heading)
         self.assertTrue(heading.isEnabled())
-        self.assertIn("background: #F5F5F5", heading.styleSheet())
-        self.assertIn(f"color: {_LIGHT_FG_DIM}", heading.styleSheet())
         panel._append("user", "theme prompt")
         panel._append("assistant", "theme reply")
         html = panel._log.toHtml().lower()
-        self.assertIn("#e8f1fa", html)
-        self.assertIn("#e8f6ee", html)
-        self.assertNotIn("#1a2620", html)
+        self.assertIn(wash(False, str(UI_THEME["light"]["accent_ui"])).lower(), html)
+        self.assertNotIn(wash(True, str(UI_THEME["dark"]["accent_ui"])).lower(), html)
         panel.apply_theme(True)
         self.assertIsNone(panel.findChild(QWidget, "aiModes"))
         tpls = panel.findChild(QWidget, "aiTemplates")
-        self.assertIn(_AI_TPL_DISABLED_COLOR, tpls.styleSheet())
-        self.assertIn(_AI_TPL_DISABLED_COLOR, panel._more_menu.styleSheet())
+        self.assertIn(dim, tpls.styleSheet())
+        self.assertIn(dim, panel._more_menu.styleSheet())
         for btn in panel._template_btns:
             self.assertEqual(btn.minimumHeight(), 28, btn.text())
         more = next(
@@ -1892,14 +1880,13 @@ class NotebookCollabBannerThemeTests(unittest.TestCase):
         text = src.read_text(encoding="utf-8")
         for bad in ("#182130", "#0f1620"):
             self.assertNotIn(bad, text, f"{bad!r} is a dark-only literal, left over from the bug")
-        # apply_theme() must restyle the banner from the shared chrome
-        # tokens (the fix), not just at construction time.
-        apply_theme_start = text.index("def apply_theme(self, is_dark: bool)")
-        i = text.index('banner = getattr(self, "_nb_collab_banner", None)')
-        j = text.index("log = getattr(self, \"_log\", None)")
-        self.assertIn("_ai_chrome_colors(self._is_dark)", text[apply_theme_start:i])
-        self.assertIn("c['hover']", text[i:j])
-        self.assertIn("set_notebook_collab(self._nb_collab", text[i:j])
+        # apply_theme() must restyle the banner, not just its construction.
+        panel = self._panel()
+        self._show_collab(panel)
+        for dark in (False, True):
+            panel.apply_theme(dark)
+            accent = str(UI_THEME["dark" if dark else "light"]["accent_ui"])
+            self.assertIn(wash(dark, accent), panel._nb_collab_banner.styleSheet())
 
     def test_banner_background_changes_with_theme(self) -> None:
         panel = self._panel()

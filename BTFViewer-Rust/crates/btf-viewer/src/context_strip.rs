@@ -1,11 +1,11 @@
 //! The strip above the timeline (`_context_strip`): capture problems, the
 //! evidence jump history and the offer to limit Statistics to the cursors.
-use egui::{Align, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use egui::{Align, Color32, FontId, Pos2, Rect, Sense, Ui, Vec2};
 
 use crate::app::BtfApp;
 use crate::compare_dialog::{qt_line_h, qt_text};
-use crate::notebook_dialog::{adv, bld, reg};
-use crate::theme::{hex, Tokens};
+use crate::notebook_dialog::{adv, bld, qbtn_at, qprimary_at, reg, semi};
+use crate::theme::{control_h, Tokens};
 use btf_core::trace_health::{trace_quality_report, QualityGroup};
 
 /// One evidence jump (`push_evidence_entry`).
@@ -65,19 +65,10 @@ fn paint_lines(ui: &Ui, x: f32, r: Rect, lines: &[String], f: &FontId, lh: f32, 
     }
 }
 
-/// `helper_banner_btn` / `helper_banner_btn_primary`
-fn button(ui: &Ui, tk: &Tokens, px: f32, r: Rect, text: &str, primary: bool, enabled: bool) -> bool {
-    let resp = ui.interact(r, ui.scope_id().with(("strip", text)), if enabled { Sense::click() } else { Sense::hover() });
-    let hot = enabled && resp.hovered();
-    let (bg, fg, line) = match (primary, hot) {
-        (true, false) => (tk.tb_checked_bg, tk.tb_checked_fg, tk.accent),
-        (true, true) => (tk.accent, tk.tb_checked_fg, tk.accent),
-        (false, false) => (tk.mid, if enabled { tk.fg } else { tk.tb_disabled }, tk.sep),
-        (false, true) => (tk.tb_hover, tk.fg, tk.sep),
-    };
-    ui.painter().rect(r, 4.0, bg, Stroke::new(1.0, line), StrokeKind::Inside);
-    qt_text(ui, ui.painter(), r.center().x, r, Align::Center, text, reg(px), fg);
-    if hot { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }.clicked()
+fn button(ui: &mut Ui, tk: &Tokens, px: f32, r: Rect, text: &str, primary: bool, enabled: bool) -> bool {
+    let id = ui.scope_id().with(("strip", text));
+    let resp = if primary { qprimary_at(ui, tk, px, r, text, enabled, id) } else { qbtn_at(ui, tk, px, r, text, enabled, id) };
+    enabled && resp.clicked()
 }
 
 impl BtfApp {
@@ -137,19 +128,20 @@ impl BtfApp {
         }
 
         let tk = self.tokens();
-        let pt = self.ui_font_pt();
-        let px = |n: f32| (n * pt / 8.0).round_ties_even().max(9.0);
+        let base = self.ui_font_px();
+        // 12: text; 11: buttons and details.
+        let px = |n: f32| if n == 12.0 { base } else { (base * 0.94).round() };
         let (f12, f11) = (reg(px(12.0)), reg(px(11.0)));
         let mono = FontId::monospace(px(11.0));
         let (lh12, lh11) = (qt_line_h(root, px(12.0)), qt_line_h(root, px(11.0)));
-        let btn_h = lh11 + 6.0;
-        let bw = |ui: &Ui, s: &str| adv(ui, s, &f11).ceil() + 18.0;
+        let btn_h = control_h(px(11.0)) - 3.0;
+        let bw = |ui: &Ui, s: &str| adv(ui, s, &semi(px(11.0))).ceil() + 26.0;
         let w = root.available_width();
         // Row heights first: the panel needs its size before it is drawn.
         let btns = [if self.strip.details { "Hide details" } else { "Review details" }, "Continue with limitations", "Open capture guidance"];
         let btns_w: f32 = btns.iter().map(|b| bw(root, b) + GAP).sum();
         let sum_lines = if bad { wrap(root, &format!("⚠ {summary}"), &f12, w - 2.0 * PAD_X - btns_w) } else { vec![] };
-        let q_h = if bad { (sum_lines.len() as f32 * lh12).max(btn_h) + 12.0 } else { 0.0 };
+        let q_h = if bad { (sum_lines.len() as f32 * lh12).max(btn_h) + 14.0 } else { 0.0 };
         let mut details: Vec<(String, bool)> = vec![];
         if self.strip.details {
             for (i, g) in groups.iter().enumerate() {
@@ -164,11 +156,11 @@ impl BtfApp {
         let d_h = if details.is_empty() { 0.0 } else { details.len() as f32 * lh11 + 19.0 };
         let nav_w = bw(root, "Back") + bw(root, "Forward") + 2.0 * GAP;
         let ev_lines = evidence.as_deref().map(|t| wrap(root, t, &mono, w - 2.0 * PAD_X - nav_w)).unwrap_or_default();
-        let e_h = if ev_lines.is_empty() { 0.0 } else { (ev_lines.len() as f32 * lh11).max(btn_h) + 12.0 };
-        let c_h = if offer { 30.0 + (lh12 - 15.0).max(0.0) } else { 0.0 };
+        let e_h = if ev_lines.is_empty() { 0.0 } else { (ev_lines.len() as f32 * lh11).max(btn_h) + 14.0 };
+        let c_h = if offer { btn_h + 14.0 } else { 0.0 };
 
         let (mut toggle, mut go_on, mut guide, mut step, mut enable, mut dismiss) = (false, false, false, 0isize, false, false);
-        egui::Panel::top("context_strip").frame(egui::Frame::new().fill(tk.mid)).show_separator_line(false).resizable(false).exact_size(q_h + d_h + e_h + c_h).show(root, |ui| {
+        egui::Panel::top("context_strip").frame(egui::Frame::new().fill(tk.menu_bg)).show_separator_line(false).resizable(false).exact_size(q_h + d_h + e_h + c_h).show(root, |ui| {
             let full = ui.max_rect();
             let hline = |ui: &Ui, y: f32| {
                 ui.painter().rect_filled(Rect::from_min_size(Pos2::new(full.left(), y), Vec2::new(full.width(), 1.0)), 0.0, tk.sep);
@@ -183,7 +175,7 @@ impl BtfApp {
                 y += h;
                 r
             };
-            let amber = hex(0xD8A13A);
+            let amber = tk.sem_warn;
             if bad {
                 let r = row(q_h);
                 stripe(ui, r, amber);
@@ -212,7 +204,7 @@ impl BtfApp {
             if !ev_lines.is_empty() {
                 let r = row(e_h);
                 hline(ui, r.top());
-                stripe(ui, r, tk.chip_accent);
+                stripe(ui, r, tk.accent_ui);
                 let mut x = r.left() + PAD_X;
                 let (at, len) = (self.strip.at, self.strip.jumps.len());
                 for (s, by, on, tip) in [("Back", -1, at > 0, "Previous evidence jump"), ("Forward", 1, at + 1 < len, "Next evidence jump")] {
@@ -223,36 +215,28 @@ impl BtfApp {
                     ui.interact(br, ui.scope_id().with(("strip_tip", s)), Sense::hover()).on_hover_text(tip);
                     x = br.right() + GAP;
                 }
-                paint_lines(ui, x, r, &ev_lines, &mono, lh11, tk.sub_text);
+                paint_lines(ui, x, r, &ev_lines, &mono, lh11, tk.fg_dim);
             }
             if offer {
                 let r = row(c_h);
                 hline(ui, r.top());
-                stripe(ui, r, tk.chip_accent);
+                stripe(ui, r, tk.accent_ui);
                 let t = format!("Use C1–C{n} as analysis Scope");
                 let mut x = r.left() + PAD_X;
                 paint_lines(ui, x, r, std::slice::from_ref(&t), &f12, lh12, tk.fg);
                 x += adv(ui, &t, &f12).ceil() + GAP;
                 const ENABLE: &str = "Enable Limit to C1–Cn";
-                let br = Rect::from_center_size(Pos2::new(x + bw(ui, ENABLE) / 2.0, r.center().y), Vec2::new(bw(ui, ENABLE), c_h - 12.0));
+                let br = Rect::from_center_size(Pos2::new(x + bw(ui, ENABLE) / 2.0, r.center().y), Vec2::new(bw(ui, ENABLE), btn_h));
                 enable = button(ui, &tk, px(11.0), br, ENABLE, true, true);
                 crate::demo_host::mark(ui.ctx(), "strip:enable", br);
                 let close = Rect::from_center_size(Pos2::new(r.right() - PAD_X - 9.0, r.center().y), Vec2::splat(18.0));
                 if n > 2 {
                     let warn = format!("{n} cursors define C1–C{n} as earliest-to-latest span; verify this includes the intended incident only.");
                     let area = Rect::from_x_y_ranges(br.right() + GAP..=close.left() - GAP, r.y_range());
-                    qt_text(ui, &ui.painter().with_clip_rect(area), area.left(), area, Align::Min, &warn, f11.clone(), tk.sub_text);
+                    qt_text(ui, &ui.painter().with_clip_rect(area), area.left(), area, Align::Min, &warn, f11.clone(), tk.fg_dim);
                     ui.interact(area, ui.scope_id().with("strip_warn"), Sense::hover()).on_hover_text(warn);
                 }
-                let resp = ui.interact(close, ui.scope_id().with("strip_close"), Sense::click());
-                if resp.hovered() {
-                    ui.painter().rect_filled(close, 6.0, tk.list_hover);
-                }
-                let c = close.center();
-                ui.painter().circle_filled(c, 5.7, hex(0x5E5E5E));
-                for s in [-1.0, 1.0] {
-                    ui.painter().line_segment([c + Vec2::new(-2.0, -2.0 * s), c + Vec2::new(2.0, 2.0 * s)], Stroke::new(1.2, tk.mid));
-                }
+                let resp = crate::win::close_at(ui, &tk, close.expand(3.0), ui.scope_id().with("strip_close"));
                 dismiss = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Dismiss").clicked();
             }
         });

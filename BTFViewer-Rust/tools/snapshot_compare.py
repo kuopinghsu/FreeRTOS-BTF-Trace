@@ -48,7 +48,7 @@ def _hard(a, b, t):
     over = ImageChops.subtract(a, hi)
     under = ImageChops.subtract(lo, a)
     m = ImageChops.lighter(over, under)
-    return sum(1 for px in m.get_flattened_data() if max(px) > t)
+    return sum(1 for px in m.getdata() if max(px) > t)
 
 
 def img_diff(pa, pb, t=48):
@@ -57,7 +57,7 @@ def img_diff(pa, pb, t=48):
     if a.size != b.size:
         return f"size {a.size} != {b.size}", 1e9, 0, 0
     d = ImageChops.difference(a, b)
-    hist = [max(px) for px in d.get_flattened_data()]
+    hist = [max(px) for px in d.getdata()]
     mx = max(hist)
     n = sum(1 for v in hist if v > 8)
     hard = _hard(a, b, t) + _hard(b, a, t) if n else 0

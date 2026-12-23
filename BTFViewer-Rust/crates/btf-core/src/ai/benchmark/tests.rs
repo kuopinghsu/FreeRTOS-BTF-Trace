@@ -164,9 +164,9 @@ fn loads_a_suite_and_picks_its_models() {
 #[test]
 fn says_what_is_wrong_with_a_suite() {
     let dir = Dir::new("bad-suite");
-    let fails = |text: &str| load_suite(&dir.file("s.xml", text)).err().unwrap().replace(&*dir.0.to_string_lossy(), "DIR");
-    assert_eq!(fails("<suite><model id=\"a\"></suite>"), "invalid benchmark XML DIR/s.xml: mismatched tag: line 1, column 23");
-    assert_eq!(fails(""), "invalid benchmark XML DIR/s.xml: no element found: line 1, column 0");
+    let fails = |text: &str| load_suite(&dir.file("s.xml", text)).err().unwrap().replace(&*dir.0.join("s.xml").to_string_lossy(), "FILE");
+    assert_eq!(fails("<suite><model id=\"a\"></suite>"), "invalid benchmark XML FILE: mismatched tag: line 1, column 23");
+    assert_eq!(fails(""), "invalid benchmark XML FILE: no element found: line 1, column 0");
     assert_eq!(fails("<a/>"), "benchmark XML root must be <ai-benchmark> (got <a>)");
     assert_eq!(fails("<suite/>"), "benchmark XML has no <model id=...> entries");
     assert_eq!(fails("<suite><model>it's</model></suite>"), "model \"it's\" has no base-url (set <endpoint> or per-model)");
@@ -275,7 +275,8 @@ fn the_command_reports_and_returns_a_code() {
     command(AiTestArgs { replace_report: true, ..one });
     assert!(!std::fs::read_to_string(&report).unwrap().contains("| migration_thrash |"));
 
-    assert_eq!(command(AiTestArgs::default()), (1, String::new(), "error: dataset not found: /nonexistent/default\n".into()));
+    let missing = std::path::absolute("/nonexistent/default").unwrap();
+    assert_eq!(command(AiTestArgs::default()), (1, String::new(), format!("error: dataset not found: {}\n", missing.display())));
     let wanted = "error: live --models requires --config <suite.xml> (see examples/ai/benchmark.xml)\n";
     assert_eq!(command(AiTestArgs { models: "a".into(), ..args }), (1, String::new(), wanted.into()));
 }

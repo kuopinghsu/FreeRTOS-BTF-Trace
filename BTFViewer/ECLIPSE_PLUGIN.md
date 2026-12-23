@@ -176,7 +176,17 @@ To build just the Eclipse installer and its web viewer, run
 make -C BTFViewer eclipse-update-site "ECLIPSE_HOME=/path/to/eclipse"
 ```
 
-Both builds write `com.btfviewer.eclipse_0.1.2-p2.zip` to `BTFViewer/builds`.
+With Docker, neither a JDK nor an Eclipse SDK has to be installed. This target
+builds the same ZIP in a container with the Eclipse 4.34 SDK and then runs
+`check-eclipse` on it. It packs `builds/btf_viewer.html` as it is, so run
+`make -C BTFViewer web` first if the web sources have changed. The first run
+downloads the tools (about 500 MB) and keeps them in a Docker image.
+
+```sh
+make -C BTFViewer eclipse-update-site-docker
+```
+
+All of these write `com.btfviewer.eclipse_0.1.2-p2.zip` to `BTFViewer/builds`.
 Bump the Eclipse bundle version and rebuild the JAR before distributing
 changed plug-in contents through p2. Eclipse uses the feature and bundle
 versions to identify updates.

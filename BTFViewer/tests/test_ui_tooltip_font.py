@@ -42,10 +42,10 @@ class UiTooltipFontTests(unittest.TestCase):
 
     def test_info_popup_follows_ui_font(self) -> None:
         popup = _InfoPopup()
-        popup.set_ui_font_size(8)
+        popup.set_ui_font_size(12)
         popup._apply_stylesheet(True)
         ss8 = popup.styleSheet()
-        self.assertIn(_ui_font_stylesheet_size(8), ss8)
+        self.assertIn(_ui_font_stylesheet_size(12), ss8)
         popup.set_ui_font_size(16)
         popup._apply_stylesheet(True)
         ss16 = popup.styleSheet()

@@ -10,35 +10,49 @@ from ._imports import *  # noqa: F403,F401
 # ===========================================================================
 
 # ---- Fonts ----------------------------------------------------------------
-FONT_SIZE                = 8    # Timeline label font size (pt).  Adjustable at runtime
-                                # via the Font spinbox in the toolbar.
-UI_FONT_SIZE             = 8    # Application UI font: menus, toolbar, status bar (pt).
-# macOS Retina: pixel baseline (~11px matches PyQt5 8pt density). Override: BTF_UI_FONT_PX.
-UI_FONT_PIXEL_SIZE: int = int(
-    os.environ.get("BTF_UI_FONT_PX", "11" if sys.platform == "darwin" else "0")
-)
+# Text sizes are pixels, as in the Rust app (theme.rs): they mean the same on
+# every platform. Both can be changed in Settings › Appearance › Text size.
+FONT_SIZE                = 12   # Timeline labels: names of tasks and cores.
+UI_FONT_SIZE: int        = 13   # Interface: menus, panels, dialogs and lists.
+# The stops of the text size sliders: so many times the usual size.
+TEXT_SCALES              = (0.9, 1, 1.1, 1.2, 1.5)
+TEXT_SIZES               = (9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28)  # to pick from a list
+UI_FONT_PX_MIN           = 9
+UI_FONT_PX_MAX           = 28
+_ui_font_env = os.environ.get("BTF_UI_FONT_PX", "").strip()
+if _ui_font_env.isdigit() and int(_ui_font_env) > 0:
+    UI_FONT_SIZE = max(UI_FONT_PX_MIN, min(int(_ui_font_env), UI_FONT_PX_MAX))
 
-def _ui_font_pixel_baseline() -> int:
-    """Pixel font baseline when pt sizing is too small (macOS / BTF_UI_FONT_PX)."""
-    raw = os.environ.get("BTF_UI_FONT_PX")
-    if raw is not None and raw.strip():
-        try:
-            return max(0, int(raw))
-        except ValueError:
-            pass
-    if UI_FONT_PIXEL_SIZE > 0:
-        return UI_FONT_PIXEL_SIZE
-    return 11 if sys.platform == "darwin" else 0
 
-def _scaled_font_pixel_size(point_size: int,
-                            *, reference_pt: int = UI_FONT_SIZE) -> int | None:
-    """Map a pt setting to a pixel size on HiDPI; None → use pt directly."""
-    base = max(6, min(int(point_size), 24))
-    px_base = _ui_font_pixel_baseline()
-    if px_base > 0:
-        scale = base / max(reference_pt, 1)
-        return max(6, int(round(px_base * scale)))
-    return None
+def _scaled_px(usual: int, scale: float) -> int:
+    """*usual* pixels made larger or smaller, in whole pixels."""
+    return int(usual * scale + 0.5)
+
+
+def _icon_px(usual: int, px: int) -> int:
+    """The size of an icon beside text of *px*: it grows less than the text."""
+    return int(usual * (1 + (px / UI_FONT_SIZE - 1) * 0.6) + 0.5)
+
+
+def _clamp_ui_font_px(size: Any, usual: int = UI_FONT_SIZE) -> int:
+    """*size* as a text size of the settings; *usual* when it is not one."""
+    try:
+        px = int(round(float(size)))
+    except (TypeError, ValueError, OverflowError):
+        return usual
+    return max(UI_FONT_PX_MIN, min(px, UI_FONT_PX_MAX))
+
+
+def _saved_font_px(rc: Any, key: str, old_key: str, usual: int) -> int:
+    """A text size of the settings file.
+
+    *old_key* held points (8 unless changed). Such a size is taken over a
+    little larger, as the usual size also is (Rust: ``saved_font_px``).
+    """
+    old = rc.get_int("view", old_key, 8)
+    start = usual if old == 8 else max(6, round(11 * old / 8)) + usual - 11
+    return _clamp_ui_font_px(rc.get_float("view", key, float(start)), usual)
+
 
 # Hangul probe — system Latin faces (DejaVu/Segoe) often lack these glyphs on
 # Linux/WSL, so AI language labels like "Korean (한국어)" render as tofu.
@@ -145,48 +159,75 @@ def _cjk_capable_ui_family() -> str | None:
     return None
 
 
-def _application_ui_font(point_size: int = UI_FONT_SIZE) -> QFont:
-    """Application UI font with platform-appropriate sizing (Qt6 HiDPI-safe)."""
-    base = max(6, min(int(point_size), 24))
+def _application_ui_font(px: int = UI_FONT_SIZE) -> QFont:
+    """The interface font of the system, *px* pixels."""
     # Use the real system UI font — a fresh QApplication defaults to the generic
     # "Sans Serif" alias, which triggers qt.qpa.fonts warnings on macOS/Qt 6.
     _ensure_cjk_application_fonts()
-    font = QFont(QFontDatabase.systemFont(QFontDatabase.GeneralFont))
+    if sys.platform == "darwin":
+        # Named, as the offscreen platform does not know its system font.
+        font = QFont(".AppleSystemUIFont")
+    else:
+        font = QFont(QFontDatabase.systemFont(QFontDatabase.GeneralFont))
     # Linux/WSL Latin faces often lack Hangul; Qt font-merging is unreliable
-    # there, so switch the primary face when a CJK font is available.
-    if not _font_family_covers(font.family(), _CJK_PROBE):
+    # there, so switch the primary face when a CJK font is available. macOS and
+    # Windows find the missing letters in their other fonts.
+    if (sys.platform not in ("darwin", "win32")
+            and not _font_family_covers(font.family(), _CJK_PROBE)):
         cjk = _cjk_capable_ui_family()
         if cjk:
             font = QFont(cjk)
-    px = _scaled_font_pixel_size(base)
-    if px is not None:
-        font.setPixelSize(px)
-    else:
-        font.setPointSize(base)
+    font.setPixelSize(max(6, int(round(px))))
     return font
 
-def _ui_font_stylesheet_size(point_size: int = UI_FONT_SIZE) -> str:
+# What _set_color_scheme() was last asked for.
+_COLOR_SCHEME: dict = {"dark": None}
+
+
+def _set_color_scheme(dark: Optional[bool]) -> None:
+    """Have the desktop draw the title bars dark or light, like the app;
+    ``None``: like its other windows. Qt before 6.8 cannot ask for it."""
+    app = QApplication.instance()
+    hints = app.styleHints() if app is not None else None
+    if dark == _COLOR_SCHEME["dark"] or not hasattr(hints, "setColorScheme"):
+        return
+    _COLOR_SCHEME["dark"] = dark
+    hints.setColorScheme({None: Qt.ColorScheme.Unknown, True: Qt.ColorScheme.Dark,
+                          False: Qt.ColorScheme.Light}[dark])
+
+
+def _system_is_dark() -> Optional[bool]:
+    """Whether the desktop is dark; ``None`` if it does not say (or Qt before
+    6.5, which cannot tell). For going with it: the title bars do from here."""
+    _set_color_scheme(None)
+    app = QApplication.instance()
+    hints = app.styleHints() if app is not None else None
+    if hints is None or not hasattr(hints, "colorScheme"):
+        return None
+    scheme = hints.colorScheme()
+    return None if scheme == Qt.ColorScheme.Unknown else scheme == Qt.ColorScheme.Dark
+
+
+def _ui_font_stylesheet_size(px: int = UI_FONT_SIZE) -> str:
     """CSS font-size token matching _application_ui_font()."""
-    base = max(6, min(int(point_size), 24))
-    px = _scaled_font_pixel_size(base)
-    if px is not None:
-        return f"{px}px"
-    return f"{base}pt"
+    return f"{max(6, int(round(px)))}px"
 
 
-# Current Settings → UI font size (pt), published by AppSettingsViewModel so
-# stylesheet helpers deep in widget code can scale without plumbing it through.
-_UI_PX_FONT_PT: int = UI_FONT_SIZE
+# The interface text size of the settings (px), published by
+# AppSettingsViewModel so stylesheet helpers deep in widget code can scale
+# without plumbing it through.
+_UI_PX_FONT_SIZE: int = UI_FONT_SIZE
 # Readability floor for stylesheet text (web parity: --type-micro >= 10px).
 UI_TEXT_MIN_PX = 10
 
-# Corner-radius scale, lockstep with web App.vue --app-r-* tokens.
-# Buttons use MD, text inputs SM, cards LG, dialogs XL, chips PILL.
+# Corner radii, in step with R_SM / R_MD / R_LG / R_WIN of the Rust app
+# (theme.rs). Chips and list rows use SM, buttons and fields MD, cards, lists
+# and menus LG, windows XL, badges PILL; XS is for thin bars and small marks.
 UI_RADIUS_XS = 3
-UI_RADIUS_SM = 4
-UI_RADIUS_MD = 6
-UI_RADIUS_LG = 9
-UI_RADIUS_XL = 14
+UI_RADIUS_SM = 5
+UI_RADIUS_MD = 7
+UI_RADIUS_LG = 10
+UI_RADIUS_XL = 12
 UI_RADIUS_PILL = 999
 UI_RADII = (0, UI_RADIUS_XS, UI_RADIUS_SM, UI_RADIUS_MD, UI_RADIUS_LG, UI_RADIUS_XL, UI_RADIUS_PILL)
 
@@ -206,24 +247,38 @@ UI_SP_6 = 32
 UI_SPACING = (UI_SP_0H, UI_SP_1, UI_SP_1H, UI_SP_2, UI_SP_2H, UI_SP_3, UI_SP_4, UI_SP_4H, UI_SP_5, UI_SP_6)
 
 
-def _set_ui_px_font_size(point_size: int) -> None:
-    """Record the active UI font size for :func:`_ui_px`."""
-    global _UI_PX_FONT_PT
-    try:
-        _UI_PX_FONT_PT = max(6, min(int(point_size or UI_FONT_SIZE), 24))
-    except (TypeError, ValueError):
-        _UI_PX_FONT_PT = UI_FONT_SIZE
+def _set_ui_px_font_size(px: int) -> None:
+    """Record the interface text size for :func:`_ui_px` and the heights."""
+    global _UI_PX_FONT_SIZE
+    _UI_PX_FONT_SIZE = _clamp_ui_font_px(px or UI_FONT_SIZE)
+
+
+def _ui_font_px() -> int:
+    """The interface text size of the settings."""
+    return _UI_PX_FONT_SIZE
 
 
 def _ui_px(ref_px: float) -> str:
-    """Stylesheet ``font-size`` for text designed at *ref_px* at the default UI size.
+    """Stylesheet ``font-size`` for text designed at *ref_px* at the usual size.
 
-    Scales with Settings → UI font size (web parity: every text size derives
+    Scales with Settings › Interface text (web parity: every text size derives
     from ``--ui-font-size``) and never drops below :data:`UI_TEXT_MIN_PX`.
     Widgets pick the new size up when they restyle or are rebuilt.
     """
-    scale = _UI_PX_FONT_PT / max(UI_FONT_SIZE, 1)
+    scale = _UI_PX_FONT_SIZE / max(UI_FONT_SIZE, 1)
     return f"{max(UI_TEXT_MIN_PX, int(round(ref_px * scale)))}px"
+
+
+def _ctrl_h(px: float | None = None) -> int:
+    """Height of buttons, fields and combo boxes (Rust: ``control_h``)."""
+    px = _UI_PX_FONT_SIZE if px is None else px
+    return max(26, int(px * 1.25 + 14.5))
+
+
+def _row_h(px: float | None = None) -> int:
+    """Height of the rows of a list or menu (Rust: ``row_h``)."""
+    px = _UI_PX_FONT_SIZE if px is None else px
+    return max(22, int(px * 1.25 + 10.5))
 
 # ---- Layout ---------------------------------------------------------------
 LABEL_WIDTH              = 160  # Width of the frozen task-label column (px).
@@ -233,27 +288,27 @@ ROW_HEIGHT               =  22  # Height of each task / core row (px).
 ROW_GAP                  =   4  # Vertical gap between rows (px).
 STI_ROW_H                =  18  # Height of a collapsed STI row (px)
 CPU_LOAD_ROW_H           =  30  # CPU load graph row height (px) - independent of timeline rows.
+CPU_LOAD_TITLE_H         =  24  # Height of the CPU load pane's title (px).
 CPU_LOAD_ROW_GAP         =   2  # Gap between CPU load rows (px).
 CPU_LOAD_COLLAPSED_H     =  20  # Height of a collapsed CPU load row (px - enough to show label).
 CPU_LOAD_PANE_MAX_H      = 480  # Max CPU load pane height before inner vertical scroll (web parity).
-CPU_LOAD_PCT_COL_MIN     =  72  # Minimum label-column width (px) for visible + cursor % text.
 CPU_LOAD_PCT_COL_PAD     =   6  # Extra padding (px) around measured % text.
 STATS_UTIL_BAR_H         =   8  # Core/task CPU % bar height in Statistics panel (px).
-STATS_UTIL_ROW_H         =  16  # Row height; matches stats-table row size (px).
-STATS_UTIL_ROW_GAP       =   1  # Vertical gap between utilisation rows (px).
-STATS_UTIL_LABEL_W       = 128  # Shared label column for core/task util rows (px).
+STATS_UTIL_ROW_H         =  22  # Row height; matches stats-table row size (px).
+STATS_UTIL_ROW_GAP       =   2  # Vertical gap between utilisation rows (px).
+STATS_UTIL_LABEL_W       = 150  # Shared label column for core/task util rows (px).
 STATS_UTIL_LABEL_MIN_W   =  48  # Minimum util label column (px).
 STATS_UTIL_BAR_MIN_W     =  24  # Minimum util progress bar width (px).
-STATS_UTIL_PCT_W         =  40  # Fixed CPU % column width (px).
-STATS_TABLE_HEADER_H     =  18  # QTableWidget header row height (px).
-STATS_TABLE_ROW_H        =  16  # QTableWidget body row height (px).
+STATS_UTIL_PCT_W         =  50  # Fixed CPU % column width (px).
+STATS_TABLE_HEADER_H     =  26  # QTableWidget header row height (px).
+STATS_TABLE_ROW_H        =  22  # QTableWidget body row height (px).
 STATS_TABLE_HSCROLL_H    =  14  # Horizontal scrollbar strip inside wide tables (px).
 STATS_MAX_VISIBLE_ROWS   =   8  # Default viewport shows this many rows before v-scroll.
 # Core Utilization scroll content includes the Load Balance gauges; default
-# viewport shows gauges + this many core bars (more cores scroll). Matches web.
-STATS_CORES_DEFAULT_VISIBLE_ROWS = 2
-# Desktop _LoadBalanceGaugeWidget sizeHint height (must match stats.py _VH).
-STATS_LB_GAUGE_H         = 200
+# viewport shows gauges + this many core bars (more cores scroll).
+STATS_CORES_DEFAULT_VISIBLE_ROWS = 6
+# The card with the gauges at the usual width of the panel, and the gap below it.
+STATS_LB_GAUGE_H         = 158
 
 def _stats_table_viewport_height(visible_rows: int = STATS_MAX_VISIBLE_ROWS,
                                  *, reserve_h_scroll: bool = False) -> int:
@@ -362,7 +417,7 @@ COMMAND_PALETTE_META: Dict[str, Dict[str, Any]] = {
     },
     "marks": {
         "shortcut": "Ctrl+B",
-        "synonyms": ("bookmarks", "annotations", "notes"),
+        "synonyms": ("bookmarks", "annotations", "notes", "measurements"),
         "requires": "trace",
         "disabled": "Open a trace first",
     },
@@ -1020,17 +1075,16 @@ STATS_PIN_SLOT_H = 22
 STATS_PIN_ICON_PX = 14
 
 _STATS_HEADER_CHIP_FRAME = (
-    " border-radius:9px; padding:2px 6px; min-height:14px;"
-    " font-size:7pt; font-weight:700;"
+    f" border:none; border-radius:{UI_RADIUS_SM}px; padding:3px 6px; font-weight:700;"
 )
 
 
 def stats_category_badge_stylesheet(category: str, *, dark: bool = True) -> str:
     """Qt stylesheet for a tinted category badge (secondary to the section title)."""
-    bg, fg, border = stats_category_badge_colors(category, dark=dark)
+    bg, fg, _border = stats_category_badge_colors(category, dark=dark)
     return (
-        f"color:{fg}; background-color:{bg}; border:1px solid {border};"
-        f"{_STATS_HEADER_CHIP_FRAME} letter-spacing:0.4px;"
+        f"color:{fg}; background-color:{bg};{_STATS_HEADER_CHIP_FRAME}"
+        f" font-size:{max(9, round(_ui_font_px() * 0.76))}px; letter-spacing:0.3px;"
     )
 
 
@@ -1053,10 +1107,10 @@ def stats_meta_chip_colors(kind: str, *, dark: bool = True) -> Tuple[str, str, s
 
 def stats_meta_chip_stylesheet(kind: str, *, dark: bool = True) -> str:
     """Qt stylesheet for Scope / Filtered section-header chips (Web parity)."""
-    fg, bg, border = stats_meta_chip_colors(kind, dark=dark)
+    fg, bg, _border = stats_meta_chip_colors(kind, dark=dark)
     return (
-        f"color:{fg}; background-color:{bg}; border:1px solid {border};"
-        f"{_STATS_HEADER_CHIP_FRAME}"
+        f"color:{fg}; background-color:{bg};{_STATS_HEADER_CHIP_FRAME}"
+        f" font-size:{max(9, round(_ui_font_px() * 0.76))}px;"
     )
 
 
@@ -1770,14 +1824,17 @@ def _svg_icon(path_data: str, color: str = "#9E9E9E", size: int = 16) -> "QIcon"
     )
     return QIcon(_screen_svg_pixmap(svg, size))
 
-def _svg_icon_checked(path_data: str, off: str = "#b0b0cc", on: str = "#e3f2fd",
-                      size: int = 16) -> "QIcon":
-    """Checkable toolbar icon (normal + checked tints)."""
+def _tool_icon(path_data: str, tokens, size: int = 17) -> "QIcon":
+    """The icon of a toolbar button: plain, checked and unavailable."""
     icon = QIcon()
-    icon.addPixmap(_svg_icon(path_data, off, size).pixmap(QSize(size, size)),
-                   QIcon.Mode.Normal, QIcon.State.Off)
-    icon.addPixmap(_svg_icon(path_data, on, size).pixmap(QSize(size, size)),
-                   QIcon.Mode.Normal, QIcon.State.On)
+    for color, mode, state in (
+            (tokens["icon_tint"], QIcon.Mode.Normal, QIcon.State.Off),
+            (tokens["accent_ui"], QIcon.Mode.Normal, QIcon.State.On),
+            (tokens["disabled"], QIcon.Mode.Disabled, QIcon.State.Off),
+            (tokens["disabled"], QIcon.Mode.Disabled, QIcon.State.On)):
+        svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">'
+               f'<path fill="{color}" fill-rule="evenodd" d="{path_data}"/></svg>')
+        icon.addPixmap(_screen_svg_pixmap(svg, size), mode, state)
     return icon
 
 def _svg_pixmap(path_data: str, color: str = "#9E9E9E", size: int = 16) -> QPixmap:
@@ -1808,12 +1865,92 @@ def _screen_raster_ratio() -> float:
 def _screen_svg_pixmap(svg: str, size: int) -> QPixmap:
     """*svg* as a pixmap of *size* logical pixels, with all the pixels that a
     HiDPI screen has for it."""
-    ratio = _screen_raster_ratio()
+    return QPixmap(_drawn_svg_pixmap(svg, size, _screen_raster_ratio()))   # for the caller to change
+
+
+@functools.lru_cache(maxsize=512)
+def _drawn_svg_pixmap(svg: str, size: int, ratio: float) -> QPixmap:
+    """The same few icons are asked for again and again."""
     px = max(1, int(round(size * ratio)))
     pm, _ = rasterize_svg_pixmap(svg, dest_w=px, dest_h=px)
     if not pm.isNull():
         pm.setDevicePixelRatio(ratio)
     return pm
+
+
+# Glyphs of the app stylesheet, stroked on a 16-unit box (Rust: ``chevron``,
+# ``cross`` and the tick of ``check_at``).
+_QSS_GLYPHS: Dict[str, Tuple[str, float]] = {
+    "down": ("M3.5 6l4.5 4.5L12.5 6", 1.6),
+    "up": ("M3.5 10L8 5.5l4.5 4.5", 1.6),
+    "right": ("M6 3.5l4.5 4.5L6 12.5", 1.6),
+    "left": ("M10 3.5L5.5 8l4.5 4.5", 1.6),
+    "check": ("M3.4 8.4l3 3 6.2-6.6", 2.1),
+    "dash": ("M4 8h8", 2.1),
+    "dot": ("M8 8h0.01", 6.0),
+    "close": ("M4.4 4.4l7.2 7.2M11.6 4.4l-7.2 7.2", 1.6),
+    "send": ("M8 14V2.5M3.2 7.2L8 2.4l4.8 4.8", 1.8),
+    "undo": ("M5.2 2.3L2 5.5l3.2 3.2M2 5.5h8a3.5 3.5 0 0 1 0 7H5.5", 1.5),
+    "search": ("M7 11.2a4.2 4.2 0 1 0 0-8.4 4.2 4.2 0 0 0 0 8.4zM10.2 10.2l3.4 3.4", 1.5),
+    "grip-h": ("M2 8h12", 3.0),
+    "grip-v": ("M8 2v12", 3.0),
+}
+_QSS_IMAGE_DIR: Optional[str] = None
+_QSS_IMAGES: Dict[str, str] = {}
+
+
+def _qss_image(glyph: str, color: str, size: int = 12) -> str:
+    """``url(...)`` of a glyph for a Qt stylesheet, which takes only files.
+
+    The files are drawn once per color and size, into a folder that goes away
+    with the process.
+    """
+    global _QSS_IMAGE_DIR
+    name = f"{glyph}-{color.lstrip('#').lower()}-{size}"
+    url = _QSS_IMAGES.get(name)
+    if url is not None:
+        return url
+    if _QSS_IMAGE_DIR is None:
+        _QSS_IMAGE_DIR = tempfile.mkdtemp(prefix="btfviewer-ui-")
+        atexit.register(_drop_qss_images)
+        QDir.addSearchPath("btfui", _QSS_IMAGE_DIR)
+    svg = _glyph_svg(glyph, color, size)
+    for factor, suffix in ((1, ""), (2, "@2x"), (3, "@3x")):
+        img, _ = rasterize_svg_image(svg, dest_w=size * factor, dest_h=size * factor)
+        img.save(os.path.join(_QSS_IMAGE_DIR, f"{name}{suffix}.png"), "PNG")
+    url = _QSS_IMAGES[name] = f"url(btfui:{name}.png)"
+    return url
+
+
+def _glyph_svg(glyph: str, color: str, size: int) -> str:
+    path, width = _QSS_GLYPHS[glyph]
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 16 16">'
+        f'<path d="{path}" fill="none" stroke="{color}" stroke-width="{width}"'
+        ' stroke-linecap="round" stroke-linejoin="round"/></svg>')
+
+
+def _glyph_icon(glyph: str, color: str, size: int = 12, disabled: str = "") -> "QIcon":
+    """One of :data:`_QSS_GLYPHS` as an icon; *disabled* is its color on a
+    button that is, which some styles hardly make another."""
+    icon = QIcon(_screen_svg_pixmap(_glyph_svg(glyph, color, size), size))
+    if disabled:
+        icon.addPixmap(_screen_svg_pixmap(_glyph_svg(glyph, disabled, size), size), QIcon.Mode.Disabled)
+    return icon
+
+
+def _drop_qss_images() -> None:
+    """Take the files of :func:`_qss_image` away. ``os._exit`` skips
+    ``atexit``, so the app also calls this itself."""
+    if _QSS_IMAGE_DIR is not None:
+        shutil.rmtree(_QSS_IMAGE_DIR, ignore_errors=True)
+
+
+def _qss_pad(px: int, height: int, extra: int = 0) -> int:
+    """Padding above and below a line of text that makes a control *height*
+    pixels high with its border; *extra* is what the control adds itself."""
+    fm = QFontMetrics(_application_ui_font(px))
+    return max(1, (height - 2 - extra - fm.height()) // 2)
 
 
 def _rail_glyph_icon(
@@ -1942,36 +2079,14 @@ _IC_CURSOR = "M1 1l5 12 2-4 4 4 1-1-4-4 4-2L1 1z"
 _IC_MARK   = "M3 2a1 1 0 0 1 1-1h8a1 1 0 0 1 1 1v12.5a.5.5 0 0 1-.777.416L8 12.101l-4.223 2.815A.5.5 0 0 1 3 14.5V2z"
 _IC_CLEAR  = "M2 2.5l.5-.5 5.5 5.5 5.5-5.5.5.5L8.5 8 14 13.5l-.5.5L8 8.5 2.5 14l-.5-.5L7.5 8 2 2.5z"
 _IC_FILTER = "M1.5 2h13a.5.5 0 0 1 .4.8L10 9.2V14a.5.5 0 0 1-.72.45l-3-1.5A.5.5 0 0 1 6 12.5V9.2L1.1 2.8A.5.5 0 0 1 1.5 2z"
-# Snapshot editor annotation tools (Bootstrap Icons paths — same style as main toolbar)
-_IC_SNAP_ARROW = (
-    "M14 0.5a.5.5 0 0 0-.5-.5h-6a.5.5 0 0 0 0 1h4.793L2.146 13.146a.5.5 0 0 0 .708.708L13 2.707V7.5a.5.5 0 0 0 1 0v-7z"
-)
-_IC_SNAP_DBLARROW = (
-    "M3.854 4.146a.5.5 0 0 1 0 .708L1.707 7H14.5a.5.5 0 0 1 0 1H1.707l2.147 2.146a.5.5 0 0 1-.708.708l-3-3a.5.5 0 0 1 0-.708l3-3a.5.5 0 0 1 .708 0zm8.292 0a.5.5 0 0 0 0 .708L14.293 7H1.5a.5.5 0 0 0 0 1h12.793l-2.147 2.146a.5.5 0 0 0 .708.708l3-3a.5.5 0 0 0 0-.708l-3-3a.5.5 0 0 0-.708 0z"
-)
-_IC_SNAP_LINE = "M13.854 2.146a.5.5 0 0 1 0 .708l-11 11a.5.5 0 0 1-.708-.708l11-11a.5.5 0 0 1 .708 0z"
-_IC_SNAP_RECT = (
-    "M14 1a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1h12z"
-    "M2 0a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V2a2 2 0 0 0-2-2H2z"
-)
-_IC_SNAP_CIRCLE = "M8 15A7 7 0 1 1 8 1a7 7 0 0 1 0 14zm0 1A8 8 0 1 0 8 0a8 8 0 0 0 0 16z"
+# Snapshot editor. The filled ones are in the style of the main toolbar.
 _IC_SNAP_TEXT = "M3 2h10v1.5H9.25V13h-2.5V3.5H3V2z"
-# Trash / recycle bin — the inspector "delete shape" glyph (NOT an "X", which
-# reads as "close panel"). Byte-identical to web snapshotEditorIcons.js `trash`.
+# Not in this app: btf-viewer takes it from here (BTFViewer-Rust/tools/gen_icons.py).
 _IC_SNAP_TRASH = (
     "M6.5 1a1 1 0 0 0-1 1v.5H2.5a.5.5 0 0 0 0 1H3V13a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2V3.5h.5"
     "a.5.5 0 0 0 0-1H10.5V2a1 1 0 0 0-1-1h-3zm0 1.5V2h3v.5h-3zM6 5.5a.5.5 0 0 1 1 0v6"
     "a.5.5 0 0 1-1 0v-6zm3 0a.5.5 0 0 1 1 0v6a.5.5 0 0 1-1 0v-6z"
 )
-_IC_SNAP_UNDO = (
-    "M8 3a5 5 0 1 0 4.546 2.914.5.5 0 0 1 .908-.417A6 6 0 1 1 8 2v1z"
-    "M8 4.466V.534a.25.25 0 0 1 .41-.192l2.36 1.966c.12.1.12.284 0 .384L8.41 4.658A.25.25 0 0 1 8 4.466z"
-)
-_IC_SNAP_REDO = (
-    "M8 3a5 5 0 1 1-4.546 2.914.5.5 0 0 0-.908-.417A6 6 0 1 0 8 2v1z"
-    "M8 4.466V.534a.25.25 0 0 0-.41-.192L5.23 2.308a.25.25 0 0 0 0 .384l2.36 1.966A.25.25 0 0 0 8 4.466z"
-)
-# Phase 4/5 snapshot-editor tools (filled single-path, same style as the rest).
 _IC_SNAP_SELECT    = "M3 2.2l8.4 4.9-3.5.9 2.1 4.6-1.7.8-2.1-4.6-2.5 2.6z"
 _IC_SNAP_HIGHLIGHT = (
     "M11.2 1.3a1 1 0 0 0-1.4 0L4.5 6.6 3 8.1V11h2.9l1.5-1.5 5.3-5.3a1 1 0 0 0 0-1.4l-1.5-1.5z"
@@ -1981,31 +2096,94 @@ _IC_SNAP_BADGE = (
     "M8 0a8 8 0 1 0 0 16A8 8 0 0 0 8 0zm0 1.6a6.4 6.4 0 1 1 0 12.8A6.4 6.4 0 0 1 8 1.6z"
     "M8.9 4.2v7.3H7.6V6.1l-1.2.7-.5-1.1 2-1.5z"
 )
-_IC_SNAP_BLUR = "M2 2h4.4v4.4H2zm7.2 2.4h4.4v4.4H9.2zM4.4 9.2h4.4v4.4H4.4z"
 _IC_SNAP_CROP = (
     "M4 1v3H1v1h3v6a1 1 0 0 0 1 1h6v3h1v-3h3v-1h-3V5a1 1 0 0 0-1-1H5V1H4z"
     "M5 5h6v6H5V5z"
 )
-_SNAP_TOOL_ICONS = {
-    'select':   _IC_SNAP_SELECT,
-    'arrow':    _IC_SNAP_ARROW,
-    'dblarrow': _IC_SNAP_DBLARROW,
-    'line':     _IC_SNAP_LINE,
-    'rect':     _IC_SNAP_RECT,
-    'circle':   _IC_SNAP_CIRCLE,
-    'text':     _IC_SNAP_TEXT,
-    'highlight': _IC_SNAP_HIGHLIGHT,
-    'badge':     _IC_SNAP_BADGE,
-    'blur':      _IC_SNAP_BLUR,
-    'crop':      _IC_SNAP_CROP,
+
+
+def _snap_filled(d: str) -> str:
+    return f'<path fill="currentColor" fill-rule="evenodd" d="{d}"/>'
+
+
+def _snap_line(d: str, more: str = "") -> str:
+    """Markup of an icon drawn with one thin line."""
+    return ('<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" '
+            f'stroke-linejoin="round" d="{d}"/>{more}')
+
+
+#: Markup by tool and command. Keep in sync with web/src/utils/snapshotEditorIcons.js
+#: and BTFViewer-Rust/crates/btf-viewer/src/snapshot_editor.rs.
+_SNAP_ICONS = {
+    'select':    _snap_filled(_IC_SNAP_SELECT),
+    'arrow':     _snap_line("M2.8 13.2 13 3M6.8 2.8h6.4v6.4"),
+    'dblarrow':  _snap_line("M3 13 13 3M8.4 2.8h4.8v4.8M7.6 13.2H2.8V8.4"),
+    'line':      _snap_line("M2.8 13.2 13.2 2.8"),
+    'rect':      _snap_line("M3.6 3h8.8a1.6 1.6 0 0 1 1.6 1.6v6.8a1.6 1.6 0 0 1-1.6 1.6H3.6A1.6 1.6 0 0 1 2 11.4V4.6A1.6 1.6 0 0 1 3.6 3z"),
+    'circle':    _snap_line("M14 8a6 5 0 0 1-12 0 6 5 0 0 1 12 0z"),
+    'text':      _snap_filled(_IC_SNAP_TEXT),
+    'highlight': _snap_filled(_IC_SNAP_HIGHLIGHT),
+    'badge':     _snap_filled(_IC_SNAP_BADGE),
+    'blur':      _snap_line(
+        "M3.6 2h8.8A1.6 1.6 0 0 1 14 3.6v8.8a1.6 1.6 0 0 1-1.6 1.6H3.6A1.6 1.6 0 0 1 2 12.4V3.6A1.6 1.6 0 0 1 3.6 2z",
+        '<path fill="currentColor" d="M4.4 4.4h2.4v2.4H4.4zM9.2 4.4h2.4v2.4H9.2zM6.8 6.8h2.4v2.4H6.8zM4.4 9.2h2.4v2.4H4.4zM9.2 9.2h2.4v2.4H9.2z"/>'),
+    'crop':      _snap_filled(_IC_SNAP_CROP),
+    'undo':      _snap_line("M5.6 3 2.6 6l3 3M2.8 6h6.6a3.7 3.7 0 0 1 0 7.4H6"),
+    'redo':      _snap_line("M10.4 3l3 3-3 3M13.2 6H6.6a3.7 3.7 0 0 0 0 7.4H10"),
+    'trash':     _snap_line("M2.8 4.2h10.4M6.2 4V2.6h3.6V4M4.2 4.4l.6 9h6.4l.6-9M6.8 7v3.8M9.2 7v3.8"),
+    'help':      _snap_line("M14.2 8A6.2 6.2 0 1 1 1.8 8a6.2 6.2 0 0 1 12.4 0zM6.2 6.4a1.8 1.8 0 1 1 2.6 1.6c-.6.3-.8.6-.8 1.2M8 11.4v.1"),
+    'duplicate': _snap_line("M6.9 5.5h5.2a1.4 1.4 0 0 1 1.4 1.4v5.2a1.4 1.4 0 0 1-1.4 1.4H6.9a1.4 1.4 0 0 1-1.4-1.4V6.9a1.4 1.4 0 0 1 1.4-1.4zM3.4 10.4a1.3 1.3 0 0 1-.9-1.2V3.9a1.4 1.4 0 0 1 1.4-1.4h5.3c.6 0 1 .4 1.2.9"),
+    'pipette':   _snap_line("M10.4 2.6a2.1 2.1 0 0 1 3 3L6.6 12.4l-3.4.9.8-3.4zM8.6 4.2l3.2 3.2"),
+    'back':      _snap_line("M8 2.2v7.6M4.8 6.8 8 10l3.2-3.2M3 13.4h10"),
+    'backward':  _snap_line("M8 2.8v10M4.2 9.2 8 13l3.8-3.8"),
+    'forward':   _snap_line("M8 13.2v-10M4.2 6.8 8 3l3.8 3.8"),
+    'front':     _snap_line("M8 13.8V6.2M4.8 9.2 8 6l3.2 3.2M3 2.6h10"),
+    'zoomin':    _snap_filled(_IC_ZIN),
+    'zoomout':   _snap_filled(_IC_ZOUT),
+    'copy':      _snap_filled(_IC_COPY),
+    'save':      _snap_filled(_IC_SAVE),
 }
-# Swatch grid for the Snapshot Editor colour popup — byte-identical to the web
+
+
+def _snap_icon(name: str, color: str, size: int = 18, checked: str = "", gap: int = 0) -> "QIcon":
+    """An icon of the snapshot editor; *checked* is its colour while pressed in,
+    *gap* the space at its right, towards the name of the button."""
+    def drawn(ink: str) -> QPixmap:
+        svg = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" '
+            f'viewBox="0 0 16 16">{_SNAP_ICONS[name].replace("currentColor", ink)}</svg>'
+        )
+        pm = _screen_svg_pixmap(svg, size)
+        if not gap:
+            return pm
+        # A copy beyond the right edge: what is there is transparent.
+        ratio = pm.devicePixelRatio()
+        img = pm.toImage().convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+        img = img.copy(0, 0, int(round((size + gap) * ratio)), img.height())
+        img.setDevicePixelRatio(ratio)
+        return QPixmap.fromImage(img)
+
+    icon = QIcon(drawn(color))
+    if checked:
+        icon.addPixmap(drawn(checked), QIcon.Mode.Normal, QIcon.State.On)
+    return icon
+
+
+# The colours of the Snapshot Editor — byte-identical to the web
 # editor's PRESET_COLORS (SnapshotEditor.vue) so both offer the same palette.
 _SNAP_PRESET_COLORS = (
     '#ff4444', '#ff8800', '#ffdd00', '#44cc44', '#00bbff', '#4466ff', '#9944ff', '#ff44aa',
     '#ffffff', '#cccccc', '#888888', '#444444', '#000000',
     '#cc0000', '#cc5500', '#aa9900', '#007700', '#005588', '#002299', '#550099',
 )
+#: What the colours above are called.
+_SNAP_COLOR_NAMES = (
+    "Red", "Orange", "Yellow", "Green", "Sky blue", "Blue", "Purple", "Pink",
+    "White", "Light gray", "Gray", "Dark gray", "Black",
+    "Dark red", "Brown", "Olive", "Dark green", "Petrol", "Navy", "Violet",
+)
+#: Their order in the panel: a row of bright ones, a row of dark ones, the grays.
+_SNAP_COLOR_ORDER = (0, 1, 2, 3, 4, 5, 6, 7, 13, 14, 15, 16, 17, 18, 19, 12, 8, 9, 10, 11)
 _IC_LEGEND = "M1 2a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1V2zm5-1h8v1H6V1zm0 3h8v1H6V4zm-5 3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1V7zm5-1h8v1H6V6zm0 3h8v1H6V9zm-5 3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1v-2zm5-1h8v1H6v-1zm0 3h8v1H6v-1z"
 _IC_TASK   = "M1 2.5A1.5 1.5 0 0 1 2.5 1h11A1.5 1.5 0 0 1 15 2.5v11a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 1 13.5v-11zM4 5.5h8v1H4v-1zm0 3h8v1H4v-1zm0 3h5v1H4v-1z"
 _IC_CORE   = "M5 1v2H3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2v2h1v-2h4v2h1v-2h2a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2h-2V1h-1v2H6V1H5zm-2 4h10v6H3V5zm2 1v4h6V6H5z"

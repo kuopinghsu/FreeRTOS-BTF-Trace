@@ -239,7 +239,8 @@ class TimelineNavigationTests(unittest.TestCase):
             self.win._export_marks_csv()
         raw = Path(path).read_bytes()
         self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
-        self.assertEqual(raw.decode("utf-8-sig").splitlines()[0], '"type","time","us","label"')
+        self.assertEqual(raw.decode("utf-8-sig").splitlines()[0],
+                         '"type","time","us","label","end","duration","row"')
         # The same marks from a trace counted in ns: 1000 times larger numbers.
         text = raw.decode("utf-8-sig").replace('"us"', '"ns"', 1).replace(
             str(ns), str(ns * 1000))
@@ -349,7 +350,7 @@ class TimelineNavigationTests(unittest.TestCase):
             self.layout(horizontal)
             self.view.zoom_fit()
             QTest.qWait(100)
-            self.assertEqual(self.win._zoom_visible_label.text(), f"·  {want} visible")
+            self.assertEqual(self.win._zoom_visible_label.text(), f"{want} visible")
 
     def test_table_heights_are_kept_for_the_next_start(self) -> None:
         panel = self.win._stats_panel

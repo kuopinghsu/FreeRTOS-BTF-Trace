@@ -70,7 +70,7 @@ fn usage_errors_end_with_2_and_name_what_was_meant() {
     assert!(out.starts_with("usage:") && err.contains("unrecognized arguments: --nope"), "{err}");
     let (code, out, err) = cli(&h, &["info", "-h"]);
     assert_eq!((code, err.as_str()), (0, ""));
-    assert!(out.starts_with("usage: btf-viewer-rs info"), "{out}");
+    assert!(out.starts_with("usage: btf-viewer info"), "{out}");
 }
 
 #[test]

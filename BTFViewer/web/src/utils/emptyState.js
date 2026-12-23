@@ -31,8 +31,8 @@ export const EMPTY_STATES = Object.freeze({
     action: null,
   },
   noMarks: {
-    message: 'No bookmarks or annotations yet.',
-    hint: 'Right-click the Timeline or press B / A to add one.',
+    message: 'No bookmarks or annotations yet, and no measurements.',
+    hint: 'Right-click the Timeline or press B / A to add a mark; Ctrl+drag to measure.',
     action: null,
   },
   noAi: {

@@ -12,7 +12,7 @@ HERE="$(cd "$(dirname "$0")/.." && pwd)"
 TD="${TRACEDATA:-$HERE/../tracedata}"
 OUT="${EXPORT_PARITY_OUT:-$(mktemp -d "${TMPDIR:-/tmp}/btf-export-parity.XXXXXX")}"
 mkdir -p "$OUT"
-[ -n "${SKIP_BUILD:-}" ] || cargo build --release -q -p btf-core --bin btf-export --manifest-path "$HERE/Cargo.toml" || exit 1
+[ -n "${SKIP_BUILD:-}" ] || cargo build --profile tools -q -p btf-core --features parity-tools --bin btf-export --manifest-path "$HERE/Cargo.toml" || exit 1
 if [ $# -gt 0 ]; then TRACES=("$@"); else
   TRACES=(); for f in "$TD"/*.btf "$TD"/*.btf.gz "$TD"/*.zip; do [ -f "$f" ] && TRACES+=("$f"); done
 fi

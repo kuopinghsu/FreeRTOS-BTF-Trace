@@ -74,12 +74,12 @@ class CoreUtilDefaultViewTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls._app = QApplication.instance() or QApplication([])
 
-    def test_gauge_inside_scroll_default_shows_gauge_and_two_cores(self) -> None:
+    def test_gauge_inside_scroll_default_shows_gauge_and_six_cores(self) -> None:
         panel = _StatsPanel()
         self.addCleanup(panel.deleteLater)
         panel.apply_section_table_heights(
             {"cores": STATS_CORES_UTIL_DEFAULT_H})
-        panel.rebuild(_multi_core_trace(4))
+        panel.rebuild(_multi_core_trace(8))
         # Expand after rebuild: presentation defaults overwrite collapse flags
         # set before rebuild (synthetic traces are not SMP-active without util).
         panel._set_section_collapsed("cores", False)
@@ -90,10 +90,10 @@ class CoreUtilDefaultViewTests(unittest.TestCase):
         QTimer.singleShot(0, app.quit)
         app.exec()
 
-        self.assertEqual(STATS_CORES_DEFAULT_VISIBLE_ROWS, 2)
+        self.assertEqual(STATS_CORES_DEFAULT_VISIBLE_ROWS, 6)
         self.assertEqual(
             STATS_CORES_UTIL_DEFAULT_H,
-            STATS_LB_GAUGE_H + _stats_util_viewport_height(2))
+            STATS_LB_GAUGE_H + _stats_util_viewport_height(6))
         self.assertEqual(
             panel.section_table_heights()["cores"], STATS_CORES_UTIL_DEFAULT_H)
 
@@ -107,10 +107,10 @@ class CoreUtilDefaultViewTests(unittest.TestCase):
                 break
         self.assertIsInstance(scroll, QScrollArea)
         self.assertEqual(scroll.height(), STATS_CORES_UTIL_DEFAULT_H)
-        # Gauges are inside the util scroll (default viewport shows them + 2 rows).
+        # Gauges are inside the util scroll (default viewport shows them + 6 rows).
         gauges = scroll.widget().findChildren(_LoadBalanceGaugeWidget)
         self.assertEqual(len(gauges), 1)
-        # Content taller than the viewport when there are more than 2 cores.
+        # Content taller than the viewport when there are more than 6 cores.
         self.assertGreater(scroll.widget().sizeHint().height(), scroll.height())
         self.assertGreater(scroll.verticalScrollBar().maximum(), 0)
 

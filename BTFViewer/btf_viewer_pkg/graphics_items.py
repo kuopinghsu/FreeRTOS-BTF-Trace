@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from ._imports import *  # noqa: F403,F401
 from .config import *  # noqa: F403,F401
+from .ui_theme import ui_theme_tokens
 from .parser import *  # noqa: F403,F401
 from .parser import (  # private symbols are not pulled in by import *
     _TAG_REPRESENTATIONS,
@@ -90,6 +91,8 @@ class _RulerItem(QGraphicsItem):
             and step_px >= _MIN_GRID_SPACING_PX
         )
         off      = self._axis_offset
+        scene    = self.scene()
+        grid_color, tick_color, text_color = scene._c_grid, scene._c_tick, scene._c_header_txt
 
         if self._horiz:
             # Compute ns range that is currently exposed
@@ -106,12 +109,12 @@ class _RulerItem(QGraphicsItem):
                 if t >= t_min:
                     x = off + (t - origin) / npp
                     if draw_grid_lines and x >= self._grid_clip_x - 0.5:
-                        painter.setPen(QPen(QColor("#555555"), 0.8))
+                        painter.setPen(QPen(grid_color, 1))
                         painter.drawLine(QLineF(x, RULER_HEIGHT, x, self._total_h))
                     if self._draw_header:
-                        painter.setPen(QPen(QColor("#888888"), 1))
+                        painter.setPen(QPen(tick_color, 1))
                         painter.drawLine(QLineF(x, RULER_HEIGHT - 6, x, RULER_HEIGHT))
-                        painter.setPen(QPen(QColor("#AAAAAA")))
+                        painter.setPen(QPen(text_color))
                         painter.setFont(self._font)
                         painter.drawText(QPointF(x + 2, 2 + self._text_ascent),
                                          _format_time(t, self._time_scale))
@@ -131,12 +134,12 @@ class _RulerItem(QGraphicsItem):
                 if t >= t_min:
                     y = off + (t - origin) / npp
                     if draw_grid_lines:
-                        painter.setPen(QPen(QColor("#3A3A3A"), 0.5))
+                        painter.setPen(QPen(grid_color, 1))
                         painter.drawLine(QLineF(RULER_WIDTH, y, self._total_w, y))
                     if self._draw_header:
-                        painter.setPen(QPen(QColor("#888888"), 1))
+                        painter.setPen(QPen(tick_color, 1))
                         painter.drawLine(QLineF(RULER_WIDTH - 6, y, RULER_WIDTH, y))
-                        painter.setPen(QPen(QColor("#AAAAAA")))
+                        painter.setPen(QPen(text_color))
                         painter.setFont(self._font)
                         painter.drawText(QPointF(2, y - 2 + self._text_ascent),
                                          _format_time(t, self._time_scale))
@@ -989,14 +992,25 @@ class _BatchStiItem(QGraphicsItem):
         _hide_popup()
         super().hoverLeaveEvent(event)
 
+class _BadgeItem(QGraphicsRectItem):
+    """The rounded background of a label on the timeline."""
+
+    RADIUS = 4.0
+
+    def paint(self, painter, _option, _widget=None) -> None:
+        hints = painter.renderHints()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(self.pen())
+        painter.setBrush(self.brush())
+        painter.drawRoundedRect(self.rect(), self.RADIUS, self.RADIUS)
+        painter.setRenderHints(hints, True)
+
+
 class _TaskLabelItem(QGraphicsRectItem):
     """Clickable task-name label area in the timeline label column.
 
     Clicking toggles the highlight for that task's segments on the timeline.
     """
-
-    _HOVER_BRUSH     = QBrush(QColor(255, 255, 255, 18))
-    _HIGHLIGHT_BRUSH = QBrush(QColor(255, 215, 0, 45))
 
     def __init__(self, rect: QRectF, task_name: str, tl_scene,
                  tooltip_text: str = "", core_name: Optional[str] = None):
@@ -1013,7 +1027,7 @@ class _TaskLabelItem(QGraphicsRectItem):
 
     def _update_brush(self) -> None:
         if self._tl_scene._locked_task == self._task_name:
-            self.setBrush(self._HIGHLIGHT_BRUSH)
+            self.setBrush(QBrush(self._tl_scene._c_selected))
         else:
             self.setBrush(QBrush(Qt.GlobalColor.transparent))
 
@@ -1027,7 +1041,7 @@ class _TaskLabelItem(QGraphicsRectItem):
 
     def hoverEnterEvent(self, event):
         if self._tl_scene._locked_task != self._task_name:
-            self.setBrush(self._HOVER_BRUSH)
+            self.setBrush(QBrush(self._tl_scene._c_hover))
         if self._tooltip_text:
             _get_popup().show_at(event.screenPos(), self._tooltip_text, host=event.widget())
         super().hoverEnterEvent(event)
@@ -1065,11 +1079,7 @@ class _CoreHeaderItem(QGraphicsRectItem):
         return QBrush(self._tl_scene._c_core_hdr_bg)
 
     def _hover_brush(self) -> QBrush:
-        sc = self._tl_scene
-        if sc._is_dark_ui:
-            return QBrush(QColor(100, 100, 220, 55))
-        h = sc._c_core_hdr_bg.lighter(108)
-        return QBrush(QColor(h.red(), h.green(), h.blue(), 160))
+        return QBrush(self._tl_scene._c_hover)
 
     def mousePressEvent(self, event):
         self._tl_scene.toggle_core(self._core_name)
@@ -1137,7 +1147,7 @@ def _tag_settings_button(trace, channel, callback):
     button = QToolButton()
     button.setText(_TAG_REPRESENTATION_LABELS[_tag_representation(trace, channel)] + " ▾")
     button.setAccessibleName(f"Tag settings for {channel}")
-    button.setStyleSheet("QToolButton { border: 1px solid #94a3b8; border-radius: 9px; padding: 2px 8px; }")
+    button.setStyleSheet(f"QToolButton {{ border:1px solid palette(mid); border-radius:{UI_RADIUS_SM}px; padding:2px 8px; }}")
     def show_menu():
         menu = _tag_settings_menu(trace, channel, lambda command: QTimer.singleShot(0, lambda: callback(command)), button)
         menu.exec(button.mapToGlobal(button.rect().bottomLeft()))
@@ -1151,8 +1161,6 @@ class _StiLabelItem(QGraphicsRectItem):
     Only tag_event / tag[0-7]_event channels are *expandable*; for other channels
     the item still provides a consistent hit area but does nothing on click.
     """
-
-    _HOVER_BRUSH = QBrush(QColor(100, 180, 255, 50))
 
     def __init__(self, rect: QRectF, channel: str, tl_scene, expandable: bool = True):
         super().__init__(rect)
@@ -1180,9 +1188,9 @@ class _StiLabelItem(QGraphicsRectItem):
         rect = self._format_rect()
         painter.setPen(QPen(self._tl_scene._c_sti_lbl))
         painter.setBrush(QBrush(self._tl_scene._c_sti_bg))
-        painter.drawRoundedRect(rect, 10, 10)
+        painter.drawRoundedRect(rect, rect.height() / 2, rect.height() / 2)
         font = painter.font()
-        font.setPointSize(8)
+        font.setPixelSize(11)
         painter.setFont(font)
         label = _TAG_REPRESENTATION_LABELS[self._tl_scene.tag_representation(self._channel)]
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, label + " ▾")
@@ -1205,7 +1213,7 @@ class _StiLabelItem(QGraphicsRectItem):
         event.accept()
 
     def hoverEnterEvent(self, event):
-        self.setBrush(self._HOVER_BRUSH)
+        self.setBrush(QBrush(self._tl_scene._c_hover))
         self.update()
         super().hoverEnterEvent(event)
 
@@ -1290,7 +1298,7 @@ class _BatchStiWaveformItem(QGraphicsItem):
         painter.drawLine(QLineF(rect.left(), chart_bot,  rect.right(), chart_bot))
 
         painter.setPen(QColor(160, 170, 180))
-        painter.setFont(QFont("monospace", 8))
+        painter.setFont(_timeline_font(10))
         painter.drawText(QRectF(rect.left() + 4, chart_top, 150, 14),
                          Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
                          _TAG_REPRESENTATION_LABELS[_tag_preferences(self._representation)["format"]])
@@ -1302,7 +1310,7 @@ class _BatchStiWaveformItem(QGraphicsItem):
                          _format_tag_value(v_min))
 
         # Polyline: step-hold or direct point-to-point
-        line_color = QColor("#5BC8FF")
+        line_color = QColor(ui_theme_tokens(self.scene()._is_dark_ui)["accent_ui"])
         painter.setPen(QPen(line_color, 1.5))
         painter.setBrush(Qt.BrushStyle.NoBrush)
 
@@ -1324,7 +1332,7 @@ class _BatchStiWaveformItem(QGraphicsItem):
             painter.drawPolyline(poly)
 
         # Event dots
-        dot_color = QColor("#80DFFF")
+        dot_color = line_color
         painter.setPen(QPen(dot_color.darker(130), 0.5))
         painter.setBrush(QBrush(dot_color))
         for ev, m in event_values:
@@ -1453,7 +1461,7 @@ class _BatchStiWaveformColumnItem(QGraphicsItem):
         painter.drawLine(QLineF(chart_right, rect.top(), chart_right, rect.bottom()))
 
         painter.setPen(QColor(160, 170, 180))
-        painter.setFont(QFont("monospace", 8))
+        painter.setFont(_timeline_font(10))
         painter.drawText(QRectF(chart_left, rect.top() + 2, chart_w, 14),
                          Qt.AlignmentFlag.AlignCenter,
                          _TAG_REPRESENTATION_LABELS[_tag_preferences(self._representation)["format"]])
@@ -1465,7 +1473,7 @@ class _BatchStiWaveformColumnItem(QGraphicsItem):
                          _format_tag_value(v_max))
 
         # Polyline
-        line_color = QColor("#5BC8FF")
+        line_color = QColor(ui_theme_tokens(self.scene()._is_dark_ui)["accent_ui"])
         painter.setPen(QPen(line_color, 1.5))
         painter.setBrush(Qt.BrushStyle.NoBrush)
 
@@ -1491,7 +1499,7 @@ class _BatchStiWaveformColumnItem(QGraphicsItem):
             painter.drawPolyline(poly)
 
         # Event dots
-        dot_color = QColor("#80DFFF")
+        dot_color = line_color
         painter.setPen(QPen(dot_color.darker(130), 0.5))
         painter.setBrush(QBrush(dot_color))
         for ev in self._events:

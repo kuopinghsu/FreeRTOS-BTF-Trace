@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from ._imports import *  # noqa: F403,F401
 from .config import *  # noqa: F403,F401
+from .ui_theme import timeline_tokens, ui_theme_tokens
 from .parser import *  # noqa: F403,F401
 from .parser import (  # underscore: not re-exported by *
     _TAG_REPRESENTATIONS,
@@ -12,6 +13,10 @@ from .parser import (  # underscore: not re-exported by *
 )
 from .timeline_util import *  # noqa: F403,F401
 from .graphics_items import *  # noqa: F403,F401
+
+# Where the labels of the rows start, from the left edge of the column.
+_ROW_LABEL_X = 10
+
 
 class TimelineScene(QGraphicsScene):
     """Manages the full timeline and renders it as QGraphicsItems.
@@ -62,7 +67,7 @@ class TimelineScene(QGraphicsScene):
         self._sti_line_style: str = STI_LINE_STYLE  # waveform draw style: "step" or "linear"
         self._sti_row_h_val:      int = STI_ROW_H       # collapsed STI row height (px)
         self._sti_waveform_h_val: int = STI_WAVEFORM_H  # expanded STI waveform height (px)
-        self._font_size: int = FONT_SIZE            # label font size (pt)
+        self._font_size: int = FONT_SIZE            # label text size (px)
         self._max_cursors: int = _DEFAULT_MAX_CURSORS  # max simultaneous cursors
         self._label_width: int = LABEL_WIDTH            # resizable label-column width (px)
         self._row_height: int = ROW_HEIGHT              # row height (px)
@@ -161,62 +166,35 @@ class TimelineScene(QGraphicsScene):
         self._hover_items: list = []
         self._hover_frozen_top_set: set = set()
         self._hover_frozen_left_set: set = set()
-        # -- Ctrl+drag measure ruler --------------------------------------
-        # Transient double-arrow line + Δtime label shown while measuring;
-        # cleared as soon as the drag (or Ctrl key) ends.
+        # -- Ctrl+drag measurements ---------------------------------------
+        # _measure_items: the one being dragged; _measurement_items: the kept
+        # ones (_measurement_data), drawn until they are deleted.
         self._measure_items: list = []
+        self._measurement_data: list = []
+        self._measurement_items: list = []
+        self._measurement_shapes: list = []   # (id, shape, orth, left edge) as drawn
         self._is_dark_ui: bool = True
         self.set_theme(True, rebuild=False)
 
     def set_theme(self, is_dark: bool, rebuild: bool = True) -> None:
         """Update scene palette used by row/header background builders."""
         self._is_dark_ui = bool(is_dark)
-        if is_dark:
-            self._c_ruler_bg = QColor("#2B2B2B")
-            self._c_label_bg = QColor("#1E1E1E")
-            self._c_row_even = QColor("#252526")
-            self._c_row_odd = QColor("#2D2D2D")
-            self._c_sep = QColor("#333333")
-            self._c_label_txt = QColor("#D4D4D4")
-            self._c_sti_bg = QColor("#1A1A2E")
-            self._c_sti_lbl = QColor("#88AABB")
-            self._c_corner_bg = QColor("#1A1A1A")
-            self._c_header_txt = QColor("#888888")
-            self._c_core_sum_bg = QColor("#2A2A3E")
-            self._c_core_sep = QColor("#444466")
-            self._c_core_hdr_bg = QColor("#2B2B45")
-            self._c_core_arrow = QColor("#9999CC")
-            self._c_core_lbl = QColor("#E0E0E0")
-            self._c_core_sub_even = QColor("#1E1E2C")
-            self._c_core_sub_odd = QColor("#232330")
-            self._c_core_sub_sep = QColor("#2E2E3A")
-            self._c_core_sub_lbl = QColor("#B0B0C0")
-        else:
-            self._c_ruler_bg = QColor("#E0E0E0")
-            self._c_label_bg = QColor("#F5F5F5")
-            self._c_row_even = QColor("#FFFFFF")
-            self._c_row_odd = QColor("#F2F2F2")
-            self._c_sep = QColor("#D0D0D0")
-            self._c_label_txt = QColor("#333333")
-            self._c_sti_bg = QColor("#EEF3F8")
-            self._c_sti_lbl = QColor("#3F688F")
-            self._c_corner_bg = QColor("#E8E8E8")
-            self._c_header_txt = QColor("#666666")
-            self._c_core_sum_bg = QColor("#E7ECF3")
-            self._c_core_sep = QColor("#C9D3E1")
-            self._c_core_hdr_bg = QColor("#DDE6F2")
-            self._c_core_arrow = QColor("#5A6E8A")
-            self._c_core_lbl = QColor("#1E1E1E")
-            self._c_core_sub_even = QColor("#F7F9FC")
-            self._c_core_sub_odd = QColor("#EEF2F7")
-            self._c_core_sub_sep = QColor("#D5DCE7")
-            self._c_core_sub_lbl = QColor("#4E5A6C")
+        for role, color in timeline_tokens(is_dark).items():
+            setattr(self, f"_c_{role}", QColor(color))
         if rebuild and self._trace is not None:
             self.rebuild()
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    def _add_badge(self, rect: QRectF, pen: QPen, brush: QBrush) -> "_BadgeItem":
+        """The rounded background of a label on the timeline."""
+        item = _BadgeItem(rect)
+        item.setPen(pen)
+        item.setBrush(brush)
+        self.addItem(item)
+        return item
 
     def suspend_rebuild(self) -> _SuspendRebuild:
         return _SuspendRebuild(self)
@@ -263,8 +241,9 @@ class TimelineScene(QGraphicsScene):
         self.rebuild()
 
     def set_show_grid(self, show: bool) -> None:
-        self._show_grid = show
-        self.rebuild()
+        if show != self._show_grid:
+            self._show_grid = show
+            self.rebuild()
 
     def set_view_mode(self, mode: str) -> None:
         """Switch between 'task' (one row per task) and 'core' (one row per CPU core)."""
@@ -344,8 +323,8 @@ class TimelineScene(QGraphicsScene):
         self.rebuild()
 
     def set_font_size(self, size: int) -> None:
-        """Change label font size (pt) and rebuild."""
-        self._font_size = max(6, min(size, 24))
+        """Change label text size (px) and rebuild."""
+        self._font_size = _clamp_ui_font_px(size, FONT_SIZE)
         self.rebuild()
 
     def set_max_cursors(self, n: int) -> None:
@@ -390,7 +369,7 @@ class TimelineScene(QGraphicsScene):
             return
 
         scene_r  = self.sceneRect()
-        font     = _monospace_font(self._font_size)
+        font     = _timeline_font(self._font_size)
         fm       = QFontMetrics(font)
         _views   = self.views()
         _scene_top  = _views[0].mapToScene(QPoint(0, 0)).y()  if _views else 0.0
@@ -447,7 +426,7 @@ class TimelineScene(QGraphicsScene):
                 lbl_x = min(x + 3, scene_r.width() - tw - 4)
                 _orig_y = 2 + (row_idx % 4 + 1) * (th + 1)
                 lbl_y   = _scene_top + _orig_y + RULER_HEIGHT // 2
-                bg = self.addRect(
+                bg = self._add_badge(
                     QRectF(0, 0, tw + 4, th + 2),
                     QPen(Qt.PenStyle.NoPen),
                     QBrush(color),
@@ -504,7 +483,7 @@ class TimelineScene(QGraphicsScene):
                 _left_pad = RULER_WIDTH + 4 + (row_idx % 3) * (tw + 6)
                 lbl_x = _scene_left + _left_pad
                 lbl_y = y + 2
-                bg = self.addRect(
+                bg = self._add_badge(
                     QRectF(0, 0, tw + 4, th + 2),
                     QPen(Qt.PenStyle.NoPen),
                     QBrush(color),
@@ -1187,19 +1166,18 @@ class TimelineScene(QGraphicsScene):
         self._hover_line_ns = self._hover_ns
         self.hover_changed.emit()
         scene_r = self.sceneRect()
-        font = _monospace_font(max(8, self._font_size - 1))
+        font = _timeline_font(max(8, self._font_size - 1))
         fm   = QFontMetrics(font)
         t_str = _format_time(self._hover_ns, self._trace.time_scale, decimals=self._time_decimals)
         tw = fm.horizontalAdvance(t_str) + 8
         th = fm.height()
+        ui = ui_theme_tokens(self._is_dark_ui)
+        lbl_bg, lbl_txt = QColor(ui["accent"]), QColor(ui["on_accent"])
         if self._is_dark_ui:
             line_col = QColor(255, 255, 255, 80)
-            lbl_bg   = QColor(40, 90, 200, 170)
-            lbl_txt  = QColor("#AAC8FF")
         else:
-            line_col = QColor(0, 102, 204, 200)
-            lbl_bg   = QColor(0, 102, 204, 230)
-            lbl_txt  = QColor("#FFFFFF")
+            line_col = QColor(ui["accent"])
+            line_col.setAlpha(200)
         hover_pen = QPen(line_col, 1.2 if not self._is_dark_ui else 1.0, Qt.PenStyle.DashLine)
         hover_pen.setDashPattern([3, 3])
         if self._horizontal:
@@ -1215,7 +1193,7 @@ class TimelineScene(QGraphicsScene):
             lbl_x = max(self._label_width + 2, lbl_x)
             _orig_y_bg = RULER_HEIGHT - th - 4
             _orig_y_lbl = _orig_y_bg + 1
-            bg = self.addRect(
+            bg = self._add_badge(
                 QRectF(0, 0, tw, th + 2),
                 QPen(Qt.PenStyle.NoPen), QBrush(lbl_bg))
             bg.setZValue(26)
@@ -1246,7 +1224,7 @@ class TimelineScene(QGraphicsScene):
             ly = max(label_row_h + 3, min(y - 7, int(scene_r.height()) - 17))
             _bg_x = RULER_WIDTH - 2 - _badge_w
             _lbl_x = RULER_WIDTH - 4 - tw_text
-            bg = self.addRect(
+            bg = self._add_badge(
                 QRectF(0, 0, _badge_w, _badge_h),
                 QPen(Qt.PenStyle.NoPen), QBrush(lbl_bg))
             bg.setZValue(37)
@@ -1277,11 +1255,276 @@ class TimelineScene(QGraphicsScene):
         self.hover_changed.emit()
 
     # ------------------------------------------------------------------
-    # Ctrl+drag measure ruler
+    # Ctrl+drag measurements
     # ------------------------------------------------------------------
 
+    def set_measurements(self, measurements: list) -> None:
+        """Keep these ``TraceMeasurement`` items on the timeline."""
+        self._measurement_data = list(measurements)
+        self._draw_measurements()
+
+    def _orth_rows(self) -> List[Tuple[str, float, float]]:
+        """``(row key, start, end)`` of every row (vertical layout: column).
+
+        The keys are the ones of ``TraceMeasurement.row``.
+        """
+        trace = self._trace
+        if trace is None:
+            return []
+        if self._view_mode == "task":
+            keys = [f"task:{_measure_task_name(t)}" for t in trace.tasks
+                    if self._task_merge_key_matches_filter(t)]
+        else:
+            keys = []
+            core_names, core_tasks = self._filtered_core_view_tasks()
+            for core in core_names:
+                keys.append(f"core:{core}")
+                if self._core_is_expanded(core):
+                    keys.extend(f"sub:{core}:{_measure_task_name(_task_merge_key(raw))}"
+                                for raw in core_tasks[core])
+        horiz = self._horizontal
+        at = float(RULER_HEIGHT if horiz else RULER_WIDTH)
+        gap = self._row_gap if horiz else 0
+        size = self._row_height if horiz else max(self._row_height + self._row_gap, 26)
+        lanes = [(key, size) for key in keys]
+        if self._show_sti:
+            for ch in self._filtered_sti_channels():
+                lanes.append((f"tag:{ch}", self._sti_orth_extent([ch], horiz) - gap))
+            lanes.extend((f"interval:{iid}", size) for iid in trace.interval_ids)
+        rows = []
+        for key, extent in lanes:
+            rows.append((key, at, at + extent))
+            at += extent + gap
+        return rows
+
+    def measure_row_at(self, orth: float) -> Tuple[str, float]:
+        """Key and centre of the row nearest to scene Y (vertical layout: X)."""
+        rows = self._orth_rows()
+        if not rows:
+            return "", orth
+        key, lo, hi = min(rows, key=lambda r: max(r[1] - orth, orth - r[2]))
+        return key, (lo + hi) / 2
+
+    def _measure_row_center(self, row: str, centers: Dict[str, float]) -> Optional[float]:
+        """Where a measurement drawn on *row* belongs in the current view.
+
+        A task's row in one view stands for its row in the other one, and a
+        collapsed core for its tasks. None when there is no such row.
+        """
+        if row in centers:
+            return centers[row]
+        kind, _, name = row.partition(":")
+        core = ""
+        if kind == "sub":
+            core, _, name = name.partition(":")
+        elif kind != "task":
+            return None
+        if self._view_mode == "task":
+            return centers.get(f"task:{name}")
+        core_names, core_tasks = self._filtered_core_view_tasks()
+        ran_on = [c for c in core_names
+                  if any(_measure_task_name(_task_merge_key(raw)) == name
+                         for raw in core_tasks[c])]
+        for c in ([core] if core in ran_on else []) + ran_on:
+            for key in (f"sub:{c}:{name}", f"core:{c}"):
+                if key in centers:
+                    return centers[key]
+        return None
+
+    def measure_row_center(self, row: str) -> Optional[float]:
+        """Scene Y (vertical layout: X) of a measurement's row, None if not shown."""
+        return self._measure_row_center(
+            row, {key: (lo + hi) / 2 for key, lo, hi in reversed(self._orth_rows())})
+
+    def _measure_view_coords(self) -> Tuple[float, float, float]:
+        """Visible part of the time axis, and where the rows begin, in scene
+        coordinates."""
+        rect = self.sceneRect()
+        ruler = RULER_HEIGHT if self._horizontal else RULER_WIDTH
+        view = self.views()[0] if self.views() else None
+        if view is None:
+            end = rect.width() if self._horizontal else rect.height()
+            return float(self._label_width), float(end), float(ruler)
+        top_left = view.mapToScene(QPoint(0, 0))
+        size = view.viewport().size()
+        if self._horizontal:
+            return (top_left.x() + self._label_width, top_left.x() + size.width(),
+                    top_left.y() + ruler)
+        return (top_left.y() + self._label_width, top_left.y() + size.height(),
+                top_left.x() + ruler)
+
+    def _measure_shape(self, ns_a: int, ns_b: int, label: str,
+                       view_lo: float, view_hi: float) -> Optional[dict]:
+        """Extent of a measurement along the time axis; None when out of view."""
+        lo, hi = sorted((self.ns_to_scene_coord(ns_a), self.ns_to_scene_coord(ns_b)))
+        if hi < view_lo or lo > view_hi:
+            return None
+        text = "Δ " + _format_time(
+            abs(ns_b - ns_a), self._trace.time_scale, decimals=self._time_decimals)
+        if label:
+            text += "  " + ((label[:24] + "…") if len(label) > 24 else label)
+        font = _timeline_font(self._font_size, QFont.Bold)
+        fm = QFontMetrics(font)
+        width, height = fm.horizontalAdvance(text) + 8, fm.height() + 4
+        along = width if self._horizontal else height
+        # The badge sits on the visible part of the line, or beside a short one.
+        mid = (max(lo, view_lo) + min(hi, view_hi)) / 2 - along / 2
+        if min(hi, view_hi) - max(lo, view_lo) >= along + 24:
+            badge = mid
+        elif hi + 6 + along <= view_hi:
+            badge = hi + 6
+        elif lo - 6 - along >= view_lo:
+            badge = lo - 6 - along
+        else:
+            badge = mid
+        return {"lo": lo, "hi": hi, "badge": badge, "along": along,
+                "width": width, "height": height, "text": text, "font": font}
+
+    @staticmethod
+    def _measure_badge_x(shape: dict, orth: float, orth_lo: float) -> float:
+        """Left edge of a badge in the vertical layout: not below the time column."""
+        x = orth - shape["width"] / 2
+        return max(x, orth_lo + 2) if orth > orth_lo else x
+
+    def _add_measure_items(self, items: list, shape: dict, orth: float, z: float,
+                           view_lo: float, view_hi: float, orth_lo: float,
+                           tooltip: str = "") -> None:
+        """Draw a double arrow and its Δ badge along the row centre *orth*."""
+        color = QColor("#FFB300")   # amber - distinct from cursor/hover/mark colours
+        horiz = self._horizontal
+
+        def _pt(t: float, o: float) -> QPointF:
+            return QPointF(t, o) if horiz else QPointF(o, t)
+
+        lo, hi = shape["lo"], shape["hi"]
+        # Ends far out of view: a line of millions of pixels draws badly.
+        a, b = max(lo, view_lo - 50), min(hi, view_hi + 50)
+        line = QGraphicsLineItem(QLineF(_pt(a, orth), _pt(b, orth)))
+        line.setPen(QPen(color, 1.6, Qt.PenStyle.SolidLine))
+        new = [(line, z)]
+        for tip, sign, shown in ((lo, 1, a == lo), (hi, -1, b == hi)):
+            if not shown:
+                continue
+            tri = QGraphicsPolygonItem(QPolygonF([
+                _pt(tip, orth), _pt(tip + sign * 6, orth - 3), _pt(tip + sign * 6, orth + 3)]))
+            tri.setBrush(QBrush(color))
+            tri.setPen(QPen(Qt.PenStyle.NoPen))
+            new.append((tri, z + 1))
+        width, height = shape["width"], shape["height"]
+        if horiz:
+            x, y = shape["badge"], orth - height / 2
+        else:
+            x, y = self._measure_badge_x(shape, orth, orth_lo), shape["badge"]
+        bg = _BadgeItem(QRectF(x, y, width, height))
+        bg.setPen(QPen(Qt.PenStyle.NoPen))
+        bg.setBrush(QBrush(color))
+        lbl = QGraphicsSimpleTextItem(shape["text"])
+        lbl.setFont(shape["font"])
+        lbl.setBrush(QBrush(QColor("#000000")))
+        lbl.setPos(x + 4, y + 2)
+        new += [(bg, z + 1), (lbl, z + 2)]
+        for item, item_z in new:
+            item.setZValue(item_z)
+            if tooltip:
+                item.setToolTip(tooltip)
+            self.addItem(item)
+            items.append(item)
+
+    def _draw_measurements(self) -> None:
+        """Draw the kept measurements, each on the row it was drawn on.
+
+        One whose row is not shown (filtered out, other view) goes to the top
+        of the rows. Those that would cover each other move aside.
+        """
+        _safe_scene_remove_items(self, self._measurement_items)
+        self._measurement_items.clear()
+        self._measurement_shapes.clear()
+        if self._trace is None or not self._measurement_data:
+            return
+        view_lo, view_hi, orth_lo = self._measure_view_coords()
+        centers: Dict[str, float] = {}
+        for key, lo, hi in self._orth_rows():
+            centers.setdefault(key, (lo + hi) / 2)
+        by_row: Dict[Optional[float], list] = {}
+        for m in sorted(self._measurement_data, key=lambda m: (m.ns, -m.end, m.id)):
+            shape = self._measure_shape(m.ns, m.end, m.label, view_lo, view_hi)
+            if shape is not None:
+                by_row.setdefault(
+                    self._measure_row_center(m.row, centers), []).append((m, shape))
+        fmt = lambda v: _format_time(v, self._trace.time_scale, decimals=self._time_decimals)
+        lines: List[Tuple[float, float, float]] = []       # start, end, orth
+        badges: List[Tuple[float, float, float]] = []      # vertical: x, right, y
+        for center, entries in sorted(
+                by_row.items(), key=lambda kv: float("-inf") if kv[0] is None else kv[0]):
+            across = max(s["height" if self._horizontal else "width"] for _m, s in entries)
+            if center is None:
+                center = orth_lo + across / 2 + 4
+            # Side by side in a column only the lines move: a badge is wider
+            # than the column, so those that touch, in the next columns too,
+            # go below each other.
+            step = across + 2 if self._horizontal else 9
+            for m, shape in entries:
+                start = min(shape["lo"], shape["badge"])
+                end = max(shape["hi"], shape["badge"] + shape["along"])
+                orth = center
+                while any(abs(orth - o) < step and start <= e and s <= end
+                          for s, e, o in lines):
+                    orth += step
+                lines.append((start, end, orth))
+                if not self._horizontal:
+                    x, gap = self._measure_badge_x(shape, orth, orth_lo), shape["along"] + 2
+                    while (hit := next(
+                            (b for b in badges if abs(shape["badge"] - b[2]) < gap
+                             and x < b[1] + 2 and b[0] < x + shape["width"] + 2), None)):
+                        shape["badge"] = hit[2] + gap
+                    badges.append((x, x + shape["width"], shape["badge"]))
+                # Above the segments, below the ruler (z=10) and labels (z=35).
+                self._add_measure_items(
+                    self._measurement_items, shape, orth, 4,
+                    view_lo, view_hi, orth_lo,
+                    tooltip=f"Measurement: {fmt(m.ns)} → {fmt(m.end)}")
+                self._measurement_shapes.append((m.id, shape, orth, orth_lo))
+
+    def measurement_at(self, point: QPointF) -> Optional[Tuple[int, str]]:
+        """The measurement drawn at *point* and the part of it: ``start``,
+        ``end``, or ``body`` for its line and its badge."""
+        t, o = (point.x(), point.y()) if self._horizontal else (point.y(), point.x())
+        for mid, s, orth, orth_lo in reversed(self._measurement_shapes):
+            left = (orth - s["height"] / 2 if self._horizontal
+                    else self._measure_badge_x(s, orth, orth_lo))
+            on_badge = (s["badge"] <= t <= s["badge"] + s["along"]
+                        and left <= o <= left + s["height" if self._horizontal else "width"])
+            if abs(o - orth) <= 5:
+                # The middle of a short line still moves all of it.
+                inner = min(8.0, (s["hi"] - s["lo"]) / 3)
+                if -5 <= t - s["lo"] <= inner:
+                    return mid, "start"
+                if -inner <= t - s["hi"] <= 5:
+                    return mid, "end"
+                if s["lo"] <= t <= s["hi"]:
+                    return mid, "body"
+            if on_badge:
+                return mid, "body"
+        return None
+
+    def measure_row_moved(self, row: str, orth_from: float, orth_to: float) -> str:
+        """The row of a measurement on *row* that is dragged from one place to
+        another: as many rows on as the pointer went."""
+        rows = self._orth_rows()
+        if not rows:
+            return row
+        nearest = lambda orth: min(
+            range(len(rows)), key=lambda i: max(rows[i][1] - orth, orth - rows[i][2]))
+        start, to = nearest(orth_from), nearest(orth_to)
+        if start == to:
+            return row
+        center = self.measure_row_center(row)
+        if center is not None:
+            to += nearest(center) - start
+        return rows[max(0, min(to, len(rows) - 1))][0]
+
     def _draw_measure_ruler(self, ns_a: int, ns_b: int, anchor_coord: float) -> None:
-        """Draw a transient double-arrow ruler + Δtime label from ns_a to ns_b.
+        """Draw the double arrow + Δtime of a Ctrl+drag that is under way.
 
         anchor_coord is the scene Y (horizontal mode) or X (vertical mode) at
         which the ruler is drawn - fixed at the row/column where the Ctrl+drag
@@ -1292,81 +1535,11 @@ class TimelineScene(QGraphicsScene):
         self._measure_items.clear()
         if self._trace is None:
             return
-
-        coord_a = self.ns_to_scene_coord(ns_a)
-        coord_b = self.ns_to_scene_coord(ns_b)
-        lo, hi  = (coord_a, coord_b) if coord_a <= coord_b else (coord_b, coord_a)
-        d_str = f"Δ {_format_time(abs(ns_b - ns_a), self._trace.time_scale, decimals=self._time_decimals)}"
-
-        color = QColor("#FFB300")   # amber - distinct from cursor/hover/mark colours
-        pen   = QPen(color, 1.6, Qt.PenStyle.SolidLine)
-        font  = _monospace_font(self._font_size, QFont.Bold)
-        fm    = QFontMetrics(font)
-        arrow = 6
-        half  = 3
-        tw    = fm.horizontalAdvance(d_str)
-        th    = fm.height()
-
-        if self._horizontal:
-            y = anchor_coord
-            line = QGraphicsLineItem(lo, y, hi, y)
-            line.setPen(pen)
-            line.setZValue(60)
-            self.addItem(line)
-            self._measure_items.append(line)
-
-            for tip_x, sign in ((lo, 1), (hi, -1)):
-                pts = [QPointF(tip_x, y),
-                       QPointF(tip_x + sign * arrow, y - half),
-                       QPointF(tip_x + sign * arrow, y + half)]
-                tri = QGraphicsPolygonItem(QPolygonF(pts))
-                tri.setBrush(QBrush(color))
-                tri.setPen(QPen(Qt.PenStyle.NoPen))
-                tri.setZValue(61)
-                self.addItem(tri)
-                self._measure_items.append(tri)
-
-            mid_x = (lo + hi) / 2
-            lbl_y = y - th - 8
-            bg = self.addRect(QRectF(0, 0, tw + 8, th + 4),
-                               QPen(Qt.PenStyle.NoPen), QBrush(color))
-            bg.setZValue(61)
-            bg.setPos(mid_x - tw / 2 - 4, lbl_y)
-            lbl = self.addSimpleText(d_str, font)
-            lbl.setBrush(QBrush(QColor("#000000")))
-            lbl.setZValue(62)
-            lbl.setPos(mid_x - tw / 2, lbl_y + 2)
-            self._measure_items.extend([bg, lbl])
-        else:
-            x = anchor_coord
-            line = QGraphicsLineItem(x, lo, x, hi)
-            line.setPen(pen)
-            line.setZValue(60)
-            self.addItem(line)
-            self._measure_items.append(line)
-
-            for tip_y, sign in ((lo, 1), (hi, -1)):
-                pts = [QPointF(x, tip_y),
-                       QPointF(x - half, tip_y + sign * arrow),
-                       QPointF(x + half, tip_y + sign * arrow)]
-                tri = QGraphicsPolygonItem(QPolygonF(pts))
-                tri.setBrush(QBrush(color))
-                tri.setPen(QPen(Qt.PenStyle.NoPen))
-                tri.setZValue(61)
-                self.addItem(tri)
-                self._measure_items.append(tri)
-
-            mid_y = (lo + hi) / 2
-            lbl_x = x + 8
-            bg = self.addRect(QRectF(0, 0, tw + 8, th + 4),
-                               QPen(Qt.PenStyle.NoPen), QBrush(color))
-            bg.setZValue(61)
-            bg.setPos(lbl_x, mid_y - th / 2 - 2)
-            lbl = self.addSimpleText(d_str, font)
-            lbl.setBrush(QBrush(QColor("#000000")))
-            lbl.setZValue(62)
-            lbl.setPos(lbl_x + 4, mid_y - th / 2)
-            self._measure_items.extend([bg, lbl])
+        view_lo, view_hi, orth_lo = self._measure_view_coords()
+        shape = self._measure_shape(ns_a, ns_b, "", view_lo, view_hi)
+        if shape is not None:
+            self._add_measure_items(
+                self._measure_items, shape, anchor_coord, 60, view_lo, view_hi, orth_lo)
 
     def clear_measure_ruler(self) -> None:
         """Remove the transient measure-ruler overlay from the scene."""
@@ -1401,8 +1574,8 @@ class TimelineScene(QGraphicsScene):
             return
 
         scene_r  = self.sceneRect()
-        font     = _monospace_font(self._font_size)
-        font_big = _monospace_font(self._font_size + 1, QFont.Bold)
+        font     = _timeline_font(self._font_size)
+        font_big = _timeline_font(self._font_size + 1, QFont.Bold)
         fm_bold  = QFontMetrics(font_big)
 
         sorted_cursors = sorted(enumerate(self._cursor_times), key=lambda x: x[1])
@@ -1442,7 +1615,7 @@ class TimelineScene(QGraphicsScene):
                 th = fm_bold.height()
                 lbl_x = min(x + 3, scene_r.width() - tw - 4)
                 _orig_y = 2 + (orig_idx + 1) * (th + 2)
-                bg = self.addRect(
+                bg = self._add_badge(
                     QRectF(0, 0, tw + 4, th + 2),
                     QPen(Qt.PenStyle.NoPen),
                     QBrush(color),
@@ -1473,7 +1646,7 @@ class TimelineScene(QGraphicsScene):
                     # otherwise land on top of it (see delta_row_index above).
                     _delta_orig_y_lbl = 2 + delta_row_index * (th + 2)
                     _delta_orig_y_bg = _delta_orig_y_lbl - 1
-                    bg_rect = self.addRect(
+                    bg_rect = self._add_badge(
                         QRectF(0, 0, d_w + 6, d_h + 2),
                         QPen(Qt.PenStyle.NoPen),
                         QBrush(color),
@@ -1512,7 +1685,7 @@ class TimelineScene(QGraphicsScene):
                 _left_bg_x = 2
                 _left_lbl_x = _left_bg_x + _pad
                 _lbl_y = min(y + 2, scene_r.height() - _badge_h - 2)
-                bg = self.addRect(
+                bg = self._add_badge(
                     QRectF(0, 0, tw + _pad * 2, _badge_h),
                     QPen(Qt.PenStyle.NoPen),
                     QBrush(color),
@@ -1536,7 +1709,7 @@ class TimelineScene(QGraphicsScene):
                     d_lbl.setZValue(32)
                     # Align Δ with the later cursor label row (same Y as C2, C3, …).
                     _delta_x = RULER_WIDTH + 4
-                    bg_rect = self.addRect(
+                    bg_rect = self._add_badge(
                         QRectF(0, 0, dw + 6, _badge_h),
                         QPen(Qt.PenStyle.NoPen), QBrush(color)
                     )
@@ -1802,6 +1975,8 @@ class TimelineScene(QGraphicsScene):
         self._hover_items = []             # clear() removed them from the scene
         self._hover_line_ns = None
         self._measure_items = []           # clear() removed them from the scene
+        self._measurement_items = []       # clear() removed them from the scene
+        self._measurement_shapes = []
         self._find_hit_items = []
         self._finding_overlay_items = []
         if self._trace is None:
@@ -1821,6 +1996,7 @@ class TimelineScene(QGraphicsScene):
             self._apply_hover_overlay(self._hovered_task)
         self._draw_cursors()
         self._draw_marks()
+        self._draw_measurements()
         self._draw_find_markers()
         self._draw_finding_overlays()
         if self._hover_ns is not None:
@@ -2171,16 +2347,18 @@ class TimelineScene(QGraphicsScene):
             self.addItem(lbl_bg)
             self._frozen_items.append((lbl_bg, 0))
             color = QColor(_interval_color(interval_id))
-            swatch = self.addRect(QRectF(4, y_ctr - 5, 10, 10),
-                                   QPen(color.darker(140), 1.0), QBrush(color))
+            shape = QPainterPath()
+            shape.addRoundedRect(QRectF(0, -5, 10, 10), 3, 3)
+            swatch = self.addPath(shape, QPen(Qt.PenStyle.NoPen), QBrush(color))
+            swatch.setPos(_ROW_LABEL_X, y_ctr)
             swatch.setZValue(37)
-            self._frozen_items.append((swatch, 4))
-            _lbl = fm.elidedText(f"Interval {interval_id}", Qt.TextElideMode.ElideRight, max(0, lw - 18 - 4))
+            self._frozen_items.append((swatch, _ROW_LABEL_X))
+            _lbl = fm.elidedText(f"Interval {interval_id}", Qt.TextElideMode.ElideRight, max(0, lw - 26 - 4))
             lbl = self.addSimpleText(_lbl, font)
             lbl.setBrush(QBrush(self._c_sti_lbl))
-            lbl.setPos(18, y_ctr - fm.height() / 2)
+            lbl.setPos(26, y_ctr - fm.height() / 2)
             lbl.setZValue(37)
-            self._frozen_items.append((lbl, 18))
+            self._frozen_items.append((lbl, 26))
             pen = QPen(color.darker(145), 1.25)
             insts, _pre_culled = _interval_instances_for_draw(trace, interval_id)
             _interval_bars = _interval_bars_for_viewport(
@@ -2272,10 +2450,10 @@ class TimelineScene(QGraphicsScene):
 
     def _build_horizontal(self) -> None:
         trace = self._trace
-        font = _monospace_font(self._font_size)
+        font = _timeline_font(self._font_size)
         # Use a slightly smaller font for inline segment labels so dense
         # regions remain readable across platforms with different font metrics.
-        font_inline = _monospace_font(max(6, self._font_size - 1))
+        font_inline = _timeline_font(max(6, self._font_size - 1))
         fm   = QFontMetrics(font)
         fm_inline = QFontMetrics(font_inline)
 
@@ -2384,15 +2562,16 @@ class TimelineScene(QGraphicsScene):
             self._frozen_items.append((lbl_bg, 0))
 
             lbl_color    = _complementary_color(row_color) if is_hl else _lbl_color
-            lbl_font     = _monospace_font(self._font_size, QFont.Bold) if is_hl else font
-            _lbl_avail_w = max(0, lw - 4 - 4)   # left=4, right margin=4
+            lbl_font     = _timeline_font(self._font_size, QFont.Bold) if is_hl else font
+            lbl_x = _ROW_LABEL_X
+            _lbl_avail_w = max(0, lw - lbl_x - 4)
             _lbl_fm      = QFontMetrics(lbl_font) if is_hl else fm
             _lbl_elided  = _lbl_fm.elidedText(disp, Qt.TextElideMode.ElideRight, _lbl_avail_w)
             lbl = self.addSimpleText(_lbl_elided, lbl_font)
             lbl.setBrush(QBrush(lbl_color))
-            lbl.setPos(4, y_ctr - fm.height() / 2)
+            lbl.setPos(lbl_x, y_ctr - fm.height() / 2)
             lbl.setZValue(37)
-            self._frozen_items.append((lbl, 4))
+            self._frozen_items.append((lbl, lbl_x))
 
             pen_hl     = _complementary_pen(row_color)
             seg_data: list = []
@@ -2456,11 +2635,13 @@ class TimelineScene(QGraphicsScene):
             # row); once expanded the tall waveform row pushes the pill well
             # below the label, so the full width is free to use again.
             if expandable:
-                _ind  = "▼" if is_exp else "▶"
-                _avail = lw - 4 - 4 if is_exp else lw - 98
-                _ltxt = fm.elidedText(f"{_ind} {_tag_alias(trace, channel) or channel}", Qt.TextElideMode.ElideRight, max(0, _avail))
+                lbl_x = 22
+                _avail = (lw - 8 if is_exp else lw - 98) - lbl_x
+                _ltxt = fm.elidedText(_tag_alias(trace, channel) or channel, Qt.TextElideMode.ElideRight, max(0, _avail))
+                self._add_row_fold_mark(13, y_ctr, is_exp)
             else:
-                _ltxt = fm.elidedText(channel, Qt.TextElideMode.ElideRight, max(0, lw - 4 - 4))
+                lbl_x = _ROW_LABEL_X
+                _ltxt = fm.elidedText(channel, Qt.TextElideMode.ElideRight, max(0, lw - lbl_x - 8))
             lbl_bg = _StiLabelItem(QRectF(0, y_top, lw, row_h), channel, self,
                                    expandable=expandable)
             lbl_bg.setZValue(36)
@@ -2468,9 +2649,9 @@ class TimelineScene(QGraphicsScene):
             self._frozen_items.append((lbl_bg, 0))
             lbl = self.addSimpleText(_ltxt, font)
             lbl.setBrush(QBrush(self._c_sti_lbl))
-            lbl.setPos(4, y_ctr - fm.height() / 2)
+            lbl.setPos(lbl_x, y_ctr - fm.height() / 2)
             lbl.setZValue(37)
-            self._frozen_items.append((lbl, 4))
+            self._frozen_items.append((lbl, lbl_x))
             _sti_evs_h  = trace.sti_events_by_target.get(channel, [])
             _sti_stts_h = trace.sti_starts_by_target.get(channel, [])
             if is_exp:
@@ -2523,29 +2704,55 @@ class TimelineScene(QGraphicsScene):
         _hdr_band_h = RULER_HEIGHT - (10 if _has_tick_h else 0)
         hdr = self.addSimpleText("Task / TaskID", font)
         hdr.setBrush(QBrush(self._c_header_txt))
-        hdr.setPos(4, _hdr_band_h / 2 - fm.height() / 2)
+        hdr.setPos(_ROW_LABEL_X, _hdr_band_h / 2 - fm.height() / 2)
         hdr.setZValue(39)
         self._frozen_items.append((corner, 0))
-        self._frozen_items.append((hdr, 4))
+        self._frozen_items.append((hdr, _ROW_LABEL_X))
         self._frozen_top_items.append((corner, 0))
         self._frozen_top_items.append((hdr, hdr.pos().y()))
         if _has_tick_h:
-            _tick_font = _monospace_font(max(6, self._font_size - 2))
+            _tick_font = _timeline_font(max(6, self._font_size - 2))
             _tick_fm   = QFontMetrics(_tick_font)
             _tick_hdr = self.addSimpleText("TICK", _tick_font)
             _tick_hdr.setBrush(QBrush(QColor("#E8C84A")))
-            _tick_hdr.setPos(4, RULER_HEIGHT - 10 + (10 - _tick_fm.height()) / 2)
+            _tick_hdr.setPos(_ROW_LABEL_X, RULER_HEIGHT - 10 + (10 - _tick_fm.height()) / 2)
             _tick_hdr.setZValue(39)
-            self._frozen_items.append((_tick_hdr, 4))
+            self._frozen_items.append((_tick_hdr, _ROW_LABEL_X))
             self._frozen_top_items.append((_tick_hdr, _tick_hdr.pos().y()))
         self._add_frozen_label_grip(lw, total_h)
 
+    def _fold_mark(self, x: float, y: float, is_open: bool):
+        """The arrow around (x, y) that shows if a row can be folded or opened."""
+        pts = ((-4.5, -2.25), (0.0, 2.25), (4.5, -2.25))
+        if not is_open:
+            pts = tuple((b, a) for a, b in pts)
+        path = QPainterPath(QPointF(*pts[0]))
+        for q in pts[1:]:
+            path.lineTo(QPointF(*q))
+        item = self.addPath(path, QPen(
+            self._c_core_arrow, 1.5, Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        item.setPos(x, y)
+        item.setZValue(37)
+        item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        item.setAcceptHoverEvents(False)
+        return item
+
+    def _add_row_fold_mark(self, x: float, y: float, is_open: bool) -> None:
+        self._frozen_items.append((self._fold_mark(x, y, is_open), x))
+
+    def _add_column_fold_mark(self, x: float, bottom: float, is_open: bool) -> None:
+        """The same at the start of a label that is turned and ends at *bottom*."""
+        item = self._fold_mark(x, bottom - 5, is_open)
+        item.setRotation(-90)
+        self._frozen_top_items.append((item, item.pos().y()))
+
     def _build_vertical(self) -> None:
         trace = self._trace
-        font = _monospace_font(self._font_size)
+        font = _timeline_font(self._font_size)
         # Keep inline labels one size smaller for better visibility on
         # high-DPI and wider-metric monospace fonts.
-        font_inline = _monospace_font(max(6, self._font_size - 1))
+        font_inline = _timeline_font(max(6, self._font_size - 1))
         fm   = QFontMetrics(font)
         fm_inline = QFontMetrics(font_inline)
 
@@ -2652,7 +2859,7 @@ class TimelineScene(QGraphicsScene):
             self._frozen_top_items.append((lbl_bg, 0))
 
             lbl_color    = _complementary_color(col_color) if is_hl else _lbl_color
-            lbl_font     = _monospace_font(self._font_size, QFont.Bold) if is_hl else font
+            lbl_font     = _timeline_font(self._font_size, QFont.Bold) if is_hl else font
             _lbl_avail_v = max(0, label_row_h - 14)
             _lbl_fm_v    = QFontMetrics(lbl_font) if is_hl else fm
             _lbl_disp_v  = _lbl_fm_v.elidedText(disp, Qt.TextElideMode.ElideRight, _lbl_avail_v)
@@ -2728,12 +2935,14 @@ class TimelineScene(QGraphicsScene):
             self._frozen_top_items.append((lbl_bg, 0))
 
             # Rotated label with optional expand indicator
-            _ind_txt = ("▼ " if is_exp else "▶ ") if expandable else ""
-            _lbl_avail_v = max(0, label_row_h - (38 if expandable else 14))
-            _lbl_txt  = fm.elidedText(_ind_txt + (_tag_alias(trace, channel) or channel), Qt.TextElideMode.ElideRight, _lbl_avail_v)
+            _mark_y = label_row_h - LABEL_BOTTOM_MARGIN - 24
+            if expandable:
+                self._add_column_fold_mark(x_ctr, _mark_y, is_exp)
+            _lbl_avail_v = max(0, label_row_h - (50 if expandable else 14))
+            _lbl_txt  = fm.elidedText(_tag_alias(trace, channel) or channel, Qt.TextElideMode.ElideRight, _lbl_avail_v)
             lbl = _make_rotated_label(self, _lbl_txt, font, self._c_sti_lbl,
                                       x_ctr,
-                                      label_row_h - LABEL_BOTTOM_MARGIN - (24 if expandable else 0), 37)
+                                      _mark_y - 12 if expandable else _mark_y + 24, 37)
             self._frozen_top_items.append((lbl, lbl.pos().y()))
 
             _sti_evs_v  = trace.sti_events_by_target.get(channel, [])
@@ -2794,8 +3003,8 @@ class TimelineScene(QGraphicsScene):
     def _build_horizontal_core(self) -> None:
         """Horizontal core view: expandable cores -> per-task sub-rows."""
         trace   = self._trace
-        font    = _monospace_font(self._font_size)
-        font_sm = _monospace_font(max(6, self._font_size - 1))
+        font    = _timeline_font(self._font_size)
+        font_sm = _timeline_font(max(6, self._font_size - 1))
         fm      = QFontMetrics(font)
         fm_sm   = QFontMetrics(font_sm)
 
@@ -2908,41 +3117,34 @@ class TimelineScene(QGraphicsScene):
                 self.addItem(hdr_item)
                 self._frozen_items.append((hdr_item, 0))
 
-                arrow   = "▼" if expanded else "▶"
-                arrow_w = fm.horizontalAdvance("▼")
-                arr_txt = self.addSimpleText(arrow, font)
-                arr_txt.setBrush(QBrush(self._c_core_arrow))
-                arr_txt.setPos(3, y_ctr - fm.height() / 2)
-                arr_txt.setZValue(37)
-                arr_txt.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
-                arr_txt.setAcceptHoverEvents(False)
-                self._frozen_items.append((arr_txt, 3))
+                self._add_row_fold_mark(13, y_ctr, expanded)
+                dot_x = 22
 
                 dot_item = QGraphicsEllipseItem(0, -5, 10, 10)
                 dot_item.setPen(QPen(Qt.PenStyle.NoPen))
                 dot_item.setBrush(QBrush(dot_c))
-                dot_item.setPos(arrow_w + 6, y_ctr)
+                dot_item.setPos(dot_x, y_ctr)
                 dot_item.setZValue(37)
                 dot_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
                 dot_item.setAcceptHoverEvents(False)
                 self.addItem(dot_item)
-                self._frozen_items.append((dot_item, arrow_w + 6))
+                self._frozen_items.append((dot_item, dot_x))
 
                 _util_w         = fm.horizontalAdvance("100%") + 8
-                _core_lbl_avail = max(0, lw - (arrow_w + 20) - 4 - _util_w)
+                _core_lbl_avail = max(0, lw - (dot_x + 16) - 4 - _util_w)
                 lbl_item = self.addSimpleText(
                     fm.elidedText(core, Qt.TextElideMode.ElideRight, _core_lbl_avail), font)
                 lbl_item.setBrush(QBrush(self._c_core_lbl))
-                lbl_item.setPos(arrow_w + 20, y_ctr - fm.height() / 2)
+                lbl_item.setPos(dot_x + 16, y_ctr - fm.height() / 2)
                 lbl_item.setZValue(37)
                 lbl_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
                 lbl_item.setAcceptHoverEvents(False)
-                self._frozen_items.append((lbl_item, arrow_w + 20))
+                self._frozen_items.append((lbl_item, dot_x + 16))
 
                 # --- Core Utilization % (IDLE excluded) ---
                 _util_pct  = _core_util_pct_for(trace, core)
                 _util_item = self.addSimpleText(f"{_util_pct:.0f}%", font_sm)
-                _util_item.setBrush(QBrush(QColor("#77BB77")))
+                _util_item.setBrush(QBrush(self._c_load_pct))
                 _util_item.setPos(lw - _util_w + 4, y_ctr - fm.height() / 2)
                 _util_item.setZValue(37)
                 _util_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
@@ -3018,7 +3220,7 @@ class TimelineScene(QGraphicsScene):
                 _sub_sep.setZValue(0.5)
                 self._track_timeline_sep_line(_sub_sep)
 
-                stripe = self.addRect(QRectF(26, y_top2 + 3, 3, self._row_height - 6),
+                stripe = self.addRect(QRectF(30, y_top2 + 3, 3, self._row_height - 6),
                                       QPen(Qt.PenStyle.NoPen), QBrush(_row_color))
                 stripe.setZValue(36)
                 self._frozen_items.append((stripe, 0))
@@ -3032,16 +3234,16 @@ class TimelineScene(QGraphicsScene):
                 self.addItem(sub_lbl_bg)
                 self._frozen_items.append((sub_lbl_bg, 0))
                 lbl_color = _complementary_color(_row_color) if is_hl else self._c_core_sub_lbl
-                lbl_fnt   = _monospace_font(self._font_size,
+                lbl_fnt   = _timeline_font(self._font_size,
                                             QFont.Bold) if is_hl else font
-                _sub_avail  = max(0, lw - 33 - 4)   # left=33, right margin=4
+                _sub_avail  = max(0, lw - 38 - 4)   # left=38, right margin=4
                 _sub_elided = QFontMetrics(lbl_fnt).elidedText(
                     disp, Qt.TextElideMode.ElideRight, _sub_avail)
                 t_lbl = self.addSimpleText(_sub_elided, lbl_fnt)
                 t_lbl.setBrush(QBrush(lbl_color))
-                t_lbl.setPos(33, y_ctr2 - fm.height() / 2)
+                t_lbl.setPos(38, y_ctr2 - fm.height() / 2)
                 t_lbl.setZValue(37)
-                self._frozen_items.append((t_lbl, 33))
+                self._frozen_items.append((t_lbl, 38))
 
                 pen_hl       = _complementary_pen(_row_color)
                 _task_pen_cs = _task_pen_dark(task_name)
@@ -3093,11 +3295,13 @@ class TimelineScene(QGraphicsScene):
             # row); once expanded the tall waveform row pushes the pill well
             # below the label, so the full width is free to use again.
             if expandable:
-                _ind  = "▼" if is_exp else "▶"
-                _avail = lw - 4 - 4 if is_exp else lw - 98
-                _ltxt = fm.elidedText(f"{_ind} {_tag_alias(trace, channel) or channel}", Qt.TextElideMode.ElideRight, max(0, _avail))
+                lbl_x = 22
+                _avail = (lw - 8 if is_exp else lw - 98) - lbl_x
+                _ltxt = fm.elidedText(_tag_alias(trace, channel) or channel, Qt.TextElideMode.ElideRight, max(0, _avail))
+                self._add_row_fold_mark(13, y_ctr, is_exp)
             else:
-                _ltxt = fm.elidedText(channel, Qt.TextElideMode.ElideRight, max(0, lw - 4 - 4))
+                lbl_x = _ROW_LABEL_X
+                _ltxt = fm.elidedText(channel, Qt.TextElideMode.ElideRight, max(0, lw - lbl_x - 8))
             lbl_bg = _StiLabelItem(QRectF(0, y_top, lw, row_h), channel, self,
                                    expandable=expandable)
             lbl_bg.setZValue(36)
@@ -3105,9 +3309,9 @@ class TimelineScene(QGraphicsScene):
             self._frozen_items.append((lbl_bg, 0))
             lbl = self.addSimpleText(_ltxt, font)
             lbl.setBrush(QBrush(self._c_sti_lbl))
-            lbl.setPos(4, y_ctr - fm.height() / 2)
+            lbl.setPos(lbl_x, y_ctr - fm.height() / 2)
             lbl.setZValue(37)
-            self._frozen_items.append((lbl, 4))
+            self._frozen_items.append((lbl, lbl_x))
             _sti_evs_ch  = trace.sti_events_by_target.get(channel, [])
             _sti_stts_ch = trace.sti_starts_by_target.get(channel, [])
             if is_exp:
@@ -3144,10 +3348,10 @@ class TimelineScene(QGraphicsScene):
         _upper_h = RULER_HEIGHT - (10 if _has_tick else 0)
         hdr_lbl = self.addSimpleText("Core / Task", font)
         hdr_lbl.setBrush(QBrush(self._c_header_txt))
-        hdr_lbl.setPos(4, _upper_h / 2 - fm.height() / 2)
+        hdr_lbl.setPos(_ROW_LABEL_X, _upper_h / 2 - fm.height() / 2)
         hdr_lbl.setZValue(39)
         self._frozen_items.append((corner, 0))
-        self._frozen_items.append((hdr_lbl, 4))
+        self._frozen_items.append((hdr_lbl, _ROW_LABEL_X))
         self._frozen_top_items.append((corner, 0))
         self._frozen_top_items.append((hdr_lbl, hdr_lbl.pos().y()))
         self._add_orth_filler_horizontal(
@@ -3157,8 +3361,8 @@ class TimelineScene(QGraphicsScene):
     def _build_vertical_core(self) -> None:
         """Vertical core view: expandable core columns -> per-task sub-columns."""
         trace   = self._trace
-        font    = _monospace_font(self._font_size)
-        font_sm = _monospace_font(max(6, self._font_size - 1))
+        font    = _timeline_font(self._font_size)
+        font_sm = _timeline_font(max(6, self._font_size - 1))
         fm_sm   = QFontMetrics(font_sm)
 
         # Use pre-built core data cached at parse time (O(1), no segment iteration)
@@ -3266,13 +3470,13 @@ class TimelineScene(QGraphicsScene):
                 self._frozen_top_items.append((hdr_item, 0))
 
                 # Arrow + core name (rotated -90 like task view labels)
-                arrow     = "▼" if expanded else "▶"
-                arr_label = arrow + " " + core
-                _lbl_avail_c = max(0, label_row_h - 14)
-                arr_label = QFontMetrics(font).elidedText(arr_label, Qt.TextElideMode.ElideRight, _lbl_avail_c)
+                self._add_column_fold_mark(
+                    x_left + col_w / 2, label_row_h - LABEL_BOTTOM_MARGIN, expanded)
+                _lbl_avail_c = max(0, label_row_h - 26)
+                arr_label = QFontMetrics(font).elidedText(core, Qt.TextElideMode.ElideRight, _lbl_avail_c)
                 arr_txt = _make_rotated_label(self, arr_label, font, self._c_core_arrow,
                                               x_left + col_w / 2,
-                                              label_row_h - LABEL_BOTTOM_MARGIN, 37)
+                                              label_row_h - LABEL_BOTTOM_MARGIN - 12, 37)
                 self._frozen_top_items.append((arr_txt, arr_txt.pos().y()))
 
                 if not _skip_core_summary_segs:
@@ -3348,7 +3552,7 @@ class TimelineScene(QGraphicsScene):
                 self.addItem(sub_lbl_bg)
                 self._frozen_top_items.append((sub_lbl_bg, 0))
                 lbl_color = _complementary_color(_row_color) if is_hl else self._c_core_sub_lbl
-                lbl_fnt   = _monospace_font(self._font_size,
+                lbl_fnt   = _timeline_font(self._font_size,
                                             QFont.Bold) if is_hl else font
                 t_lbl = _make_rotated_label(self, disp, lbl_fnt, lbl_color,
                                             x_left2 + col_w / 2,
@@ -3410,13 +3614,15 @@ class TimelineScene(QGraphicsScene):
             # the format pill _StiLabelItem paints at the label's bottom edge
             # (see _format_rect) so a long tag alias can't be elided wide
             # enough to run under it.
-            _ind_txt_vc  = ("v " if is_exp else "> ") if expandable else ""
-            _lbl_avail_vc = max(0, label_row_h - (38 if expandable else 14))
+            _mark_y = label_row_h - LABEL_BOTTOM_MARGIN - 24
+            if expandable:
+                self._add_column_fold_mark(x_ctr_vc, _mark_y, is_exp)
+            _lbl_avail_vc = max(0, label_row_h - (50 if expandable else 14))
             _lbl_txt_vc  = QFontMetrics(font).elidedText(
-                _ind_txt_vc + (_tag_alias(trace, channel) or channel), Qt.TextElideMode.ElideRight, _lbl_avail_vc)
+                _tag_alias(trace, channel) or channel, Qt.TextElideMode.ElideRight, _lbl_avail_vc)
             lbl = _make_rotated_label(self, _lbl_txt_vc, font, self._c_sti_lbl,
                                       x_ctr_vc,
-                                      label_row_h - LABEL_BOTTOM_MARGIN, 37)
+                                      _mark_y - 12 if expandable else _mark_y + 24, 37)
             self._frozen_top_items.append((lbl, lbl.pos().y()))
 
             _sti_evs_vc  = trace.sti_events_by_target.get(channel, [])

@@ -33,6 +33,7 @@ def _load_pkg(use_bundle: bool):
     spec = importlib.util.spec_from_file_location(
         "btf_viewer_bundle", os.path.join(PKG, "builds", "btf_viewer.py"))
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod  # its dataclasses look there
     spec.loader.exec_module(mod)
     return mod, mod
 
@@ -96,7 +97,7 @@ def scenarios():
         + [{"op": "tool", "t": "arrow"}] + drag(300, 300, 80, 380)
         + [{"op": "tool", "t": "select"}, {"op": "dbl", "x": 190, "y": 340}, {"op": "text", "s": "Slanted"}, {"op": "commit"}]
         + [{"op": "tool", "t": "line"}] + drag(320, 60, 520, 60)
-        + [{"op": "insp_text", "s": "gap"}, {"op": "insp_font", "v": 28}, {"op": "timer"}]
+        + [{"op": "insp_text", "s": "gap"}, {"op": "font", "v": 28}, {"op": "timer"}]
         + [{"op": "prop", "k": "dashed", "v": True}, {"op": "prop", "k": "width", "v": 7}]
         + [{"op": "tool", "t": "dblarrow"}] + drag(320, 120, 540, 200)
         + [{"op": "insp_text", "s": "two way"}, {"op": "insp_text", "s": ""}, {"op": "insp_text", "s": "back"}]
@@ -139,8 +140,8 @@ def scenarios():
         + [{"op": "tool", "t": "blur"}] + drag(320, 80, 500, 300)
         + [{"op": "prop", "k": "strength", "v": 9}, {"op": "timer"}]
         + [{"op": "tool", "t": "highlight"}] + drag(60, 380, 400, 382)
-        + [{"op": "prop", "k": "opacity", "v": 0.7}, {"op": "preset", "hex": "#ffdd00"},
-           {"op": "default_color", "hex": "#123456"}, {"op": "preset", "hex": "#ff4444"},
+        + [{"op": "prop", "k": "opacity", "v": 0.7}, {"op": "set_color", "hex": "#ffdd00"},
+           {"op": "default_color", "hex": "#123456"}, {"op": "set_color", "hex": "#ff4444"},
            {"op": "tool", "t": "select"}, {"op": "ctx", "x": 200, "y": 381}, {"op": "prop", "k": "color", "v": "#9944ff"}]
         + [{"op": "tool", "t": "badge"}] + [{"op": "press", "x": 450, "y": 400}, {"op": "release", "x": 450, "y": 400}]
         + [{"op": "prop", "k": "opacity", "v": 0.5}, {"op": "clear"}, {"op": "undo"}]
@@ -164,7 +165,7 @@ def scenarios():
          {"op": "press", "x": 110, "y": 105}, {"op": "release", "x": 110, "y": 105},
          {"op": "dbl", "x": 110, "y": 105}, {"op": "text", "s": "First edited"}, {"op": "commit"},
          {"op": "dbl", "x": 305, "y": 205}, {"op": "text", "s": ""}, {"op": "commit"},
-         {"op": "insp_font", "v": 36}, {"op": "press", "x": 500, "y": 400}, {"op": "release", "x": 500, "y": 400},
+         {"op": "font", "v": 36}, {"op": "press", "x": 500, "y": 400}, {"op": "release", "x": 500, "y": 400},
          {"op": "text", "s": "x"}, {"op": "tool", "t": "select"},
          {"op": "dbl", "x": 112, "y": 108}, {"op": "text", "s": "Esc"}, k("Escape"),
          {"op": "tool", "t": "text"}, {"op": "press", "x": 590, "y": 470}, {"op": "release", "x": 590, "y": 470},
@@ -178,10 +179,10 @@ def scenarios():
         + [{"op": "zoom_by", "f": 1.5}, {"op": "tool", "t": "select"}, {"op": "ctx", "x": 160, "y": 150}]
     )
     S["eyedrop"] = (
-        [{"op": "eyedrop", "target": "default"}, {"op": "press", "x": 50, "y": 70}, {"op": "release", "x": 50, "y": 70},
+        [{"op": "eyedrop", "v": True}, {"op": "press", "x": 50, "y": 70}, {"op": "release", "x": 50, "y": 70},
          {"op": "tool", "t": "rect"}] + drag(100, 100, 200, 200)
-        + [{"op": "eyedrop", "target": "shape"}, {"op": "press", "x": 400, "y": 330},
-           {"op": "release", "x": 400, "y": 330}, {"op": "eyedrop", "target": "default"},
+        + [{"op": "eyedrop", "v": True}, {"op": "press", "x": 400, "y": 330},
+           {"op": "release", "x": 400, "y": 330}, {"op": "eyedrop", "v": True},
            {"op": "press", "x": -20, "y": 30}, {"op": "release", "x": -20, "y": 30}]
     )
     S["crop-export"] = (
@@ -193,6 +194,22 @@ def scenarios():
         + [{"op": "tool", "t": "crop"}] + drag(40, 40, 700, 600)
         + [{"op": "undo"}]
     )
+    # The tools for numbers and texts take hold of one that is there.
+    S["own-tool"] = (
+        [{"op": "badge", "v": 44}, {"op": "tool", "t": "badge"}] + drag(120, 120, 120, 120) + drag(125, 118, 220, 160)
+        + [{"op": "badge", "v": 60}, {"op": "timer"}] + drag(400, 100, 420, 130)
+        + [{"op": "tool", "t": "rect"}] + drag(150, 100, 330, 300)
+        + [{"op": "tool", "t": "badge"}] + drag(220, 160, 260, 200) + drag(300, 280, 300, 280)
+        + [{"op": "tool", "t": "text"}] + drag(60, 380, 60, 380) + [{"op": "text", "s": "Here"}, {"op": "commit"}]
+        + drag(70, 390, 200, 350) + [{"op": "font", "v": 44}, {"op": "timer"}] + drag(210, 370, 180, 330)
+        + drag(400, 400, 400, 400) + [{"op": "text", "s": "Half"}] + drag(190, 350, 240, 420)
+        + [{"op": "undo"}, {"op": "undo"}, {"op": "redo"}]
+    )
+    thick = []
+    for i, (t, w) in enumerate((("line", 10), ("arrow", 14), ("rect", 10), ("circle", 20), ("dblarrow", 5))):
+        thick += [{"op": "tool", "t": t}, {"op": "dash", "v": True}, {"op": "width", "v": w}, k("Escape"), {"op": "tool", "t": t}]
+        thick += drag(40 + 20 * i, 40 + 85 * i, 480 + 20 * i, 90 + 85 * i)
+    S["thick-dashes"] = thick
     hist = [{"op": "tool", "t": "badge"}]
     for i in range(108):
         x = 20 + (i * 37) % 540
@@ -229,6 +246,9 @@ def fuzz_case(seed, w, h):
             ops.append({"op": "dbl", "x": x, "y": y})
         elif r < 0.66:
             ops.append({"op": "ctx", "x": int(x), "y": int(y)})
+        elif r < 0.70:
+            ops.append(rnd.choice([{"op": "badge", "v": rnd.randrange(16, 101)}, {"op": "font", "v": rnd.randrange(10, 73)},
+                                   {"op": "set_color", "hex": "#44cc44"}, {"op": "eyedrop", "v": True}]))
         elif r < 0.78:
             ops.append(k(rnd.choice(KEYS), shift=rnd.random() < 0.2))
         elif r < 0.82:
@@ -291,6 +311,14 @@ class Runner:
             return getattr(Qt, f"Key_{name}")
         return getattr(Qt, f"Key_{name.upper()}")
 
+    @staticmethod
+    def slide(slider, v, slot):
+        """As if by hand; a slider that stands there already says nothing."""
+        if slider.value() == v:
+            slot(v)
+        else:
+            slider.setValue(v)
+
     def run(self, op):
         d, QE, Qt = self.d, self.QEvent.Type, self.Qt
         c = d._canvas
@@ -327,18 +355,20 @@ class Runner:
             d._set_shape_prop(op["k"], v)
         elif o == "insp_text":
             d._on_inspector_text(op["s"])
-        elif o == "insp_font":
-            d._on_inspector_font(op["v"])
+        elif o == "font":
+            self.slide(d._insp_font, op["v"], d._set_font_size)
+        elif o == "badge":
+            self.slide(d._insp_size, op["v"], d._set_badge_size)
         elif o == "width":
             d._set_default_width(op["v"])
         elif o == "dash":
             d._on_dash_toggled(op["v"])
-        elif o == "preset":
-            d._pick_preset_color(op["hex"])
+        elif o == "set_color":
+            d._set_color(self.QColor(op["hex"]))
         elif o == "default_color":
             d._apply_default_color(self.QColor(op["hex"]))
         elif o == "eyedrop":
-            (d._toolbar_eyedrop if op["target"] == "default" else d._inspector_eyedrop)()
+            d._set_eyedrop(op["v"])
         elif o == "z":
             d._z_selected(op["d"])
         elif o == "dup":
@@ -389,39 +419,26 @@ class Runner:
 
     def state(self):
         d = self.d
-        ins = d._inspector
         insp = None
-        if ins.isVisible():
-            rec = []
-            lay = d._insp_recent_layout
-            for i in range(lay.count()):
-                w = lay.itemAt(i).widget()
-                if w is not None:
-                    ss = w.styleSheet()
-                    rec.append(ss.split("background:")[1].split(";")[0])
+        if d._shown_shape() is not None and d.isVisible():
+            def value(row, slider):
+                return slider.value() if row.isVisible() else None
             insp = {
                 "title": d._insp_title.text(), "dims": d._insp_dims.text(),
-                "pos": [ins.pos().x(), ins.pos().y()],
-                "color": d._insp_color_row.isVisible(),
-                "recent": rec if d._insp_recent_row.isVisible() else None,
-                "stroke": d._insp_stroke.value() if d._insp_stroke_row.isVisible() else None,
-                "strength": d._insp_strength.value() if d._insp_strength_row.isVisible() else None,
-                "opacity": d._insp_opacity.value() if d._insp_opacity_row.isVisible() else None,
-                "dash": [d._insp_dash_solid.isChecked(), d._insp_dash_dashed.isChecked()]
-                if d._insp_dash_row.isVisible() else None,
+                "color": d._insp_color_code.text() if d._insp_color_row.isVisible() else None,
+                "stroke": value(d._insp_stroke_row, d._insp_stroke),
+                "size": value(d._insp_size_row, d._insp_size),
+                "strength": value(d._insp_strength_row, d._insp_strength),
+                "opacity": value(d._insp_opacity_row, d._insp_opacity),
+                "dash": d._insp_dash_dashed.isChecked() if d._insp_dash_row.isVisible() else None,
                 "text": [d._insp_text_lbl.text(), d._insp_text_edit.text()]
                 if d._insp_text_row.isVisible() else None,
-                "font": d._insp_font.value() if d._insp_font_row.isVisible() else None,
+                "font": value(d._insp_font_row, d._insp_font),
             }
         te = None
         if d._text_edit_active():
-            g = d._text_input.geometry()
             te = {"shape_idx": d._text_edit_shape_idx, "img_x": float(d._text_edit_img_x),
-                  "img_y": float(d._text_edit_img_y), "text": d._text_input.text(),
-                  "geom": [g.x(), g.y(), g.width(), g.height()]}
-        eyed = None
-        if d._eyedrop_cb is not None:
-            eyed = "default" if d._eyedrop_cb == d._apply_default_color else "shape"
+                  "img_y": float(d._text_edit_img_y), "text": d._text_input.text()}
         return {
             "shapes": [self.shape(s) for s in d._shapes],
             "drawing": self.shape(d._drawing) if d._drawing else None,
@@ -431,10 +448,10 @@ class Runner:
             "recent": list(d._recent_colors), "hist_idx": d._hist_idx, "hist_len": len(d._history),
             "timer": d._nudge_timer.isActive(),
             "undo": d._undo_btn.isEnabled(), "redo": d._redo_btn.isEnabled(),
-            "drag_mode": d._drag_mode, "space": d._space_down, "eyedrop": eyed,
+            "drag_mode": d._drag_mode, "space": d._space_down, "eyedrop": d._eyedrop,
             "cursor": self.cursor_name(), "text_edit": te, "insp": insp,
             "zoom": float(d._zoom), "scale": float(d._scale), "disp": [d._disp_w, d._disp_h],
-            "crop_chip": d._crop_chip_lbl.text() if d._crop_chip.isVisible() else None,
+            "size_info": d._size_lbl.text(), "badge_size": d._badge_size,
         }
 
 
@@ -449,8 +466,9 @@ def main() -> int:
     mod, cli = _load_pkg(not a.dev)
     cli._platform_preflight()
     app = cli._bootstrap_qt_app()
-    from PySide6.QtCore import Qt
-    from PySide6.QtGui import QImage, QPixmap
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtGui import QImage, QPixmap, QRegion
+    from PySide6.QtWidgets import QWidget
 
     images = {"a": (640, 480, 7), "b": (333, 217, 11)}
     paths = {}
@@ -481,8 +499,10 @@ def main() -> int:
         dlg.show()
         for _ in range(3):
             app.processEvents()
-        ins = dlg._inspector
-        ins.adjustSize = lambda ins=ins: ins.resize(250, 200)
+        # The size of the picture is that of the case, and nobody answers.
+        dlg._fit_to_view = lambda: None
+        dlg._confirm_discard = lambda: True
+        dlg._show_shape_menu = lambda _pos: None
         dlg._fit_scale = case["fit"]
         dlg._zoom = 1.0
         dlg._apply_zoom()
@@ -497,14 +517,15 @@ def main() -> int:
                 break
         case["ops"] = ran
         final = r.state()
-        # The inspector, crop chip and text box are canvas children: compare
-        # only what paintEvent draws.
-        for wdg in (dlg._inspector, dlg._crop_chip, dlg._text_input):
-            wdg.hide()
-        grab = dlg._canvas.grab()
-        dpr = float(grab.devicePixelRatioF())
+        # What paintEvent draws, without the open text field over it.
+        c = dlg._canvas
+        dpr = float(c.devicePixelRatioF())
+        shot = QImage(round(c.width() * dpr), round(c.height() * dpr), QImage.Format.Format_ARGB32_Premultiplied)
+        shot.setDevicePixelRatio(dpr)
+        shot.fill(0)
+        c.render(shot, QPoint(), QRegion(), QWidget.RenderFlag.DrawWindowBackground)
         cpath = os.path.join(a.out_dir, f"py-{case['label']}-canvas.png")
-        grab.toImage().save(cpath)
+        shot.save(cpath)
         epath = os.path.join(a.out_dir, f"py-{case['label']}-export.png")
         dlg._render_final_pixmap().toImage().save(epath)
         out_cases.append({**case, "image_path": paths[case["image"]], "dpr": dpr,

@@ -5,7 +5,7 @@
 use crate::stats_panel::Block;
 use btf_core::stats::StatsCtx;
 
-mod common;
+pub(crate) mod common;
 pub mod overview;
 pub mod sched;
 pub mod syncs;
@@ -36,7 +36,7 @@ pub fn section_title(sid: &str, _cx: &StatsCtx) -> String {
 }
 
 pub fn build_section(sid: &str, cx: &StatsCtx, dark: bool) -> Vec<Block> {
-    overview::build(sid, cx, dark)
+    overview::build(sid, cx)
         .or_else(|| sched::build(sid, cx, dark))
         .or_else(|| triage::build(sid, cx, dark))
         .or_else(|| timing::build(sid, cx, dark))

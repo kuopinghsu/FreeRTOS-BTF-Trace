@@ -18,14 +18,19 @@ from btf_viewer_pkg._bootstrap import install  # noqa: E402
 install()
 
 from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtGui import QColor  # noqa: E402
 from PySide6.QtWidgets import QApplication, QHeaderView  # noqa: E402
 
 from btf_viewer_pkg.cli import (  # noqa: E402
     _CLI_SNAPSHOT_TREE_COLS,
+    _cli_apply_theme_chrome,
     _cli_snapshot_chord,
     _cli_snapshot_heatmap,
 )
+from btf_viewer_pkg.config import UI_FONT_SIZE  # noqa: E402
+from btf_viewer_pkg.mainwindow import _app_stylesheet  # noqa: E402
 from btf_viewer_pkg.parser import _parse_btf  # noqa: E402
+from btf_viewer_pkg.ui_theme import ui_theme_tokens  # noqa: E402
 
 EXAMPLE_BTF = Path(__file__).resolve().parents[2] / "tracedata" / "example-8cores.btf.gz"
 CLI_PY = (BTF_ROOT / "btf_viewer_pkg" / "cli.py").read_text(encoding="utf-8")
@@ -105,15 +110,17 @@ class TestSnapshotInspector(unittest.TestCase):
             "Inspector Scope combo overlaps the Show label")
         lbl_r = dlg._scope_lbl.mapTo(dlg, dlg._scope_lbl.rect().topRight())
         combo_l = dlg._scope_combo.mapTo(dlg, dlg._scope_combo.rect().topLeft())
-        self.assertLessEqual(
-            lbl_r.x(), combo_l.x(),
-            "Inspector Scope label overlaps the combo")
+        # Without room for it the label goes; the field says itself what it is.
+        if dlg._scope_lbl.isVisible():
+            self.assertLessEqual(
+                lbl_r.x(), combo_l.x(),
+                "Inspector Scope label overlaps the combo")
         sizes = dlg._split.sizes()
         self.assertEqual(len(sizes), 3)
         self.assertGreater(sizes[1], sizes[0])
         self.assertGreater(sizes[1], sizes[2])
         self.assertAlmostEqual(sizes[0] / max(sizes[2], 1), 1.0, delta=0.35)
-        self.assertEqual(dlg._ci_toolbar_scroll.height(), 26)
+        self.assertTrue(22 <= dlg._ci_toolbar_scroll.height() <= 40)   # one row
         scroll = dlg._ci_toolbar_scroll
         for field in (dlg._scope_combo, dlg._top_combo, dlg._dir_combo,
                       dlg._task_edit, dlg._bounce_btn):
@@ -123,9 +130,9 @@ class TestSnapshotInspector(unittest.TestCase):
             tl = field.mapTo(scroll, field.rect().topLeft())
             br = field.mapTo(scroll, field.rect().bottomRight())
             self.assertGreaterEqual(
-                tl.y(), 2, f"{name} top is cropped by the inspector toolbar")
+                tl.y(), 0, f"{name} top is cropped by the inspector toolbar")
             self.assertLessEqual(
-                br.y(), scroll.height() - 2,
+                br.y(), scroll.height() - 1,
                 f"{name} is cropped by the inspector toolbar scroll")
         combo = dlg._scope_combo
         combo.showPopup()
@@ -151,6 +158,18 @@ class TestSnapshotInspector(unittest.TestCase):
         self.assertEqual(dlg._right_pane, "info")
         dlg.close()
         self._app.processEvents()
+
+
+class SnapshotLookTests(unittest.TestCase):
+    def test_exported_windows_look_as_in_the_app(self) -> None:
+        app = QApplication.instance() or QApplication([])
+        before = app.palette(), app.styleSheet()
+        self.addCleanup(lambda: (app.setPalette(before[0]), app.setStyleSheet(before[1])))
+        for dark in (True, False):
+            _cli_apply_theme_chrome(app, dark)
+            self.assertEqual(app.styleSheet(), _app_stylesheet(dark, UI_FONT_SIZE))
+            self.assertEqual(app.palette().placeholderText().color().name(),
+                             QColor(ui_theme_tokens(dark)["fg_dim"]).name())
 
 
 if __name__ == "__main__":

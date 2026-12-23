@@ -73,8 +73,8 @@ class DemoSettingsSourceParityTests(unittest.TestCase):
             self.assertIn(needle, vue)
 
         # Desktop sidebar rows now carry an icon per category.
-        self.assertIn("_item.setIcon(_svg_icon(_nav_icons[_name]", stats)
-        self.assertIn("self._sidebar.setIconSize(QSize(16, 16))", stats)
+        self.assertIn("_nav_icons = (_IC_SET_APPEARANCE, _IC_SET_DISPLAY, _IC_SET_LAYOUT, _IC_SET_AI)", stats)
+        self.assertIn("class _SettingsNavDelegate(QStyledItemDelegate)", stats)
 
         # The old moon path must be gone from the AI category on web.
         self.assertNotIn("M6 .278a.768.768", vue)

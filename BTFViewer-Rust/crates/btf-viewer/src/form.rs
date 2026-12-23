@@ -1,134 +1,337 @@
-//! The controls of the Settings dialog as Qt draws them with that dialog's
-//! style sheet (`_SettingsDialog._dialog_ss`), each at a place given by the
-//! caller: spin box, combo box, line edit, sliding switch, section heading.
+//! The controls of the Settings dialog, each at a place given by the caller:
+//! number field, combo box, text field, switch, slider, segmented choice.
 
 use crate::compare_dialog::qt_text;
-use crate::notebook_dialog::{adv, line_edit_text, paint_wrapped, qt_fm_row, reg, semi, spaced_galley, text_at, wrap_galley};
-use egui::{Align, Color32, CursorIcon, Event, Id, Key, Modifiers, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2};
+use crate::notebook_dialog::{adv, chevron, edit_row, field_at, focus_ring, label_h, line_edit_text, menu_frame, paint_wrapped, placeholder_color, reg, semi, text_at, wrap_galley};
+use crate::theme::{mix, row_h, Tokens, R_MD, R_SM};
+use egui::{Align, Color32, CursorIcon, Event, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
-/// Colors of the inputs.
-#[derive(Clone, Copy)]
-pub(crate) struct Look {
-    pub dark: bool,
-    pub input: Color32,
-    pub input_fg: Color32,
-    pub border: Color32,
-    pub focus: Color32,
-    pub accent: Color32,
-    pub switch_off: Color32,
-    pub sep: Color32,
-    pub text: Color32,
-    pub help: Color32,
-    /// Behind the control.
-    pub page: Color32,
-}
+/// The width of the two buttons of a number field.
+const STEP_W: f32 = 22.0;
+/// A switch without its text.
+pub(crate) const SWITCH: Vec2 = Vec2::new(36.0, 20.0);
 
-/// Sizes that follow the UI font (Settings → UI / menus, 8 to 18 points).
-#[derive(Clone, Copy)]
-pub(crate) struct Metrics {
-    pub px: f32,
-    /// A line of text (`QLabel`).
-    pub label: f32,
-    /// From one line of text to the next (`QFontMetrics.lineSpacing`).
-    pub line: f32,
-    /// A label beside a field.
-    pub row_label: f32,
-    /// Line edits and combo boxes.
-    pub field: f32,
-    /// Spin boxes with room to spare.
-    pub spin: f32,
-    pub switch: f32,
-    /// An entry of the page list.
-    pub nav: f32,
-}
-
-impl Metrics {
-    pub fn new(pt: f32, px: f32) -> Self {
-        const LABEL: [f32; 11] = [14.0, 15.0, 17.0, 18.0, 20.0, 22.0, 23.0, 26.0, 27.0, 28.0, 30.0];
-        const FIELD: [f32; 11] = [27.0, 30.0, 32.0, 35.0, 35.0, 37.0, 40.0, 43.0, 45.0, 46.0, 50.0];
-        const ROW: [f32; 11] = [24.0, 26.0, 29.0, 31.0, 35.0, 37.0, 40.0, 43.0, 45.0, 46.0, 50.0];
-        const LINE: [f32; 11] = [13.0, 15.0, 17.0, 19.0, 19.0, 21.0, 23.0, 25.0, 27.0, 28.0, 31.0];
-        const SWITCH: [f32; 11] = [22.0, 22.0, 22.0, 22.0, 22.0, 22.0, 23.0, 25.0, 27.0, 28.0, 31.0];
-        let i = (pt.round() as i64 - 8).clamp(0, 10) as usize;
-        Metrics { px, label: LABEL[i], line: LINE[i], row_label: ROW[i], field: FIELD[i], spin: FIELD[i] + 5.0, switch: SWITCH[i], nav: (pt * 2.6).floor().max(36.0) }
-    }
-}
-
-/// A tooltip that wraps like `_SettingsDialog._tip`.
+/// A tooltip that wraps.
 pub(crate) fn tip(resp: egui::Response, text: &str) -> egui::Response {
+    if text.is_empty() {
+        return resp;
+    }
     resp.on_hover_ui(|ui| {
-        ui.set_max_width(320.0);
+        ui.set_max_width(340.0);
         ui.label(text);
     })
 }
 
-/// Where this dialog's font puts a line that Qt centers in `r`.
-pub(crate) fn mid(r: Rect) -> Rect {
-    r.with_max_y(r.bottom() - 1.0)
-}
-
-fn frame(ui: &Ui, l: &Look, r: Rect, on: bool) {
-    let (w, c) = if on { (2.0, l.focus) } else { (1.0, l.border) };
-    ui.painter().rect(r, 4.0, l.input, Stroke::new(w, c), StrokeKind::Inside);
-}
-
-/// `_ToggleSwitch`; returns whether it was clicked.
-pub(crate) fn switch_at(ui: &mut Ui, l: &Look, m: &Metrics, at: Pos2, on: &mut bool, text: &str) -> egui::Response {
-    let w = 45.0 + adv(ui, text, &reg(m.px)).ceil();
-    let r = Rect::from_min_size(at, Vec2::new(w, m.switch));
+/// A switch with its text, `h` high; a click turns it.
+pub(crate) fn switch_at(ui: &mut Ui, tk: &Tokens, px: f32, at: Pos2, h: f32, on: &mut bool, text: &str) -> egui::Response {
+    let r = Rect::from_min_size(at, Vec2::new(SWITCH.x + 10.0 + adv(ui, text, &reg(px)).ceil(), h));
     let mut resp = ui.interact(r, ui.scope_id().with(("switch", text)), Sense::click());
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
     let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.14);
-    let track = Rect::from_min_size(Pos2::new(r.left() + 1.0, r.center().y - 10.0), Vec2::new(36.0, 20.0));
-    let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
-    let (a, b) = (l.switch_off, l.accent);
+    let track = Rect::from_center_size(Pos2::new(r.left() + SWITCH.x / 2.0, r.center().y), SWITCH);
     let p = ui.painter();
+    let off = mix(tk.win_bg, tk.fg_dim, if resp.hovered() { 0.75 } else { 0.6 });
+    p.rect_filled(track, 10.0, mix(off, if resp.hovered() { tk.accent_hover } else { tk.accent }, t));
     if resp.has_focus() {
-        p.rect_filled(track.expand(3.0), 13.0, Color32::from_rgba_unmultiplied(b.r(), b.g(), b.b(), 70));
+        focus_ring(p, tk, track.expand(1.0), 11.0);
     }
-    p.rect_filled(track, 10.0, Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b())));
-    p.circle_filled(Pos2::new(track.left() + 10.0 + 16.0 * t, track.center().y), 7.0, Color32::WHITE);
-    text_at(ui, mid(Rect::from_min_max(Pos2::new(r.left() + 45.0, r.top()), r.max)), text, reg(m.px), l.text);
+    let knob = mix(tk.win_bg, tk.on_accent, t);
+    p.circle_filled(Pos2::new(track.left() + 10.0 + 16.0 * t, track.center().y), 7.0, knob);
+    text_at(ui, r.with_min_x(track.right() + 10.0), text, reg(px), tk.fg);
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// `_section`: the heading's text, then a line to the right margin.
-pub(crate) fn section_at(ui: &Ui, l: &Look, m: &Metrics, at: Pos2, right: f32, text: &str) {
-    let g = spaced_galley(ui, &text.to_uppercase(), semi(m.px), l.help, 0.08);
-    let w = g.size().x.ceil();
-    paint_wrapped(ui, at, g, m.px, l.help);
-    let y = at.y + ((m.label - 1.0) / 2.0).floor();
-    ui.painter().rect_filled(Rect::from_min_max(Pos2::new(at.x + w + 10.0, y), Pos2::new(right, y + 1.0)), 0.0, l.sep);
-}
-
-/// Dimmed text that wraps; returns its height.
-pub(crate) fn help_at(ui: &Ui, m: &Metrics, at: Pos2, w: f32, text: &str, color: Color32) -> f32 {
-    let g = wrap_galley(ui, text, reg(m.px), color, w, 0.0);
+/// Dim text that wraps; returns its height.
+pub(crate) fn help_at(ui: &Ui, tk: &Tokens, px: f32, at: Pos2, w: f32, text: &str) -> f32 {
+    let g = wrap_galley(ui, text, reg(px), tk.fg_dim, w, 0.0);
     let h = g.size().y.round();
-    paint_wrapped(ui, at, g, m.px, color);
+    paint_wrapped(ui, at, g, px, tk.fg_dim);
     h
 }
 
-/// The raised button at the right end of a combo box, with its arrow.
-fn drop_down(ui: &Ui, l: &Look, r: Rect) {
-    let c = Color32::from_gray;
-    let (light, inner, outer, arrow) = if l.dark { (c(0x45), c(0x28), c(0x14), c(0x9B)) } else { (c(0xFF), c(0xAA), c(0x55), c(0x72)) };
-    let (t, rt, b) = (r.top(), r.right(), r.bottom());
+/// The width of [`segmented_at`].
+pub(crate) fn segmented_w(ui: &Ui, px: f32, items: &[&str]) -> f32 {
+    items.iter().map(|s| adv(ui, s, &semi(px)).ceil() + 26.0).sum::<f32>() + 6.0
+}
+
+/// A choice of a few in a row; returns the one that was picked.
+pub(crate) fn segmented_at(ui: &mut Ui, tk: &Tokens, px: f32, r: Rect, items: &[&str], sel: usize, id: Id) -> Option<usize> {
+    segmented_tips_at(ui, tk, px, r, items, &[], sel, id)
+}
+
+/// [`segmented_at`] with a tip for each choice.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn segmented_tips_at(ui: &mut Ui, tk: &Tokens, px: f32, r: Rect, items: &[&str], tips: &[String], sel: usize, id: Id) -> Option<usize> {
+    let track = mix(tk.win_bg, tk.fg, if tk.dark { 0.09 } else { 0.07 });
+    ui.painter().rect_filled(r, R_MD, track);
+    let mut x = r.left() + 3.0;
+    let mut out = None;
+    // Narrower choices where there is no room.
+    let k = (r.width() / segmented_w(ui, px, items)).min(1.0);
+    for (i, s) in items.iter().enumerate() {
+        let w = (adv(ui, s, &semi(px)).ceil() + 26.0) * k;
+        let b = Rect::from_min_max(Pos2::new(x, r.top() + 3.0), Pos2::new(x + w, r.bottom() - 3.0));
+        x += w;
+        let resp = ui.interact(b, id.with(i), Sense::click());
+        let on = i == sel;
+        let p = ui.painter();
+        if on {
+            let card = if tk.dark { mix(tk.win_bg, tk.fg, 0.22) } else { tk.win_base };
+            p.rect(b, R_SM, card, Stroke::new(1.0, tk.sep), StrokeKind::Inside);
+        } else if resp.hovered() {
+            p.rect_filled(b, R_SM, tk.hover);
+        }
+        if resp.has_focus() {
+            focus_ring(p, tk, b, R_SM);
+        }
+        let (f, c) = if on { (semi(px), crate::theme::readable_on(if tk.dark { mix(tk.win_bg, tk.fg, 0.22) } else { tk.win_base }, tk.fg, 4.5)) } else { (reg(px), tk.fg_dim) };
+        let s = if k < 1.0 { crate::compare_dialog::elide_f(ui, s, f.clone(), w - 4.0) } else { s.to_string() };
+        qt_text(ui, ui.painter(), b.center().x, b, Align::Center, &s, f, c);
+        let resp = tip(resp, tips.get(i).map_or("", |t| t.as_str()));
+        if resp.clicked() && !on {
+            out = Some(i);
+        }
+    }
+    out
+}
+
+/// A slider over whole numbers. Returns the value it was let go at; while it
+/// is dragged, `shown` follows the pointer.
+pub(crate) fn slider_at(ui: &mut Ui, tk: &Tokens, r: Rect, id: Id, value: f32, shown: &mut Option<f32>, (min, max): (f32, f32)) -> Option<f32> {
+    let resp = ui.interact(r, id, Sense::click_and_drag());
+    let (x0, x1) = (r.left() + 8.0, r.right() - 8.0);
+    let mut picked = None;
+    if let Some(q) = resp.interact_pointer_pos() {
+        let v = (min + (max - min) * ((q.x - x0) / (x1 - x0)).clamp(0.0, 1.0)).round();
+        *shown = Some(v);
+        ui.memory_mut(|m| m.request_focus(id));
+    }
+    if resp.drag_stopped() || resp.clicked() {
+        picked = shown.take();
+    }
+    if resp.has_focus() && !resp.dragged() {
+        let by = ui.input_mut(|i| i.count_and_consume_key(Modifiers::NONE, Key::ArrowRight) as f32 - i.count_and_consume_key(Modifiers::NONE, Key::ArrowLeft) as f32);
+        if by != 0.0 {
+            picked = Some((value + by).clamp(min, max));
+        }
+        ui.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+    }
+    let v = shown.unwrap_or(value).clamp(min, max);
+    let x = x0 + (x1 - x0) * (v - min) / (max - min);
+    let y = r.center().y;
+    let bar = |a: f32, b: f32| Rect::from_min_max(Pos2::new(a, y - 2.0), Pos2::new(b, y + 2.0));
     let p = ui.painter();
-    let px = |x0: f32, y0: f32, x1: f32, y1: f32, c: Color32| {
-        p.rect_filled(Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)), 0.0, c);
+    p.rect_filled(bar(x0, x1), 2.0, tk.control_border);
+    p.rect_filled(bar(x0, x), 2.0, tk.accent);
+    let hot = resp.hovered() || resp.dragged();
+    p.circle(Pos2::new(x, y), if hot { 8.0 } else { 7.0 }, tk.win_base, Stroke::new(2.0, tk.accent));
+    if resp.has_focus() {
+        p.circle_stroke(Pos2::new(x, y), 10.0, Stroke::new(2.0, tk.focus.gamma_multiply(0.5)));
+    }
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    picked.filter(|v| *v != value && resp.enabled())
+}
+
+/// How high [`stop_slider_at`] is.
+pub(crate) fn stop_slider_h(ui: &Ui, px: f32) -> f32 {
+    20.0 + label_h(ui, (px * 0.92).round())
+}
+
+/// A slider that stops only at the ticks named by `labels`. `at` places its
+/// handle, in stops: 1.5 is halfway between the second and the third, and a
+/// value past an end stop is drawn past it. Returns the stop that was picked
+/// with a click, the arrow keys or, once it is let go, by dragging: a new text
+/// size moves the slider itself.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stop_slider_at(ui: &mut Ui, tk: &Tokens, px: f32, r: Rect, id: Id, labels: &[String], tips: &[String], at: f32) -> Option<usize> {
+    // A window's first frame may have no room at all.
+    let r = r.with_max_x(r.right().max(r.left() + 100.0));
+    let resp = ui.interact(r, id, Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
+    let small = (px * 0.92).round();
+    let last = labels.len() - 1;
+    // Room at the ends for half of a label, and for a handle past the stop.
+    let inset = labels.iter().map(|s| adv(ui, s, &semi(small)).ceil() / 2.0).fold(12.0, f32::max);
+    let (x0, x1) = (r.left() + inset, r.right() - inset);
+    let x_of = |stop: f32| x0 + (x1 - x0) * stop / last as f32;
+    let mut held = ui.data(|d| d.get_temp::<usize>(id));
+    let mut picked = None;
+    if let Some(q) = resp.interact_pointer_pos() {
+        held = Some(((q.x - x0) / (x1 - x0) * last as f32).round().clamp(0.0, last as f32) as usize);
+        ui.memory_mut(|m| m.request_focus(id));
+    }
+    if resp.drag_stopped() || resp.clicked() {
+        picked = held;
+    }
+    if !resp.is_pointer_button_down_on() && !resp.dragged() {
+        held = None;
+    }
+    ui.data_mut(|d| match held {
+        Some(i) => {
+            d.insert_temp(id, i);
+        }
+        None => d.remove::<usize>(id),
+    });
+    if resp.has_focus() && held.is_none() && picked.is_none() {
+        ui.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() }));
+        let count = |k| ui.input_mut(|i| i.count_and_consume_key(Modifiers::NONE, k)) > 0;
+        let back = count(Key::ArrowLeft) | count(Key::ArrowDown);
+        let on = count(Key::ArrowRight) | count(Key::ArrowUp);
+        // The next stop that way, also from between two of them.
+        if back && at > 0.001 {
+            picked = Some(((at - 0.001).floor() as usize).min(last));
+        } else if on && at < last as f32 - 0.001 {
+            picked = Some((at + 0.001).ceil().max(0.0) as usize);
+        }
+    }
+    let at = held.or(picked).map_or(at, |i| i as f32);
+    let y = r.top() + 9.0;
+    let hx = x_of(at).clamp(r.left() + 8.0, r.right() - 8.0);
+    let bar = |a: f32, b: f32| Rect::from_min_max(Pos2::new(a, y - 2.0), Pos2::new(b, y + 2.0));
+    let p = ui.painter();
+    p.rect_filled(bar(x0, x1), 2.0, tk.control_border);
+    p.rect_filled(bar(x0, hx.clamp(x0, x1)), 2.0, tk.accent);
+    let names = Rect::from_min_max(Pos2::new(r.left(), r.top() + 20.0), r.right_bottom());
+    for (i, s) in labels.iter().enumerate() {
+        let (x, on) = (x_of(i as f32), (at - i as f32).abs() < 0.001);
+        p.circle_filled(Pos2::new(x, y), 3.5, if i as f32 <= at + 0.001 { tk.accent } else { tk.fg_dim });
+        let (f, c) = if on { (semi(small), tk.accent_ui) } else { (reg(small), tk.fg_dim) };
+        qt_text(ui, p, x, names, Align::Center, s, f, c);
+    }
+    let hot = resp.hovered() || resp.dragged();
+    p.circle(Pos2::new(hx, y), if hot { 8.0 } else { 7.0 }, tk.win_base, Stroke::new(2.0, tk.accent));
+    if resp.has_focus() {
+        p.circle_stroke(Pos2::new(hx, y), 10.0, Stroke::new(2.0, tk.focus.gamma_multiply(0.5)));
+    }
+    // What the stop under the pointer is.
+    let near = crate::win::pointer(ui).map(|q| ((q.x - x0) / (x1 - x0) * last as f32).round().clamp(0.0, last as f32) as usize);
+    tip(resp, near.and_then(|i| tips.get(i)).map_or("", |t| t.as_str()));
+    picked
+}
+
+/// Mixes a colour: how strong and how bright it is in the square, its hue in
+/// the bar below. The arrow keys move the knob that has the keyboard. `r` is
+/// on `ground`. Returns whether `col` is another one now.
+pub(crate) fn mixer_at(ui: &mut Ui, tk: &Tokens, r: Rect, ground: Color32, id: Id, col: &mut Color32) -> bool {
+    use egui::ecolor::{hsv_from_rgb, rgb_from_hsv};
+    const BAR: f32 = 14.0;
+    let mix_of = |hsv: [f32; 3]| {
+        let c = rgb_from_hsv((hsv[0], hsv[1], hsv[2])).map(|v| (v * 255.0).round() as u8);
+        Color32::from_rgb(c[0], c[1], c[2])
     };
-    px(rt - 16.0, t + 2.0, rt - 3.0, t + 3.0, light);
-    px(rt - 16.0, t + 2.0, rt - 15.0, b - 3.0, light);
-    px(rt - 3.0, t + 2.0, rt - 2.0, b - 2.0, inner);
-    px(rt - 16.0, b - 3.0, rt - 2.0, b - 2.0, inner);
-    px(rt - 2.0, t + 1.0, rt - 1.0, b - 1.0, outer);
-    px(rt - 17.0, b - 2.0, rt - 1.0, b - 1.0, outer);
-    let y = t + ((r.height() - 5.0) / 2.0).floor();
-    p.add(Shape::convex_polygon(vec![Pos2::new(rt - 14.0, y), Pos2::new(rt - 4.0, y), Pos2::new(rt - 9.0, y + 5.0)], arrow, Stroke::NONE));
+    // A gray has no hue, and black is not strong either: these stay as they were.
+    let last = ui.data(|d| d.get_temp::<(Color32, [f32; 3])>(id));
+    let was = match last {
+        Some((c, hsv)) if c == *col => hsv,
+        _ => {
+            let (h, s, v) = hsv_from_rgb([col.r(), col.g(), col.b()].map(|v| f32::from(v) / 255.0));
+            let old = last.map_or([0.0; 3], |l| l.1);
+            [if s > 0.0 && v > 0.0 { h } else { old[0] }, if v > 0.0 { s } else { old[1] }, v]
+        }
+    };
+    let mut hsv = was;
+    let bar = r.with_min_y(r.bottom() - BAR);
+    let square = r.with_max_y(bar.top() - 14.0);
+    let part = |at: Rect, name: &str, across: bool| {
+        crate::win::mark(ui.ctx(), &format!("mixer/{name}"), at);
+        let id = id.with(name);
+        let resp = ui.interact(at, id, Sense::click_and_drag()).on_hover_cursor(CursorIcon::Crosshair);
+        let to = resp.interact_pointer_pos().map(|q| ((q - at.min) / at.size()).clamp(Vec2::ZERO, Vec2::splat(1.0)));
+        if to.is_some() {
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+        let mut by = Vec2::ZERO;
+        if resp.has_focus() {
+            ui.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: !across, ..Default::default() }));
+            let n = |k| ui.input_mut(|i| i.count_and_consume_key(Modifiers::NONE, k)) as f32;
+            by.x = n(Key::ArrowRight) - n(Key::ArrowLeft);
+            if !across {
+                by.y = n(Key::ArrowDown) - n(Key::ArrowUp);
+            }
+        }
+        (to, by, resp.has_focus())
+    };
+    let (to, by, square_focus) = part(square, "square", false);
+    if let Some(q) = to {
+        (hsv[1], hsv[2]) = (q.x, 1.0 - q.y);
+    }
+    hsv[1] = (hsv[1] + by.x / 100.0).clamp(0.0, 1.0);
+    hsv[2] = (hsv[2] - by.y / 100.0).clamp(0.0, 1.0);
+    let (to, by, bar_focus) = part(bar, "hue", true);
+    // Its right end is red as well, but a hue of 1 would be that of 0.
+    if let Some(q) = to {
+        hsv[0] = q.x.min(0.9999);
+    }
+    hsv[0] = (hsv[0] + by.x / 360.0).clamp(0.0, 0.9999);
+
+    let grid = |at: Rect, (nx, ny): (u32, u32), color: &dyn Fn(f32, f32) -> Color32| {
+        let mut m = egui::Mesh::default();
+        for y in 0..=ny {
+            for x in 0..=nx {
+                let (u, v) = (x as f32 / nx as f32, y as f32 / ny as f32);
+                m.colored_vertex(at.min + Vec2::new(u, v) * at.size(), color(u, v));
+            }
+        }
+        for y in 0..ny {
+            for x in 0..nx {
+                let i = y * (nx + 1) + x;
+                m.add_triangle(i, i + 1, i + nx + 1);
+                m.add_triangle(i + 1, i + nx + 1, i + nx + 2);
+            }
+        }
+        egui::Shape::mesh(m)
+    };
+    let p = ui.painter();
+    p.add(grid(square, (24, 24), &|u, v| mix_of([hsv[0], u, 1.0 - v])));
+    p.add(grid(bar, (36, 1), &|u, _| mix_of([u, 1.0, 1.0])));
+    for (at, round) in [(square, R_MD), (bar, BAR / 2.0)] {
+        // Takes the corners away.
+        p.rect_stroke(at, round, Stroke::new(round * 0.5, ground), StrokeKind::Outside);
+        p.rect_stroke(at, round, Stroke::new(1.0, mix(ground, tk.fg, 0.25)), StrokeKind::Inside);
+    }
+    let knob = |at: Pos2, fill: Color32, focus: bool| {
+        p.circle(at, 8.0, fill, Stroke::new(1.0, Color32::from_black_alpha(140)));
+        p.circle_stroke(at, 6.5, Stroke::new(2.0, Color32::WHITE));
+        if focus {
+            p.circle_stroke(at, 10.5, Stroke::new(2.0, tk.focus));
+        }
+    };
+    let now = if hsv == was { *col } else { mix_of(hsv) };
+    knob(square.min + Vec2::new(hsv[1], 1.0 - hsv[2]) * square.size(), now, square_focus);
+    knob(Pos2::new((bar.left() + hsv[0] * bar.width()).clamp(bar.left() + 7.0, bar.right() - 7.0), bar.center().y), mix_of([hsv[0], 1.0, 1.0]), bar_focus);
+    ui.data_mut(|d| d.insert_temp(id, (now, hsv)));
+    std::mem::replace(col, now) != now
+}
+
+/// The magnifying glass of a search field.
+pub(crate) fn lens(p: &egui::Painter, c: Pos2, ink: Color32) {
+    let c = c - Vec2::splat(1.2);
+    p.circle_stroke(c, 4.6, Stroke::new(1.5, ink));
+    p.line_segment([c + Vec2::splat(3.4), c + Vec2::splat(7.0)], Stroke::new(1.5, ink));
+}
+
+/// A search field, with a button that empties it.
+pub(crate) fn search_at(ui: &mut Ui, tk: &Tokens, px: f32, r: Rect, id: Id, text: &mut String, hint: &str) -> egui::Response {
+    field_at(ui, tk, r, ui.memory(|x| x.has_focus(id)));
+    lens(ui.painter(), Pos2::new(r.left() + 16.0, r.center().y), tk.fg_dim);
+    let clear = Rect::from_center_size(Pos2::new(r.right() - 15.0, r.center().y), Vec2::splat(20.0));
+    let room = r.with_min_x(r.left() + 30.0).with_max_x(clear.left() - 2.0);
+    let inner = edit_row(ui, room, &reg(px));
+    let hint = crate::compare_dialog::elide_f(ui, hint, reg(px), room.width());
+    let mut resp = line_edit_text(ui, inner, text, id, &hint, px, tk.fg, placeholder_color(tk), false);
+    if !text.is_empty() && crate::win::close_at(ui, tk, clear, id.with("clear")).on_hover_text("Clear").clicked() {
+        text.clear();
+        resp.mark_changed();
+        ui.memory_mut(|x| x.request_focus(id));
+    }
+    resp
+}
+
+/// The arrow at the right end of a combo box.
+fn drop_down(ui: &Ui, tk: &Tokens, r: Rect) {
+    chevron(ui.painter(), Pos2::new(r.right() - 15.0, r.center().y), 9.0, 0.0, tk.fg_dim);
 }
 
 /// Up, down and Enter for the list of the combo box `id`, if it is open. Ask
@@ -140,19 +343,20 @@ fn list_keys(ui: &Ui, id: Id) -> [bool; 3] {
     ui.input_mut(|i| [Key::ArrowUp, Key::ArrowDown, Key::Enter].map(|k| i.consume_key(Modifiers::NONE, k)))
 }
 
-/// `QComboBox`; returns the item picked, if it is another one.
-pub(crate) fn combo_at(ui: &mut Ui, l: &Look, m: &Metrics, r: Rect, name: &str, items: &[String], sel: Option<usize>) -> (egui::Response, Option<usize>) {
+/// A combo box; returns the item picked, if it is another one.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn combo_at(ui: &mut Ui, tk: &Tokens, px: f32, r: Rect, name: &str, items: &[String], sel: Option<usize>) -> (egui::Response, Option<usize>) {
     let id = ui.scope_id().with(("combo", name));
     let keys = list_keys(ui, id);
     let resp = ui.interact(r, id, Sense::click());
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
-    frame(ui, l, r, open || resp.has_focus());
-    let tr = Rect::from_min_max(Pos2::new(r.left() + 9.0, r.top()), Pos2::new(r.right() - 25.0, r.bottom()));
-    let clip = ui.painter().with_clip_rect(tr.intersect(ui.clip_rect()));
+    field_at(ui, tk, r, open || resp.has_focus());
+    let tr = Rect::from_min_max(Pos2::new(r.left() + 11.0, r.top()), Pos2::new(r.right() - 27.0, r.bottom()));
     if let Some(s) = sel.and_then(|i| items.get(i)) {
-        qt_text(ui, &clip, tr.left(), mid(tr), Align::Min, s, reg(m.px), l.input_fg);
+        let s = crate::compare_dialog::elide_f(ui, s, reg(px), tr.width());
+        text_at(ui, tr, &s, reg(px), tk.fg);
     }
-    drop_down(ui, l, r);
+    drop_down(ui, tk, r);
     let mut picked = None;
     if resp.has_focus() && !open && !items.is_empty() {
         let (up, down) = ui.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown)));
@@ -163,7 +367,7 @@ pub(crate) fn combo_at(ui: &mut Ui, l: &Look, m: &Metrics, r: Rect, name: &str, 
             picked = Some((at + 1).min(items.len() - 1));
         }
     }
-    let listed = list_popup(ui, l, m, &resp, r.width(), items, sel, keys);
+    let listed = list_popup(ui, tk, px, &resp, r.width(), items, sel, keys);
     if resp.clicked() || listed.is_some() {
         resp.request_focus();
     }
@@ -176,23 +380,22 @@ pub(crate) fn combo_at(ui: &mut Ui, l: &Look, m: &Metrics, r: Rect, name: &str, 
 
 /// The list under a combo box; returns the item picked.
 #[allow(clippy::too_many_arguments)]
-fn list_popup(ui: &mut Ui, l: &Look, m: &Metrics, resp: &egui::Response, width: f32, items: &[String], sel: Option<usize>, [up, down, enter]: [bool; 3]) -> Option<usize> {
+fn list_popup(ui: &mut Ui, tk: &Tokens, px: f32, resp: &egui::Response, width: f32, items: &[String], sel: Option<usize>, [up, down, enter]: [bool; 3]) -> Option<usize> {
     let key = resp.id.with("list");
     if !egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(resp)) && !resp.clicked() {
         ui.data_mut(|d| d.remove::<usize>(key));
     }
-    let row = (1.5 * m.px).round() + 12.0;
-    let edge = if l.dark { l.border } else { Color32::from_gray(0xCC) };
+    let row = row_h(px) + 2.0;
     let mut picked = None;
     egui::Popup::menu(resp)
-        .frame(egui::Frame::new().fill(l.input).stroke(Stroke::new(1.0, edge)).corner_radius(4).inner_margin(4))
-        .gap(0.0)
+        .frame(menu_frame(ui.ctx(), tk))
+        .gap(4.0)
         .width(width)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
         .show(|ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
-            let widest = items.iter().map(|s| adv(ui, s, &reg(m.px))).fold(0.0, f32::max).ceil() + 16.0;
-            let w = (width - 10.0).max(widest);
+            let widest = items.iter().map(|s| adv(ui, s, &reg(px))).fold(0.0, f32::max).ceil() + 20.0;
+            let w = (width - 12.0).max(widest);
             let last = items.len().saturating_sub(1);
             let mut hot = ui.data(|d| d.get_temp::<usize>(key)).or(sel).unwrap_or(0).min(last);
             if up {
@@ -212,13 +415,16 @@ fn list_popup(ui: &mut Ui, l: &Look, m: &Metrics, resp: &egui::Response, width: 
                         }
                         let on = i == hot;
                         if on {
-                            ui.painter().rect_filled(ir, 0.0, l.accent);
+                            ui.painter().rect_filled(ir, R_SM, if sel == Some(i) { tk.selected } else { tk.hover });
                             if up || down {
                                 ui.scroll_to_rect(ir, None);
                             }
                         }
-                        let c = if on { Color32::WHITE } else { l.input_fg };
-                        text_at(ui, Rect::from_min_max(Pos2::new(ir.left() + 8.0, ir.top()), ir.max), s, reg(m.px), c);
+                        if !on && sel == Some(i) {
+                            ui.painter().rect_filled(ir, R_SM, tk.selected);
+                        }
+                        let c = if sel == Some(i) { tk.on_selected } else { tk.fg };
+                        text_at(ui, ir.with_min_x(ir.left() + 10.0), s, reg(px), c);
                         if item.clicked() || (on && enter) {
                             picked = Some(i);
                         }
@@ -233,27 +439,37 @@ fn list_popup(ui: &mut Ui, l: &Look, m: &Metrics, resp: &egui::Response, width: 
     picked
 }
 
-/// `QLineEdit`.
-pub(crate) fn edit_at(ui: &mut Ui, l: &Look, m: &Metrics, r: Rect, id: Id, text: &mut String, hint: &str, password: bool) -> egui::Response {
-    let on = ui.memory(|x| x.has_focus(id));
-    frame(ui, l, r, on);
-    let faint = l.input.lerp_to_gamma(l.input_fg, 0.5);
-    let inner = qt_fm_row(ui, r.shrink2(Vec2::new(11.0, 0.0)), &reg(m.px));
-    line_edit_text(ui, inner, text, id, hint, m.px, l.input_fg, faint, password)
+/// Lets a text field take the keys as they are, for what is no language, such
+/// as digits. An input method would keep them for itself: with the one for
+/// Chinese in Windows, 2 and 8 are sounds.
+pub(crate) fn plain_keys(ui: &Ui, field: &egui::Response) {
+    if field.has_focus() {
+        ui.ctx().output_mut(|o| o.ime = None);
+    }
 }
 
-/// The editable combo box of the model names: the line edit, the arrow, and
-/// the name picked from the list.
-pub(crate) fn edit_combo_at(ui: &mut Ui, l: &Look, m: &Metrics, r: Rect, id: Id, text: &mut String, hint: &str, items: &[String], open: bool) -> egui::Response {
-    let on = ui.memory(|x| x.has_focus(id));
-    frame(ui, l, r, on);
-    let faint = l.input.lerp_to_gamma(l.input_fg, 0.5);
-    let area = Rect::from_min_max(Pos2::new(r.left() + 11.0, r.top()), Pos2::new(r.right() - 20.0, r.bottom()));
-    let inner = qt_fm_row(ui, area, &reg(m.px));
-    let edit = line_edit_text(ui, inner, text, id, hint, m.px, l.input_fg, faint, false);
-    drop_down(ui, l, r);
+/// A text field.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn edit_at(ui: &mut Ui, tk: &Tokens, px: f32, r: Rect, id: Id, text: &mut String, hint: &str, password: bool) -> egui::Response {
+    field_at(ui, tk, r, ui.memory(|x| x.has_focus(id)));
+    let inner = edit_row(ui, r.shrink2(Vec2::new(11.0, 0.0)), &reg(px));
+    let edit = line_edit_text(ui, inner, text, id, hint, px, tk.fg, placeholder_color(tk), password);
+    if password {
+        plain_keys(ui, &edit);
+    }
+    edit
+}
+
+/// A text field with a list of names to pick from.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn edit_combo_at(ui: &mut Ui, tk: &Tokens, px: f32, r: Rect, id: Id, text: &mut String, hint: &str, items: &[String], open: bool) -> egui::Response {
+    field_at(ui, tk, r, ui.memory(|x| x.has_focus(id)));
+    let area = Rect::from_min_max(Pos2::new(r.left() + 11.0, r.top()), Pos2::new(r.right() - 28.0, r.bottom()));
+    let inner = edit_row(ui, area, &reg(px));
+    let edit = line_edit_text(ui, inner, text, id, hint, px, tk.fg, placeholder_color(tk), false);
+    drop_down(ui, tk, r);
     let keys = list_keys(ui, id.with("arrow"));
-    let arrow = ui.interact(Rect::from_min_max(Pos2::new(r.right() - 17.0, r.top()), r.max), id.with("arrow"), Sense::click());
+    let arrow = ui.interact(r.with_min_x(r.right() - 28.0), id.with("arrow"), Sense::click());
     if open {
         egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&arrow));
     }
@@ -263,7 +479,7 @@ pub(crate) fn edit_combo_at(ui: &mut Ui, l: &Look, m: &Metrics, r: Rect, id: Id,
     anchor.interact_rect = r;
     if !items.is_empty() {
         let sel = items.iter().position(|s| s == text);
-        if let Some(i) = list_popup(ui, l, m, &anchor, r.width(), items, sel, keys) {
+        if let Some(i) = list_popup(ui, tk, px, &anchor, r.width(), items, sel, keys) {
             text.clone_from(&items[i]);
         }
     }
@@ -315,21 +531,21 @@ struct SpinState {
     wheel: f32,
 }
 
-/// `QSpinBox` / `QDoubleSpinBox`: typing, the two buttons (they repeat when
+/// A number field: typing, the two buttons (they repeat when
 /// held), the arrow and page keys, and the wheel.
-pub(crate) fn spin_at(ui: &mut Ui, l: &Look, m: &Metrics, r: Rect, name: &str, v: &mut f64, range: Range) -> egui::Response {
+pub(crate) fn spin_at(ui: &mut Ui, tk: &Tokens, px: f32, r: Rect, name: &str, v: &mut f64, range: Range) -> egui::Response {
     let key = ui.scope_id().with(("spin", name));
+    crate::win::mark(ui.ctx(), &format!("spin/{name}"), r);
     let id = key.with("edit");
     let mut st: SpinState = ui.data(|d| d.get_temp(key)).unwrap_or_default();
     let mut resp = ui.interact(r, key, Sense::click()).on_hover_cursor(CursorIcon::Text);
     let focused = ui.memory(|x| x.has_focus(id));
-    frame(ui, l, r, focused || resp.has_focus());
+    field_at(ui, tk, r, focused || resp.has_focus());
 
     // The buttons.
-    let (x, h) = (r.right() - 19.0, r.height() - 6.0);
-    let mid = r.top() + 3.0 + (h / 2.0).floor();
-    let up = Rect::from_min_max(Pos2::new(x, r.top() + 3.0), Pos2::new(x + 18.0, mid));
-    let down = Rect::from_min_max(Pos2::new(x, mid), Pos2::new(x + 18.0, r.bottom() - 3.0));
+    let x = r.right() - STEP_W - 2.0;
+    let up = Rect::from_min_max(Pos2::new(x, r.top() + 2.0), Pos2::new(x + STEP_W, r.center().y));
+    let down = Rect::from_min_max(Pos2::new(x, r.center().y), Pos2::new(x + STEP_W, r.bottom() - 2.0));
     let now = ui.input(|i| i.time);
     let mut steps = 0.0;
     let mut held = None;
@@ -352,7 +568,11 @@ pub(crate) fn spin_at(ui: &mut Ui, l: &Look, m: &Metrics, r: Rect, name: &str, v
             };
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
         }
-        step_button(ui, l, b, is_up, on);
+        if on || br.hovered() {
+            ui.painter().rect_filled(b, R_SM, if on { tk.pressed } else { tk.hover });
+        }
+        let nudge = if is_up { 1.0 } else { -1.0 };
+        chevron(ui.painter(), b.center() + Vec2::new(0.0, nudge), 7.0, if is_up { 0.5 } else { 0.0 }, tk.fg_dim);
     }
     st.held = held;
 
@@ -393,12 +613,13 @@ pub(crate) fn spin_at(ui: &mut Ui, l: &Look, m: &Metrics, r: Rect, name: &str, v
     }
     let shown = range.text(*v);
     let mut text = st.typed.clone().unwrap_or_else(|| shown.clone());
-    let area = Rect::from_min_max(Pos2::new(r.left() + 2.0, r.top()), Pos2::new(x, r.bottom()));
-    let f = reg(m.px);
+    let area = Rect::from_min_max(Pos2::new(r.left() + 11.0, r.top()), Pos2::new(x, r.bottom()));
+    let f = reg(px);
     let width = (adv(ui, &text, &f).ceil() + 1.0).min(area.width());
-    let row = qt_fm_row(ui, area, &f);
+    let row = edit_row(ui, area, &f);
     let row = Rect::from_min_size(row.min, Vec2::new(width, row.height()));
-    let edit = line_edit_text(ui, row, &mut text, id, "", m.px, l.input_fg, l.input_fg, false);
+    let edit = line_edit_text(ui, row, &mut text, id, "", px, tk.fg, tk.fg, false);
+    plain_keys(ui, &edit);
     if edit.changed() {
         match range.read(&text) {
             Some(value) => {
@@ -412,7 +633,7 @@ pub(crate) fn spin_at(ui: &mut Ui, l: &Look, m: &Metrics, r: Rect, name: &str, v
     }
     let end = area.left() + adv(ui, &text, &f);
     let clip = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
-    qt_text(ui, &clip, end, area, Align::Min, range.suffix, f, l.input_fg);
+    qt_text(ui, &clip, end, area, Align::Min, range.suffix, f, tk.fg_dim);
     // After the text field: it lets go of the keyboard when the pointer
     // presses anything else.
     if resp.clicked() || steps != 0.0 || pressed {
@@ -435,28 +656,4 @@ fn select_all(ui: &Ui, id: Id, text: &str) {
     let mut st = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
     st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()))));
     st.store(ui.ctx(), id);
-}
-
-/// One of a spin box's buttons: raised, with a 5 px wide arrow.
-fn step_button(ui: &Ui, l: &Look, b: Rect, up: bool, pressed: bool) {
-    let c = Color32::from_gray;
-    let (light, inner, outer) = if l.dark { (c(0x45), c(0x28), c(0x14)) } else { (c(0xFF), c(0xAA), c(0x55)) };
-    let (light, inner) = if pressed { (inner, light) } else { (light, inner) };
-    let p = ui.painter();
-    let px = |x0: f32, y0: f32, x1: f32, y1: f32, c: Color32| {
-        p.rect_filled(Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)), 0.0, c);
-    };
-    let (x, t, e) = (b.left(), b.top(), b.bottom());
-    px(x, e - 1.0, x + 18.0, e, outer);
-    px(x + 17.0, t, x + 18.0, e, outer);
-    px(x + 1.0, e - 2.0, x + 17.0, e - 1.0, inner);
-    px(x + 16.0, t + 1.0, x + 17.0, e - 1.0, inner);
-    px(x + 1.0, t + 1.0, x + 16.0, t + 2.0, light);
-    px(x + 1.0, t + 1.0, x + 2.0, e - 2.0, light);
-    let y = t + ((b.height() - 5.0) / 2.0).floor();
-    for i in 0..3 {
-        let n = i as f32;
-        let row = if up { y + n } else { y + 1.0 + (2.0 - n) };
-        px(x + 8.0 - n, row, x + 9.0 + n, row + 1.0, l.input_fg);
-    }
 }

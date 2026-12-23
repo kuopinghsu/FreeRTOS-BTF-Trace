@@ -1,11 +1,9 @@
 //! The Analysis Findings window (`stats._AnalysisFindingsDialog`): a triage
 //! queue of the findings on the left, the selected one on the right. What it
 //! asks the app to do is in [`AnEvent`]; `analysis_host.rs` does it.
-//!
-//! Sizes are Qt's, measured with `tools/analysis_render.py` at 960 × 600.
-use crate::compare_dialog::{qt_fm, qt_line_h, qt_text};
-use crate::notebook_dialog::{adv, bld, check_box_at, qinput_dialog, qt_scroll_bars, qt_scroll_style, reg, semi, text_at, TITLE_H};
-use crate::theme::Tokens;
+use crate::compare_dialog::{qt_line_h, qt_text};
+use crate::notebook_dialog::{adv, bld, btn_w, check_box_at, chevron, combo_w, menu_btn_at, qbtn_at, qinput_dialog, qprimary_at, qt_scroll_bars, qt_scroll_style, reg, semi, text_at, TITLE_H};
+use crate::theme::{control_h, readable_on, row_h, text_on, Tokens, R_LG, R_MD, R_SM};
 use btf_core::analysis::{self as an, Filter, Queue, Row, Sort, Triage};
 use btf_core::stats::ux::UxEvent;
 use egui::{Align, Color32, FontId, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
@@ -80,7 +78,10 @@ pub struct AnalysisDialog {
 }
 
 const QUEUES: [(Queue, &str); 3] = [(Queue::Open, "Open"), (Queue::Done, "Done"), (Queue::Dismissed, "Dismissed")];
-const BTN_H: f32 = 32.0;
+/// Around the content.
+const PAD: f32 = 16.0;
+/// Between the list and the details.
+const SPLIT: f32 = 14.0;
 
 fn s<'a>(f: &'a Value, k: &str) -> &'a str {
     f[k].as_str().unwrap_or("").trim()
@@ -90,43 +91,23 @@ fn title_of(f: &Value) -> &str {
     [s(f, "observation"), s(f, "title")].into_iter().find(|t| !t.is_empty()).unwrap_or("Finding")
 }
 
-/// The window's own colours (`_palette`, `_ci_chrome_colors`).
+/// The window's own colours.
 struct Pal {
     muted: Color32,
     ink: Color32,
     border: Color32,
-    err: Color32,
-    warn: Color32,
     ok: Color32,
-    combo_bg: Color32,
-    combo_text: Color32,
-    combo_border: Color32,
-    menu_bg: Color32,
-    list: Color32,
 }
 
-fn pal(dark: bool) -> Pal {
-    let h = |c: u32| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
-    let c = if dark {
-        [0x9a9a9a, 0xc5d0dc, 0x3a4658, 0xe74c3c, 0xe67e22, 0x7dcea0, 0x2D2D2D, 0xD4D4D4, 0x555555, 0x252526, 0x121212]
-    } else {
-        [0x555555, 0x1E1E1E, 0xC0C0C0, 0xc0392b, 0x9a4d00, 0x166534, 0xFFFFFF, 0x1E1E1E, 0xAAAAAA, 0xFFFFFF, 0xFFFFFF]
-    };
-    let [muted, ink, border, err, warn, ok, combo_bg, combo_text, combo_border, menu_bg, list] = c.map(h);
-    Pal { muted, ink, border, err, warn, ok, combo_bg, combo_text, combo_border, menu_bg, list }
-}
-
-/// `rgba(127, 127, 127, a)`
-fn grey(a: f32) -> Color32 {
-    Color32::from_rgba_unmultiplied(127, 127, 127, (a * 255.0).round() as u8)
+fn pal(tk: &Tokens) -> Pal {
+    Pal { muted: tk.fg_dim, ink: tk.fg, border: tk.sep, ok: readable_on(tk.win_base, tk.sem_ok, 4.5) }
 }
 
 struct Look<'a> {
     tk: &'a Tokens,
     p: Pal,
-    /// Text size of the window, and of its filter row.
+    /// Text size of the window.
     base: f32,
-    small: f32,
     hold: String,
 }
 
@@ -306,29 +287,22 @@ impl AnalysisDialog {
 
     // ------------------------------------------------------------ window
 
-    pub fn show(&mut self, ctx: &egui::Context, tk: &Tokens, base: f32, ui_pt: f32, ai_enabled: bool, t: &mut Triage) -> Vec<AnEvent> {
+    pub fn show(&mut self, ctx: &egui::Context, tk: &Tokens, base: f32, ai_enabled: bool, t: &mut Triage) -> Vec<AnEvent> {
         let mut ev = vec![];
-        let lk = Look { tk, p: pal(tk.dark), base, small: (12.0 * ui_pt / 8.0).round().max(10.0), hold: self.test_menu.clone() };
+        let lk = Look { tk, p: pal(tk), base, hold: self.test_menu.clone() };
         let mut open = true;
-        let client = Vec2::new(960.0, 600.0);
+        let client = Vec2::new(1080.0, 700.0);
         // The title bar's height is only known once it was drawn: `title_fix`.
-        let size = client + Vec2::new(2.0, TITLE_H + self.title_fix + 1.0);
+        let size = client + Vec2::new(2.0, TITLE_H + self.title_fix + 2.0);
         let id = egui::Id::unique("analysis_findings_dialog");
         crate::win::activate(ctx, egui::Order::Middle, id, false);
         let esc = matches!(self.prompt, Prompt::None) && crate::win::esc(ctx, id);
-        let mut win = egui::Window::new(format!("Analysis Findings{}", self.data.scope_title))
-            .id(id)
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .fade_in(false)
-            .fade_out(false)
-            .frame(egui::Frame::window(&ctx.global_style()).fill(tk.win_bg).inner_margin(0))
-            .default_size(size)
-            .min_size(Vec2::new(900.0, 480.0).min(ctx.content_rect().size() - Vec2::new(40.0, 60.0)));
+        let title = format!("Analysis Findings{}", self.data.scope_title);
+        let mut win = crate::win::framed(ctx, id, &title, tk.win_bg)
+            .default_size(crate::win::fit(ctx, size))
+            .min_size(crate::win::fit(ctx, Vec2::new(900.0, 480.0)));
         if self.reposition {
-            let sr = ctx.content_rect();
-            let sz = Vec2::new(size.x.min(sr.width() - 40.0), size.y.min(sr.height() - 60.0));
+            let sz = crate::win::fit(ctx, size);
             let o = crate::win::opening(ctx, egui::Order::Middle, id, "Analysis Findings", None, sz);
             self.title_checked |= o.resized || sz.y < size.y;
             win = o.apply(win);
@@ -337,13 +311,8 @@ impl AnalysisDialog {
         }
         let mut client_h = None;
         let shown = win.show(ctx, |ui| {
-            let top = ui.max_rect().top();
-            let pad = top.ceil() - top;
-            if pad > 0.01 {
-                ui.add_space(pad);
-            }
-            let full = ui.max_rect();
-            let c = Rect::from_min_max(Pos2::new(full.left().round(), full.top() + pad), full.max);
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let c = crate::win::title(ui, &title, &mut open);
             client_h = Some(c.height());
             if std::env::var_os("BTF_VIEWER_TEST_ANALYSIS").is_some() {
                 eprintln!("ANALYSIS_RECT {} {} {} {}", c.left(), c.top(), c.width(), c.height());
@@ -424,76 +393,89 @@ impl AnalysisDialog {
     // ------------------------------------------------------------ content
 
     fn content(&mut self, ui: &mut Ui, lk: &Look, c: Rect, ai_enabled: bool, t: &mut Triage, ev: &mut Vec<AnEvent>) {
-        let (x0, x1) = (c.left() + 16.0, c.right() - 16.0);
-        let line = |ui: &Ui, y: f32| ui.painter().rect_filled(Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + 1.0)), 0.0, lk.p.border);
+        let (x0, x1) = (c.left() + PAD, c.right() - PAD);
         let lh = qt_line_h(ui, lk.base);
+        let btn = control_h(lk.base);
 
-        // Context chips, then "Recalculate with current context".
-        let mut y = c.top() + 16.0;
-        let mut x = x0;
-        let h = lh + if self.stale { 6.0 } else { 4.0 };
-        for text in self.data.context.lines() {
-            let w = adv(ui, &text, &reg(lk.base)).ceil() + 16.0;
-            let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h));
-            ui.painter().rect_filled(r, 4.0, grey(0.12));
-            qt_text(ui, ui.painter(), r.center().x, r, Align::Center, &text, reg(lk.base), lk.p.muted);
+        // The queues, then what the findings are of.
+        let mut y = c.top() + 14.0;
+        let names: Vec<String> = QUEUES.iter().enumerate().map(|(i, q)| format!("{}  {}", q.1, self.counts[i])).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let bar = Rect::from_min_size(Pos2::new(x0, y), Vec2::new(crate::form::segmented_w(ui, lk.base, &names), btn));
+        let now = QUEUES.iter().position(|q| q.0 == self.queue).unwrap_or(0);
+        let each = bar.width() / 3.0;
+        for (i, (_, name)) in QUEUES.into_iter().enumerate() {
+            mark(ui, &format!("queue:{name}"), Rect::from_min_size(bar.min + Vec2::new(i as f32 * each, 0.0), Vec2::new(each, btn)));
+        }
+        let id = ui.scope_id().with("an_queue");
+        if let Some(i) = crate::form::segmented_at(ui, lk.tk, lk.base, bar, &names, now, id) {
+            self.queue = QUEUES[i].0;
+            self.rebuild(t);
+        }
+        let mut x = bar.right() + 14.0;
+        let small = (lk.base * 0.9).round();
+        let mut left: Vec<String> = self.data.context.lines();
+        let more = adv(ui, "…", &reg(small)).ceil() + 18.0;
+        while !left.is_empty() {
+            let mut text = left.remove(0);
+            let mut w = adv(ui, &text, &reg(small)).ceil() + 18.0;
+            // "…" stands for those there is no room for.
+            let mut hidden = String::new();
+            if x + w + if left.is_empty() { 0.0 } else { more + 6.0 } > x1 {
+                left.insert(0, text);
+                hidden = left.join("\n");
+                left.clear();
+                (text, w) = ("…".into(), more);
+            }
+            let r = Rect::from_center_size(Pos2::new(x + w / 2.0, bar.center().y), Vec2::new(w, lh + 6.0));
+            if !hidden.is_empty() {
+                crate::win::mark(ui.ctx(), "context/more", r);
+                ui.interact(r, ui.scope_id().with("an_context_more"), Sense::hover()).on_hover_text(hidden);
+            }
+            ui.painter().rect_filled(r, r.height() / 2.0, lk.tk.view_alt);
+            qt_text(ui, ui.painter(), r.center().x, r, Align::Center, &text, reg(small), lk.p.muted);
             x = r.right() + 6.0;
         }
+        y += btn + 12.0;
         if self.stale {
-            let text = "Recalculate with current context";
-            let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(adv(ui, text, &reg(lk.base)).ceil() + 18.0, h));
-            let resp = ui.interact(r, ui.scope_id().with("an_recalc"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-            let fill = if resp.hovered() { Color32::from_rgba_unmultiplied(200, 122, 18, 36) } else { Color32::TRANSPARENT };
-            ui.painter().rect(r.shrink(0.5), 3.5, fill, Stroke::new(1.0, lk.p.warn), StrokeKind::Middle);
-            qt_text(ui, ui.painter(), r.center().x, r, Align::Center, text, reg(lk.base), lk.p.warn);
-            mark(ui, "recalc", r);
-            if resp.clicked() {
-                ev.push(AnEvent::Recalculate);
-            }
+            y += self.stale_note(ui, lk, Rect::from_min_size(Pos2::new(x0, y), Vec2::new(x1 - x0, btn + 14.0)), ev) + 10.0;
         }
-        y += h + 13.0;
-        line(ui, y - 0.0);
-        y += 8.0 + 0.0;
 
-        // Queues.
-        let mut x = x0;
-        let h = lh + 10.0;
-        for (i, (q, name)) in QUEUES.into_iter().enumerate() {
-            let text = format!("{name} ({})", self.counts[i]);
-            let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(adv(ui, &text, &reg(lk.base)).ceil() + 22.0, h));
-            let resp = ui.interact(r, ui.scope_id().with(("an_queue", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-            let on = self.queue == q;
-            let (edge, fill) = if on { (lk.p.ink, grey(0.16)) } else { (lk.p.border, Color32::TRANSPARENT) };
-            ui.painter().rect(r.shrink(0.5), 8.5, fill, Stroke::new(1.0, edge), StrokeKind::Middle);
-            let col = if on || resp.hovered() { lk.p.ink } else { lk.p.muted };
-            qt_text(ui, ui.painter(), r.center().x, r, Align::Center, &text, reg(lk.base), col);
-            mark(ui, &format!("queue:{name}"), r);
-            if resp.clicked() && !on {
-                self.queue = q;
-                self.rebuild(t);
-            }
-            x = r.right() + 6.0;
-        }
-        y += h + 11.0;
-
-        self.filters(ui, lk, Pos2::new(x0, y), t);
-        y += 34.0;
+        y += self.filters(ui, lk, Rect::from_min_size(Pos2::new(x0, y), Vec2::new(x1 - x0, btn)), t) + 12.0;
 
         // Footer.
-        let foot = c.bottom() - 16.0 - BTN_H;
-        self.footer(ui, lk, Rect::from_min_max(Pos2::new(x0, foot), Pos2::new(x1, foot + BTN_H)), ai_enabled, ev);
-        line(ui, foot - 8.0);
+        let foot = c.bottom() - 14.0 - btn;
+        self.footer(ui, lk, Rect::from_min_max(Pos2::new(x0, foot), Pos2::new(x1, foot + btn)), ai_enabled, ev);
+        ui.painter().hline(c.x_range(), foot - 13.5, Stroke::new(1.0, lk.p.border));
 
         // List | details.
-        let work = Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, (foot - 15.0).max(y + 60.0)));
-        let left = self.divider(ui, work, ev);
+        let work = Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, (foot - 26.0).max(y + 60.0)));
+        let left = self.divider(ui, lk, work, ev);
         let list = Rect::from_min_max(work.min, Pos2::new(work.left() + left, work.bottom()));
-        let detail = Rect::from_min_max(Pos2::new(list.right() + 8.0, work.top()), work.max);
+        let detail = Rect::from_min_max(Pos2::new(list.right() + SPLIT, work.top()), work.max);
         self.list(ui, lk, list, t);
         self.detail(ui, lk, detail, t, ev);
     }
 
-    fn filters(&mut self, ui: &mut Ui, lk: &Look, at: Pos2, t: &Triage) {
+    /// "The scope changed", with the button that computes the findings again; its height.
+    fn stale_note(&mut self, ui: &mut Ui, lk: &Look, r: Rect, ev: &mut Vec<AnEvent>) -> f32 {
+        let tk = lk.tk;
+        let fill = tk.wash(tk.sem_warn);
+        ui.painter().rect(r, R_MD, fill, Stroke::new(1.0, tk.wash_border(tk.sem_warn)), StrokeKind::Inside);
+        let text = "Recalculate with current context";
+        let b = Rect::from_min_max(Pos2::new(r.right() - 7.0 - btn_w(ui, lk.base, text), r.top() + 7.0), r.max - Vec2::splat(7.0));
+        let said = crate::compare_dialog::elide_f(ui, "The scope or the filters changed since these findings were computed.", reg(lk.base), b.left() - r.left() - 26.0);
+        text_at(ui, r.with_min_x(r.left() + 14.0), &said, reg(lk.base), readable_on(fill, tk.fg, 4.5));
+        mark(ui, "recalc", b);
+        let id = ui.scope_id().with("an_recalc");
+        if qbtn_at(ui, tk, lk.base, b, text, true, id).clicked() {
+            ev.push(AnEvent::Recalculate);
+        }
+        r.height()
+    }
+
+    /// The filters in rows as wide as `at`; the height they take.
+    fn filters(&mut self, ui: &mut Ui, lk: &Look, at: Rect, t: &Triage) -> f32 {
         let cats = an::categories(&self.data.findings);
         let title = |c: &&str| {
             let mut ch = c.chars();
@@ -506,19 +488,27 @@ impl AnalysisDialog {
         };
         let named = |items: &[(&'static str, &str)]| all(items.iter().map(|(k, l)| (*k, l.to_string())).collect());
         let menus = [
-            ("Severity", 108.0, named(&[("error", "Critical"), ("warning", "Warning"), ("info", "Info")])),
-            ("Evidence", 108.0, named(&[("direct", "Direct"), ("derived", "Derived"), ("estimated", "Estimated")])),
-            ("Category", 108.0, all(cats.iter().map(|c| (*c, title(c))).collect())),
-            ("Sort", 136.0, Sort::ALL.iter().map(|s| ("", s.label().to_string())).collect()),
+            ("Severity", named(&[("error", "Critical"), ("warning", "Warning"), ("info", "Info")])),
+            ("Evidence", named(&[("direct", "Direct"), ("derived", "Derived"), ("estimated", "Estimated")])),
+            ("Category", all(cats.iter().map(|c| (*c, title(c))).collect())),
+            ("Sort", Sort::ALL.iter().map(|s| ("", s.label().to_string())).collect()),
         ];
-        let mut x = at.x;
+        let (mut x, mut y, h) = (at.left(), at.top(), at.height());
         let mut changed = false;
-        for (i, (label, w, items)) in menus.into_iter().enumerate() {
-            let lw = adv(ui, label, &reg(lk.small)).ceil() + 6.0;
-            text_at(ui, Rect::from_min_size(at + Vec2::new(x - at.x, 3.0), Vec2::new(lw, 15.0)), label, reg(lk.small), lk.p.muted);
-            x += lw + 8.0;
-            let r = Rect::from_min_size(Pos2::new(x, at.y), Vec2::new(w, 22.0));
-            let names: Vec<&str> = items.iter().map(|i| i.1.as_str()).collect();
+        let mut place = |w: f32| {
+            if x + w > at.right() && x > at.left() {
+                (x, y) = (at.left(), y + h + 8.0);
+            }
+            let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h));
+            x = r.right() + 16.0;
+            r
+        };
+        for (i, (label, items)) in menus.into_iter().enumerate() {
+            let names: Vec<String> = items.iter().map(|i| i.1.clone()).collect();
+            let lw = adv(ui, label, &reg(lk.base)).ceil() + 8.0;
+            let all = place(lw + combo_w(ui, lk.base, &names));
+            text_at(ui, all, label, reg(lk.base), lk.p.muted);
+            let r = all.with_min_x(all.left() + lw);
             let now = match i {
                 0 => &self.filter.severity,
                 1 => &self.filter.evidence,
@@ -526,7 +516,7 @@ impl AnalysisDialog {
                 _ => "",
             };
             let sel = if i == 3 { Sort::ALL.iter().position(|s| *s == self.sort) } else { items.iter().position(|(k, _)| *k == now) };
-            if let Some(n) = combo(ui, lk, r, &names, sel.unwrap_or(0), label) {
+            if let Some(n) = combo(ui, lk, r, &names, sel, label) {
                 let key = items[n].0.to_string();
                 match i {
                     0 => self.filter.severity = key,
@@ -537,14 +527,12 @@ impl AnalysisDialog {
                 changed = true;
             }
             mark(ui, label, r);
-            x = r.right() + 8.0;
         }
-        x -= 2.0;
         let text = "Group incidents";
-        let r = Rect::from_min_size(Pos2::new(x, at.y + 2.0), Vec2::new(adv(ui, text, &reg(lk.base)).ceil() + 20.0, 18.0));
+        let r = place(adv(ui, text, &reg(lk.base)).ceil() + 28.0);
         let resp = ui.interact(r, ui.scope_id().with("an_group"), Sense::click());
-        check_box_at(ui, lk.tk, r.min, self.group);
-        text_at(ui, r.with_min_x(r.left() + 20.0), text, reg(lk.base), lk.p.muted);
+        check_box_at(ui, lk.tk, Pos2::new(r.left(), (r.center().y - 9.0).round()), self.group);
+        text_at(ui, r.with_min_x(r.left() + 26.0), text, reg(lk.base), lk.p.ink);
         mark(ui, "group", r);
         if resp.clicked() {
             self.group = !self.group;
@@ -553,29 +541,30 @@ impl AnalysisDialog {
         if changed {
             self.rebuild(t);
         }
+        r.bottom() - at.top()
     }
 
     /// The divider between the list and the details; returns the list's width.
-    fn divider(&mut self, ui: &mut Ui, work: Rect, ev: &mut Vec<AnEvent>) -> f32 {
-        let total = work.width() - 8.0;
+    fn divider(&mut self, ui: &mut Ui, lk: &Look, work: Rect, ev: &mut Vec<AnEvent>) -> f32 {
+        let total = work.width() - SPLIT;
         let fit = |l: f32| l.min(total - 200.0).max(160.0);
         let mut left = match self.left {
             // A larger window gives the list two fifths of what it gains.
             Some((l, of)) => fit(l + (total - of) * 0.4),
             None => {
-                let (a, b) = self.split.filter(|s| s.0 + s.1 > 0.0).unwrap_or((360.0, 560.0));
+                let (a, b) = self.split.filter(|s| s.0 + s.1 > 0.0).unwrap_or((400.0, 600.0));
                 fit((total * a / (a + b)).floor())
             }
         };
-        let r = Rect::from_min_size(Pos2::new(work.left() + left, work.top()), Vec2::new(8.0, work.height()));
+        let r = Rect::from_min_size(Pos2::new(work.left() + left, work.top()), Vec2::new(SPLIT, work.height()));
         let resp = ui.interact(r, ui.scope_id().with("an_split"), Sense::drag()).on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal);
         if resp.hovered() || resp.dragged() {
-            let bar = Rect::from_center_size(r.center(), Vec2::new(2.0, r.height()));
-            ui.painter().rect_filled(bar, 0.0, Color32::from_rgba_unmultiplied(0x4C, 0x8B, 0xF5, 150));
+            let bar = Rect::from_center_size(r.center(), Vec2::new(3.0, 40.0));
+            ui.painter().rect_filled(bar, 1.5, lk.tk.accent_ui);
         }
         if resp.dragged() {
             if let Some(p) = resp.interact_pointer_pos() {
-                left = fit((p.x - work.left() - 4.0).round());
+                left = fit((p.x - work.left() - SPLIT / 2.0).round());
             }
         }
         if resp.drag_stopped() {
@@ -590,10 +579,10 @@ impl AnalysisDialog {
 
     fn list(&mut self, ui: &mut Ui, lk: &Look, r: Rect, t: &Triage) {
         let p = &lk.p;
-        ui.painter().rect(r.shrink(0.5), 5.5, p.list, Stroke::new(1.0, lk.tk.control_border), StrokeKind::Middle);
+        ui.painter().rect(r, R_LG, lk.tk.win_base, Stroke::new(1.0, lk.tk.sep), StrokeKind::Inside);
         let mut lu = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink(5.0)).layout(Layout::top_down(Align::Min)));
         qt_scroll_style(&mut lu, lk.tk);
-        let fm_h = qt_fm(&lu, &reg(lk.base)).1;
+        let fm_h = qt_line_h(&lu, lk.base);
         let to_cur = std::mem::take(&mut self.scroll_to_cur);
         let mut clicked = None;
         let out = egui::ScrollArea::vertical().id_salt("an_list").auto_shrink(false).show(&mut lu, |ui| {
@@ -605,8 +594,8 @@ impl AnalysisDialog {
             }
             for (i, row) in self.rows.iter().enumerate() {
                 let h = match row {
-                    Row::Header { .. } => fm_h + 16.0,
-                    Row::Finding { card, .. } => fm_h * if meta(card, t).is_empty() { 1.0 } else { 2.0 } + 14.0,
+                    Row::Header { .. } => fm_h + 14.0,
+                    Row::Finding { card, .. } => fm_h * if meta(card, t).is_empty() { 1.0 } else { 2.0 } + 16.0,
                 };
                 // Every item has 2 px of space around it.
                 let (cell, _) = ui.allocate_exact_size(Vec2::new(w + 4.0, h + 4.0), Sense::hover());
@@ -619,22 +608,25 @@ impl AnalysisDialog {
                 }
                 let resp = ui.interact(item, ui.scope_id().with(("an_row", i)), Sense::click());
                 if i == self.cur {
-                    ui.painter().rect_filled(item, 4.0, Color32::from_rgba_unmultiplied(52, 152, 219, 41));
+                    ui.painter().rect_filled(item, R_MD, lk.tk.selected);
                 } else if resp.hovered() {
-                    ui.painter().rect_filled(item, 4.0, grey(0.10));
+                    ui.painter().rect_filled(item, R_MD, lk.tk.hover);
                 }
                 let r = item.shrink2(Vec2::new(6.0, 2.0));
                 match row {
                     Row::Header { id, label, count } => {
-                        ui.painter().rect(r.shrink(0.5), 5.5, grey(0.10), Stroke::new(1.0, grey(0.28)), StrokeKind::Middle);
-                        let mark_s = if self.collapsed.contains(id) { "▸" } else { "▾" };
-                        text_at(ui, r.with_min_x(r.left() + 11.0), mark_s, semi(lk.base), p.ink);
-                        text_at(ui, r.with_min_x(r.left() + 27.0), label, semi(lk.base), p.ink);
-                        qt_text(ui, ui.painter(), r.right() - 11.0, r, Align::Max, &format!("{count} related"), reg(lk.base), p.muted);
+                        let open = !self.collapsed.contains(id);
+                        chevron(ui.painter(), Pos2::new(r.left() + 6.0, r.center().y), 9.0, if open { 0.0 } else { 0.75 }, p.muted);
+                        let ink = if i == self.cur { lk.tk.on_selected } else { p.ink };
+                        let more = format!("{count} related");
+                        let room = r.width() - 24.0 - adv(ui, &more, &reg(lk.base)) - 14.0;
+                        let label = crate::compare_dialog::elide_f(ui, label, bld(lk.base), room.max(1.0));
+                        text_at(ui, r.with_min_x(r.left() + 20.0), &label, bld(lk.base), ink);
+                        qt_text(ui, ui.painter(), r.right() - 4.0, r, Align::Max, &more, reg(lk.base), if i == self.cur { ink } else { p.muted });
                         mark(ui, id, item);
                     }
                     Row::Finding { card, incident } => {
-                        self.finding_row(ui, lk, r, card, !incident.is_empty(), t);
+                        self.finding_row(ui, lk, r, card, !incident.is_empty(), i == self.cur, t);
                         mark(ui, s(card, "id"), item);
                     }
                 }
@@ -655,28 +647,23 @@ impl AnalysisDialog {
         }
     }
 
-    fn finding_row(&self, ui: &Ui, lk: &Look, r: Rect, card: &Value, in_group: bool, t: &Triage) {
+    #[allow(clippy::too_many_arguments)]
+    fn finding_row(&self, ui: &Ui, lk: &Look, r: Rect, card: &Value, in_group: bool, chosen: bool, t: &Triage) {
         let p = &lk.p;
         let ok = s(card, "id") == "load_balance_ok";
-        let (badge, stripe) = match s(card, "severity") {
-            "error" => ("✕", p.err),
-            "warning" => ("⚠", p.warn),
-            _ if ok => ("↓", p.ok),
-            _ => ("○", Color32::TRANSPARENT),
-        };
-        let x = r.left() + if in_group { 20.0 } else { 6.0 };
-        let (top, h) = (r.top() + 4.0, r.height() - 8.0);
-        ui.painter().rect_filled(Rect::from_min_size(Pos2::new(x, top), Vec2::new(2.0, h)), 0.0, stripe);
-        // Qt cuts a long title at the edge of its label.
-        let text = Rect::from_min_max(Pos2::new(x + 10.0, top + 1.0), Pos2::new(r.right() - 4.0, top + h - 1.0));
-        let pa = ui.painter().with_clip_rect(text.expand2(Vec2::new(0.0, 4.0)).intersect(ui.clip_rect()));
+        let (badge, c) = severity(card, lk);
+        let x = r.left() + if in_group { 14.0 } else { 0.0 };
+        let text = Rect::from_min_max(Pos2::new(x + 30.0, r.top() + 4.0), Pos2::new(r.right() - 4.0, r.bottom() - 4.0));
         let meta = meta(card, t);
-        let line_h = if meta.is_empty() { text.height() } else { (text.height() - 2.0) / 2.0 };
-        let line = |i: f32| Rect::from_min_size(text.min + Vec2::new(0.0, i * (line_h + 2.0)), Vec2::new(text.width(), line_h));
-        let head = format!("{badge}  {}{}", self.prefix(card, " "), title_of(card));
-        qt_text(ui, &pa, text.left(), line(0.0), Align::Min, &head, semi(lk.base), if ok { p.ok } else { p.ink });
+        let line_h = if meta.is_empty() { text.height() } else { text.height() / 2.0 };
+        let line = |i: f32| Rect::from_min_size(text.min + Vec2::new(0.0, i * line_h), Vec2::new(text.width(), line_h));
+        pill(ui, Pos2::new(x + 13.0, line(0.0).center().y), badge, c);
+        let (ink, dim) = if chosen { (lk.tk.on_selected, crate::theme::mix(lk.tk.selected, lk.tk.on_selected, 0.75)) } else { (if ok { p.ok } else { p.ink }, p.muted) };
+        let fit = |s: &str, f: FontId| crate::compare_dialog::elide_f(ui, s, f, text.width().max(1.0));
+        let head = fit(&format!("{}{}", self.prefix(card, " "), title_of(card)), semi(lk.base));
+        qt_text(ui, ui.painter(), text.left(), line(0.0), Align::Min, &head, semi(lk.base), ink);
         if !meta.is_empty() {
-            qt_text(ui, &pa, text.left(), line(1.0), Align::Min, &meta, reg(lk.base), p.muted);
+            qt_text(ui, ui.painter(), text.left(), line(1.0), Align::Min, &fit(&meta, reg(lk.base)), reg(lk.base), dim);
         }
     }
 
@@ -704,6 +691,7 @@ impl AnalysisDialog {
         let ok = id == "load_balance_ok";
         let ink = if ok { p.ok } else { p.ink };
         let done = t.is_done(&id);
+        let btn = control_h(lk.base);
         let why = t.dismissed.get(&id).cloned();
         let mut hit = "";
         let out = egui::ScrollArea::both().id_salt("an_detail").auto_shrink(false).show(&mut du, |ui| {
@@ -730,23 +718,22 @@ impl AnalysisDialog {
             let x = ui.cursor().left() + 2.0;
             let text = |ui: &mut Ui, s: &str, f: FontId, c: Color32| {
                 para(ui, x, w, s, f, c);
-                ui.add_space(8.0);
+                ui.add_space(10.0);
             };
             let rule = |ui: &mut Ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::new(w + 4.0, 1.0), Sense::hover());
                 ui.painter().rect_filled(r.shrink2(Vec2::new(2.0, 0.0)), 0.0, p.border);
-                ui.add_space(8.0);
+                ui.add_space(12.0);
             };
-            text(ui, &format!("{}{}", self.prefix(&card, "  "), title_of(&card)), bld(lk.base), ink);
+            text(ui, &format!("{}{}", self.prefix(&card, "  "), title_of(&card)), bld((lk.base * 1.15).round()), ink);
             let body = [s(&card, "why_it_matters"), s(&card, "text")].into_iter().find(|t| !t.is_empty());
             if let Some(b) = body {
                 text(ui, b, reg(lk.base), ink);
             }
-            let ask = if lk.tk.dark { Color32::from_rgb(0x8a, 0x8a, 0x8a) } else { p.muted };
             for (label, key, f, c) in [
                 ("Evidence strength: ", "evidence_strength_label", reg(lk.base), p.muted),
-                ("Evidence: ", "evidence_text", FontId::monospace(lk.base), p.muted),
-                ("Check next: ", "check_next", reg(lk.base), ask),
+                ("Evidence: ", "evidence_text", FontId::monospace((lk.base * 0.95).round()), p.muted),
+                ("Check next: ", "check_next", reg(lk.base), p.muted),
             ] {
                 if !s(&card, key).is_empty() {
                     text(ui, &format!("{label}{}", s(&card, key)), f, c);
@@ -757,12 +744,12 @@ impl AnalysisDialog {
             }
             rule(ui);
             para(ui, x, w, &hint, reg(lk.base), p.muted);
-            ui.add_space(5.0);
+            ui.add_space(10.0);
             let mut buttons = |ui: &mut Ui, items: &[(&'static str, bool, &str)]| {
-                let (r, _) = ui.allocate_exact_size(Vec2::new(w + 4.0, BTN_H), Sense::hover());
+                let (r, _) = ui.allocate_exact_size(Vec2::new(w + 4.0, btn), Sense::hover());
                 let mut x = r.left() + 2.0;
                 for (label, on, tip) in items {
-                    let b = Rect::from_min_size(Pos2::new(x, r.top()), Vec2::new(flat_w(ui, lk, label), BTN_H));
+                    let b = Rect::from_min_size(Pos2::new(x, r.top()), Vec2::new(flat_w(ui, lk, label), btn));
                     let resp = flat(ui, lk, b, label, *on);
                     let resp = if tip.is_empty() { resp } else { resp.on_hover_text(*tip) };
                     mark(ui, label, b);
@@ -773,9 +760,8 @@ impl AnalysisDialog {
                 }
             };
             buttons(ui, &scope);
-            ui.add_space(7.0);
+            ui.add_space(12.0);
             rule(ui);
-            ui.add_space(-1.0);
             buttons(ui, &triage);
         });
         qt_scroll_bars(&du, &out, lk.tk);
@@ -793,7 +779,7 @@ impl AnalysisDialog {
     // ------------------------------------------------------------ footer
 
     fn footer(&mut self, ui: &mut Ui, lk: &Look, r: Rect, ai_enabled: bool, ev: &mut Vec<AnEvent>) {
-        let at = |ui: &Ui, x: f32, s: &str| Rect::from_min_size(Pos2::new(x, r.top()), Vec2::new(flat_w(ui, lk, s), BTN_H));
+        let at = |ui: &Ui, x: f32, s: &str| Rect::from_min_size(Pos2::new(x, r.top()), Vec2::new(flat_w(ui, lk, s), r.height()));
         let ask = at(ui, r.left(), "Ask AI ▾");
         let tip = if ai_enabled { "Ask AI about findings" } else { "Enable AI Assistant in Settings → AI" };
         let resp = flat(ui, lk, ask, "Ask AI ▾", true);
@@ -801,10 +787,10 @@ impl AnalysisDialog {
         let mut picked: Option<(&'static str, &'static str)> = None;
         menu(&resp, lk, "Ask AI ▾", |ui| {
             let items = [("Query findings…", "findings"), ("Investigate…", "investigate"), ("Verify…", "verify"), ("Explain", ""), ("Auto investigate…", "auto_investigate")];
-            let w = items.iter().map(|i| adv(ui, i.0, &reg(lk.small))).fold(0.0, f32::max).ceil() + 12.0;
+            let w = items.iter().map(|i| adv(ui, i.0, &reg(lk.base))).fold(0.0, f32::max).ceil() + 40.0;
             for (label, template) in items {
                 let sub = template.is_empty();
-                let r = menu_item(ui, lk, label, true, false, w, sub);
+                let r = menu_item(ui, lk, label, true, w, sub);
                 mark(ui, label, r.rect);
                 if !sub {
                     if r.clicked() {
@@ -816,9 +802,9 @@ impl AnalysisDialog {
                 egui::containers::menu::SubMenu::new().show(ui, &r, |ui| {
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
                     let levels = [("Quick", "quick"), ("Technical", "technical"), ("Deep", "deep")];
-                    let w = levels.iter().map(|i| adv(ui, i.0, &reg(lk.small))).fold(0.0, f32::max).ceil() + 12.0;
+                    let w = levels.iter().map(|i| adv(ui, i.0, &reg(lk.base))).fold(0.0, f32::max).ceil() + 26.0;
                     for (label, level) in levels {
-                        let r = menu_item(ui, lk, label, true, false, w, false);
+                        let r = menu_item(ui, lk, label, true, w, false);
                         mark(ui, label, r.rect);
                         if r.clicked() {
                             picked = Some(("explain_finding", level));
@@ -842,10 +828,10 @@ impl AnalysisDialog {
         let mut picked = 0;
         menu(&resp, lk, "More ▾", |ui| {
             let items = ["Save recipe…", "Story…", "Save as text…", "Export Evidence Pack…"];
-            let w = items.iter().map(|i| adv(ui, i, &reg(lk.small))).fold(0.0, f32::max).ceil() + 12.0;
+            let w = items.iter().map(|i| adv(ui, i, &reg(lk.base))).fold(0.0, f32::max).ceil() + 26.0;
             for (i, label) in items.into_iter().enumerate() {
                 let on = i < 3 || !self.stale;
-                let r = menu_item(ui, lk, label, on, false, w, false);
+                let r = menu_item(ui, lk, label, on, w, false);
                 mark(ui, label, r.rect);
                 let r = match (i, on) {
                     (3, true) => r.on_hover_text("Export current Analysis Findings with the portable session and analysis context"),
@@ -878,6 +864,31 @@ impl AnalysisDialog {
             self.open = false;
         }
     }
+}
+
+/// The sign of how bad a finding is, and its colour.
+fn severity(card: &Value, lk: &Look) -> (&'static str, Color32) {
+    match s(card, "severity") {
+        "error" => ("!", lk.tk.sem_err),
+        "warning" => ("!", lk.tk.sem_warn),
+        _ if s(card, "id") == "load_balance_ok" => ("✓", lk.tk.sem_ok),
+        _ => ("i", lk.tk.accent_ui),
+    }
+}
+
+/// A round badge around `c`.
+fn pill(ui: &Ui, c: Pos2, sign: &str, fill: Color32) {
+    ui.painter().circle_filled(c, 8.0, fill);
+    let ink = Stroke::new(1.8, text_on(fill));
+    if sign == "✓" {
+        let tick = [Vec2::new(-3.4, 0.2), Vec2::new(-1.0, 2.6), Vec2::new(3.6, -2.4)].map(|v| c + v);
+        ui.painter().add(egui::Shape::line(tick.to_vec(), ink));
+        return;
+    }
+    // "!", or upside down "i".
+    let k = if sign == "!" { 1.0 } else { -1.0 };
+    ui.painter().line_segment([c + Vec2::new(0.0, -4.2 * k), c + Vec2::new(0.0, 0.9 * k)], ink);
+    ui.painter().circle_filled(c + Vec2::new(0.0, 3.8 * k), 1.1, ink.color);
 }
 
 /// `category · evidence strength · where it is in the triage`
@@ -948,39 +959,27 @@ fn para(ui: &mut Ui, x: f32, w: f32, text: &str, f: FontId, c: Color32) {
     egui::text_selection::LabelSelectionState::label_text_selection(ui, &resp, r.min - Vec2::new(0.0, dy), g, c, Stroke::NONE);
 }
 
-fn flat_font(lk: &Look, label: &str) -> FontId {
-    if label == "Open Statistics" { semi(lk.base) } else { reg(lk.base) }
-}
-
 fn flat_w(ui: &Ui, lk: &Look, label: &str) -> f32 {
-    // Qt leaves a menu button room for an arrow of its own.
-    let arrow = if label.ends_with('▾') { 9.0 } else { 0.0 };
-    adv(ui, label, &flat_font(lk, label)).ceil() + 26.0 + arrow
+    let menu = label.ends_with('▾');
+    adv(ui, label.trim_end_matches(" ▾"), &semi(lk.base)).ceil() + 28.0 + if menu { 16.0 } else { 0.0 }
 }
 
-/// A flat outlined button; "Open Statistics" is the blue one.
+/// A button; "Open Statistics" is the main one, and "▾" the arrow of a menu.
 fn flat(ui: &mut Ui, lk: &Look, r: Rect, label: &str, on: bool) -> egui::Response {
-    let resp = ui.interact(r, ui.scope_id().with(("an_btn", label)), if on { Sense::click() } else { Sense::hover() });
-    let blue = Color32::from_rgb(0x4a, 0x9e, 0xff);
-    let primary = label == "Open Statistics";
-    let fill = if resp.hovered() { grey(0.12) } else { Color32::TRANSPARENT };
-    ui.painter().rect(r.shrink(0.5), 5.5, fill, Stroke::new(1.0, if primary { blue } else { lk.p.border }), StrokeKind::Middle);
-    let c = match (on, primary) {
-        (false, _) => lk.p.muted,
-        (_, true) => blue,
-        _ => lk.p.ink,
+    let id = ui.scope_id().with(("an_btn", label));
+    let Some(name) = label.strip_suffix(" ▾") else {
+        return if label == "Open Statistics" { qprimary_at(ui, lk.tk, lk.base, r, label, on, id) } else { qbtn_at(ui, lk.tk, lk.base, r, label, on, id) };
     };
-    qt_text(ui, ui.painter(), r.center().x, r, Align::Center, label, flat_font(lk, label), c);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    menu_btn_at(ui, lk.tk, lk.base, r, name, on, id)
 }
 
-/// A menu below *resp* with the Inspector's pull-down look.
+/// A menu below *resp*.
 fn menu(resp: &egui::Response, lk: &Look, name: &str, add: impl FnOnce(&mut Ui)) {
     if !name.is_empty() && lk.hold == name {
         egui::Popup::open_id(&resp.ctx, egui::Popup::default_response_id(resp));
     }
-    let frame = egui::Frame::new().fill(lk.p.menu_bg).stroke(Stroke::new(1.0, lk.p.combo_border)).corner_radius(8).inner_margin(2);
-    egui::Popup::menu(resp).frame(frame).gap(0.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+    let frame = crate::notebook_dialog::menu_frame(&resp.ctx, lk.tk);
+    egui::Popup::menu(resp).frame(frame).gap(4.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         add(ui)
     });
@@ -988,64 +987,29 @@ fn menu(resp: &egui::Response, lk: &Look, name: &str, add: impl FnOnce(&mut Ui))
 
 /// The same look for a submenu, which takes it from its parent's style.
 fn menu_frame(ui: &mut Ui, lk: &Look) {
-    ui.spacing_mut().menu_margin = egui::Margin::same(2);
+    ui.spacing_mut().menu_margin = egui::Margin::same(5);
     let v = ui.visuals_mut();
-    v.window_fill = lk.p.menu_bg;
-    v.window_stroke = Stroke::new(1.0, lk.p.combo_border);
-    v.menu_corner_radius = 8.into();
-    v.popup_shadow = egui::Shadow::NONE;
+    v.window_fill = lk.tk.menu_bg;
+    v.window_stroke = Stroke::new(1.0, lk.tk.sep);
+    v.menu_corner_radius = R_LG.into();
 }
 
-fn menu_item(ui: &mut Ui, lk: &Look, text: &str, on: bool, cur: bool, w: f32, sub: bool) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), if on { Sense::click() } else { Sense::hover() });
-    let hot = on && (cur || resp.hovered());
-    if hot {
-        ui.painter().rect_filled(r, 4.0, lk.tk.accent);
+fn menu_item(ui: &mut Ui, lk: &Look, text: &str, on: bool, w: f32, sub: bool) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, row_h(lk.base) + 2.0), if on { Sense::click() } else { Sense::hover() });
+    if on && resp.hovered() {
+        ui.painter().rect_filled(r, R_SM, lk.tk.hover);
     }
-    let c = if !on {
-        Color32::from_rgb(0x88, 0x88, 0x88)
-    } else if hot {
-        Color32::WHITE
-    } else {
-        lk.p.combo_text
-    };
-    text_at(ui, r.with_min_x(r.left() + 6.0), text, reg(lk.small), c);
+    text_at(ui, r.with_min_x(r.left() + 10.0), text, reg(lk.base), if on { lk.p.ink } else { lk.tk.tb_disabled });
     if sub {
-        let (x, y) = (r.right() - 11.0, r.center().y);
-        let pts = vec![Pos2::new(x - 4.0, y - 7.0), Pos2::new(x + 3.0, y), Pos2::new(x - 4.0, y + 7.0)];
-        ui.painter().add(egui::Shape::line(pts, Stroke::new(1.8, c)));
+        chevron(ui.painter(), Pos2::new(r.right() - 12.0, r.center().y), 9.0, 0.75, lk.p.muted);
     }
     resp
 }
 
-/// `_CiComboBox`: 22 px high, its list a menu; returns a newly picked row.
-fn combo(ui: &mut Ui, lk: &Look, r: Rect, items: &[&str], sel: usize, name: &str) -> Option<usize> {
-    let resp = ui.interact(r, ui.scope_id().with(("an_combo", name)), Sense::click());
-    let pa = ui.painter();
-    let edge = Stroke::new(1.0, lk.p.combo_border);
-    pa.rect(r.shrink(0.5), 3.5, lk.p.combo_bg, edge, StrokeKind::Middle);
-    pa.vline(r.right() - 17.5, r.shrink(1.0).y_range(), edge);
-    crate::corridor::chevron(pa, Pos2::new(r.right() - 9.0, r.center().y), false, lk.p.combo_text);
-    let text = Rect::from_min_max(Pos2::new(r.left() + 7.0, r.top()), Pos2::new(r.right() - 18.0, r.bottom()));
-    let clip = pa.with_clip_rect(text.intersect(ui.clip_rect()));
-    qt_text(ui, &clip, text.left(), text, Align::Min, items.get(sel).unwrap_or(&""), reg(lk.small), lk.p.combo_text);
-    let mut picked = None;
-    menu(&resp, lk, name, |ui| {
-        let w = items.iter().map(|i| adv(ui, i, &reg(lk.small))).fold(0.0, f32::max).ceil() + 12.0;
-        let w = w.max(r.width() - 6.0);
-        let over = ui.rect_contains_pointer(Rect::from_min_size(ui.cursor().min, Vec2::new(w, 26.0 * items.len() as f32)));
-        for (i, text) in items.iter().enumerate() {
-            let it = menu_item(ui, lk, text, true, i == sel && !over, w, false);
-            mark(ui, &format!("{name}/{text}"), it.rect);
-            if it.clicked() {
-                picked = Some(i);
-            }
-        }
-    });
-    if picked.is_some() {
-        egui::Popup::close_all(ui.ctx());
-    }
-    picked.filter(|i| *i != sel)
+/// A combo box; returns a newly picked row.
+fn combo(ui: &mut Ui, lk: &Look, r: Rect, items: &[String], sel: Option<usize>, name: &str) -> Option<usize> {
+    let (_, picked) = crate::form::combo_at(ui, lk.tk, lk.base, r, name, items, sel);
+    picked.filter(|i| Some(*i) != sel)
 }
 
 #[cfg(test)]

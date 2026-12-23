@@ -5,6 +5,7 @@ from ._imports import *  # noqa: F403,F401
 from .config import *  # noqa: F403,F401
 from .parser import *  # noqa: F403,F401
 from .platform import _is_wsl
+from .ui_theme import skin_tokens
 
 # ===========================================================================
 
@@ -88,7 +89,7 @@ class _InfoPopup(QLabel):
 
     def set_ui_font_size(self, ui_font_size: int) -> None:
         """Match Settings → Appearance → UI font (menus / status / tooltips)."""
-        size = max(6, min(int(ui_font_size), 24))
+        size = _clamp_ui_font_px(ui_font_size)
         if size == self._ui_font_size:
             return
         self._ui_font_size = size
@@ -103,18 +104,12 @@ class _InfoPopup(QLabel):
         self._ss_applied_font = self._ui_font_size
         fam = _get_fixed_font_family()
         fs = _ui_font_stylesheet_size(self._ui_font_size)
-        if is_dark:
-            self.setStyleSheet(
-                f"QLabel {{ background:#252526; color:#E0E0E0; "
-                f"border:1px solid #666; border-radius:4px; "
-                f"font-size:{fs}; font-family:'{fam}'; }}"
-            )
-        else:
-            self.setStyleSheet(
-                f"QLabel {{ background:#FFFFCC; color:#1E1E1E; "
-                f"border:1px solid #AAAAAA; border-radius:4px; "
-                f"font-size:{fs}; font-family:'{fam}'; }}"
-            )
+        c = skin_tokens(is_dark)
+        self.setStyleSheet(
+            f"QLabel {{ background:{c['tooltip_bg']}; color:{c['tooltip_fg']}; "
+            f"border:1px solid {c['tooltip_border']}; border-radius:{UI_RADIUS_MD}px; "
+            f"font-size:{fs}; font-family:'{fam}'; }}"
+        )
         self.setFont(_monospace_font(self._ui_font_size))
 
     def hide(self) -> None:
@@ -619,22 +614,33 @@ def _is_generic_font_family(name: str) -> bool:
 def _monospace_font(size: int, weight: int = QFont.Normal) -> QFont:
     """Return a cached monospace QFont using a real installed fixed face.
 
-    Cached so family lookup runs once per (size, weight) pair. Uses the same
-    macOS pixel scaling as application UI fonts. Avoids Qt's generic
-    ``monospace`` / ``Monospace`` alias (qt.qpa.fonts warning on macOS).
+    *size* is in pixels. Cached so family lookup runs once per (size, weight)
+    pair. Avoids Qt's generic ``monospace`` / ``Monospace`` alias
+    (qt.qpa.fonts warning on macOS).
     """
-    key = (size, weight, sys.platform, _ui_font_pixel_baseline())
+    key = (size, weight)
     f = _monospace_font_cache.get(key)
     if f is None:
         f = QFont(_get_fixed_font_family())
-        px = _scaled_font_pixel_size(size, reference_pt=FONT_SIZE)
-        if px is not None:
-            f.setPixelSize(px)
-        else:
-            f.setPointSize(size)
+        f.setPixelSize(max(6, int(size)))
         f.setWeight(weight)
         _monospace_font_cache[key] = f
     return f
+
+_timeline_font_cache: dict = {}
+
+
+def _timeline_font(size: int, weight: int = QFont.Normal) -> QFont:
+    """The interface font, *size* pixels, for the labels of the timeline and
+    the CPU load graph. Cached as :func:`_monospace_font` is."""
+    key = (size, weight)
+    f = _timeline_font_cache.get(key)
+    if f is None:
+        f = _application_ui_font(size)
+        f.setWeight(weight)
+        _timeline_font_cache[key] = f
+    return f
+
 
 def _make_rotated_label(scene, text: str, font: "QFont", color: "QColor",
                         x_center: float, y: float, z: float) -> "QGraphicsItem":
@@ -709,7 +715,8 @@ def _get_sans_font_family() -> str:
     if QApplication.instance() is None:
         return _SANS_FONT_FAMILY or "Arial"
     _ensure_cjk_application_fonts()
-    cjk = _cjk_capable_ui_family()
+    # macOS finds the missing letters in its other fonts.
+    cjk = None if sys.platform == "darwin" else _cjk_capable_ui_family()
     if _SANS_FONT_FAMILY is not None:
         if _font_family_covers(_SANS_FONT_FAMILY, _CJK_PROBE) or cjk is None:
             return _SANS_FONT_FAMILY

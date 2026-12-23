@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-from ..parser import BtfTrace, TraceAnnotation, TraceBookmark
+from ..parser import BtfTrace, TraceAnnotation, TraceBookmark, TraceMeasurement
 
 @dataclass
 class TabViewportModel:
@@ -38,6 +38,7 @@ class TraceTabModel:
     trace: Optional[BtfTrace] = None
     bookmarks: List[TraceBookmark] = field(default_factory=list)
     annotations: List[TraceAnnotation] = field(default_factory=list)
+    measurements: List[TraceMeasurement] = field(default_factory=list)
     mark_next_id: int = 1
     find_hits: List[int] = field(default_factory=list)
     find_hit_idx: int = -1

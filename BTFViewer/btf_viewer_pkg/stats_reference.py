@@ -34,11 +34,11 @@ import weakref
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from PySide6.QtCore import QUrl, Qt
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QSize, QUrl, Qt
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QPalette
 from PySide6.QtWidgets import (
     QApplication, QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QSizePolicy, QSplitter, QToolButton, QVBoxLayout, QWidget,
+    QListWidgetItem, QSizePolicy, QToolButton, QVBoxLayout, QWidget,
 )
 
 try:
@@ -55,7 +55,12 @@ from .config import (
     STATS_SECTION_CATEGORY,
     STATS_SECTION_HELP,
     STATS_SECTION_TITLES,
+    UI_TEXT_MIN_PX,
+    _application_ui_font,
+    _glyph_icon,
+    _ui_font_px,
 )
+from .ui_theme import mix_hex, skin_tokens
 
 HELP_FILENAME = "btf_viewer.hlp"
 # btf_viewer.hlp holds a JSON envelope {"en": "<!doctype ...", "zh-tw": "<!doctype
@@ -135,49 +140,61 @@ class StatsReferenceViewer(QDialog):
         outer.setSpacing(0)
         outer.addWidget(self._build_chrome())
 
-        body = QSplitter(Qt.Orientation.Horizontal)
-        body.setChildrenCollapsible(False)
-        body.addWidget(self._build_toc())
-        body.addWidget(self._build_content_pane())
-        body.setStretchFactor(0, 0)
-        body.setStretchFactor(1, 1)
-        outer.addWidget(body, 1)
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+        body.addWidget(self._build_side())
+        body.addWidget(self._build_content_pane(), 1)
+        outer.addLayout(body, 1)
+        self._show_icons(self._is_dark())
+
+    def _is_dark(self) -> bool:
+        return self.palette().color(QPalette.ColorRole.Window).lightness() < 128
+
+    def _show_icons(self, is_dark: bool) -> None:
+        c = skin_tokens(is_dark)
+        ink, off = str(c["icon_tint"]), str(c["disabled"])
+        for btn, glyph in ((self._back_btn, "left"), (self._fwd_btn, "right")):
+            icon = _glyph_icon(glyph, ink, 14)
+            icon.addPixmap(_glyph_icon(glyph, off, 14).pixmap(14, 14), QIcon.Mode.Disabled)
+            btn.setIcon(icon)
+        self._search_act.setIcon(_glyph_icon("search", str(c["fg_dim"]), 14))
+        for i in range(self._toc.count()):
+            item = self._toc.item(i)
+            if item.data(Qt.ItemDataRole.UserRole) is None and item.data(_SUB_ROLE) is None:
+                item.setForeground(QColor(str(c["fg_dim"])))
 
     # -- construction ----------------------------------------------------
     def _build_chrome(self) -> QWidget:
         chrome = QWidget()
         chrome.setObjectName("stats_ref_chrome")
         row = QHBoxLayout(chrome)
-        row.setContentsMargins(8, 6, 8, 6)
+        row.setContentsMargins(12, 8, 12, 8)
         row.setSpacing(4)
 
         self._back_btn = QToolButton()
-        self._back_btn.setText("←")
         self._back_btn.setToolTip("Back")
+        self._back_btn.setAccessibleName("Back")
         self._back_btn.setAutoRaise(True)
         self._back_btn.setEnabled(False)
         self._back_btn.clicked.connect(self._go_back)
         row.addWidget(self._back_btn)
 
         self._fwd_btn = QToolButton()
-        self._fwd_btn.setText("→")
         self._fwd_btn.setToolTip("Forward")
+        self._fwd_btn.setAccessibleName("Forward")
         self._fwd_btn.setAutoRaise(True)
         self._fwd_btn.setEnabled(False)
         self._fwd_btn.clicked.connect(self._go_forward)
         row.addWidget(self._fwd_btn)
+        row.addSpacing(6)
 
         self._breadcrumb = QLabel("Statistics Reference")
         self._breadcrumb.setObjectName("stats_ref_breadcrumb")
+        self._breadcrumb.setMinimumWidth(1)
         self._breadcrumb.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         row.addWidget(self._breadcrumb, 1)
-
-        self._search = QLineEdit()
-        self._search.setPlaceholderText("Search reference…")
-        self._search.setFixedWidth(190)
-        self._search.textChanged.connect(self._filter_toc)
-        row.addWidget(self._search)
 
         self._lang_btn = QToolButton()
         self._lang_btn.setText(_LANG_LABELS[self._lang])
@@ -187,29 +204,42 @@ class StatsReferenceViewer(QDialog):
         row.addWidget(self._lang_btn)
 
         open_ext_btn = QToolButton()
-        open_ext_btn.setText("↗")
+        open_ext_btn.setText("Open in browser")
         open_ext_btn.setToolTip("Open in system browser")
         open_ext_btn.setAutoRaise(True)
         open_ext_btn.clicked.connect(self._open_in_system_browser)
         row.addWidget(open_ext_btn)
 
-        close_btn = QToolButton()
-        close_btn.setText("✕")
-        close_btn.setToolTip("Close")
-        close_btn.setAutoRaise(True)
-        close_btn.clicked.connect(self.close)
-        row.addWidget(close_btn)
-
         return chrome
 
-    def _build_toc(self) -> QWidget:
+    def _build_side(self) -> QWidget:
+        """The search field above the list of sections."""
+        side = QWidget()
+        side.setObjectName("stats_ref_side")
+        side.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        side.setFixedWidth(max(260, round(_ui_font_px() * 18) + 56))
+        lay = QVBoxLayout(side)
+        lay.setContentsMargins(12, 10, 6, 6)
+        lay.setSpacing(8)
+
+        self._search = QLineEdit()
+        self._search.setObjectName("search_field")
+        self._search.setPlaceholderText("Search the reference")
+        self._search.setClearButtonEnabled(True)
+        self._search_act = self._search.addAction(QIcon(), QLineEdit.ActionPosition.LeadingPosition)
+        self._search.textChanged.connect(self._filter_toc)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 6, 0)
+        row.addWidget(self._search)
+        lay.addLayout(row)
+
         self._toc = QListWidget()
         self._toc.setObjectName("stats_ref_toc")
-        self._toc.setMaximumWidth(260)
-        self._toc.setMinimumWidth(200)
+        self._toc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._toc.itemClicked.connect(self._on_toc_item_clicked)
         self._populate_toc()
-        return self._toc
+        lay.addWidget(self._toc, 1)
+        return side
 
     def _build_content_pane(self) -> QWidget:
         if _HAVE_WEBENGINE:
@@ -230,15 +260,18 @@ class StatsReferenceViewer(QDialog):
             label = STATS_CATEGORY_LABELS.get(cat, cat)
             header = QListWidgetItem(label.upper())
             header.setFlags(Qt.ItemFlag.NoItemFlags)
-            font = header.font()
-            font.setBold(True)
+            font = _application_ui_font(max(UI_TEXT_MIN_PX, round(_ui_font_px() * 0.85)))
+            font.setWeight(QFont.Weight.DemiBold)
+            font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.5)
             header.setFont(font)
+            header.setSizeHint(QSize(10, round(_ui_font_px() * (2.0 if not self._toc.count() else 2.6))))
+            header.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom)
             self._toc.addItem(header)
             for sid in STATS_PINNABLE_SECTIONS:
                 if STATS_SECTION_CATEGORY.get(sid) != cat:
                     continue
                 title = STATS_SECTION_TITLES.get(sid, sid)
-                item = QListWidgetItem(f"    {title}")
+                item = QListWidgetItem(title)
                 item.setData(Qt.ItemDataRole.UserRole, sid)
                 self._toc.addItem(item)
 
@@ -371,12 +404,10 @@ class StatsReferenceViewer(QDialog):
         if parent_row < 0:
             return
         for offset, sub in enumerate(subs, start=1):
-            item = QListWidgetItem(f"        {sub['title']}")
+            item = QListWidgetItem(f"    {sub['title']}")
             item.setData(Qt.ItemDataRole.UserRole, "")
             item.setData(_SUB_ROLE, sub["id"])
-            font = item.font()
-            font.setPointSize(max(font.pointSize() - 1, 7))
-            item.setFont(font)
+            item.setFont(_application_ui_font(max(UI_TEXT_MIN_PX, round(_ui_font_px() * 0.92))))
             self._toc.insertItem(parent_row + offset, item)
             self._sub_items.append(item)
 
@@ -396,11 +427,23 @@ class StatsReferenceViewer(QDialog):
         told to — this is that telling, called once when the page finishes
         loading and again whenever MainWindow._apply_theme() runs while
         this viewer is open."""
-        if self._view is None or not self._doc_loaded:
+        self._show_icons(is_dark)
+        if self._view is None:
+            return
+        c = {k: str(v) for k, v in skin_tokens(is_dark).items()}
+        self._view.page().setBackgroundColor(QColor(c["view"]))
+        if not self._doc_loaded:
             return
         theme = "dark" if is_dark else "light"
+        own = {
+            "--bg": c["view"], "--panel-bg": c["win_bg"], "--border": c["sep"], "--fg": c["text"],
+            "--fg-dim": c["fg_dim"], "--accent": c["accent_ui"],
+            "--code-bg": mix_hex(c["view"], c["text"], 0.06),
+        }
         self._view.page().runJavaScript(
             f"window.__setDocTheme && window.__setDocTheme('{theme}');"
+            f"for (const [k, v] of Object.entries({json.dumps(own)}))"
+            " document.documentElement.style.setProperty(k, v);"
         )
 
     def _scroll_to(self, section_id: str) -> None:
@@ -458,6 +501,7 @@ class StatsReferenceViewer(QDialog):
         main_window = self._owner()
         if app is not None and main_window is not None:
             app.removeEventFilter(main_window)
+            main_window._app_filter_on = False
             owner_handle = main_window.windowHandle()
             if owner_handle is not None:
                 # Native transient ownership preserves dialog stacking without
@@ -474,4 +518,5 @@ class StatsReferenceViewer(QDialog):
         if (app is not None and main_window is not None
                 and not getattr(main_window, "_shutting_down", False)):
             app.installEventFilter(main_window)
+            main_window._app_filter_on = True
         super().closeEvent(event)

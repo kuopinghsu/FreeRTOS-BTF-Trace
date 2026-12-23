@@ -5,11 +5,11 @@ use crate::app::ViewCfg;
 use crate::doc::Doc;
 use crate::icons::{self, ic};
 use crate::notebook_dialog::{adv, reg, text_at};
-use crate::theme::Tokens;
+use crate::theme::{row_h, Tokens, R_SM};
 use crate::timeline::{zoom_to_segment, Interact, TlAction};
 use btf_core::names::*;
 use btf_core::timefmt::format_time;
-use egui::{Color32, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
+use egui::{Color32, Pos2, Rect, Response, Sense, Ui, Vec2};
 
 const IC_CHAT: &str =
     "M0 2a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4.414l-2.707 2.707A1 1 0 0 1 0 14.586V2zm2-1a1 1 0 0 0-1 1v10.586L3.293 10.5H14a1 1 0 0 0 1-1V2a1 1 0 0 0-1-1H2z";
@@ -32,23 +32,18 @@ pub(crate) struct Menu<'a> {
     icons: bool,
 }
 
-/// What an item needs in height: the 16 px icon and the padding.
-const ITEM_H: f32 = 33.0;
-/// The same without icons.
-const TEXT_H: f32 = 25.0;
-
 impl<'a> Menu<'a> {
     /// A menu as wide as the widest of `texts` needs.
     pub fn new(ui: &mut Ui, tk: &'a Tokens, base: f32, texts: &[&str]) -> Menu<'a> {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         let widest = texts.iter().map(|s| adv(ui, s, &reg(base))).fold(0.0, f32::max);
-        Menu { tk, base, w: widest.ceil() + 54.0, icons: true }
+        Menu { tk, base, w: widest.ceil() + 56.0, icons: true }
     }
 
     /// The same without icons: [`Self::text`] adds its items.
     pub fn plain(ui: &mut Ui, tk: &'a Tokens, base: f32, texts: &[&str]) -> Menu<'a> {
         let m = Menu::new(ui, tk, base, texts);
-        Menu { w: m.w - 29.0, icons: false, ..m }
+        Menu { w: m.w - 28.0, icons: false, ..m }
     }
 
     pub fn text(&self, ui: &mut Ui, text: &str, on: bool) -> Response {
@@ -56,23 +51,19 @@ impl<'a> Menu<'a> {
     }
 
     pub fn item(&self, ui: &mut Ui, icon: (&'static str, &'static str), text: &str, on: bool) -> Response {
-        let (h, left) = if self.icons { (ITEM_H, 37.0) } else { (TEXT_H, 12.0) };
+        let (h, left) = (row_h(self.base) + 3.0, if self.icons { 38.0 } else { 10.0 });
         let (r, resp) = ui.allocate_exact_size(Vec2::new(self.w, h), if on { Sense::click() } else { Sense::hover() });
         let hot = on && resp.hovered();
         if hot {
-            ui.painter().rect_filled(r, 4.0, self.tk.accent);
+            ui.painter().rect_filled(r, R_SM, self.tk.hover);
         }
         if self.icons {
-            let ink = if self.tk.dark { crate::theme::hex(0xD4D4D4) } else { self.tk.icon_tint };
-            let at = Rect::from_min_size(Pos2::new(r.left(), r.center().y - 8.0), Vec2::splat(16.0));
+            let ink = self.tk.icon_tint;
+            let at = Rect::from_min_size(Pos2::new(r.left() + 10.0, r.center().y - 8.0), Vec2::splat(16.0));
             let img = ic(icon.0, icon.1, ink, 16.0);
             if on { img } else { img.tint(Color32::from_white_alpha(128)) }.paint_at(ui, at);
         }
-        let c = match (on, hot) {
-            (false, _) => self.tk.tb_disabled,
-            (_, true) => Color32::WHITE,
-            _ => self.tk.fg,
-        };
+        let c = if on { self.tk.fg } else { self.tk.tb_disabled };
         text_at(ui, r.with_min_x(r.left() + left), text, reg(self.base), c);
         if on { resp.on_hover_cursor(egui::CursorIcon::Default) } else { resp }
     }
@@ -90,7 +81,7 @@ pub(crate) fn context(resp: &Response, tk: &Tokens, add: impl FnOnce(&mut Ui)) {
 
 /// The frame of a menu around `popup`.
 pub(crate) fn popup(popup: egui::Popup, tk: &Tokens, add: impl FnOnce(&mut Ui)) {
-    let frame = egui::Frame::new().fill(tk.menu_bg).stroke(Stroke::new(1.0, tk.sep)).corner_radius(9).inner_margin(6);
+    let frame = crate::notebook_dialog::menu_frame(popup.ctx(), tk);
     // A click on a grey entry leaves it open.
     popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).frame(frame).show(add);
 }
@@ -113,10 +104,14 @@ pub(crate) fn show(ui: &mut Ui, tk: &Tokens, doc: &mut Doc, ix: &mut Interact, c
     if doc.cursors.len() >= 2 {
         texts.push("Add region to investigation");
     }
+    let ms = !doc.measurements.is_empty();
+    if ms {
+        texts.push("Clear all measurements");
+    }
     let m = Menu::new(ui, tk, cfg.ui_px, &texts);
     let clear = ("clear", icons::IC_CLEAR);
-    let some = !doc.cursors.is_empty() || !doc.bookmarks.is_empty() || !doc.annotations.is_empty();
-    let tip = if some { "Clear all cursors, bookmarks, and annotations" } else { "No cursors, bookmarks, or annotations to clear" };
+    let some = !doc.cursors.is_empty() || !doc.bookmarks.is_empty() || !doc.annotations.is_empty() || ms;
+    let tip = if some { "Clear all cursors, bookmarks, annotations, and measurements" } else { "No cursors, bookmarks, annotations, or measurements to clear" };
     let ai_tip = |r: Response| if cfg.ai { r } else { r.on_hover_text(AI_OFF) };
     let mut done = false;
     let mut pick = |r: Response| {
@@ -174,7 +169,7 @@ pub(crate) fn show(ui: &mut Ui, tk: &Tokens, doc: &mut Doc, ix: &mut Interact, c
         actions.push(TlAction::AddMark { ns, bookmark: false });
     }
     let (bm, an) = (!doc.bookmarks.is_empty(), !doc.annotations.is_empty());
-    if bm || an {
+    if bm || an || ms {
         m.sep(ui);
     }
     if bm && pick(m.item(ui, clear, "Clear all bookmarks", true)) {
@@ -182,6 +177,9 @@ pub(crate) fn show(ui: &mut Ui, tk: &Tokens, doc: &mut Doc, ix: &mut Interact, c
     }
     if an && pick(m.item(ui, clear, "Clear all annotations", true)) {
         actions.push(TlAction::ClearAnnotations);
+    }
+    if ms && pick(m.item(ui, clear, "Clear all measurements", true)) {
+        actions.push(TlAction::ClearMeasurements);
     }
     if done {
         ui.close();

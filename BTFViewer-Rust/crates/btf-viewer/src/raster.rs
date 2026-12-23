@@ -2,25 +2,25 @@
 //! tests look at a window, without one on the screen.
 
 use egui::epaint::{ClippedPrimitive, ImageData, Mesh, Primitive};
-use egui::{Color32, ColorImage, Pos2, Rect, TextureId, TexturesDelta};
+use egui::{Color32, ColorImage, Pos2, Rect, TextureFilter, TextureId, TextureOptions, TexturesDelta};
 use std::collections::HashMap;
 
 #[derive(Default)]
-pub struct Textures(HashMap<TextureId, ColorImage>);
+pub struct Textures(HashMap<TextureId, (ColorImage, TextureOptions)>);
 
 impl Textures {
     pub fn update(&mut self, d: &TexturesDelta) {
         for (id, delta) in d.set.iter().flat_map(|(id, all)| all.iter().map(move |x| (id, x))) {
             let ImageData::Color(img) = &delta.image;
             match (delta.pos, self.0.get_mut(id)) {
-                (Some([x, y]), Some(t)) => {
+                (Some([x, y]), Some((t, _))) => {
                     let ([w, h], tw) = (img.resolution(), t.width());
                     for row in 0..h {
                         t.pixels_mut()[(y + row) * tw + x..][..w].copy_from_slice(&img.pixels()[row * w..][..w]);
                     }
                 }
                 _ => {
-                    self.0.insert(*id, (**img).clone());
+                    self.0.insert(*id, ((**img).clone(), delta.options));
                 }
             }
         }
@@ -37,13 +37,14 @@ impl Textures {
             let Primitive::Mesh(m) = &p.primitive else { continue };
             let Some(t) = self.0.get(&m.texture_id) else { continue };
             let clip = p.clip_rect.intersect(r).translate(-r.min.to_vec2());
-            mesh(&mut out, m, t, r.min, Rect::from_min_max(clip.min * ppp, clip.max * ppp), ppp);
+            mesh(&mut out, m, &t.0, t.1.magnification == TextureFilter::Nearest, r.min, Rect::from_min_max(clip.min * ppp, clip.max * ppp), ppp);
         }
         out
     }
 }
 
-fn mesh(out: &mut ColorImage, m: &Mesh, tex: &ColorImage, origin: Pos2, clip: Rect, ppp: f32) {
+/// `hard`: larger than it is, the texture shows its pixels.
+fn mesh(out: &mut ColorImage, m: &Mesh, tex: &ColorImage, hard: bool, origin: Pos2, clip: Rect, ppp: f32) {
     let size = out.resolution();
     let edge = |a: Pos2, b: Pos2, p: Pos2| (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
     for t in m.indices.chunks_exact(3) {
@@ -59,7 +60,9 @@ fn mesh(out: &mut ColorImage, m: &Mesh, tex: &ColorImage, origin: Pos2, clip: Re
             v.swap(1, 2);
             area = -area;
         }
-        let b = Rect::from_points(&v.map(|q| q.pos)).intersect(clip);
+        let all = Rect::from_points(&v.map(|q| q.pos));
+        let hard = hard && Rect::from_points(&v.map(|q| q.uv)).width() * tex.width() as f32 <= all.width();
+        let b = all.intersect(clip);
         // The edges a pixel centre may lie on: the top and the left ones.
         let owns = |a: Pos2, b: Pos2| (a.y == b.y && b.x > a.x) || b.y < a.y;
         let own = [owns(v[1].pos, v[2].pos), owns(v[2].pos, v[0].pos), owns(v[0].pos, v[1].pos)];
@@ -72,7 +75,8 @@ fn mesh(out: &mut ColorImage, m: &Mesh, tex: &ColorImage, origin: Pos2, clip: Re
                     continue;
                 }
                 let mix = |f: &dyn Fn(usize) -> f32| (0..3).map(|i| f(i) * w[i] / area).sum::<f32>();
-                let s = sample(tex, mix(&|i| v[i].uv.x), mix(&|i| v[i].uv.y));
+                let (tu, tv) = (mix(&|i| v[i].uv.x), mix(&|i| v[i].uv.y));
+                let s = if hard { nearest(tex, tu, tv) } else { sample(tex, tu, tv) };
                 let at = &mut out.pixels_mut()[y * size[0] + x];
                 let c: [f32; 4] = std::array::from_fn(|k| mix(&|i| v[i].color.to_array()[k] as f32) * s[k] / 255.0);
                 let under = at.to_array();
@@ -81,6 +85,11 @@ fn mesh(out: &mut ColorImage, m: &Mesh, tex: &ColorImage, origin: Pos2, clip: Re
             }
         }
     }
+}
+
+fn nearest(t: &ColorImage, u: f32, v: f32) -> [f32; 4] {
+    let at = |v: f32, n: usize| ((v * n as f32).max(0.0) as usize).min(n - 1);
+    t.pixels()[at(v, t.height()) * t.width() + at(u, t.width())].to_array().map(f32::from)
 }
 
 /// A texture between its four nearest pixels.

@@ -611,7 +611,7 @@ def check_pdf_freshness() -> List[str]:
             errors.append(f"pdf: missing markdown {md_rel}")
             continue
         if not pdf.is_file():
-            errors.append(f"pdf: missing {pdf_rel} (run: make -C BTFViewer doc)")
+            errors.append(f"pdf: missing {pdf_rel} (run: make -C BTFViewer doc, or user-guide-pdf with Docker)")
             continue
         md_t = git_commit_time(md_rel)
         pdf_t = git_commit_time(pdf_rel)
@@ -620,12 +620,12 @@ def check_pdf_freshness() -> List[str]:
         if md_t and pdf_t and md_t > pdf_t and not rebuilt_locally:
             errors.append(
                 f"pdf: {pdf_rel} is older than {md_rel} "
-                f"(md commit {md_t} > pdf commit {pdf_t}); run: make -C BTFViewer doc"
+                f"(md commit {md_t} > pdf commit {pdf_t}); run: make -C BTFViewer doc, or user-guide-pdf with Docker"
             )
         if git_dirty(md_rel) and not rebuilt_locally:
             errors.append(
                 f"pdf: {md_rel} has local edits without a newer local {pdf_rel}; "
-                f"run: make -C BTFViewer doc"
+                f"run: make -C BTFViewer doc, or user-guide-pdf with Docker"
             )
     return errors
 

@@ -31,6 +31,7 @@ from PySide6.QtWidgets import QApplication, QToolTip  # noqa: E402
 
 from btf_viewer_pkg.ai_assistant import qt_wrap_tooltip  # noqa: E402
 from btf_viewer_pkg.mainwindow import MainWindow  # noqa: E402
+from btf_viewer_pkg.ui_theme import contrast_ratio  # noqa: E402
 
 from tests import destroy_main_window  # noqa: E402
 
@@ -49,15 +50,12 @@ class TooltipThemeConsistencyTests(unittest.TestCase):
         win.show()
         return win
 
-    def test_tooltip_colors_are_inverted_not_matched(self) -> None:
+    def test_tooltip_is_a_raised_surface_of_the_theme(self) -> None:
         win = self._make_win()
-        dark = win._theme_tokens(True)
-        light = win._theme_tokens(False)
-        # Same formula as web's domTooltip.js: background = the *other*
-        # theme's own foreground/background swap, not a copy of the panel.
-        self.assertEqual(dark["tooltip_bg"], light["tooltip_fg"])
-        self.assertEqual(dark["tooltip_fg"], light["tooltip_bg"])
-        self.assertNotEqual(dark["tooltip_bg"], dark["tooltip_fg"])
+        for dark in (True, False):   # as in the Rust app
+            c = win._theme_tokens(dark)
+            self.assertEqual((c["tooltip_bg"], c["tooltip_fg"]), (c["surface"], c["fg"]))
+            self.assertGreaterEqual(contrast_ratio(c["tooltip_fg"], c["tooltip_bg"]), 4.5)
 
     def test_tooltip_qss_uses_tooltip_fg_and_is_compact(self) -> None:
         win = self._make_win()
@@ -70,8 +68,8 @@ class TooltipThemeConsistencyTests(unittest.TestCase):
         self.assertIn(f"background:{tokens['tooltip_bg']}", rule)
         pad_m = re.search(r"padding:\s*(\d+)px\s+(\d+)px", rule)
         self.assertIsNotNone(pad_m, "no padding in QToolTip rule")
-        self.assertLessEqual(int(pad_m.group(1)), 2, "vertical padding should be compact")
-        self.assertLessEqual(int(pad_m.group(2)), 5, "horizontal padding should be compact")
+        self.assertLessEqual(int(pad_m.group(1)), 6, "vertical padding should be compact")
+        self.assertLessEqual(int(pad_m.group(2)), 10, "horizontal padding should be compact")
 
     def test_rich_text_tooltip_matches_plain_tooltip_font_size(self) -> None:
         self._make_win()

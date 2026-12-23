@@ -3,9 +3,8 @@
 //! lays out that HTML, with the viewer links `jump:T`, `range:A/B`,
 //! `btfhighlight:`, `btfstats:` to click.
 use crate::notebook_dialog::{label_h, qt_scroll};
-use crate::theme::hex;
 use btf_core::ai::report::{answer_tree, Node};
-use egui::{Align, Color32, FontFamily, FontId, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use egui::{Align, Color32, FontFamily, FontId, Rect, Sense, Stroke, Ui, Vec2};
 use regex::Regex;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock as Lazy};
@@ -273,37 +272,14 @@ pub struct MdStyle {
 
 impl MdStyle {
     pub fn new(dark: bool, fg: Color32, size: f32) -> Self {
-        if dark {
-            MdStyle {
-                dark,
-                fg,
-                link: hex(0x5b9bd5),
-                quote: hex(0xa8b4c4),
-                pre_bg: hex(0x1a2230),
-                pre_border: hex(0x3a4658),
-                border: hex(0x3a4658),
-                size,
-                label: false,
-            }
-        } else {
-            MdStyle {
-                dark,
-                fg,
-                link: hex(0x0066CC),
-                quote: hex(0x555555),
-                pre_bg: hex(0xFFFFFF),
-                pre_border: hex(0xDDDDDD),
-                border: hex(0xDDDDDD),
-                size,
-                label: false,
-            }
-        }
+        let tk = crate::theme::tokens(dark);
+        MdStyle { dark, fg, link: tk.accent_ui, quote: tk.fg_dim, pre_bg: tk.view_alt, pre_border: tk.sep, border: tk.sep, size, label: false }
     }
 }
 
-/// `font-size:small` of Qt.
+/// The size of code and notes beside text of `size`.
 pub(crate) fn small(size: f32) -> f32 {
-    (size * 0.8).round()
+    (size * 0.88).round()
 }
 
 /// Lays `spans` out in lines as high as Qt's.
@@ -389,7 +365,7 @@ pub(crate) fn char_at(g: &egui::Galley, at: egui::Vec2) -> Option<usize> {
 }
 
 fn code(ui: &mut Ui, c: &str, st: &MdStyle) {
-    let frame = egui::Frame::new().fill(st.pre_bg).stroke(Stroke::new(1.0, st.pre_border)).corner_radius(4).inner_margin(8);
+    let frame = egui::Frame::new().fill(st.pre_bg).stroke(Stroke::new(1.0, st.pre_border)).corner_radius(crate::theme::R_MD).inner_margin(10);
     frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.add(egui::Label::new(egui::RichText::new(c).monospace().size(small(st.size)).color(st.fg)).wrap());
@@ -473,27 +449,22 @@ fn block(ui: &mut Ui, b: &Block, st: &MdStyle, out: &mut Option<Link>) {
         Block::Quote(s) => {
             let frame = egui::Frame::new().inner_margin(egui::Margin { left: 13, right: 10, top: 4, bottom: 4 });
             let r = frame.show(ui, |ui| inline(ui, s, st, st.size, st.quote, out)).response.rect;
-            ui.painter().rect_filled(r.with_max_x(r.left() + 3.0), 0.0, st.link);
+            ui.painter().rect_filled(r.with_max_x(r.left() + 3.0), 1.5, st.border);
         }
         Block::Table(rows) => table(ui, rows, st, out),
         Block::Fold { id, title, open, inner, body } => {
-            let (border, bg, ink) = match (st.dark, *inner) {
-                (true, false) => (0x3a4658, 0x1a2230, 0xc5d0dc),
-                (true, true) => (0x2f3848, 0x161c28, 0xa8b4c4),
-                (false, false) => (0xc5ced9, 0xffffff, 0x333333),
-                (false, true) => (0xd9e0ea, 0xf4f6f9, 0x555555),
-            };
+            let (bg, ink) = if *inner { (Color32::TRANSPARENT, st.quote) } else { (st.pre_bg, st.fg) };
             egui::Frame::new()
-                .fill(hex(bg))
-                .stroke(Stroke::new(1.0, hex(border)))
-                .inner_margin(egui::Margin::symmetric(8, 4))
+                .fill(bg)
+                .stroke(Stroke::new(1.0, st.border))
+                .corner_radius(crate::theme::R_MD)
+                .inner_margin(egui::Margin::symmetric(10, 6))
                 .outer_margin(egui::Margin { left: if *inner { 10 } else { 0 }, ..Default::default() })
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let size = if *inner { small(st.size) } else { st.size };
                     let head: String = title.iter().map(|s| s.text.as_str()).collect();
-                    let head = egui::RichText::new(format!("{} {head}", if *open { "▾" } else { "▸" })).family(FontFamily::Name(crate::fonts::SEMIBOLD.into()));
-                    if fold_title(ui, head.size(size).color(hex(ink)), size) {
+                    if fold_title(ui, &head, size, ink, *open) {
                         *out = Some(Link::Fold { open: !open, id: id.clone() });
                     }
                     if *open && !body.is_empty() {
@@ -505,10 +476,15 @@ fn block(ui: &mut Ui, b: &Block, st: &MdStyle, out: &mut Option<Link>) {
     }
 }
 
-/// The title of a fold, to click.
-pub(crate) fn fold_title(ui: &mut Ui, text: egui::RichText, size: f32) -> bool {
-    let text = text.line_height(Some(label_h(ui, size)));
-    ui.add(egui::Label::new(text).wrap().selectable(false).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+/// The title of a fold with its arrow, to click.
+pub(crate) fn fold_title(ui: &mut Ui, text: &str, size: f32, ink: Color32, open: bool) -> bool {
+    const ARROW: f32 = 16.0;
+    let g = crate::notebook_dialog::wrap_galley(ui, text, crate::notebook_dialog::semi(size), ink, ui.available_width() - ARROW, 0.0);
+    let line = label_h(ui, size);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), g.size().y.max(line)), Sense::click());
+    crate::notebook_dialog::chevron(ui.painter(), egui::pos2(r.left() + 5.0, r.top() + line / 2.0), 8.0, if open { 0.0 } else { 0.75 }, ink);
+    crate::notebook_dialog::paint_wrapped(ui, r.min + Vec2::new(ARROW, 0.0), g, size, ink);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 /// The widths Qt gives the columns of a table `total` wide, from the least
@@ -536,7 +512,6 @@ fn column_widths(least: &[f32], best: &[f32], total: f32) -> Vec<f32> {
 fn table(ui: &mut Ui, rows: &[Vec<Cell>], st: &MdStyle, out: &mut Option<Link>) {
     // The border and the padding on each side of a cell.
     const SIDE: Vec2 = Vec2::new(9.0, 5.0);
-    let (head_bg, head_ink, bg, ink) = if st.dark { (0x243044, 0xe8eef6, 0x1a2230, 0xdbe2ea) } else { (0xE8EEF4, 0x1E1E1E, 0xFFFFFF, 0x1E1E1E) };
     let text = |c: &Cell| -> Vec<Span> { c.spans.iter().map(|s| Span { bold: s.bold || c.head, ..s.clone() }).collect() };
     let n = rows.iter().map(Vec::len).max().unwrap_or(0);
     let (mut least, mut best) = (vec![2.0 * SIDE.x; n], vec![2.0 * SIDE.x; n]);
@@ -546,7 +521,7 @@ fn table(ui: &mut Ui, rows: &[Vec<Cell>], st: &MdStyle, out: &mut Option<Link>) 
             let whole = layout(ui, &s, st, st.size, st.fg, f32::INFINITY, Align::Min).size().x.ceil();
             // As narrow as its longest word.
             let word = layout(ui, &s, st, st.size, st.fg, 1.0, Align::Min).job.text.split_whitespace()
-                .map(|w| ui.painter().layout_no_wrap(w.into(), FontId::proportional(st.size), hex(ink)).size().x.ceil())
+                .map(|w| ui.painter().layout_no_wrap(w.into(), FontId::proportional(st.size), st.fg).size().x.ceil())
                 .fold(0.0, f32::max);
             best[i] = best[i].max(whole + 2.0 * SIDE.x);
             least[i] = least[i].max(word.min(whole) + 2.0 * SIDE.x);
@@ -559,7 +534,7 @@ fn table(ui: &mut Ui, rows: &[Vec<Cell>], st: &MdStyle, out: &mut Option<Link>) 
         for row in rows {
             let cells: Vec<_> = row.iter().zip(&widths).map(|(c, w)| {
                 let s = text(c);
-                let g = layout(ui, &s, st, st.size, hex(if c.head { head_ink } else { ink }), w - 2.0 * SIDE.x, c.align);
+                let g = layout(ui, &s, st, st.size, st.fg, w - 2.0 * SIDE.x, c.align);
                 (c, s, g)
             }).collect();
             let line = label_h(ui, st.size);
@@ -568,7 +543,10 @@ fn table(ui: &mut Ui, rows: &[Vec<Cell>], st: &MdStyle, out: &mut Option<Link>) 
             let mut x = r.left();
             for ((c, s, g), w) in cells.into_iter().zip(&widths) {
                 let cell = Rect::from_min_size(egui::pos2(x, r.top()), Vec2::new(*w, h));
-                ui.painter().rect(cell, 0.0, hex(if c.head { head_bg } else { bg }), Stroke::new(1.0, st.border), StrokeKind::Inside);
+                if c.head {
+                    ui.painter().rect_filled(cell, 0.0, st.pre_bg);
+                }
+                ui.painter().hline(cell.x_range(), cell.bottom() - 0.5, Stroke::new(1.0, st.border));
                 x += w;
                 let mut inner = cell.shrink2(SIDE);
                 // Lower ones stand in the middle.

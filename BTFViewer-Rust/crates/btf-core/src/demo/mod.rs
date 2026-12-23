@@ -195,8 +195,13 @@ pub fn pick_voice_lang<S: AsRef<str>>(preferred: &str, available: &[S], fallback
 
 /// `voice_path_candidates` for a script path such as `…/voice/01_title.mp3`.
 pub fn voice_path_candidates(rel: &str, lang: &str, default_lang: &str) -> Vec<String> {
+    // The two slashes before the server's name (`//server/share`) stay.
+    let single = |s: &str| match s.strip_prefix("//") {
+        Some(share) if cfg!(windows) => format!("//{}", share.replace("//", "/")),
+        _ => s.replace("//", "/"),
+    };
     let n = rel.replace('\\', "/");
-    let n = n.strip_prefix("./").unwrap_or(&n).replace("//", "/");
+    let n = single(n.strip_prefix("./").unwrap_or(&n));
     if n.is_empty() {
         return vec![];
     }
@@ -210,7 +215,7 @@ pub fn voice_path_candidates(rel: &str, lang: &str, default_lang: &str) -> Vec<S
     };
     let mut out: Vec<String> = Vec::new();
     let mut add = |p: String| {
-        let s = p.replace("//", "/");
+        let s = single(&p);
         if !s.is_empty() && !out.contains(&s) {
             out.push(s);
         }
@@ -351,9 +356,24 @@ fn parent(p: &Path) -> &Path {
     p.parent().unwrap_or(p)
 }
 
+/// `os.path.realpath`: links followed, and on Windows a path as people write
+/// it. What the system answers there (`\\?\C:\…`) knows no `/` and no `..`.
+pub(crate) fn realpath(p: &Path) -> std::io::Result<PathBuf> {
+    let real = std::fs::canonicalize(p)?;
+    #[cfg(windows)]
+    if let Some(rest) = real.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        let usual = PathBuf::from(rest.strip_prefix(r"UNC\").map_or(rest.to_string(), |share| format!(r"\\{share}")));
+        // Not for a name that only the long form can say (`NUL`, `a.`).
+        if std::fs::canonicalize(&usual).is_ok_and(|same| same == real) {
+            return Ok(usual);
+        }
+    }
+    Ok(real)
+}
+
 /// `build_variables`
 pub fn build_variables(root: &Elem, xml: &Path) -> Vars {
-    let xml = std::fs::canonicalize(xml).unwrap_or_else(|_| abspath(xml));
+    let xml = realpath(xml).unwrap_or_else(|_| abspath(xml));
     let dir = parent(&xml).to_string_lossy().into_owned();
     let mut vars: Vars = [
         ("XML", xml.to_string_lossy().into_owned()),
@@ -614,7 +634,7 @@ mod tests {
     fn script_values() {
         let root = parse_xml(b"\xef\xbb\xbf<demo><!-- c --><meta><title>T</title><a>x <!-- c -->y</a><var name='b'>${a}!</var><c value='${b}'/></meta><languages default='zh_TW'><language id='zh-TW'/></languages></demo>").unwrap();
         let v = build_variables(&root, Path::new("/no/such/demo.xml"));
-        assert_eq!((v["a"].as_str(), v["b"].as_str(), v["c"].as_str(), v["XML_DIR"].as_str()), ("x y", "x y!", "x y!", "/no/such"));
+        assert_eq!((v["a"].as_str(), v["b"].as_str(), v["c"].as_str(), v["XML_DIR"].as_str()), ("x y", "x y!", "x y!", &*std::path::absolute("/no/such").unwrap().to_string_lossy()));
         assert!(!v.contains_key("title"));
         assert_eq!(expand_vars("${a}-${none}", &v), "x y-${none}");
         let l = merge_voice_langs(&parse_languages(&root), &["ja".into(), "xx".into(), "zh-tw".into()]);
@@ -626,6 +646,25 @@ mod tests {
         assert!(parse_defaults(&parse_xml(b"<demo><defaults pause='x'/></demo>").unwrap()).unwrap_err().contains("could not convert"));
     }
 
+    /// A script names its files with `/` and `..` below `${XML_DIR}`.
+    #[test]
+    fn script_folder_takes_slashes() {
+        let dir = std::env::temp_dir().join(format!("btf-script-dir-{}", std::process::id()));
+        for f in ["demo", "demo/voice", "trace"] {
+            std::fs::create_dir_all(dir.join(f)).unwrap();
+        }
+        for f in ["demo/script.xml", "demo/voice/01.mp3", "trace/source.btf"] {
+            std::fs::write(dir.join(f), b"").unwrap();
+        }
+        let v = build_variables(&parse_xml(b"<demo/>").unwrap(), &dir.join("demo/script.xml"));
+        assert!(Path::new(&expand_vars("${XML_DIR}/../trace/source.btf", &v)).is_file(), "{}", v["XML_DIR"]);
+        assert!(resolve_media_path("${XML_DIR}/voice/01.mp3", &v).is_file());
+        assert!(resolve_media_path("${XML_DIR}/voice/01.aac", &v).is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
+        let share = if cfg!(windows) { "//pc/d/voice/01.mp3" } else { "/pc/d/voice/01.mp3" };
+        assert!(voice_path_candidates(r"\\pc\d\voice\01.mp3", "en", "en").contains(&share.to_string()));
+    }
+
     #[test]
     fn packs_on_disk() {
         let dir = std::env::temp_dir().join(format!("btf-pack-{}", std::process::id()));
@@ -634,7 +673,7 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, b).unwrap();
         };
-        let at = |f: &str| dir.join(f).to_string_lossy().into_owned();
+        let at = |f: &str| f.split('/').fold(dir.clone(), |p, name| p.join(name)).to_string_lossy().into_owned();
         put("pkg/demo/script.xml", b"<demo/>");
         put("pkg/trace/source.btf", b"");
         put("pkg/investigation/ai_case.json", b"{\"a\": 1}");

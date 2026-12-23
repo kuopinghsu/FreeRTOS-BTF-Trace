@@ -11,7 +11,7 @@
 #   PY_ROOT=.../BTFViewer                    # Python package location
 set -u
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
-PROFILE="${PROFILE:-release}"
-FLAG=(); [ "$PROFILE" = release ] && FLAG=(--release)
+PROFILE="${PROFILE:-tools}"
+FLAG=(--features parity-tools); [ "$PROFILE" = debug ] || FLAG+=(--profile "$PROFILE")
 [ -n "${SKIP_BUILD:-}" ] || cargo build ${FLAG[@]+"${FLAG[@]}"} -q --offline -p btf-core --bin btf-ai-test-dump --manifest-path "$HERE/Cargo.toml" || exit 1
 exec python3 "$HERE/tools/ai_test_parity.py" "$HERE/target/$PROFILE/btf-ai-test-dump"

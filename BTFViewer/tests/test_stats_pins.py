@@ -175,16 +175,14 @@ class StatsCategoryBadgeColorTest(unittest.TestCase):
             set(STATS_CATEGORY_BADGE_COLORS), set(STATS_SECTION_CATEGORIES))
         for cat in STATS_SECTION_CATEGORIES:
             for dark in (True, False):
-                bg, fg, border = stats_category_badge_colors(cat, dark=dark)
+                bg, fg, _border = stats_category_badge_colors(cat, dark=dark)
                 self.assertTrue(bg.startswith("#") and len(bg) == 7, cat)
                 self.assertTrue(fg.startswith("#") and len(fg) == 7, cat)
-                self.assertTrue(border.startswith("#") and len(border) == 7, cat)
                 # Soft tint: background must differ from text (not a solid fill).
                 self.assertNotEqual(bg.upper(), fg.upper(), cat)
                 css = stats_category_badge_stylesheet(cat, dark=dark)
                 self.assertIn(bg, css)
                 self.assertIn(fg, css)
-                self.assertIn(border, css)
 
     def test_hue_identity_matches_recommended_palette(self) -> None:
         from btf_viewer_pkg.config import STATS_CATEGORY_BADGE_COLORS
@@ -226,6 +224,7 @@ class StatsMetaChipStyleTest(unittest.TestCase):
         from btf_viewer_pkg.config import (
             stats_meta_chip_colors,
             stats_meta_chip_stylesheet,
+            UI_RADIUS_SM,
         )
 
         for kind in ("scope", "filter"):
@@ -236,10 +235,7 @@ class StatsMetaChipStyleTest(unittest.TestCase):
                 css = stats_meta_chip_stylesheet(kind, dark=dark)
                 self.assertIn(fg, css)
                 self.assertIn(bg, css)
-                self.assertIn(border, css)
-                self.assertIn("border-radius:9px", css)
-                self.assertIn("min-height:14px", css)
-                self.assertIn("padding:2px 6px", css)
+                self.assertIn(f"border-radius:{UI_RADIUS_SM}px", css)
                 self.assertNotIn("rgba(", css)
                 self.assertNotIn("letter-spacing", css)
 

@@ -18,8 +18,8 @@ TD="${TRACEDATA:-$HERE/../tracedata}"
 OUT="${HTML_REPORT_PARITY_OUT:-$(mktemp -d "${TMPDIR:-/tmp}/btf-html-report-parity.XXXXXX")}"
 CASES="${CASES:-full,scoped,anon,limits,tags,notebook,combo}"
 mkdir -p "$OUT"
-[ -n "${SKIP_BUILD:-}" ] || cargo build --release -q -p btf-core --bin btf-html-report --manifest-path "$HERE/Cargo.toml" || exit 1
-RS="$HERE/target/release/btf-html-report"
+[ -n "${SKIP_BUILD:-}" ] || cargo build --profile tools -q -p btf-core --features parity-tools --bin btf-html-report --manifest-path "$HERE/Cargo.toml" || exit 1
+RS="$HERE/target/tools/btf-html-report"
 if [ $# -gt 0 ]; then TRACES=("$@"); else
   python3 "$HERE/tools/html_report_synth.py" "$OUT/synth" && python3 "$HERE/tools/corridor_synth.py" "$OUT/synth" || exit 1
   TRACES=(); for f in "$OUT"/synth/*.btf "$TD"/*.btf "$TD"/*.btf.gz "$TD"/*.zip; do [ -f "$f" ] && TRACES+=("$f"); done

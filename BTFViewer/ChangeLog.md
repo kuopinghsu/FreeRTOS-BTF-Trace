@@ -69,7 +69,7 @@ section.
 - Desktop: a diagram wider than the AI chat is now made smaller in proportion. It used to be squeezed sideways, and clicks on its nodes missed.
 - Desktop: the links below an enlarged diagram are now readable in the dark theme.
 - Desktop: in the light theme, the Tool Usage card in the AI chat can now be opened and closed. It was always open.
-- Desktop: in the AI chat, your prompt now stands on the right, the line between messages is no longer bright, and the title of an outer fold is no longer smaller than the ones inside it.
+- Desktop: in the AI chat, your prompt now stands on the right, space instead of a bright line parts the messages, and the title of an outer fold is no longer smaller than the ones inside it.
 - **1:1 zoom level** in Settings ▸ Layout, desktop and web: the value now means nanoseconds per pixel in every trace. Traces recorded in microseconds took it as microseconds. On the desktop, opening a trace also threw the value away.
 - Desktop: with a large UI font or in a small window, the pages of the Settings window now scroll. They used to cut off their text.
 - Desktop: closing a tab in the background no longer switches to another tab.
@@ -82,6 +82,13 @@ section.
 - Command line `slice`: a damaged `.gz`, `.bz2` or `.zip` trace now gives a message instead of a program error.
 - Command line `ai-test`: running only some cases again now keeps the other cases of a live model's results, a fail limit of 0 is no longer read as 70, an unknown name in the list of context modes is an error instead of Balanced, and a failed request to a model makes the command fail.
 - Command line: the examples in `analyze -h` and `ai-test -h` no longer name the command twice, and `compare -h` no longer shows "CPU%%".
+- **Snapshot editor**, desktop and web: a new layout. All settings now stand in a panel on the right instead of a box over the picture, with 20 colors, **Custom…**, and **Pick** to take a color from the picture. Every tool shows a hint, and `?` opens the list of shortcuts.
+- **Snapshot editor**, desktop and web: an existing number or text can now be dragged with the **Number** or **Text** tool. A click on it used to add another one on top.
+- **Snapshot editor**, desktop and web: numbers now have a **Size** setting.
+- **Snapshot editor**, desktop and web: dashes stay visible on thick lines. From a thickness of about 10 the line used to look solid.
+- **Snapshot editor**, desktop and web: closing it now asks before annotations are lost that are neither saved nor copied. On the web, a drag that ended outside the editor no longer closes it.
+- **Snapshot editor**, desktop: the handles and the frames of the selection and the crop keep their size on the screen when zoomed in.
+- **Snapshot editor**, desktop: drawing, moving, and scrolling on a large picture are now several times faster.
 - **Snapshot editor**, desktop and web: pinch with two fingers, or turn the wheel with **Ctrl** (**⌘** or Ctrl on a Mac), to zoom in and out. What is under the pointer stays there, also at the edges of the picture and when the wheel is turned beside it.
 - Desktop: **Ctrl**+wheel now zooms the timeline on a Mac too, like ⌘+wheel.
 - Desktop: the drop-down lists of the Migration & Corridor Inspector and Analysis Findings now have an arrow.
@@ -92,6 +99,31 @@ section.
 - Desktop: with a large UI font, the summary lines in Statistics and the prompt line of the AI page now wrap. Their end used to be cut off.
 - Desktop: the buttons of the AI page are now readable in the light theme, its input field has a whole rounded frame, and the labels in the Notebook banner no longer run into each other.
 - Web: fixed a drawing error in the timeline when its rows changed while it was being drawn.
+- **Measurements**, desktop and web: the time you measure with Ctrl+drag now stays on the timeline after you release the mouse button. The Marks panel lists it with an **M** badge, where you can label it, jump to it, or delete it, and **Clear M** deletes all of them. Drag its line or badge to move it, also to another row, or drag one end to adjust it; Shift snaps to event boundaries. Measurements are saved with Export Marks, Export Session, workspaces, and the marks remembered for each trace. Release Ctrl before the mouse button to discard one.
+- Export Marks, desktop and web: the CSV file has three more columns, `end`, `duration`, and `row`, which only measurements fill. Files exported earlier can still be imported.
+- Desktop: marks later than about 2.1 seconds in a trace recorded in nanoseconds now work.
+- Desktop: importing a session or opening a workspace now shows the saved part of the timeline.
+- Desktop: a new look, the one of the Rust version (`btf-viewer`): calmer colors in the dark and the light theme, round corners, even spacing, larger controls, and one style for every window, menu, list, and table.
+- Desktop: a new **Settings** window. Its options are grouped in sections that fold, and a search field finds an option on any page.
+- Desktop: **Settings ▸ Appearance** can now follow the light or dark setting of the system.
+- Desktop: the interface and the timeline each have their own text size. Type a size, pick one from the list, or move a slider that stops at **0.9×**, **1×**, **1.1×**, **1.2×**, and **1.5×**. A button brings the usual size back. Buttons, icons, columns, and windows grow with the text, and the change shows much sooner than before.
+- Desktop: opening or closing a part of an AI answer no longer scrolls the chat up.
+- Desktop: the Statistics panel keeps its place when an update takes long, such as after you change how a tag's values are read.
+- Desktop: it starts again with Python versions before 3.12.
+- Desktop: number fields in Settings now take digits while a Chinese, Japanese, or Korean input method is on. In Windows with the input method for Traditional Chinese, a typed text size could leave the field empty.
+- Desktop, Windows: title bars follow the app's dark or light theme, and the taskbar shows the app's own icon instead of Python's.
+- Desktop, Windows and Linux: window titles no longer end in an extra "- BTFViewer".
+- Desktop, Windows: pictures and reports made from the command line show their text. Without a window, no font was found.
+- Desktop: the trace tabs have their final look from the start. They used to change size at the first switch of theme or text size.
+- Desktop: while a trace loads, the status bar no longer shows two texts on top of each other.
+- Desktop: **Undo** and Ctrl+Z work in a trace you have just opened. They did nothing until you changed to another tab.
+- Desktop: at large text sizes, the time per pixel in the status bar is no longer cut off.
+- Desktop: **Settings ▸ AI** no longer jumps for a moment when **Test connection** reports something.
+- Desktop: while you drag a cursor, bookmark, or annotation, the pointer's own time line no longer stays behind.
+- Web: numbers in Settings can be typed again. Each digit was corrected to the allowed range at once, so typing 16 for the text size gave 18. A number now counts as soon as it is in the range, and an emptied field gets its last number back.
+- Web: buttons and text fields use the same font as the rest of the page. Many of them were in Arial.
+- Web: at large text sizes, the fields of **Settings ▸ AI** no longer run past the right edge.
+- Web: the CPU load row shows its whole name. In a narrow label column it was cut to "CP", although there was room.
 
 ## v1.0.2
 

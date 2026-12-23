@@ -2,17 +2,14 @@
 //! `_tag_settings_menu` and `_edit_tag_alias`. Statistics, the plot window and
 //! the timeline open the same menu.
 use crate::app::BtfApp;
-use crate::notebook_dialog::{qmenu_sep, reg, text_at, MENU_ITEM_H};
-use crate::theme::Tokens;
+use crate::notebook_dialog::{menu_btn_at, menu_btn_w, qmenu_sep, reg, text_at};
+use crate::theme::{row_h, tokens, Tokens, R_SM};
 use btf_core::plot::misc::{self, TagCommand};
 use btf_core::BtfTrace;
-use egui::{Color32, LayerId, Order, Popup, PopupCloseBehavior, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
+use egui::{LayerId, Order, Popup, PopupCloseBehavior, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
 
-/// `#94a3b8`
-pub(crate) const BORDER: Color32 = Color32::from_rgb(0x94, 0xa3, 0xb8);
-/// The menu without its widest text: frame and margin (7) and the column of
-/// check marks (19) and the padding (12) on the left; 23 on the right.
-const EXTRA_W: f32 = 61.0;
+/// An item without its text: the column of check marks at the left, 16 at the right.
+const EXTRA_W: f32 = 48.0;
 
 #[derive(Default)]
 pub struct TagUi {
@@ -37,36 +34,31 @@ fn popup_id() -> egui::Id {
     egui::Id::unique("tag_menu")
 }
 
-/// `{UInt32} ▾`
+/// What the button that opens the menu says: the format in use.
 pub fn button_text(t: &BtfTrace, channel: &str) -> String {
-    format!("{} ▾", misc::tag_format_label(&misc::tag_chart_preferences(t, channel).format))
+    misc::tag_format_label(&misc::tag_chart_preferences(t, channel).format).to_string()
 }
 
-/// The round button of the plot window.
+/// The button of the plot window that opens the menu.
 pub fn button(ui: &mut Ui, text: &str) -> Response {
-    ui.scope(|ui| {
-        ui.spacing_mut().button_padding = Vec2::new(12.0, 3.0);
-        ui.add(egui::Button::new(text).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0, BORDER)).corner_radius(9))
-    })
-    .inner
+    let tk = tokens(ui.visuals().dark_mode);
+    let px = crate::fonts::px(ui);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(menu_btn_w(ui, px, text), crate::theme::control_h(px)), Sense::hover());
+    let id = ui.scope_id().with("tag_button");
+    menu_btn_at(ui, &tk, px, r, text, true, id)
 }
 
 fn item(ui: &mut Ui, tk: &Tokens, base: f32, w: f32, text: &str, checked: bool, enabled: bool) -> Response {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(w - 14.0, MENU_ITEM_H), if enabled { Sense::click() } else { Sense::hover() });
-    let hot = enabled && resp.hovered();
-    if hot {
-        ui.painter().rect_filled(r, 4.0, tk.accent);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, row_h(base) + 2.0), if enabled { Sense::click() } else { Sense::hover() });
+    if enabled && resp.hovered() {
+        ui.painter().rect_filled(r, R_SM, tk.hover);
     }
-    let c = match (enabled, hot) {
-        (false, _) => tk.tb_disabled,
-        (_, true) => Color32::WHITE,
-        _ => tk.fg,
-    };
     if checked {
-        let o = Pos2::new(r.left() + 1.5, r.center().y + 3.0);
-        ui.painter().line(vec![o, o + Vec2::new(3.0, 4.0), o + Vec2::new(8.0, -4.5)], Stroke::new(1.2, c));
+        let c = Pos2::new(r.left() + 16.0, r.center().y);
+        let tick = [Vec2::new(-4.5, 0.2), Vec2::new(-1.4, 3.4), Vec2::new(4.5, -3.2)].map(|v| c + v);
+        ui.painter().line(tick.to_vec(), Stroke::new(1.8, tk.accent_ui));
     }
-    text_at(ui, Rect::from_min_max(Pos2::new(r.left() + 31.0, r.top()), r.max), text, reg(base), c);
+    text_at(ui, r.with_min_x(r.left() + 32.0), text, reg(base), if enabled { tk.fg } else { tk.fg_dim });
     resp
 }
 
@@ -137,8 +129,8 @@ impl BtfApp {
         };
         let tk = self.tokens();
         if let Some((ch, at)) = self.tag_ui.menu.clone() {
-            let base = (11.0 * self.ui_font_pt() / 8.0).round();
-            let frame = egui::Frame::new().fill(tk.menu_bg).stroke(Stroke::new(1.0, tk.sep)).corner_radius(9).inner_margin(6);
+            let base = self.ui_font_px();
+            let frame = crate::notebook_dialog::menu_frame(ctx, &tk);
             let shown = Popup::new(popup_id(), ctx.clone(), at, LayerId::new(Order::Foreground, popup_id()))
                 .kind(egui::PopupKind::Menu)
                 .open_memory(None)
@@ -171,17 +163,23 @@ impl BtfApp {
     /// `_edit_tag_alias`
     fn rename_window(&mut self, ctx: &egui::Context) {
         let Some((ch, text)) = &mut self.tag_ui.rename else { return };
+        let tk = tokens(self.dark);
         let (mut open, mut save) = (true, false);
         let mut cancel = false;
         let id = egui::Id::unique("tag_rename");
         let edit = id.with("text");
         let fresh = !ctx.memory(|m| m.areas().visible_last_frame(&LayerId::new(Order::Middle, id)));
         let box_id = id.with("done");
-        crate::win::dialog(ctx, id, "Rename tag", &mut open, 324.0, None, |ui| {
+        crate::win::dialog(ctx, id, "Rename tag", &mut open, 400.0, None, |ui| {
             ui.label(format!("Display name for {ch}:\nLeave blank to restore the original name. Saved for this trace."));
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             let hint = misc::tag_plain_label(ch);
-            let r = ui.add(egui::TextEdit::singleline(text).id(edit).char_limit(80).hint_text(hint).desired_width(f32::INFINITY));
+            let px = crate::fonts::px(ui);
+            let (at, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), crate::theme::control_h(px)), Sense::hover());
+            let r = crate::notebook_dialog::line_edit_at(ui, &tk, at, text, edit, &hint, px);
+            if text.chars().count() > 80 {
+                *text = text.chars().take(80).collect();
+            }
             if fresh {
                 // `QInputDialog` starts with the text selected.
                 r.request_focus();
@@ -191,13 +189,9 @@ impl BtfApp {
                 state.store(ui.ctx(), edit);
             }
             save = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            ui.add_space(4.0);
-            ui.push_id(box_id, |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    save |= ui.button("Save").clicked();
-                    cancel = ui.button("Cancel").clicked();
-                });
-            });
+            let hit = ui.push_id(box_id, |ui| crate::win::buttons(ui, &["Cancel"], "Save")).inner;
+            save |= hit == Some(1);
+            cancel = hit == Some(0);
         });
         if save || cancel || !open {
             let (ch, text) = self.tag_ui.rename.take().unwrap_or_default();
@@ -228,9 +222,11 @@ impl BtfApp {
     }
 }
 
-/// `_format_rect` and `paint` of a tag row's label.
+/// The button of a tag's row on the timeline.
 pub(crate) fn paint_pill(p: &egui::Painter, tk: &Tokens, r: Rect, text: &str) {
-    p.rect_filled(r, 10.0, tk.c_sti_bg);
-    p.rect_stroke(r, 10.0, Stroke::new(1.0, tk.c_sti_lbl), egui::StrokeKind::Inside);
-    p.with_clip_rect(r.intersect(p.clip_rect())).text(r.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(10.0), tk.c_sti_lbl);
+    crate::win::mark(p.ctx(), "tag/pill", r);
+    p.rect(r, r.height() / 2.0, tk.c_sti_bg, Stroke::new(1.0, tk.c_sti_lbl.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+    let c = Pos2::new(r.center().x - 5.0, r.center().y);
+    p.with_clip_rect(r.intersect(p.clip_rect())).text(c, egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(11.0), tk.c_sti_lbl);
+    crate::notebook_dialog::chevron(p, Pos2::new(r.right() - 10.0, r.center().y + 0.5), 7.0, 0.0, tk.c_sti_lbl);
 }

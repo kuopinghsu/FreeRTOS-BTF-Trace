@@ -199,6 +199,72 @@ pub fn qt_scale_image_32(dst: &mut [[u8; 4]], dst_w: usize, src: &Px, target: (f
     }
 }
 
+/// The image made smaller, to `size` rounded up: each pixel is the mean of
+/// those it stands for. Returns the pixels, the width and the height.
+pub fn shrink(img: &Image, size: (f64, f64)) -> (Vec<[u8; 4]>, usize, usize) {
+    let (nw, nh) = (size.0.ceil().max(1.0) as usize, size.1.ceil().max(1.0) as usize);
+    // For every pixel along one side the first one it stands for and the
+    // weights of these; none outside of the image.
+    let spans = |n: usize, size: f64, all: u32| -> Vec<(usize, Vec<f32>)> {
+        let step = all as f64 / size;
+        (0..n)
+            .map(|i| {
+                let a = (i as f64 * step).clamp(0.0, all as f64);
+                let b = ((i + 1) as f64 * step).clamp(0.0, all as f64);
+                let first = a.floor() as usize;
+                let part = |p: usize| (b.min(p as f64 + 1.0) - a.max(p as f64)) / (b - a);
+                let to = if b - a > 1e-6 { b.ceil() as usize } else { first };
+                (first, (first..to).map(|p| part(p) as f32).collect())
+            })
+            .collect()
+    };
+    let (cols, rows) = (spans(nw, size.0, img.w), spans(nh, size.1, img.h));
+    let mut px = vec![[0u8; 4]; nw * nh];
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let each = nh.div_ceil(threads);
+    std::thread::scope(|s| {
+        for (px, rows) in px.chunks_mut(nw * each).zip(rows.chunks(each)) {
+            let cols = &cols;
+            s.spawn(move || shrink_rows(img, px, cols, rows));
+        }
+    });
+    (px, nw, nh)
+}
+
+fn shrink_rows(img: &Image, px: &mut [[u8; 4]], cols: &[(usize, Vec<f32>)], rows: &[(usize, Vec<f32>)]) {
+    let w = img.w as usize;
+    // A row of the image in the new width. Two rows of the result can need
+    // the same one, where the first ends and the next begins.
+    let mut last: (usize, Vec<[f32; 4]>) = (usize::MAX, vec![[0.0; 4]; cols.len()]);
+    let mut sum = vec![[0f32; 4]; cols.len()];
+    for (out, (first, weights)) in px.chunks_exact_mut(cols.len()).zip(rows) {
+        sum.fill([0.0; 4]);
+        for (i, wy) in weights.iter().enumerate() {
+            if last.0 != first + i {
+                last.0 = first + i;
+                let row = &img.px[last.0 * w * 4..][..w * 4];
+                for (to, (x, wx)) in last.1.iter_mut().zip(cols) {
+                    *to = [0.0; 4];
+                    for (c, wx) in row[x * 4..].chunks_exact(4).zip(wx) {
+                        let c = premul([c[0], c[1], c[2], c[3]]);
+                        for k in 0..4 {
+                            to[k] += c[k] as f32 * wx;
+                        }
+                    }
+                }
+            }
+            for (s, l) in sum.iter_mut().zip(&last.1) {
+                for k in 0..4 {
+                    s[k] += l[k] * wy;
+                }
+            }
+        }
+        for (o, s) in out.iter_mut().zip(&sum) {
+            *o = s.map(|v| (v + 0.5) as u8);
+        }
+    }
+}
+
 /// `QImage::scaled(w, h, IgnoreAspectRatio, FastTransformation)`. Qt 6.12
 /// paints every fast pure-scale through the raster engine's
 /// `qt_scale_image_32bit` (shrinks included — measured with coordinate-coded
@@ -263,7 +329,7 @@ pub fn blur_block(img: &Image, s: &Shape) -> Option<BlurBlock> {
     Some(BlurBlock { sx, sy, sw, sh, px: big })
 }
 
-fn premul(c: Rgba) -> [u8; 4] {
+pub fn premul(c: Rgba) -> [u8; 4] {
     if c[3] == 255 {
         return c;
     }
@@ -316,7 +382,12 @@ struct Painter<'a> {
     k: f64,
     org: (f64, f64),
     dev: (i64, i64),
+    /// What has been painted on, in pixels of the pixmap; may be larger.
+    touched: Touched,
 }
+
+/// (left, top, right, bottom) of each thing painted.
+type Touched = Vec<(i64, i64, i64, i64)>;
 
 fn paint_of(c: Rgba) -> ts::Paint<'static> {
     let mut p = ts::Paint::default();
@@ -387,10 +458,31 @@ impl Painter<'_> {
         pen.width * self.k <= 1.0
     }
 
+    /// The pixels (x0, y0) to (x1, y1), and `by` around them, may be painted.
+    fn touch(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, by: f64) {
+        let (w, h) = (self.pm.width() as f64, self.pm.height() as f64);
+        let at = |v: f64, all: f64| v.clamp(0.0, all) as i64;
+        let new = (at((x0 - by).floor(), w), at((y0 - by).floor(), h), at((x1 + by).ceil(), w), at((y1 + by).ceil(), h));
+        if new.0 < new.2 && new.1 < new.3 {
+            self.touched.push(new);
+        }
+    }
+
+    /// The same for `r`, which is yet to be placed on the pixmap.
+    fn touch_rect(&mut self, r: ts::Rect, by: f64) {
+        let mut at = [(r.left(), r.top()), (r.right(), r.top()), (r.right(), r.bottom()), (r.left(), r.bottom())].map(|(x, y)| ts::Point::from_xy(x, y));
+        self.ts.map_points(&mut at);
+        let ends = |v: [f32; 4]| (v.iter().copied().fold(f32::MAX, f32::min) as f64, v.iter().copied().fold(f32::MIN, f32::max) as f64);
+        let ((x0, x1), (y0, y1)) = (ends(at.map(|p| p.x)), ends(at.map(|p| p.y)));
+        self.touch(x0, y0, x1, y1, by * self.k + 2.0);
+    }
+
     fn stroke(&mut self, path: Option<ts::Path>, pen: &Pen) {
         let Some(path) = path else {
             return;
         };
+        // Its corners go no farther than this: see the limit below.
+        self.touch_rect(path.bounds(), pen.width);
         let stroke = ts::Stroke {
             width: pen.width as f32,
             miter_limit: 2.0,
@@ -403,6 +495,7 @@ impl Painter<'_> {
 
     fn fill(&mut self, path: Option<&ts::Path>, c: Rgba, rule: ts::FillRule) {
         if let Some(path) = path {
+            self.touch_rect(path.bounds(), 0.0);
             self.pm.fill_path(path, &paint_of(c), rule, self.ts, None);
         }
     }
@@ -412,6 +505,7 @@ impl Painter<'_> {
             return;
         }
         if let Some(r) = ts::Rect::from_xywh(x as f32, y as f32, w as f32, h as f32) {
+            self.touch_rect(r, 0.0);
             self.pm.fill_rect(r, &paint_of(c), self.ts, None);
         }
     }
@@ -419,6 +513,18 @@ impl Painter<'_> {
     fn cosmetic(&mut self, prim: Prim, pen: &Pen) {
         let k = self.k;
         let d = |x: f64, y: f64| (x * k, y * k);
+        let mut all: Vec<(f64, f64)> = vec![];
+        match &prim {
+            Prim::Line(x1, y1, x2, y2) => all.extend([(*x1, *y1), (*x2, *y2)]),
+            Prim::Polygon(pts) => all.extend(*pts),
+            Prim::Cubics(st, cubics) => {
+                all.push(*st);
+                all.extend(cubics.iter().flatten());
+            }
+        }
+        let ends = |v: &mut dyn Iterator<Item = f64>| v.fold((f64::MAX, f64::MIN), |e, v| (e.0.min(v), e.1.max(v)));
+        let (x, y) = (ends(&mut all.iter().map(|p| p.0 * k - self.org.0)), ends(&mut all.iter().map(|p| p.1 * k - self.org.1)));
+        self.touch(x.0, y.0, x.1, y.1, 3.0);
         let mut cs = Cosmetic::new(self, pen);
         match prim {
             Prim::Line(x1, y1, x2, y2) => {
@@ -1134,18 +1240,27 @@ pub fn with_opacity(col: Rgba, s: &Shape, extra: f64) -> Rgba {
 }
 
 /// `_stroke_pen`
-fn stroke_pen(col: Rgba, w: f64, dashed: bool, cap: ts::LineCap, join: ts::LineJoin) -> Pen {
+fn stroke_pen(col: Rgba, w: f64, dash: Option<(f64, f64)>, cap: ts::LineCap, join: ts::LineJoin) -> Pen {
     let pen = Pen { color: col, width: w, cap, join, pattern: None };
-    if dashed {
-        let u = w.max(1.0);
-        pen.dashed(&[20.0 / u, 10.0 / u])
-    } else {
-        pen
+    match dash {
+        Some((on, off)) => {
+            let u = w.max(1.0);
+            pen.dashed(&[on / u, off / u])
+        }
+        None => pen,
     }
 }
 
-fn round_pen(col: Rgba, w: f64, dashed: bool) -> Pen {
-    stroke_pen(col, w, dashed, ts::LineCap::Round, ts::LineJoin::Round)
+/// The dashes of a shape and the gaps between them, if it has any, in pixels
+/// of the image. The ends of a dash reach into the gap, by the width of the
+/// line in all: the gap grows with it.
+fn dashes(s: &Shape) -> Option<(f64, f64)> {
+    let w = s.width_or(2) as f64;
+    s.is_dashed().then_some((16.0 + 0.8 * w, 8.0 + 1.6 * w))
+}
+
+fn round_pen(col: Rgba, w: f64, dash: Option<(f64, f64)>) -> Pen {
+    stroke_pen(col, w, dash, ts::LineCap::Round, ts::LineJoin::Round)
 }
 
 struct Ctx<'a> {
@@ -1195,10 +1310,10 @@ fn paint_shapes(p: &mut Painter, c: &Ctx, shapes: &[(Option<usize>, &Shape)], ov
         let w = (shape.width_or(2) + extra_width) as f64;
         let col = if override_color.is_none() { with_opacity(base, shape, 1.0) } else { base };
         match t {
-            Kind::Text => paint_text(p, c, shape, col, extra_width),
+            Kind::Text => paint_text(p, c, shape, col, override_color.is_some()),
             Kind::Arrow | Kind::DblArrow => paint_line_arrow(p, c, shape, col, w, extra_width, t == Kind::DblArrow),
             Kind::Line | Kind::Dash => {
-                let pen = round_pen(col, w, shape.is_dashed());
+                let pen = round_pen(col, w, dashes(shape));
                 let gap = line_label_gap_half(shape, ed.font_size);
                 draw_line_with_label_gap(p, shape.x1, shape.y1, shape.x2, shape.y2, gap, &pen);
             }
@@ -1207,14 +1322,14 @@ fn paint_shapes(p: &mut Painter, c: &Ctx, shapes: &[(Option<usize>, &Shape)], ov
                     continue;
                 }
                 let col = with_opacity(base, shape, 0.3);
-                p.line(shape.x1, shape.y1, shape.x2, shape.y2, &round_pen(col, (w * 3.0).max(10.0), false));
+                p.line(shape.x1, shape.y1, shape.x2, shape.y2, &round_pen(col, (w * 3.0).max(10.0), None));
             }
             Kind::Rect => {
-                let pen = stroke_pen(col, w, shape.is_dashed(), ts::LineCap::Square, ts::LineJoin::Miter);
+                let pen = stroke_pen(col, w, dashes(shape), ts::LineCap::Square, ts::LineJoin::Miter);
                 p.rect(shape.x, shape.y, shape.w, shape.h, &pen);
             }
             Kind::Circle => {
-                p.ellipse(shape.x, shape.y, shape.w, shape.h, None, &round_pen(col, w, shape.is_dashed()));
+                p.ellipse(shape.x, shape.y, shape.w, shape.h, None, &round_pen(col, w, dashes(shape)));
             }
             Kind::Badge => {
                 if override_color.is_some() {
@@ -1231,7 +1346,7 @@ fn paint_shapes(p: &mut Painter, c: &Ctx, shapes: &[(Option<usize>, &Shape)], ov
             Kind::Crop => {}
         }
         if t != Kind::Text && shape.label_str().is_some() && !ed.is_editing_shape_label(idx) {
-            paint_attached_label(p, c, shape, override_color, extra_width);
+            paint_attached_label(p, c, shape, override_color);
         }
     }
 }
@@ -1302,6 +1417,7 @@ fn paint_blur(p: &mut Painter, c: &Ctx, s: &Shape) {
     if cr <= cl || cb <= ct {
         return;
     }
+    p.touch(cl as f64, ct as f64, cr as f64, cb as f64, 0.0);
     let src = Px { data: &b.px, w: b.sw, h: b.sh };
     let target = (b.sx as f64 * k - vx, b.sy as f64 * k - vy, b.sw as f64 * k, b.sh as f64 * k);
     let pwu = pw as usize;
@@ -1316,7 +1432,7 @@ fn bytemuck_cast(data: &mut [u8]) -> &mut [[u8; 4]] {
 }
 
 /// `_paint_attached_label`
-fn paint_attached_label(p: &mut Painter, c: &Ctx, s: &Shape, override_color: Option<Rgba>, extra_width: i64) {
+fn paint_attached_label(p: &mut Painter, c: &Ctx, s: &Shape, override_color: Option<Rgba>) {
     let Some(label) = s.label_str() else {
         return;
     };
@@ -1340,7 +1456,7 @@ fn paint_attached_label(p: &mut Painter, c: &Ctx, s: &Shape, override_color: Opt
     }
     let path = g.text_path(label, fs, -tw / 2.0, g.ascent(fs) as f64 / 2.0);
     if override_color.is_some() {
-        p.stroke(path, &round_pen(col, (4 + extra_width * 2) as f64, false));
+        p.stroke(path, &round_pen(col, halo(fs), None));
     } else {
         p.fill(path.as_ref(), col, ts::FillRule::Winding);
     }
@@ -1373,7 +1489,7 @@ fn paint_line_arrow(p: &mut Painter, c: &Ctx, s: &Shape, col: Rgba, w: f64, extr
         ey = y2 - arrow_len * 0.6 * angle.sin();
         tips = vec![(x2, y2, angle)];
     }
-    let pen = round_pen(col, w, s.is_dashed());
+    let pen = round_pen(col, w, dashes(s));
     let gap = line_label_gap_half(s, c.ed.font_size);
     draw_line_with_label_gap(p, sx, sy, ex, ey, gap, &pen);
     let head = Pen::plain(col, 1.max(extra_width) as f64);
@@ -1387,57 +1503,76 @@ fn paint_line_arrow(p: &mut Painter, c: &Ctx, s: &Shape, col: Rgba, w: f64, extr
     }
 }
 
+/// The width of the line around letters of the size `fs`, half of it outside.
+fn halo(fs: f64) -> f64 {
+    (fs * 0.22).max(3.0)
+}
+
 /// `_paint_text` (always called with a colour, so it strokes the glyphs).
-fn paint_text(p: &mut Painter, c: &Ctx, s: &Shape, col: Rgba, extra_width: i64) {
+fn paint_text(p: &mut Painter, c: &Ctx, s: &Shape, col: Rgba, outline: bool) {
     let Some(g) = c.g else {
         return;
     };
     let fs = s.font_size.unwrap_or(20) as f64;
     let baseline = s.y + g.ascent(fs) as f64;
     let path = g.text_path(s.text.as_deref().unwrap_or(""), fs, s.x, baseline);
-    p.stroke(path, &round_pen(col, (4 + extra_width * 2) as f64, false));
+    if outline {
+        p.stroke(path, &round_pen(col, halo(fs), None));
+    } else {
+        p.fill(path.as_ref(), col, ts::FillRule::Winding);
+    }
+}
+
+/// `_frame_pen`: for the frames of the selection and the crop, which look the
+/// same at every zoom.
+fn frame_pen(col: Rgba, inv: f64) -> Pen {
+    Pen::plain(col, 1.5 * inv).dashed(&[5.0 / 1.5, 4.0 / 1.5])
 }
 
 /// `_paint_selection`
-fn paint_selection(p: &mut Painter, ed: &Editor, s: &Shape) {
-    let (x, y, w, h) = shape_bounds(s);
-    let pad = if s.kind.is_line() {
-        let sw = match s.width.unwrap_or(3) {
-            0 => 3.0,
-            v => v as f64,
-        };
-        sw.max(6.0) + 4.0
-    } else {
-        0.0
-    };
+fn paint_selection(p: &mut Painter, ed: &Editor, g: Option<&Glyphs>, s: &Shape) {
+    let (x, y, mut w, mut h) = shape_bounds(s);
     let inv = 1.0 / ed.scale.max(0.01);
-    let pen = Pen::plain(parse_color("#50beff").unwrap(), 1.0f64.max(1.5 * inv)).dashed(&[5.0 * inv, 4.0 * inv]);
-    p.rect(x - pad, y - pad, w.max(1.0) + 2.0 * pad, h.max(1.0) + 2.0 * pad, &pen);
+    // The frame would hide the lines of these; their handles say enough.
+    if !s.kind.is_line() && s.kind != Kind::Rect {
+        if let (Kind::Text, Some(g)) = (s.kind, g) {
+            let fs = s.font_size.unwrap_or(20) as f64;
+            let (up, down) = g.ascent_descent_f(fs);
+            (w, h) = (g.advance_f(s.text.as_deref().unwrap_or(""), fs), up + down);
+        }
+        let pad = if matches!(s.kind, Kind::Text | Kind::Badge) { 5.0 * inv } else { 0.0 };
+        p.rect(x - pad, y - pad, w.max(1.0) + 2.0 * pad, h.max(1.0) + 2.0 * pad, &frame_pen(parse_color("#50beff").unwrap(), inv));
+    }
     let pts = control_points(s);
     if pts.is_empty() {
         return;
     }
-    let r = 4.0f64.max(6.0 * inv);
-    let hp = Pen::plain(parse_color("#2c8cff").unwrap(), 1.2f64.max(1.8 * inv));
+    let r = 6.0 * inv;
+    let hp = Pen::plain(parse_color("#2c8cff").unwrap(), 1.8 * inv);
     for (_, hx, hy) in pts {
         p.ellipse(hx - r, hy - r, 2.0 * r, 2.0 * r, Some(WHITE), &hp);
     }
 }
 
-/// `_paint_crop_overlay`
-fn paint_crop_overlay(p: &mut Painter, ed: &Editor) {
+/// `_paint_crop_overlay`: what the crop leaves out, (x, y, w, h) in the image,
+/// is painted over with [`CROP_DIM`]...
+pub fn outside_crop(ed: &Editor) -> Vec<(f64, f64, f64, f64)> {
+    let Some(c) = ed.crop.as_ref().filter(|_| !ed.exporting) else {
+        return vec![];
+    };
+    let (iw, ih) = ed.img_size();
+    let all = [(0.0, 0.0, iw, c.y), (0.0, c.y + c.h, iw, ih - c.y - c.h), (0.0, c.y, c.x, c.h), (c.x + c.w, c.y, iw - c.x - c.w, c.h)];
+    all.into_iter().filter(|r| r.2 > 0.0 && r.3 > 0.0).collect()
+}
+
+pub const CROP_DIM: Rgba = [0, 0, 0, 128];
+
+/// ...and the rest gets a frame.
+fn paint_crop_frame(p: &mut Painter, ed: &Editor) {
     let Some(c) = &ed.crop else {
         return;
     };
-    let (iw, ih) = ed.img_size();
-    let dim = [0, 0, 0, 128];
-    p.fill_rect(0.0, 0.0, iw, 0.0f64.max(c.y), dim);
-    p.fill_rect(0.0, c.y + c.h, iw, 0.0f64.max(ih - c.y - c.h), dim);
-    p.fill_rect(0.0, c.y, 0.0f64.max(c.x), c.h, dim);
-    p.fill_rect(c.x + c.w, c.y, 0.0f64.max(iw - c.x - c.w), c.h, dim);
-    let sc = ed.scale.max(0.01);
-    let pen = Pen::plain([255, 255, 255, 235], 1.0f64.max(1.5 / sc)).dashed(&[6.0 / sc, 4.0 / sc]);
-    p.rect(c.x, c.y, c.w, c.h, &pen);
+    p.rect(c.x, c.y, c.w, c.h, &frame_pen([255, 255, 255, 235], 1.0 / ed.scale.max(0.01)));
 }
 
 // ============================================================ entry points
@@ -1447,20 +1582,68 @@ fn paint_crop_overlay(p: &mut Painter, ed: &Editor) {
 pub fn render_canvas(ed: &Editor, g: Option<&Glyphs>, dpr: f64, view: (i64, i64, u32, u32)) -> Option<ts::Pixmap> {
     let (vx, vy, vw, vh) = view;
     let mut pm = ts::Pixmap::new(vw.max(1), vh.max(1))?;
-    // drawPixmap(0, 0, disp_w, disp_h, orig): nearest scaling.
-    {
+    let size = (ed.disp_w as f64 * dpr, ed.disp_h as f64 * dpr);
+    if size.0 < ed.img.w as f64 {
+        let (px, w, h) = shrink(&ed.img, size);
+        for (y, to) in bytemuck_cast(pm.data_mut()).chunks_exact_mut(vw as usize).enumerate() {
+            for (x, to) in to.iter_mut().enumerate() {
+                let (x, y) = (vx + x as i64, vy + y as i64);
+                if (0..w as i64).contains(&x) && (0..h as i64).contains(&y) {
+                    *to = px[y as usize * w + x as usize];
+                }
+            }
+        }
+    } else {
+        // drawPixmap(0, 0, disp_w, disp_h, orig): nearest scaling.
         let img = &ed.img;
         let src: Vec<[u8; 4]> = img.px.chunks_exact(4).map(|c| premul([c[0], c[1], c[2], c[3]])).collect();
         let sp = Px { data: &src, w: img.w as usize, h: img.h as usize };
-        let target = (-(vx as f64), -(vy as f64), ed.disp_w as f64 * dpr, ed.disp_h as f64 * dpr);
+        let target = (-(vx as f64), -(vy as f64), size.0, size.1);
         let dst = bytemuck_cast(pm.data_mut());
         qt_scale_image_32(dst, vw as usize, &sp, target, (0.0, 0.0, img.w as f64, img.h as f64), (0, 0, vw as i64, vh as i64));
     }
-    let k = dpr * ed.scale;
-    let tsf = ts::Transform::from_row(k as f32, 0.0, 0.0, k as f32, -(vx as f32), -(vy as f32));
-    let c = Ctx { ed, g, canvas: true, k, view: (vx as f64, vy as f64) };
-    let dev = (q_round(ed.disp_w as f64 * dpr), q_round(ed.disp_h as f64 * dpr));
-    let mut p = Painter { pm: &mut pm, ts: tsf, k, org: (vx as f64, vy as f64), dev };
+    paint_part(ed, g, dpr, &mut pm, (vx, vy), Part::Shapes);
+    let mut p = Painter::on_canvas(ed, dpr, &mut pm, (vx, vy));
+    for (x, y, w, h) in outside_crop(ed) {
+        p.fill_rect(x, y, w, h, CROP_DIM);
+    }
+    paint_part(ed, g, dpr, &mut pm, (vx, vy), Part::Marks);
+    Some(pm)
+}
+
+/// What is painted over the picture, from the back to the front. Between the
+/// two goes [`CROP_DIM`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// The shapes, also the one being drawn.
+    Shapes,
+    /// The frame of the crop, that of the selection, and its handles.
+    Marks,
+}
+
+impl<'a> Painter<'a> {
+    /// For a pixmap that shows the canvas from the device pixel `at` on.
+    fn on_canvas(ed: &Editor, dpr: f64, pm: &'a mut ts::Pixmap, at: (i64, i64)) -> Painter<'a> {
+        let k = dpr * ed.scale;
+        let tsf = ts::Transform::from_row(k as f32, 0.0, 0.0, k as f32, -(at.0 as f32), -(at.1 as f32));
+        let dev = (q_round(ed.disp_w as f64 * dpr), q_round(ed.disp_h as f64 * dpr));
+        Painter { pm, ts: tsf, k, org: (at.0 as f64, at.1 as f64), dev, touched: vec![] }
+    }
+}
+
+/// Paints one part of what is over the picture, and says where.
+pub(super) fn paint_part(ed: &Editor, g: Option<&Glyphs>, dpr: f64, pm: &mut ts::Pixmap, at: (i64, i64), part: Part) -> Touched {
+    let mut p = Painter::on_canvas(ed, dpr, pm, at);
+    if part == Part::Marks {
+        if !ed.exporting {
+            paint_crop_frame(&mut p, ed);
+            if let Some(s) = ed.sel_shape().filter(|_| ed.drawing.is_none()) {
+                paint_selection(&mut p, ed, g, s);
+            }
+        }
+        return p.touched;
+    }
+    let c = Ctx { ed, g, canvas: true, k: p.k, view: p.org };
     let visible: Vec<(Option<usize>, &Shape)> = ed
         .shapes
         .iter()
@@ -1479,15 +1662,7 @@ pub fn render_canvas(ed: &Editor, g: Option<&Glyphs>, dpr: f64, view: (i64, i64,
     if let Some(d) = &ed.drawing {
         paint_shapes(&mut p, &c, &[(None, d)], None, 0);
     }
-    if ed.crop.is_some() && !ed.exporting {
-        paint_crop_overlay(&mut p, ed);
-    }
-    if ed.drawing.is_none() && !ed.exporting {
-        if let Some(s) = ed.sel_shape() {
-            paint_selection(&mut p, ed, s);
-        }
-    }
-    Some(pm)
+    p.touched
 }
 
 /// `_render_final_pixmap`: the annotated image (cropped), straight RGBA.
@@ -1501,7 +1676,7 @@ pub fn render_export(ed: &mut Editor, g: Option<&Glyphs>) -> Image {
     {
         let c = Ctx { ed, g, canvas: false, k: 1.0, view: (0.0, 0.0) };
         let dev = (img.w as i64, img.h as i64);
-        let mut p = Painter { pm: &mut pm, ts: ts::Transform::identity(), k: 1.0, org: (0.0, 0.0), dev };
+        let mut p = Painter { pm: &mut pm, ts: ts::Transform::identity(), k: 1.0, org: (0.0, 0.0), dev, touched: vec![] };
         let all: Vec<(Option<usize>, &Shape)> = ed.shapes.iter().enumerate().map(|(i, s)| (Some(i), s)).collect();
         let outline: Vec<(Option<usize>, &Shape)> = all.iter().copied().filter(|(_, s)| !s.kind.no_outline()).collect();
         paint_shapes(&mut p, &c, &outline, Some(WHITE), 2);
@@ -1589,7 +1764,7 @@ pub fn render_prims(spec: &serde_json::Value, w: u32, h: u32, scale: f64) -> Ima
     pm.fill(ts::Color::WHITE);
     {
         let tsf = ts::Transform::from_scale(scale as f32, scale as f32);
-        let mut p = Painter { pm: &mut pm, ts: tsf, k: scale, org: (0.0, 0.0), dev: (w as i64, h as i64) };
+        let mut p = Painter { pm: &mut pm, ts: tsf, k: scale, org: (0.0, 0.0), dev: (w as i64, h as i64), touched: vec![] };
         for it in spec.as_array().into_iter().flatten() {
             let f = |k: &str| it[k].as_f64().unwrap_or(0.0);
             let col = parse_color(it["color"].as_str().unwrap_or("#000000")).unwrap_or([0, 0, 0, 255]);

@@ -12,7 +12,7 @@ os.environ["NO_COLOR"] = "1"
 import btf_viewer_pkg._bootstrap as b; b.install()
 from btf_viewer_pkg import cli
 
-PROG = "btf-viewer-rs"
+PROG = "btf-viewer"
 _init = argparse.ArgumentParser.__init__
 
 

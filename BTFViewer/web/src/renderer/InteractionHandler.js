@@ -28,6 +28,7 @@ import { hitTestSti, hitTestRow, hitTestStiVertical, hitTestColumn,
 import { wheelGesturePlan, applyWheelPlanToViewport } from '../utils/viewportWheel.js'
 import { taskMergeKey } from '../utils/colors.js'
 import { snapToBoundary } from '../utils/snapBoundary.js'
+import { movedMeasurement } from './measurements.js'
 
 function maxCursorsFrom(opts) {
   const n = opts.getMaxCursors?.() ?? 8
@@ -74,10 +75,14 @@ export class InteractionHandler {
     this._midRangePressT   = null  // timestamp at press
     this._midRangeDragging = false
 
-    // Ctrl+drag: transient measure-ruler tool
+    // Ctrl+drag: measure the time between two points
     this._measureDragging = false
     this._measurePressT   = null   // timestamp at press
-    this._measureAnchorPx = null   // fixed canvas Y (horiz) / X (vert) for the ruler line
+    this._measurePressPx  = 0      // the same along the time axis, in px
+    this._measureAnchorPx = null   // canvas Y (horiz) / X (vert) at press
+    this._boundMeasureOutside = (e) => this._onMeasureOutside(e)
+    // Drag of a kept one: { item, part, t, x, y, moved }, as it was at the press
+    this._heldMeasurement = null
 
     // Min zoom: entire trace visible
     this._minTimeSpan = 1
@@ -144,6 +149,8 @@ export class InteractionHandler {
     c.removeEventListener('contextmenu', this._boundContextMenu, { capture: true })
     if (typeof document !== 'undefined') {
       document.removeEventListener('keyup', this._boundKeyUp)
+      document.removeEventListener('mousemove', this._boundMeasureOutside)
+      document.removeEventListener('mouseup', this._boundMeasureOutside)
     }
   }
 
@@ -460,7 +467,7 @@ export class InteractionHandler {
     }
   }
 
-  _onMouseDown(e) {
+  _onMouseDown(e, onMeasurement = true) {
     // Context menu / overlay UI live inside the interaction root (canvas-wrap);
     // do not treat their presses as timeline clicks (would place a cursor).
     if (e.target?.closest?.('.context-menu, .scrollbar-track, .overview-popup')) {
@@ -496,11 +503,13 @@ export class InteractionHandler {
 
       // Ctrl+drag: measure-ruler tool — takes priority over the ruler
       // dblclick / cursor / mark drags below so it works anywhere in the body.
-      if (e.ctrlKey && !isRulerClick) {
-        const tMeasure = this._canvasToTime(cx, cy)
+      if (e.ctrlKey && onMeasurement && !isRulerClick) {
+        const tMeasure = this._measureTime(cx, cy)
         if (tMeasure !== null) {
           this._measureDragging = true
           this._measurePressT   = tMeasure
+          this._measurePressPx  = vert ? cy : cx
+          this._followOutside(true)
           this._measureAnchorPx = vert ? cx : cy
           this._canvas.style.cursor = 'crosshair'
           this._opts.onMeasureChange?.({ t0: tMeasure, t1: tMeasure, anchorPx: this._measureAnchorPx })
@@ -519,6 +528,17 @@ export class InteractionHandler {
       }
 
       const t = this._canvasToTime(cx, cy)
+      // Before the cursors and marks: their lines can be held elsewhere too.
+      const held = onMeasurement && t !== null && !isRulerClick
+        ? this._opts.measurementAt?.(cx, cy) : null
+      if (held) {
+        this._heldMeasurement = {
+          ...held, item: { ...held.item }, t: this._measureTime(cx, cy), x: cx, y: cy, moved: false,
+        }
+        this._followOutside(true)
+        e.preventDefault()
+        return
+      }
       if (t !== null) {
         const span = vp.timeEnd - vp.timeStart
         const pxBase = vert ? Math.max(1, vp.canvasH - this._vertHeaderH()) : Math.max(1, vp.canvasW)
@@ -627,11 +647,16 @@ export class InteractionHandler {
     // Ctrl+drag measure ruler: redraw the double-arrow line + Δtime label,
     // and keep the ghost hover line tracking the mouse during the drag too.
     if (this._measureDragging) {
-      const t = this._canvasToTime(cx, cy)
+      const t = this._measureTime(cx, cy)
       if (t !== null) {
         this._opts.onMeasureChange?.({ t0: this._measurePressT, t1: t, anchorPx: this._measureAnchorPx })
         this._opts.onHoverTimeChange?.(t)
       }
+      return
+    }
+
+    if (this._heldMeasurement) {
+      this._dragHeldMeasurement(cx, cy, e.shiftKey)
       return
     }
 
@@ -745,14 +770,111 @@ export class InteractionHandler {
     }
   }
 
+  /** Time at a canvas point while measuring: kept inside the timeline and the trace. */
+  _measureTime(cx, cy) {
+    const vp = this._opts.getViewport()
+    if (!vp) return null
+    const t = this._canvasToTime(
+      Math.max(0, Math.min(vp.canvasW, cx)),
+      this._isVertical() ? Math.max(this._vertHeaderH(), Math.min(vp.canvasH, cy)) : cy)
+    const trace = this._opts.getTrace()
+    if (t === null || !trace) return null
+    return Math.max(trace.timeMin, Math.min(trace.timeMax, t))
+  }
+
+  /** Nothing is under the pointer: also takes its tooltip away. */
+  _clearHover() {
+    if (this._hoverRaf) {
+      cancelAnimationFrame(this._hoverRaf)
+      this._hoverRaf = null
+    }
+    this._opts.onStiHover?.(null)
+    this._opts.onRowHover?.(null)
+    this._opts.onSegmentHover?.(null)
+  }
+
+  /** A drag begins or ends that goes on while the pointer is outside the timeline. */
+  _followOutside(on) {
+    if (on) this._clearHover()
+    if (typeof document === 'undefined') return
+    const listen = on ? document.addEventListener : document.removeEventListener
+    listen.call(document, 'mousemove', this._boundMeasureOutside)
+    listen.call(document, 'mouseup', this._boundMeasureOutside)
+  }
+
+  /** Move the held measurement, or the end of it that is held. */
+  _dragHeldMeasurement(cx, cy, snaps) {
+    const held = this._heldMeasurement
+    if (!held.moved) {
+      if (Math.abs(cx - held.x) + Math.abs(cy - held.y) <= CURSOR_CLICK_THRESHOLD_PX) return
+      held.moved = true
+      this._opts.onBeforeMarkChange?.()
+    }
+    const trace = this._opts.getTrace()
+    const t = this._measureTime(cx, cy)
+    if (!trace || t === null) return
+    this._canvas.style.cursor = this._measurePartCursor(held.part)
+    const snap = snaps ? at => snapToBoundary(trace, at, this._nsPerPx()) : undefined
+    const { item, part } = held
+    this._opts.onMarkMove?.({
+      id: item.id,
+      ...movedMeasurement(item, part, t - held.t, trace.timeMin, trace.timeMax, snap),
+      row: part === 'body'
+        ? this._opts.movedMeasureRow?.(item.row, { x: held.x, y: held.y }, { x: cx, y: cy }) ?? item.row
+        : item.row,
+    })
+    this._opts.onHoverTimeChange?.(t)
+  }
+
+  _measurePartCursor(part) {
+    if (part === 'body') return 'move'
+    return this._isVertical() ? 'ns-resize' : 'ew-resize'
+  }
+
+  /** Mouse moved or released outside the canvas during such a drag. */
+  _onMeasureOutside(e) {
+    if (!(this._measureDragging || this._heldMeasurement) || this._canvas.contains?.(e.target)) return
+    if (e.type === 'mouseup') {
+      this._onMouseUp(e)
+      this._opts.onHoverTimeChange?.(null)
+    } else {
+      this._onMouseMove(e)
+    }
+  }
+
+  /** End the Ctrl+drag. With the mouse-up event *e* the measurement is kept,
+   *  unless the pointer hardly moved; without it, it is discarded. */
+  _endMeasure(e = null) {
+    let kept = null
+    if (e) {
+      const rect = this._canvas.getBoundingClientRect()
+      const cx = e.clientX - rect.left
+      const cy = e.clientY - rect.top
+      const t = this._measureTime(cx, cy)
+      if (t !== null && Math.abs((this._isVertical() ? cy : cx) - this._measurePressPx) >= 4) {
+        kept = { t0: this._measurePressT, t1: t }
+      }
+    }
+    this._measureDragging = false
+    this._measurePressT   = null
+    this._measureAnchorPx = null
+    this._canvas.style.cursor = 'crosshair'
+    this._followOutside(false)
+    this._opts.onMeasureEnd?.(kept)
+  }
+
   _onMouseUp(e) {
     if (this._measureDragging) {
-      this._measureDragging = false
-      this._measurePressT   = null
-      this._measureAnchorPx = null
-      this._canvas.style.cursor = 'crosshair'
-      this._opts.onMeasureEnd?.()
+      this._endMeasure(e)
       return
+    }
+    if (this._heldMeasurement && e.button === 0) {
+      const { moved } = this._heldMeasurement
+      this._heldMeasurement = null
+      this._followOutside(false)
+      this._canvas.style.cursor = 'crosshair'
+      if (moved) return
+      this._onMouseDown(e, false)   // only a click: what one does anywhere else
     }
     if (e.button === 1 && this._midRangePressT !== null) {
       const rect = this._canvas.getBoundingClientRect()
@@ -783,24 +905,13 @@ export class InteractionHandler {
     this._canvas.style.cursor = 'crosshair'
   }
 
-  /** Releasing Ctrl mid-drag hides the measure-ruler even if the mouse button is still held. */
+  /** Releasing Ctrl before the mouse button discards the measurement. */
   _onKeyUp(e) {
-    if (e.key === 'Control' && this._measureDragging) {
-      this._measureDragging = false
-      this._measurePressT   = null
-      this._measureAnchorPx = null
-      this._canvas.style.cursor = 'crosshair'
-      this._opts.onMeasureEnd?.()
-    }
+    if (e.key === 'Control' && this._measureDragging) this._endMeasure()
   }
 
   _onMouseLeave() {
-    if (this._measureDragging) {
-      this._measureDragging = false
-      this._measurePressT   = null
-      this._measureAnchorPx = null
-      this._opts.onMeasureEnd?.()
-    }
+    if (this._measureDragging || this._heldMeasurement) return   // see _onMeasureOutside
     if (this._midRangePressT !== null) {
       this._midRangePressPos = null
       this._midRangePressT   = null
@@ -812,9 +923,7 @@ export class InteractionHandler {
     this._dragging = false
     this._canvas.style.cursor = 'crosshair'
     this._opts.onHoverTimeChange?.(null)
-    this._opts.onStiHover?.(null)
-    this._opts.onRowHover?.(null)
-    this._opts.onSegmentHover?.(null)
+    this._clearHover()
   }
 
   _onDblClick(e) {
@@ -984,6 +1093,11 @@ export class InteractionHandler {
       return
     }
     const vert = this._isVertical()
+    const measurement = this._opts.measurementAt?.(cx, cy)
+    if (measurement) {
+      this._canvas.style.cursor = this._measurePartCursor(measurement.part)
+      return
+    }
     const span = vp.timeEnd - vp.timeStart
     const pxBase = vert ? Math.max(1, vp.canvasH - this._vertHeaderH()) : Math.max(1, vp.canvasW)
     const nsPerPx = span / pxBase

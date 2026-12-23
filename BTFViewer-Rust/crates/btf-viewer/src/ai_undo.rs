@@ -4,6 +4,7 @@
 
 use crate::app::BtfApp;
 use crate::doc::{Doc, Mark, SegKey};
+use crate::measure::Measurement;
 use btf_core::BtfTrace;
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
@@ -28,11 +29,12 @@ struct Marks {
     cursors: Vec<i64>,
     bookmarks: Vec<Mark>,
     annotations: Vec<Mark>,
+    measurements: Vec<Measurement>,
 }
 
 impl Marks {
     fn of(d: &Doc) -> Self {
-        Marks { cursors: d.cursors.clone(), bookmarks: d.bookmarks.clone(), annotations: d.annotations.clone() }
+        Marks { cursors: d.cursors.clone(), bookmarks: d.bookmarks.clone(), annotations: d.annotations.clone(), measurements: d.measurements.clone() }
     }
 }
 
@@ -160,7 +162,9 @@ impl Kept {
         d.annotations = take_back(&d.annotations, &self.steps, |m| &m.annotations);
         d.bookmarks.sort_by_key(|m| m.ns);
         d.annotations.sort_by_key(|m| m.ns);
-        let next = d.bookmarks.iter().chain(&d.annotations).map(|m| m.id + 1).max();
+        d.measurements = take_back(&d.measurements, &self.steps, |m| &m.measurements);
+        d.measurements.sort_by_key(|m| m.ns);
+        let next = d.bookmarks.iter().chain(&d.annotations).map(|m| m.id + 1).chain(d.measurements.iter().map(|m| m.id + 1)).max();
         d.next_mark_id = s.next_mark_id.max(next.unwrap_or(1));
         d.locked_task = s.locked_task;
         d.locked_segment = s.locked_segment;
@@ -192,7 +196,7 @@ mod tests {
     #[test]
     fn take_back_keeps_what_the_user_changed() {
         let check = |now: &[i64], steps: &[(&[i64], &[i64])], want: &[i64]| {
-            let marks = |c: &[i64]| Marks { cursors: c.to_vec(), bookmarks: vec![], annotations: vec![] };
+            let marks = |c: &[i64]| Marks { cursors: c.to_vec(), bookmarks: vec![], annotations: vec![], measurements: vec![] };
             let steps: Vec<_> = steps.iter().map(|(b, a)| (marks(b), marks(a))).collect();
             assert_eq!(take_back(now, &steps, |m| &m.cursors), want, "{now:?}");
         };

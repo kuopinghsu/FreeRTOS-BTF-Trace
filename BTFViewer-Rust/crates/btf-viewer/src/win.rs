@@ -8,7 +8,9 @@
 //! ([`pointer`], [`over`], [`main_active`]). Widgets need no check, egui
 //! does it for them.
 
-use egui::{Context, Id, LayerId, Order, Pos2, Rect, Ui, Vec2, Window};
+use crate::notebook_dialog::{adv, qbtn_at, qprimary_at, semi, text_at};
+use crate::theme::{control_h, tokens, R_MD};
+use egui::{Context, Id, LayerId, Order, Pos2, Rect, Sense, Stroke, Ui, Vec2, Window};
 use std::collections::HashMap;
 
 /// `q` is on `ui`'s own layer: no other window, menu or modal is on top.
@@ -254,6 +256,130 @@ pub fn opening(ctx: &Context, order: Order, id: Id, name: &str, parent: Option<R
     Opening { pos, size, resized: s.size.is_some() }
 }
 
+/// `size`, or what a window can have of it on this screen.
+pub fn fit(ctx: &Context, size: Vec2) -> Vec2 {
+    size.min(ctx.content_rect().size() - Vec2::new(40.0, 60.0))
+}
+
+/// The height of a title bar.
+pub const TITLE_H: f32 = 42.0;
+/// Between the edge of a window and its content.
+pub const MARGIN: f32 = 18.0;
+
+/// A window without egui's title bar: [`title`] draws the app's.
+pub fn framed<'a>(ctx: &Context, id: Id, name: &str, fill: egui::Color32) -> Window<'a> {
+    Window::new(name.to_string())
+        .id(id)
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(true)
+        .fade_in(false)
+        .fade_out(false)
+        .frame(egui::Frame::window(&ctx.global_style()).fill(fill).inner_margin(0))
+}
+
+/// Where the close button of a window is.
+#[cfg(test)]
+pub fn close_button(window: Rect) -> Rect {
+    Rect::from_center_size(Pos2::new(window.right() - 23.0, window.top() + TITLE_H / 2.0 + 1.0), Vec2::splat(28.0))
+}
+
+/// Notes where the control `name` is drawn, for the tests: a painted icon has
+/// no text to find it by.
+#[cfg(test)]
+pub fn mark(ctx: &Context, name: &str, r: Rect) {
+    let now = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(Id::unique(("win_mark", name)), (now, r)));
+}
+#[cfg(not(test))]
+pub fn mark(_: &Context, _: &str, _: Rect) {}
+
+/// Where the last frame drew the control `name`.
+#[cfg(test)]
+pub fn marked(ctx: &Context, name: &str) -> Option<Rect> {
+    let (at, r): (u64, Rect) = ctx.data(|d| d.get_temp(Id::unique(("win_mark", name))))?;
+    (at + 1 >= ctx.cumulative_pass_nr()).then_some(r)
+}
+
+/// The title bar at the top of `ui`, which is to be all of a [`framed`]
+/// window; its close button clears `open`. Returns the room below it.
+pub fn title(ui: &mut Ui, text: &str, open: &mut bool) -> Rect {
+    let tk = tokens(ui.visuals().dark_mode);
+    let full = ui.max_rect();
+    let bar = full.with_max_y(full.top() + TITLE_H);
+    ui.allocate_rect(bar, Sense::hover());
+    ui.painter().rect_filled(bar.with_min_y(bar.bottom() - 1.0), 0.0, tk.sep);
+    let close = Rect::from_center_size(Pos2::new(bar.right() - 22.0, bar.center().y), Vec2::splat(28.0));
+    let px = crate::fonts::px(ui);
+    let f = semi((px * 1.1).round());
+    let room = bar.with_min_x(bar.left() + MARGIN).with_max_x(close.left() - 8.0);
+    let shown = crate::compare_dialog::elide_f(ui, text, f.clone(), room.width().max(1.0));
+    text_at(ui, room, &shown, f, tk.fg);
+    if close_at(ui, &tk, close, ui.scope_id().with("title_close")).on_hover_text("Close  (Esc)").clicked() {
+        *open = false;
+    }
+    let at = ui.cursor().top();
+    if at < bar.bottom() {
+        ui.add_space(bar.bottom() - at);
+    }
+    full.with_min_y(bar.bottom())
+}
+
+/// A round "✕" button in `r`.
+pub fn close_at(ui: &mut Ui, tk: &crate::theme::Tokens, r: Rect, id: Id) -> egui::Response {
+    let resp = ui.interact(r, id, Sense::click());
+    let p = ui.painter();
+    if resp.is_pointer_button_down_on() {
+        p.rect_filled(r, R_MD, tk.pressed);
+    } else if resp.hovered() {
+        p.rect_filled(r, R_MD, tk.hover);
+    }
+    if resp.has_focus() {
+        crate::notebook_dialog::focus_ring(p, tk, r, R_MD);
+    }
+    cross(p, r.center(), r.width().min(28.0) * 0.17, if resp.hovered() { tk.fg } else { tk.fg_dim });
+    resp
+}
+
+/// The two strokes of a "✕", `d` from the centre each way.
+pub fn cross(p: &egui::Painter, c: Pos2, d: f32, ink: egui::Color32) {
+    for d in [Vec2::new(d, d), Vec2::new(d, -d)] {
+        p.line_segment([c - d, c + d], Stroke::new(1.5, ink));
+    }
+}
+
+/// The buttons of a dialog, at the right: `others`, then the main one.
+/// Returns which one was clicked, `others` first.
+pub fn buttons(ui: &mut Ui, others: &[&str], main: &str) -> Option<usize> {
+    let tk = tokens(ui.visuals().dark_mode);
+    let px = crate::fonts::px(ui);
+    let h = control_h(px);
+    let w = |ui: &Ui, s: &str| (adv(ui, s, &semi(px)).ceil() + 34.0).max(84.0);
+    ui.add_space(BUTTONS_GAP);
+    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
+    let mut x = row.right();
+    let mut out = None;
+    let all: Vec<&str> = others.iter().copied().chain([main]).collect();
+    for (i, s) in all.into_iter().enumerate().rev() {
+        let r = Rect::from_min_size(Pos2::new(x - w(ui, s), row.top()), Vec2::new(w(ui, s), h));
+        x = r.left() - 8.0;
+        let id = ui.scope_id().with(("dialog_button", i));
+        let resp = if i == others.len() { qprimary_at(ui, &tk, px, r, s, true, id) } else { qbtn_at(ui, &tk, px, r, s, true, id) };
+        if resp.clicked() {
+            out = Some(i);
+        }
+    }
+    out
+}
+
+/// How high the row of [`buttons`] is, with what is above it.
+pub fn buttons_h(px: f32) -> f32 {
+    BUTTONS_GAP + control_h(px)
+}
+
+/// Above the buttons of a dialog.
+const BUTTONS_GAP: f32 = 8.0;
+
 /// The shape of a [`client`] window.
 pub struct Client<'a> {
     pub id: Id,
@@ -284,35 +410,21 @@ pub fn client(ctx: &Context, w: Client, open: &mut bool, add: impl FnOnce(&mut U
         (st.place, st.checked) = (true, false);
     }
     let closed = shown && esc(ctx, w.id);
-    let size = w.size + Vec2::new(2.0, crate::notebook_dialog::TITLE_H + st.fix + 1.0);
-    let room = ctx.content_rect().size() - Vec2::new(40.0, 60.0);
-    let mut win = Window::new(w.title)
-        .id(w.id)
-        .open(open)
-        .collapsible(false)
-        .resizable(true)
-        .fade_in(false)
-        .fade_out(false)
-        .frame(egui::Frame::window(&ctx.global_style()).fill(w.fill).inner_margin(0))
-        .default_size(size)
-        .min_size(w.min.min(room));
+    let size = w.size + Vec2::new(2.0, TITLE_H + st.fix + 2.0);
+    let mut win = framed(ctx, w.id, w.title, w.fill).default_size(fit(ctx, size)).min_size(fit(ctx, w.min));
     if std::mem::take(&mut st.place) {
-        let o = opening(ctx, Order::Middle, w.id, w.title, None, size.min(room));
+        let o = opening(ctx, Order::Middle, w.id, w.title, None, fit(ctx, size));
         // Not at its usual height: nothing to check.
-        st.checked |= o.resized || room.y < size.y;
+        st.checked |= o.resized || fit(ctx, size).y < size.y;
         win = o.apply(win);
         ctx.request_repaint();
     }
     let mut height = None;
     win.show(ctx, |ui| {
-        // The title bar's height is a fraction: start on a whole point.
-        let pad = ui.max_rect().top().ceil() - ui.max_rect().top();
-        ui.add_space(pad);
-        let full = ui.max_rect();
-        let c = Rect::from_min_max(Pos2::new(full.left().round(), full.top() + pad), full.max);
-        height = Some(c.height());
         ui.style_mut().override_text_style = None;
         ui.spacing_mut().item_spacing = Vec2::ZERO;
+        let c = title(ui, w.title, open);
+        height = Some(c.height());
         add(&mut ui.new_child(egui::UiBuilder::new().max_rect(c)), c);
         ui.allocate_rect(c, egui::Sense::hover());
     });
@@ -338,7 +450,7 @@ fn measuring_key() -> Id {
 /// In a [`dialog`]: the body scrolls when the dialog is made smaller, and
 /// the button row below it stays at the bottom when it is made larger.
 pub fn body(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    let row = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y) + ui.spacing().item_spacing.y;
+    let row = control_h(crate::fonts::px(ui)) + BUTTONS_GAP + ui.spacing().item_spacing.y;
     let measuring = ui.data(|d| d.get_temp::<bool>(measuring_key())).unwrap_or(false);
     let mut h = (ui.available_height() - row).max(24.0);
     if measuring {
@@ -346,12 +458,14 @@ pub fn body(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
         h = h.min(ui.ctx().content_rect().height() * 0.75);
     }
     let bottom = ui.cursor().top() + h;
-    crate::notebook_dialog::qt_scroll(ui, |ui, look| {
+    let out = crate::notebook_dialog::qt_scroll(ui, |ui, look| {
         egui::ScrollArea::both().min_scrolled_height(24.0).max_height(h).show(ui, |ui| {
             ui.set_style(look);
             add(ui);
         })
     });
+    mark(ui.ctx(), "body/view", out.inner_rect);
+    mark(ui.ctx(), "body/content", Rect::from_min_size(out.inner_rect.min, out.content_size));
     if !measuring {
         ui.add_space((bottom - ui.cursor().top()).max(0.0));
     }
@@ -370,7 +484,8 @@ pub fn dialog(ctx: &Context, id: Id, title: &str, open: &mut bool, width: f32, p
     let mut n = if ctx.memory(|m| m.areas().visible_last_frame(&l)) { ctx.data(|d| d.get_temp::<u8>(key)).unwrap_or(u8::MAX) } else { 0 };
     activate(ctx, Order::Middle, id, true);
     let closed = n > 0 && esc(ctx, id);
-    let mut win = Window::new(title).id(id).open(open).collapsible(false).fade_in(false).fade_out(false);
+    let fill = tokens(ctx.global_style().visuals.dark_mode).win_bg;
+    let mut win = framed(ctx, id, title, fill).resizable(false);
     if n <= 2 {
         let size = ctx.memory(|m| m.area_rect(id)).map(|r| r.size());
         let mut o = opening(ctx, Order::Middle, id, &format!("box {title}"), parent, size.unwrap_or(Vec2::new(width, 120.0)));
@@ -387,11 +502,16 @@ pub fn dialog(ctx: &Context, id: Id, title: &str, open: &mut bool, width: f32, p
     }
     ctx.data_mut(|d| d.insert_temp(measuring_key(), n < 2));
     win.show(ctx, |ui| {
-        add(ui);
-        if n > 2 {
-            // An egui window is as large as its content: fill what the user made.
-            ui.expand_to_include_rect(ui.max_rect());
-        }
+        let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing, Vec2::ZERO);
+        self::title(ui, title, open);
+        egui::Frame::new().inner_margin(egui::Margin { left: MARGIN as i8, right: MARGIN as i8, top: 14, bottom: 16 }).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = gap;
+            add(ui);
+            if n > 2 {
+                // An egui window is as large as its content: fill what the user made.
+                ui.expand_to_include_rect(ui.max_rect());
+            }
+        });
     });
     if closed {
         *open = false;

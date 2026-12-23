@@ -5,7 +5,7 @@ from typing import List, Optional
 
 from PySide6.QtCore import Signal
 
-from ..parser import BtfTrace, TraceAnnotation, TraceBookmark
+from ..parser import BtfTrace, TraceAnnotation, TraceBookmark, TraceMeasurement
 from .base import ViewModelBase
 from .find_logic import FIND_RECOMPUTE, normalize_find_mode
 from .models import PlotSessionState, TabViewportModel, TraceTabModel
@@ -64,6 +64,16 @@ class TraceTabViewModel(ViewModelBase):
     @annotations.setter
     def annotations(self, value: List[TraceAnnotation]) -> None:
         self._model.annotations = list(value)
+        self.marks_changed.emit()
+        self.changed.emit()
+
+    @property
+    def measurements(self) -> List[TraceMeasurement]:
+        return self._model.measurements
+
+    @measurements.setter
+    def measurements(self, value: List[TraceMeasurement]) -> None:
+        self._model.measurements = list(value)
         self.marks_changed.emit()
         self.changed.emit()
 

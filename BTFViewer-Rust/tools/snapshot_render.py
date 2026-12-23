@@ -9,7 +9,7 @@ area, no native title bar). The Rust viewer renders the same state with
 
     tools/snapshot_render.py IMAGE out.png --rc scratch.rc [--size 1100x700]
         [--fit 1.0] [--ops ops.json] [--geom geom.json] [--shortcuts sc.png]
-        [--menu menu.png] [--toast "Copied to clipboard!"] [--dev]
+        [--toast "Copied to clipboard!"] [--dev]
 """
 import argparse
 import json
@@ -34,6 +34,7 @@ def _load_pkg(use_bundle: bool):
     spec = importlib.util.spec_from_file_location(
         "btf_viewer_bundle", os.path.join(PKG, "builds", "btf_viewer.py"))
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod  # its dataclasses look there
     spec.loader.exec_module(mod)
     return mod, mod
 
@@ -49,7 +50,6 @@ def main() -> int:
     ap.add_argument("--ops", default="")
     ap.add_argument("--geom", default="")
     ap.add_argument("--shortcuts", default="")
-    ap.add_argument("--menu", default="")
     ap.add_argument("--toast", default="")
     ap.add_argument("--dev", action="store_true")
     a = ap.parse_args()
@@ -58,7 +58,6 @@ def main() -> int:
     mw._RcSettings.RC_PATH = os.path.abspath(a.rc)
     cli._platform_preflight()
     app = cli._bootstrap_qt_app()
-    from PySide6.QtCore import QPoint
     from PySide6.QtGui import QImage, QPixmap
     win = mw.MainWindow()
     win.show()
@@ -67,6 +66,7 @@ def main() -> int:
     pm = QPixmap.fromImage(QImage(os.path.abspath(a.image)))
     dlg = mw.SnapshotEditorDialog(pm, win, capture_dpr=1.0)
     if a.fit > 0:
+        dlg._fit_to_view = lambda: None
         dlg._fit_scale = a.fit
         dlg._zoom = 1.0
         dlg._apply_zoom()
@@ -97,14 +97,6 @@ def main() -> int:
         sd.grab().save(a.shortcuts)
         _dump_geom(sd, a.shortcuts + ".json")
         sd.close()
-    if a.menu:
-        menu = dlg._color_menu
-        menu.popup(dlg._color_btn.mapToGlobal(QPoint(0, dlg._color_btn.height())))
-        for _ in range(8):
-            app.processEvents()
-        menu.grab().save(a.menu)
-        _dump_geom(menu, a.menu + ".json")
-        menu.close()
     print(a.out)
     return 0
 

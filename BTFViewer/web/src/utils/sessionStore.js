@@ -2,6 +2,7 @@
 
 import { tagPreferences } from './tagAnalysis.js'
 import { dumpInvestigation, loadInvestigation } from './investigationNotebook.js'
+import { sanitizeMark } from './marks.js'
 
 export function sanitizeTagRepresentations(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
@@ -81,21 +82,7 @@ function sanitizeCursors(cursors) {
 }
 
 function sanitizeMarks(marks) {
-  if (!Array.isArray(marks)) return []
-  const out = []
-  for (const m of marks) {
-    if (!m || typeof m !== 'object') continue
-    const id = Number.parseInt(m.id, 10)
-    const ns = Number.parseInt(m.ns, 10)
-    if (!Number.isFinite(id) || !Number.isFinite(ns)) continue
-    out.push({
-      id,
-      ns,
-      label: String(m.label ?? ''),
-      type: m.type === 'annotation' ? 'annotation' : 'bookmark',
-    })
-  }
-  return out
+  return Array.isArray(marks) ? marks.map(sanitizeMark).filter(Boolean) : []
 }
 
 function sanitizeViewport(vp) {

@@ -21,8 +21,8 @@ HERE="$(cd "$(dirname "$0")/.." && pwd)"
 TD="${TRACEDATA:-$HERE/../tracedata}"
 OUT="${EVIDENCE_PARITY_OUT:-$(mktemp -d "${TMPDIR:-/tmp}/btf-evidence-parity.XXXXXX")}"
 mkdir -p "$OUT"
-[ -n "${SKIP_BUILD:-}" ] || cargo build --release -q -p btf-core --bin btf-evidence-package-dump --manifest-path "$HERE/Cargo.toml" || exit 1
-RS="$HERE/target/release/btf-evidence-package-dump"
+[ -n "${SKIP_BUILD:-}" ] || cargo build --profile tools -q -p btf-core --features parity-tools --bin btf-evidence-package-dump --manifest-path "$HERE/Cargo.toml" || exit 1
+RS="$HERE/target/tools/btf-evidence-package-dump"
 if [ $# -gt 0 ]; then TRACES=("$@"); else
   TRACES=(); for f in "$TD"/*.btf "$TD"/*.btf.gz "$TD"/*.zip; do [ -f "$f" ] && TRACES+=("$f"); done
 fi

@@ -215,6 +215,7 @@ def mask(data, side):
     text = data.decode("utf-8", "backslashreplace") if isinstance(data, bytes) else data
     text = text.replace(side, "SIDE")
     text = re.sub(r"20\d\d-\d\d-\d\d[T ]\d\d:\d\d(:\d\d)?(\.\d+)?(Z|[+-]\d\d:\d\d| UTC)?", "TIME", text)
+    text = re.sub(r"#20\d\d-\d\d-\d\d-\d{6}\b", "#TIME", text)  # the name of an AI benchmark
     text = re.sub(r'(reports/report\.html",\s+"sha256": )"\w+"', r'\1"SHA"', text)  # it holds the time
     # Qt's own chatter
     return re.sub(r"(?m)^(qt\.|This plugin does not support|QFont|2026-.* python).*\n", "", text)

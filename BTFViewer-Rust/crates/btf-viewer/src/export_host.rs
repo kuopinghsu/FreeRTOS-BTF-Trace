@@ -2,15 +2,17 @@
 //! `_on_export` with its three targets, and opening `.btfw` workspaces
 //! (`_open_workspace_file`, `_start_pending_workspace`,
 //! `_build_portable_session_payload`, `_apply_portable_session_payload`).
+use crate::measure::Measurement;
 use crate::app::{BtfApp, APP_VERSION};
 use crate::doc::{Doc, Mark};
 use crate::fonts;
 use crate::svg_export::{self, Area};
-use crate::theme::{hex, rgba, Tokens};
+use crate::notebook_dialog::{label_h, paint_wrapped, qcheck_text, qradio, qt_scroll, qwrap, reg, semi, text_at, wrap_galley};
+use crate::theme::{Tokens, R_LG};
 use btf_core::export::{self, anonymize::AliasMap, perfetto, slice, workspace};
-use btf_core::marks_csv;
+use btf_core::marks_csv::{self, Kind};
 use btf_core::notebook as nb;
-use egui::{Align, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use egui::{Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
@@ -32,7 +34,7 @@ const ANONYMIZE_HINT: &str = "Every task name in the exported trace, Perfetto fi
 const CSV: (&str, &[&str]) = ("CSV files", &["csv"]);
 const JSON: (&str, &[&str]) = ("JSON files", &["json"]);
 /// `_EXPORT_DIALOG_WIDTH`
-const WIDTH: f32 = 460.0;
+const WIDTH: f32 = 540.0;
 /// `_PORTABLE_FIND_MODES`
 const FIND_MODES: [&str; 8] = ["contains", "exact", "regex", "migrations", "sti", "intervals", "lifecycle", "pointers"];
 /// `_MAX_CURSORS`
@@ -52,10 +54,6 @@ pub struct ExportDlg {
     range: Option<String>,
     has_findings: bool,
     has_investigation: bool,
-    placed: bool,
-    /// Client width: the user's once resized.
-    width: f32,
-    title_fix: f32,
 }
 
 /// Values of the dialog when Export is pressed (`result_choice()`).
@@ -170,9 +168,11 @@ impl BtfApp {
         let dec = self.cfg.time_decimals;
         let Some(d) = self.doc() else { return };
         let marks = d.bookmarks.iter().chain(&d.annotations);
-        let rows: Vec<marks_csv::Row> = marks.map(|m| marks_csv::Row { bookmark: m.bookmark, ns: m.ns, label: m.label.clone() }).collect();
+        let mut rows: Vec<marks_csv::Row> =
+            marks.map(|m| marks_csv::Row { kind: if m.bookmark { Kind::Bookmark } else { Kind::Annotation }, ns: m.ns, label: m.label.clone() }).collect();
+        rows.extend(d.measurements.iter().map(|m| marks_csv::Row { kind: Kind::Measurement { end: m.end, row: m.row.clone() }, ns: m.ns, label: m.label.clone() }));
         if rows.is_empty() {
-            return self.show_info("No Marks", "No bookmarks or annotations to export.");
+            return self.show_info("No Marks", "No bookmarks, annotations or measurements to export.");
         }
         let (dir, name) = dir_and_name(&d.path);
         let stem = Path::new(&name).file_stem().map_or("trace".into(), |s| s.to_string_lossy().into_owned());
@@ -186,7 +186,8 @@ impl BtfApp {
     }
 
     /// `_import_marks_csv`; from `path`, or ask for one. A mark at a time that
-    /// has one of its kind already is left out.
+    /// has one of its kind already is left out, and so is a measurement that is
+    /// there already.
     pub(crate) fn import_marks(&mut self, path: Option<PathBuf>) {
         let Some(dir) = self.doc().map(|d| dir_and_name(&d.path).0) else { return };
         let Some(path) = path.or_else(|| ask_open("Import Marks", dir, CSV)) else { return };
@@ -202,21 +203,29 @@ impl BtfApp {
         let Some(d) = self.doc_mut() else { return };
         let mut n = 0;
         for r in marks_csv::import(&text, &d.trace.time_scale) {
-            let list = if r.bookmark { &d.bookmarks } else { &d.annotations };
-            if list.iter().any(|m| m.ns == r.ns) {
+            let known = match &r.kind {
+                Kind::Bookmark => d.bookmarks.iter().any(|m| m.ns == r.ns),
+                Kind::Annotation => d.annotations.iter().any(|m| m.ns == r.ns),
+                Kind::Measurement { end, row } => d.measurements.iter().any(|m| (m.ns, m.end, &m.row) == (r.ns, *end, row)),
+            };
+            if known {
                 continue;
             }
             if n == 0 {
                 d.push_undo();
             }
             n += 1;
-            let m = Mark { id: d.next_mark_id, ns: r.ns, label: r.label, bookmark: r.bookmark };
+            let (id, ns, label) = (d.next_mark_id, r.ns, r.label);
             d.next_mark_id += 1;
-            let list = if r.bookmark { &mut d.bookmarks } else { &mut d.annotations };
-            list.push(m);
+            match r.kind {
+                Kind::Bookmark => d.bookmarks.push(Mark { id, ns, label, bookmark: true }),
+                Kind::Annotation => d.annotations.push(Mark { id, ns, label, bookmark: false }),
+                Kind::Measurement { end, row } => d.measurements.push(Measurement { id, ns, end, label, row }),
+            }
         }
         d.bookmarks.sort_by_key(|m| m.ns);
         d.annotations.sort_by_key(|m| m.ns);
+        d.measurements.sort_by_key(|m| m.ns);
         self.status(format!("Imported {n} mark(s) from {}", file_name(&path)), 4000);
     }
 
@@ -341,9 +350,6 @@ impl BtfApp {
             has_investigation: inv.is_some_and(|v| {
                 py_true(v.get("bookmarks")) || v.get("conclusion").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
             }),
-            placed: false,
-            width: WIDTH,
-            title_fix: 0.0,
         });
     }
 
@@ -548,6 +554,7 @@ impl BtfApp {
             .all_marks()
             .iter()
             .map(|m| json!({"id": m.id, "ns": m.ns, "label": m.label, "type": if m.bookmark { "bookmark" } else { "annotation" }}))
+            .chain(d.measurements.iter().map(Measurement::to_mark))
             .collect();
         let mut cores: Vec<&String> = d.core_filter.iter().collect();
         cores.sort();
@@ -688,6 +695,9 @@ impl BtfApp {
             if let Some(d) = self.doc().filter(|d| !d.bookmarks.is_empty() || !d.annotations.is_empty()) {
                 notes.push(format!("{} bookmark(s), {} annotation(s)", d.bookmarks.len(), d.annotations.len()));
             }
+            if let Some(n) = self.doc().map(|d| d.measurements.len()).filter(|n| *n > 0) {
+                notes.push(format!("{n} measurement(s)"));
+            }
         }
         if ws.ai_case.as_ref().is_some_and(|c| crate::ai_panel::restore_ai_case(self, c)) {
             notes.push("AI investigation".into());
@@ -781,11 +791,16 @@ impl BtfApp {
         }
         d.bookmarks.clear();
         d.annotations.clear();
+        d.measurements.clear();
         let mut next = d.next_mark_id;
         for m in list("marks") {
             let (Some(id), Some(ns)) = (m.get("id").map_or(Some(next as i64), |i| as_int(Some(i))), as_int(m.get("ns"))) else { continue };
             let id = id.max(0) as u64;
             next = next.max(id + 1);
+            if m.get("type").and_then(Value::as_str) == Some("measurement") {
+                d.measurements.extend(Measurement::from_mark(m, id));
+                continue;
+            }
             let label = m.get("label").and_then(Value::as_str).unwrap_or_default().to_string();
             let bookmark = m.get("type").and_then(Value::as_str) != Some("annotation");
             let to = if bookmark { &mut d.bookmarks } else { &mut d.annotations };
@@ -793,6 +808,7 @@ impl BtfApp {
         }
         d.bookmarks.sort_by_key(|m| m.ns);
         d.annotations.sort_by_key(|m| m.ns);
+        d.measurements.sort_by_key(|m| m.ns);
         // Never below an id in use, so new marks stay distinct.
         d.next_mark_id = next.max(as_int(v.get("markNextId")).unwrap_or(0).max(0) as u64);
         if portable {
@@ -915,75 +931,31 @@ fn stage_trace(bytes: &[u8], name: &str) -> std::io::Result<String> {
 
 // ---------------------------------------------------------------- dialog
 
-/// One line of system-UI text, vertically centred in `r` like Qt.
-fn sys_line(ui: &Ui, r: Rect, align: Align, s: &str, f: &FontId, c: Color32) {
-    let g = ui.painter().layout_job(fonts::system_job(s, f, c, f32::INFINITY));
-    let (asc, desc) = fonts::system_metrics(ui.ctx(), f);
-    let h = asc.round() + desc.round();
-    let base = g.rows.first().and_then(|r| r.row.glyphs.first().map(|gl| r.pos.y + gl.pos.y)).unwrap_or(asc);
-    let x = match align {
-        Align::Center => r.center().x - g.size().x / 2.0,
-        _ => r.left(),
+/// One of the things to export: a card with a radio button.
+fn choice_card(ui: &mut Ui, tk: &Tokens, base: f32, name: &str, hint: &str, on: bool, enabled: bool) -> bool {
+    let small = (base * 0.92).round();
+    let w = ui.available_width();
+    let ink = if enabled { tk.fg_dim } else { tk.tb_disabled };
+    let g = wrap_galley(ui, hint, reg(small), ink, w - 52.0, 0.0);
+    let name_h = label_h(ui, base);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 11.0 + name_h + 3.0 + g.size().y + 11.0), if enabled { Sense::click() } else { Sense::hover() });
+    let (fill, line) = match (on, enabled && resp.hovered()) {
+        (true, _) => (tk.wash(tk.accent), tk.accent),
+        (false, true) => (tk.hover, tk.control_border),
+        _ => (tk.menu_bg, tk.sep),
     };
-    ui.painter().galley(Pos2::new(x, r.top() + (r.height() - h) / 2.0 + asc - base), g, c);
-}
-
-/// Word-wrapped lines of `s` in the system UI font.
-fn sys_wrap(ctx: &egui::Context, s: &str, f: &FontId, w: f32) -> Vec<String> {
-    let g = ctx.fonts_mut(|x| x.layout_job(fonts::system_job(s, f, Color32::WHITE, w)));
-    g.rows.iter().map(|r| r.row.glyphs.iter().map(|g| g.chr).collect::<String>().trim_end().to_string()).collect()
-}
-
-/// Line height (`QFontMetrics.height()`).
-fn sys_h(ctx: &egui::Context, f: &FontId) -> f32 {
-    let (a, d) = fonts::system_metrics(ctx, f);
-    a.round() + d.round()
-}
-
-fn sys_lines(ui: &Ui, at: Pos2, w: f32, lines: &[String], f: &FontId, c: Color32) {
-    let h = sys_h(ui.ctx(), f);
-    for (i, l) in lines.iter().enumerate() {
-        sys_line(ui, Rect::from_min_size(at + Vec2::new(0.0, i as f32 * h), Vec2::new(w, h)), Align::Min, l, f, c);
-    }
-}
-
-/// A native macOS `QRadioButton` (21 px row, 13 px system text).
-fn radio(ui: &Ui, tk: &Tokens, r: Rect, s: &str, on: bool, enabled: bool, id: egui::Id) -> bool {
-    let resp = ui.interact(r, id, if enabled { Sense::click() } else { Sense::hover() });
-    let c = r.min + Vec2::new(7.0, 10.0);
     let p = ui.painter();
+    p.rect(r, R_LG, fill, Stroke::new(1.0, line), StrokeKind::Inside);
+    let c = Pos2::new(r.left() + 22.0, r.top() + 11.0 + name_h / 2.0);
     if on {
-        p.circle_filled(c, 7.0, tk.accent_ui);
-        p.circle_filled(c, 2.75, Color32::WHITE);
+        p.circle_filled(c, 8.0, tk.accent);
+        p.circle_filled(c, 3.0, tk.on_accent);
     } else {
-        p.circle(c, 6.5, tk.input_bg, Stroke::new(1.0, tk.control_border));
+        p.circle(c, 7.4, tk.input_bg, Stroke::new(1.25, if enabled { tk.control_border } else { tk.sep }));
     }
-    sys_line(ui, r.with_min_x(r.left() + 19.0), Align::Min, s, &fonts::system(13.0), tk.fg);
-    resp.clicked()
-}
-
-/// A `QCheckBox` (18 px row).
-fn check(ui: &Ui, tk: &Tokens, r: Rect, s: &str, f: &FontId, on: bool, id: egui::Id) -> egui::Response {
-    let resp = ui.interact(r, id, Sense::click());
-    let b = Rect::from_min_size(r.min, Vec2::splat(18.0));
-    let (fill, border) = if on { (tk.accent, tk.accent) } else { (tk.input_bg, tk.control_border) };
-    ui.painter().rect(b.shrink(1.0), 3.0, fill, Stroke::new(2.0, border), StrokeKind::Middle);
-    sys_line(ui, r.with_min_x(r.left() + 24.0), Align::Min, s, f, tk.fg);
-    resp
-}
-
-/// A dialog button: 6 × 16 padding, radius 9.
-fn button(ui: &Ui, tk: &Tokens, r: Rect, s: &str, f: &FontId, accent: Option<Color32>, id: egui::Id) -> bool {
-    let resp = ui.interact(r, id, Sense::click());
-    let fill = accent.unwrap_or(if resp.is_pointer_button_down_on() {
-        tk.tb_pressed
-    } else if resp.hovered() {
-        tk.tb_hover
-    } else {
-        tk.mid
-    });
-    ui.painter().rect(r.shrink(0.5), 8.5, fill, Stroke::new(1.0, tk.control_border), StrokeKind::Middle);
-    sys_line(ui, r, Align::Center, s, f, if accent.is_some() { Color32::WHITE } else { tk.fg });
+    let text = Rect::from_min_size(Pos2::new(r.left() + 40.0, r.top() + 11.0), Vec2::new(w - 52.0, name_h));
+    text_at(ui, text, name, semi(base), if enabled { tk.fg } else { tk.tb_disabled });
+    paint_wrapped(ui, text.left_bottom() + Vec2::new(0.0, 3.0), g, small, ink);
     resp.clicked()
 }
 
@@ -1001,145 +973,67 @@ impl ExportDlg {
 
     /// Draws the dialog. `Some(None)` = cancelled, `Some(Some(choice))` = Export.
     fn show(&mut self, ctx: &egui::Context, tk: &Tokens, base: f32) -> Option<Option<Choice>> {
-        // `_EXPORT_THEME`
-        let (panel, border, dim, accent, hover) = if tk.dark {
-            (hex(0x252526), hex(0x3C3C3C), hex(0x858585), hex(0x4F8BFF), rgba(255, 255, 255, 20))
-        } else {
-            (hex(0xF5F5F5), hex(0xDDDDDD), hex(0x666666), hex(0x0066CC), rgba(0, 0, 0, 15))
-        };
-        // `_ui_px(n)`: sizes are given for the 11 px default UI font.
-        let px = |n: f32| (n * base / 11.0).round();
-        let (f, f12, title_f, bold) = (fonts::system(px(11.0)), fonts::system(px(12.0)), fonts::system_semibold(px(14.0)), fonts::system_semibold(px(11.0)));
-        let id = egui::Id::unique("export_dialog");
-        crate::win::activate(ctx, egui::Order::Foreground, id, true);
-        // Heights depend on the wrapped hints: measure, then place.
-        let width = self.width.max(WIDTH);
-        let inner = width - 32.0;
-        let (ch, fh) = (18.0, sys_h(ctx, &f));
-        let hints: Vec<Vec<String>> = (0..3)
-            .map(|k| {
-                let s = if k == SLICE && self.range.is_none() { SLICE_DISABLED } else { TARGETS[k].1 };
-                sys_wrap(ctx, s, &f, inner - 22.0)
-            })
-            .collect();
-        let anon = sys_wrap(ctx, ANONYMIZE_HINT, &f, inner);
-        let card_h = |k: usize| 1.0 + 8.0 + 21.0 + 2.0 + hints[k].len() as f32 * fh + 10.0 + 1.0;
-        let title_h = sys_h(ctx, &title_f);
-        let opts_h = 10.0 + ch + 6.0 + 5.0 * fh + 10.0;
-        let btn_h = fh + 14.0;
-        let cards_h: f32 = (0..3).map(card_h).sum::<f32>() + 12.0;
-        let height = 16.0 + title_h + 12.0 + cards_h + 12.0 + opts_h + 12.0 + ch + 12.0 + anon.len() as f32 * fh + 12.0 + btn_h + 12.0;
-        let client = Vec2::new(width, height);
-        let size = client + Vec2::new(2.0, 28.0 + self.title_fix + 1.0);
+        let small = (base * 0.92).round();
         let mut open = true;
         let mut out = None;
-        let mut win = egui::Window::new("Export")
-            .id(id)
-            .order(egui::Order::Foreground)
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .fade_in(false)
-            .fade_out(false)
-            .frame(egui::Frame::window(&ctx.global_style()).fill(panel).inner_margin(0))
-            .default_size(size)
-            .min_size(Vec2::new(WIDTH + 2.0, size.y));
-        if !self.placed {
-            let o = crate::win::opening(ctx, egui::Order::Foreground, id, "Export", None, size);
-            self.placed = o.resized; // else the title bar is still to be measured
-            win = o.apply(win);
-        }
-        let mut got = 0.0;
-        win.show(ctx, |ui| {
-            let top = ui.max_rect().top();
-            let pad = top.ceil() - top;
-            if pad > 0.01 {
-                ui.add_space(pad);
-            }
-            let full = ui.max_rect();
-            got = full.height() - pad;
-            let o = Pos2::new(full.left(), full.top() + pad);
-            if std::env::var_os("BTF_VIEWER_TEST_EXPORT_DIALOG").is_some() {
-                eprintln!("EXPORT_RECT {} {} {} {}", o.x, o.y, client.x, client.y);
-            }
-            // Claims the client area, which is what the window's frame fills.
-            // Room below the content goes above the buttons.
-            let spare = if self.placed { (got - height).max(0.0) } else { 0.0 };
-            ui.allocate_rect(Rect::from_min_size(o, Vec2::new(client.x.min(full.width()), client.y + spare)), Sense::hover());
-            if !ui.is_sizing_pass() && self.width != full.width() {
-                self.width = full.width();
-                ctx.request_repaint();
-            }
-            let ui = &*ui;
-            let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(o + Vec2::new(x, y), Vec2::new(w, h));
-            let mut y = 16.0;
-            sys_line(ui, at(16.0, y, inner, title_h), Align::Min, "Export", &title_f, tk.fg);
-            y += title_h + 12.0;
-            for (k, hint) in hints.iter().enumerate() {
-                let r = at(16.0, y, inner, card_h(k));
-                let on = k != SLICE || self.range.is_some();
-                let hot = on && ui.rect_contains_pointer(r);
-                ui.painter().rect(r.shrink(0.5), 8.5, if hot { hover } else { Color32::TRANSPARENT }, Stroke::new(1.0, border), StrokeKind::Middle);
-                if radio(ui, tk, at(27.0, y + 9.0, inner - 22.0, 21.0), TARGETS[k].0, self.target == k, on, id.with(("target", k))) {
-                    self.target = k;
+        crate::win::dialog(ctx, egui::Id::unique("export_dialog"), "Export", &mut open, WIDTH, None, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            // On a low screen the choices scroll, and the buttons stay.
+            let room = (ui.available_height() - crate::win::buttons_h(base) - 8.0).ceil() + 1.0;
+            let area = egui::ScrollArea::vertical().max_height(room).min_scrolled_height(60.0).auto_shrink([false, true]);
+            qt_scroll(ui, |ui, look| area.show(ui, |ui| {
+                ui.set_style(look);
+                for (k, (name, hint)) in TARGETS.iter().enumerate() {
+                    let on = k != SLICE || self.range.is_some();
+                    let hint = if on { hint } else { SLICE_DISABLED };
+                    if choice_card(ui, tk, base, name, hint, self.target == k, on) {
+                        self.target = k;
+                    }
                 }
-                sys_lines(ui, o + Vec2::new(27.0, y + 32.0), inner - 22.0, hint, &f, dim);
-                y += card_h(k) + 6.0;
-            }
-            y += 6.0;
-            let box_ = at(16.0, y, inner, opts_h);
-            ui.painter().rect_filled(box_, 0.0, tk.win_bg);
-            ui.painter().rect_stroke(box_.shrink(0.5), 8.5, Stroke::new(1.0, border), StrokeKind::Middle);
-            let (ox, oy, ow) = (26.0, y + 10.0, inner - 20.0);
-            match self.target {
-                PERFETTO => {
-                    for (i, s) in ["Full loaded trace", "Current timeline viewport only"].iter().enumerate() {
-                        if radio(ui, tk, at(ox, oy + i as f32 * 27.0, ow, 21.0), s, self.viewport == (i == 1), true, id.with(("scope", i))) {
-                            self.viewport = i == 1;
+                ui.add_space(4.0);
+                egui::Frame::new().fill(tk.menu_bg).stroke(Stroke::new(1.0, tk.sep)).corner_radius(R_LG).inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    match self.target {
+                        PERFETTO => {
+                            for (viewport, s) in [(false, "Full loaded trace"), (true, "Current timeline viewport only")] {
+                                if qradio(ui, tk, base, s, self.viewport == viewport).clicked() {
+                                    self.viewport = viewport;
+                                }
+                            }
+                        }
+                        SLICE => {
+                            let s = match &self.range {
+                                Some(r) => format!("Writes events in {r}  (earliest → latest cursor)."),
+                                None => "Place at least two cursors to mark the range.".into(),
+                            };
+                            qwrap(ui, &s, reg(base), tk.fg);
+                        }
+                        _ => {
+                            if qcheck_text(ui, tk, "Embed the trace file (portable — opens anywhere)", tk.fg, self.embed, base).clicked() {
+                                self.embed = !self.embed;
+                            }
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            for s in self.summary() {
+                                qwrap(ui, &s, reg(small), tk.fg_dim);
+                            }
                         }
                     }
+                });
+                ui.add_space(4.0);
+                if qcheck_text(ui, tk, ANONYMIZE, tk.fg, self.anonymize, base).on_hover_text(ANONYMIZE_HINT).clicked() {
+                    self.anonymize = !self.anonymize;
                 }
-                SLICE => {
-                    let s = match &self.range {
-                        Some(r) => format!("Writes events in {r}  (earliest → latest cursor)."),
-                        None => "Place at least two cursors to mark the range.".into(),
-                    };
-                    sys_lines(ui, o + Vec2::new(ox, oy), ow, &sys_wrap(ctx, &s, &f12, ow), &f12, tk.fg);
-                }
-                _ => {
-                    if check(ui, tk, at(ox, oy, ow, ch), "Embed the trace file (portable — opens anywhere)", &f, self.embed, id.with("embed")).clicked() {
-                        self.embed = !self.embed;
-                    }
-                    sys_lines(ui, o + Vec2::new(ox, oy + ch + 6.0), ow, &self.summary(), &f, dim);
-                }
-            }
-            y += opts_h + 12.0;
-            if check(ui, tk, at(16.0, y, inner, ch), ANONYMIZE, &f, self.anonymize, id.with("anon")).on_hover_text(ANONYMIZE_HINT).clicked() {
-                self.anonymize = !self.anonymize;
-            }
-            y += ch + 12.0;
-            sys_lines(ui, o + Vec2::new(16.0, y), inner, &anon, &f, dim);
-            y += anon.len() as f32 * fh + 12.0 + spare;
-            // QDialogButtonBox gives both buttons the wider one's width.
-            let tw = |s: &str, f: &FontId| ui.painter().layout_job(fonts::system_job(s, f, tk.fg, f32::INFINITY)).size().x;
-            let bw = (tw("Export", &bold).max(tw("Cancel", &f)) + 34.0).floor();
-            let ok = at(width - 16.0 - bw, y, bw, btn_h);
-            if button(ui, tk, ok.translate(Vec2::new(-bw - 6.0, 0.0)), "Cancel", &f, None, id.with("cancel")) {
-                out = Some(None);
-            }
-            if button(ui, tk, ok, "Export", &bold, Some(accent), id.with("ok")) || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                out = Some(Some(Choice { target: self.target, embed: self.embed, viewport: self.viewport, anonymize: self.anonymize }));
+                qwrap(ui, ANONYMIZE_HINT, reg(small), tk.fg_dim);
+            }));
+            let choice = Choice { target: self.target, embed: self.embed, viewport: self.viewport, anonymize: self.anonymize };
+            match crate::win::buttons(ui, &["Cancel"], "Export") {
+                Some(0) => out = Some(None),
+                Some(_) => out = Some(Some(choice)),
+                None if ui.input(|i| i.key_pressed(egui::Key::Enter)) => out = Some(Some(choice)),
+                None => {}
             }
         });
-        // The egui title bar's height is only known once shown.
-        let err = client.y - got;
-        if !self.placed && err.abs() > 0.01 && err.abs() < 20.0 {
-            self.title_fix += err;
-            ctx.request_repaint();
-        } else {
-            self.placed = true;
-        }
-        if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !open {
             out = Some(None);
         }
         out
@@ -1176,9 +1070,6 @@ mod tests {
             range: range.then(|| "[1.0 s, 2.0 s)".to_string()),
             has_findings: true,
             has_investigation: false,
-            placed: false,
-            width: WIDTH,
-            title_fix: 0.0,
         }
     }
 
@@ -1186,14 +1077,14 @@ mod tests {
         ctx: egui::Context,
         d: ExportDlg,
         out: Option<Option<Choice>>,
-        origin: Pos2,
+        texts: Vec<(String, Rect)>,
     }
 
     impl Ui1 {
         fn new(range: bool) -> Self {
             let ctx = egui::Context::default();
             fonts::install(&ctx);
-            let mut u = Ui1 { ctx, d: dlg(range), out: None, origin: Pos2::ZERO };
+            let mut u = Ui1 { ctx, d: dlg(range), out: None, texts: vec![] };
             for _ in 0..4 {
                 u.frame(vec![]);
             }
@@ -1213,14 +1104,20 @@ mod tests {
                 }
             });
             out.textures_delta.clear(); // nothing is painted
-            if let Some(r) = self.ctx.memory(|m| m.area_rect(egui::Id::unique("export_dialog"))) {
-                // 1 px frame; the client area is 478 px tall at the bottom.
-                self.origin = Pos2::new(r.left() + 1.0, r.bottom() - 1.0 - 478.0);
+            fn flat(s: &egui::Shape, to: &mut Vec<(String, Rect)>) {
+                match s {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| flat(s, to)),
+                    egui::Shape::Text(t) => to.push((t.galley.text().into(), t.galley.rect.translate(t.pos.to_vec2()))),
+                    _ => {}
+                }
             }
+            self.texts.clear();
+            out.shapes.iter().for_each(|s| flat(&s.shape, &mut self.texts));
         }
 
-        fn click(&mut self, x: f32, y: f32) {
-            let pos = self.origin + Vec2::new(x, y);
+        /// Clicks what starts with `text`.
+        fn click(&mut self, text: &str) {
+            let pos = self.texts.iter().rev().find(|t| t.0.starts_with(text)).unwrap_or_else(|| panic!("no {text:?} in {:?}", self.texts)).1.center();
             let b = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
             self.frame(vec![Event::PointerMoved(pos)]);
             self.frame(vec![b(true)]);
@@ -1236,18 +1133,19 @@ mod tests {
     fn dialog_choices() {
         let mut u = Ui1::new(true);
         // Perfetto card, viewport only, anonymized; Enter exports.
-        u.click(80.0, 139.0);
-        u.click(80.0, 297.0);
-        u.click(60.0, 380.0);
+        u.click(TARGETS[PERFETTO].0);
+        u.click("Current timeline viewport only");
+        u.click(ANONYMIZE);
         u.key(Key::Enter);
         assert_eq!(u.out, Some(Some(Choice { target: PERFETTO, embed: true, viewport: true, anonymize: true })));
         // Referenced workspace through the Export button.
         let mut u = Ui1::new(true);
-        u.click(60.0, 269.0);
-        u.click(410.0, 452.0);
+        u.click("Embed the trace file");
+        // The title says the same, above it.
+        u.click("Export");
         assert_eq!(u.out, Some(Some(Choice { target: WORKSPACE, embed: false, viewport: false, anonymize: false })));
         let mut u = Ui1::new(true);
-        u.click(80.0, 201.0);
+        u.click(TARGETS[SLICE].0);
         u.key(Key::Enter);
         assert_eq!(u.out.flatten().map(|c| c.target), Some(SLICE));
     }
@@ -1256,12 +1154,12 @@ mod tests {
     fn dialog_cancel_and_disabled_range() {
         let mut u = Ui1::new(false);
         // Without two cursors the range export cannot be chosen.
-        u.click(80.0, 201.0);
+        u.click(TARGETS[SLICE].0);
         assert_eq!(u.d.target, WORKSPACE);
         u.key(Key::Escape);
         assert_eq!(u.out, Some(None));
         let mut u = Ui1::new(false);
-        u.click(325.0, 452.0);
+        u.click("Cancel");
         assert_eq!(u.out, Some(None));
     }
 

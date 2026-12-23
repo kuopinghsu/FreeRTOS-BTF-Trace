@@ -9,10 +9,9 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
 use std::collections::HashMap;
 
 pub const NUM_BINS: usize = 1024;
-pub const TITLE_H: f32 = 22.0;
+pub const TITLE_H: f32 = 24.0;
 pub const ROW_GAP: f32 = 2.0;
 pub const COLLAPSED_H: f32 = 20.0;
-pub const PCT_COL_MIN: f32 = 72.0;
 pub const PCT_COL_PAD: f32 = 6.0;
 pub const MAX_VISIBLE_ROWS: usize = 8;
 
@@ -279,31 +278,33 @@ pub fn show(
     plot_right: f32,
 ) {
     let dark = tk.dark;
-    let bg = if dark { hex(0x1E1E1E) } else { hex(0xF5F5F5) };
+    let bg = tk.c_row_even;
     let p = ui.painter_at(rect);
     p.rect_filled(rect, 0.0, bg);
     let resp = ui.interact(rect, ui.scope_id().with("cpuload"), Sense::click());
     let lw = doc.label_width;
     let x0 = rect.left();
-    let sepc = if dark { hex(0x444444) } else { hex(0xAAAAAA) };
-    let txtc = if dark { hex(0xAAAAAA) } else { hex(0x444444) };
-    let grdc = if dark { hex(0x2E2E2E) } else { hex(0xD0D0D0) };
-    let pct_muted = if dark { hex(0x555555) } else { hex(0xAAAAAA) };
-    let white = if dark { Color32::WHITE } else { hex(0x111111) };
-    let green = hex(0x4CAF50);
+    let sepc = tk.sep;
+    let txtc = tk.c_header_txt;
+    let grdc = mix(bg, tk.fg, 0.14);
+    let pct_muted = tk.tb_disabled;
+    let white = tk.c_label_txt;
+    let green = readable_on(tk.c_label_bg, tk.sem_ok, 4.5);
     let fs = cfg.font_px;
-    let f_norm = FontId::monospace(fs);
-    let f_small = FontId::monospace((fs - 1.0).max(6.0));
-    let f_pct = FontId::monospace((fs - 3.0).max(7.0));
+    let f_norm = FontId::proportional(fs);
+    let f_small = FontId::proportional((fs - 1.0).max(6.0));
+    let f_pct = FontId::proportional((fs - 2.0).max(8.0));
     let (vlo, vhi) = doc.visible_range();
     let vspan = (vhi - vlo).max(1.0);
     let rows = rows(doc, dark, cfg.colorblind);
+    p.rect_filled(rect.with_max_x(x0 + lw), 0.0, tk.c_label_bg);
+    p.rect_filled(rect.with_max_y(rect.top() + TITLE_H), 0.0, tk.c_ruler_bg);
 
     // Title bar
     p.text(
-        Pos2::new(x0 + 4.0, rect.top() + TITLE_H / 2.0),
+        Pos2::new(x0 + 10.0, rect.top() + TITLE_H / 2.0),
         Align2::LEFT_CENTER,
-        "CPU LOAD",
+        "CPU load",
         f_norm.clone(),
         txtc,
     );
@@ -311,11 +312,11 @@ pub fn show(
     if doc.core_view && doc.trace.core_names.len() > 1 {
         let all_exp = doc.cpu_collapsed.is_empty();
         let tw = p
-            .layout_no_wrap("CPU LOAD".into(), f_norm.clone(), txtc)
+            .layout_no_wrap("CPU load".into(), f_norm.clone(), txtc)
             .size()
             .x;
         let r = Rect::from_min_size(
-            Pos2::new(x0 + 4.0 + tw + 6.0, rect.top() + 5.0),
+            Pos2::new(x0 + 10.0 + tw + 8.0, rect.top() + 6.0),
             Vec2::splat(12.0),
         );
         let data = if all_exp {
@@ -326,7 +327,7 @@ pub fn show(
         crate::icons::ic(
             "cpu_sec",
             data,
-            if dark { hex(0xAAAAAA) } else { hex(0x666666) },
+            tk.fg_dim,
             12.0,
         )
         .paint_at(ui, r);
@@ -368,24 +369,16 @@ pub fn show(
         }
         let dot_r = 5.0f32.min((eh / 4.0).floor());
         let cy = ry + (eh / 2.0).floor();
-        p.text(
-            Pos2::new(x0 + 2.0, cy),
-            Align2::LEFT_CENTER,
-            if collapsed { "▶" } else { "▼" },
-            if collapsed {
-                f_small.clone()
-            } else {
-                f_norm.clone()
-            },
-            white,
-        );
-        let dcx = x0 + 20.0 + dot_r;
+        // Only the rows of the cores fold.
+        let folds = matches!(r.kind, RowKind::Core(_));
+        if folds {
+            crate::notebook_dialog::chevron(&p, Pos2::new(x0 + 13.0, cy), 9.0, if collapsed { 0.75 } else { 0.0 }, tk.fg_dim);
+        }
+        let dcx = x0 + if folds { 22.0 } else { 10.0 } + dot_r;
         p.circle_filled(Pos2::new(dcx, cy), dot_r, r.color);
-        let name_x = dcx + dot_r + 4.0;
+        let name_x = dcx + dot_r + 6.0;
         let pct_w = p.layout_no_wrap(pct.clone(), f_pct.clone(), green).size().x;
-        let pct_col = (pct_w + PCT_COL_PAD)
-            .max(PCT_COL_MIN)
-            .min((lw - (name_x - x0) - 8.0).max(PCT_COL_MIN));
+        let pct_col = pct_w + PCT_COL_PAD;
         let name_w = (lw - (name_x - x0) - pct_col - 6.0).max(0.0);
         let g = crate::timeline::elide(
             &p,
@@ -400,7 +393,7 @@ pub fn show(
         );
         p.galley(Pos2::new(name_x, cy - g.size().y / 2.0), g, white);
         p.text(
-            Pos2::new(x0 + lw - 4.0, cy),
+            Pos2::new(x0 + lw - 8.0, cy),
             Align2::RIGHT_CENTER,
             &pct,
             f_pct.clone(),
@@ -417,7 +410,9 @@ pub fn show(
             for pc in [0.25f32, 0.5, 0.75, 1.0] {
                 let gy = ry + eh - 1.0 - (pc * eh).floor();
                 dotted_hline(&p, axis_left + 1.0, plot_right, gy, grdc);
-                if pc < 1.0 {
+                // The labels of a low row are fewer.
+                let room = if pc == 0.5 { 0.5 } else { 0.25 } * eh;
+                if pc < 1.0 && room >= f_pct.size + 2.0 {
                     p.text(
                         Pos2::new(axis_left + 3.0, gy),
                         Align2::LEFT_BOTTOM,
@@ -436,6 +431,7 @@ pub fn show(
                 let mut run_start = sx;
                 let mut run_bi: i64 = -1;
                 let limit = plot_right.min(rect.right());
+                let fill = mix(bg, r.color, 0.82);
                 let flush = |s: f32, e: f32, bi: i64| {
                     if bi < 0 {
                         return;
@@ -448,7 +444,7 @@ pub fn show(
                     p.rect_filled(
                         Rect::from_min_max(Pos2::new(s, bottom - bh), Pos2::new(e, bottom)),
                         0.0,
-                        r.color,
+                        fill,
                     );
                 };
                 while sx < limit {
@@ -469,11 +465,7 @@ pub fn show(
                 if hi > lo {
                     let sx0 = x_of(doc, lo);
                     let sx1 = x_of(doc, hi);
-                    let shade = if dark {
-                        rgba(68, 153, 255, 72)
-                    } else {
-                        rgba(42, 111, 178, 58)
-                    };
+                    let shade = with_alpha(tk.accent, 60);
                     p.rect_filled(
                         Rect::from_min_max(Pos2::new(sx0, ry + 1.0), Pos2::new(sx1, ry + eh - 1.0)),
                         0.0,
@@ -546,6 +538,7 @@ pub fn show(
     );
 
     // hover overlay
+    doc.load_rect = rect;
     let pointer = crate::win::pointer(ui);
     if let Some(pos) = pointer {
         if rect.contains(pos) && pos.x >= axis_left && pos.x < plot_right {
@@ -557,11 +550,7 @@ pub fn show(
     }
     if let Some(hns) = doc.hover_ns {
         let sx = x_of(doc, hns as f64);
-        let hov = if dark {
-            rgba(255, 255, 255, 80)
-        } else {
-            rgba(0, 102, 204, 200)
-        };
+        let hov = with_alpha(tk.accent_ui, 190);
         vline(sx, hov, true, 1.0);
         if sx >= axis_left && sx < plot_right {
             for (ry, eh, bins, collapsed) in &load_rows {
@@ -584,27 +573,20 @@ pub fn show(
                 } else {
                     format!("{:.0}%", load * 100.0)
                 };
-                let f = FontId::monospace((fs - if primary { 1.0 } else { 2.0 }).max(7.0));
+                let f = FontId::proportional((fs - if primary { 1.0 } else { 2.0 }).max(7.0));
                 let tw = p.layout_no_wrap(txt.clone(), f.clone(), white).size().x + 8.0;
                 let bx = (sx - tw / 2.0)
                     .min(plot_right - tw - 2.0)
                     .max(axis_left + 2.0);
                 let by = ry + 2.0;
-                p.rect_filled(
-                    Rect::from_min_size(Pos2::new(bx, by), Vec2::new(tw, 12.0)),
-                    2.0,
-                    if dark {
-                        rgba(40, 40, 40, 210)
-                    } else {
-                        rgba(255, 255, 255, 230)
-                    },
-                );
+                let h = (fs + 4.0).min(eh - 3.0);
+                p.rect(Rect::from_min_size(Pos2::new(bx, by), Vec2::new(tw, h)), 4.0, tk.menu_bg, Stroke::new(1.0, tk.sep), egui::StrokeKind::Inside);
                 p.text(
-                    Pos2::new(bx + 4.0, by + 6.0),
+                    Pos2::new(bx + 4.0, by + h / 2.0),
                     Align2::LEFT_CENTER,
                     txt,
                     f,
-                    if dark { Color32::WHITE } else { hex(0x111111) },
+                    tk.fg,
                 );
             }
         }

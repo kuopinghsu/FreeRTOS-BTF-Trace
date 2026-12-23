@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Chat-client parity against a scripted local mock server.
 
-    python3 tools/ai_chat_mock.py [--rs target/release/btf-ai-dump]
+    python3 tools/ai_chat_mock.py [--rs target/tools/btf-ai-dump]
 
 Starts an OpenAI-compatible mock on 127.0.0.1 (no key, nothing leaves the
 machine), runs every scenario through Python ``ai_chat_completion`` and the
@@ -158,7 +158,7 @@ def run_python(reqs):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--rs", default=os.path.join(HERE, "..", "target", "release", "btf-ai-dump"))
+    ap.add_argument("--rs", default=os.path.join(HERE, "..", "target", "tools", "btf-ai-dump"))
     args = ap.parse_args()
     # The gemini scenario must not borrow a real key from the environment.
     for k in ("GEMINI_API_KEY", "OPENAI_API_KEY", "OLLAMA_API_KEY"):

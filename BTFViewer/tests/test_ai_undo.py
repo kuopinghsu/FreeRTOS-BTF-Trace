@@ -217,8 +217,14 @@ class AiUndoTests(unittest.TestCase):
         self.assertEqual(self.links(), [])
 
     def test_a_stopped_answer_has_a_button(self) -> None:
+        hidden = self.state()["scale"]
         self.win.show()
         self.win._panel_tabs.setCurrentWidget(self.panel)
+        # A moment after it has its size, the timeline fits the trace into it.
+        deadline = time.monotonic() + 10
+        while self.state()["scale"] == hidden:
+            self._app.processEvents()
+            self.assertLess(time.monotonic(), deadline, "the trace was not fitted")
         self.settle()
         before = self.state()
         self.ask(("", self.zoom(0.3)))

@@ -3210,6 +3210,52 @@ class TraceAnnotation:
     note: str
 
 @dataclass
+class TraceMeasurement:
+    """Time between two points, kept on the timeline as a double arrow.
+
+    ``row`` is the row it was drawn on, in the form all three viewers share:
+    ``task:<task>``, ``core:<core>``, ``sub:<core>:<task>`` (a task below an
+    expanded core), ``tag:<channel>`` or ``interval:<id>``; a task as in
+    :func:`_measure_task_name`.
+    """
+    id: int
+    ns: int
+    end: int
+    label: str = ""
+    row: str = ""
+
+    def moved(self, part: str, by: int, lo: int, hi: int,
+              snap: Callable[[int], int] = lambda ns: ns) -> Tuple[int, int]:
+        """Its start and end once *part* (``start``, ``end`` or ``body``: all of
+        it) is dragged *by* that much, within *lo* to *hi*. ``body`` keeps the
+        time between them; an end can pass the other one."""
+        if part == "body":
+            by = snap(self.ns + by) - self.ns
+            by = max(lo - self.ns, min(by, hi - self.end))
+            return self.ns + by, self.end + by
+        at, other = (self.ns, self.end) if part == "start" else (self.end, self.ns)
+        to = max(lo, min(snap(at + by), hi))
+        if to == other:
+            to += 1 if at > other else -1
+        return min(to, other), max(to, other)
+
+    def to_mark(self) -> dict:
+        """As stored in session files and in the remembered marks."""
+        return {
+            "id": self.id, "ns": self.ns, "end": self.end,
+            "label": self.label, "type": "measurement", "row": self.row,
+        }
+
+    @classmethod
+    def from_mark(cls, mark: dict, default_id: int) -> "TraceMeasurement":
+        """Read :meth:`to_mark`; raises ValueError/TypeError/KeyError if broken."""
+        a, b = int(mark["ns"]), int(mark["end"])
+        return cls(
+            id=int(mark.get("id", default_id)), ns=min(a, b), end=max(a, b),
+            label=str(mark.get("label") or ""), row=str(mark.get("row") or ""),
+        )
+
+@dataclass
 class SegLodData:
     """Per-row/column segment LOD data bundle for _visible_segs() clipping."""
     segs: list
@@ -3511,6 +3557,16 @@ def _task_sort_key(raw: str) -> Tuple[int, int, str]:
     return (group, task_id if task_id is not None else 0, name)
 
 @functools.lru_cache(maxsize=16384)
+def _measure_task_name(merge_key: str) -> str:
+    """A task in ``TraceMeasurement.row``: ``Name[id]``.
+
+    Merge keys hold NUL characters, which do not belong in a CSV file.
+    """
+    if merge_key.startswith("\x00"):
+        _, task_id, name = merge_key.split("\x00", 2)
+        return f"{name}[{task_id}]"
+    return merge_key
+
 def _task_merge_key(raw: str) -> str:
     """Stable key that ignores core_id, used to merge cross-core task rows in task view.
 

@@ -32,6 +32,7 @@ if sys.platform.startswith("linux") and not os.environ.get("BTFVIEWER_NO_GL_FALL
     del _dri_nodes
 
 import argparse
+import atexit
 import base64
 import configparser
 import csv
@@ -64,13 +65,14 @@ from contextlib import contextmanager
 from pathlib import Path
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from copy import deepcopy
 from operator import attrgetter as _attrgetter
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, Any, Set, Union
 import xml.etree.ElementTree as ET
 
 from PySide6.QtCore import (
-    QBuffer, QByteArray, QEasingCurve, QEvent, QEventLoop, QIODevice, QLineF, QMimeData,
+    QBuffer, QByteArray, QDir, QEasingCurve, QEvent, QEventLoop, QIODevice, QLineF, QMimeData,
     QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QThread, QTimer, QUrl,
     QPropertyAnimation, QVariantAnimation, Property, Signal, Slot,
 )
@@ -92,7 +94,7 @@ from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QDockWidget, QFileDialog, QFormLayout, QFrame, QGridLayout, QInputDialog,
     QGraphicsEllipseItem, QGraphicsItem, QGraphicsLineItem, QGraphicsOpacityEffect,
-    QGraphicsPolygonItem, QGraphicsRectItem, QGraphicsScene, QGraphicsTextItem, QGraphicsView,
+    QGraphicsPolygonItem, QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsTextItem, QGraphicsView,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListView, QMainWindow, QMenu, QMessageBox, QProgressBar,
     QProgressDialog, QCompleter,
     QListWidget, QListWidgetItem,

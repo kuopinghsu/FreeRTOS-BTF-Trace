@@ -28,10 +28,13 @@ from btf_viewer_pkg.config import (  # noqa: E402
     _ui_px,
 )
 from btf_viewer_pkg.mainwindow import (  # noqa: E402
+    _CursorListWidget,
+    _MarkRowWidget,
     _UI_PX_FIXED_PROP,
     _rescale_stale_px_stylesheets,
     _snapshot_px_stylesheets,
 )
+from btf_viewer_pkg.stats import _StatsSummaryCard  # noqa: E402
 
 PKG = BTF_ROOT / "btf_viewer_pkg"
 # Qt widget modules. Exported HTML reports keep fixed sizes on purpose.
@@ -60,7 +63,7 @@ class UiPxHelperTests(unittest.TestCase):
         from btf_viewer_pkg.mvvm.app_settings import AppSettingsViewModel
         vm = AppSettingsViewModel()
         vm.ui_font_size = 12
-        self.assertEqual(_config._UI_PX_FONT_PT, 12)
+        self.assertEqual(_config._ui_font_px(), 12)
 
 
 class NoFixedPxInQtModulesTests(unittest.TestCase):
@@ -112,6 +115,38 @@ class StaleStylesheetRescaleTests(unittest.TestCase):
         self.assertEqual(lbl.styleSheet(), "font-size:11px; padding:2px;")
         # Text is never rescaled below the readability floor.
         self.assertEqual(tiny.styleSheet(), f"font-size:{UI_TEXT_MIN_PX}px;")
+
+
+
+class LayoutAtEverySizeTests(unittest.TestCase):
+    """Texts are shown whole at the smallest and at the largest text size."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._app = QApplication.instance() or QApplication([])
+
+    def test_statistics_numbers_are_not_cut(self) -> None:
+        items = [("Span", "762.415 ms", ""), ("Tasks", "95", ""), ("Segments", "8,911", ""),
+                 ("STI events", "9,682", ""), ("Switches", "8,907", ""), ("Core gap", "16.0 / 22.0 µs", "")]
+        for px in (9, 13, 20, 28):
+            card = _StatsSummaryCard(items, px)
+            self.addCleanup(card.deleteLater)
+            card.resize(371, 300)
+            card.show()
+            self.addCleanup(card.hide)
+            self._app.processEvents()
+            for _label, number in card._cells:
+                self.assertGreaterEqual(number.width(), number.sizeHint().width(), f"{number.text()} at {px}")
+
+    def test_marks_panel_hint_wraps(self) -> None:
+        cursors = _CursorListWidget()
+        self.addCleanup(cursors.deleteLater)
+        self.assertTrue(cursors._empty.wordWrap())
+
+    def test_long_mark_name_shows_its_beginning(self) -> None:
+        row = _MarkRowWidget("bookmark", 1, 1000, "A rather long name of a mark " * 3, "1.000 s", "")
+        self.addCleanup(row.deleteLater)
+        self.assertEqual(row._edit.cursorPosition(), 0)
 
 
 if __name__ == "__main__":

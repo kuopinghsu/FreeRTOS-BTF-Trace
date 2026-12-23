@@ -1,5 +1,6 @@
-//! Theme tokens and colour helpers (port of `MainWindow._theme_tokens`,
-//! `ui_theme.UI_THEME`, `TimelineScene.set_theme`, `timeline_util` colours).
+//! The look of the app: the colours a theme sets, those that follow from
+//! them, corner radii and control sizes; and the colours of tasks, cores and
+//! events (`timeline_util`), which are the same in every theme.
 
 use btf_core::names::*;
 use egui::Color32;
@@ -14,47 +15,255 @@ pub fn with_alpha(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
-/// Shell + semantic tokens for one theme.
+/// `a` moved toward `b` by `t` (0 to 1); opaque.
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let ch = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()))
+}
+
+/// The WCAG relative luminance, from 0 (black) to 1 (white).
+pub fn luminance(c: Color32) -> f32 {
+    let ch = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+}
+
+/// The WCAG contrast of two colours, from 1 to 21.
+pub fn contrast(a: Color32, b: Color32) -> f32 {
+    let (x, y) = (luminance(a), luminance(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// Black or white, whichever reads better on `bg`.
+pub fn text_on(bg: Color32) -> Color32 {
+    let (black, white) = (hex(0x10131A), Color32::WHITE);
+    if contrast(black, bg) >= contrast(white, bg) {
+        black
+    } else {
+        white
+    }
+}
+
+/// `ink` moved away from `bg` until it reads on it at `min`.
+pub fn readable_on(bg: Color32, ink: Color32, min: f32) -> Color32 {
+    if contrast(ink, bg) >= min {
+        return ink;
+    }
+    let pole = if contrast(Color32::BLACK, bg) >= contrast(Color32::WHITE, bg) { Color32::BLACK } else { Color32::WHITE };
+    (1..=16).map(|k| mix(ink, pole, k as f32 / 16.0)).find(|c| contrast(*c, bg) >= min).unwrap_or(pole)
+}
+
+// ---------------------------------------------------------------- shape and size
+
+/// Corner radii: chips and list rows, controls, cards and lists, windows.
+pub const R_SM: f32 = 5.0;
+pub const R_MD: f32 = 7.0;
+pub const R_LG: f32 = 10.0;
+pub const R_WIN: f32 = 12.0;
+
+/// The height of buttons, fields and combo boxes at a text size.
+pub fn control_h(px: f32) -> f32 {
+    (px * 1.25 + 14.0).round().max(26.0)
+}
+
+/// The height of a row in lists, tables and menus at a text size.
+pub fn row_h(px: f32) -> f32 {
+    (px * 1.25 + 10.0).round().max(22.0)
+}
+
+// ---------------------------------------------------------------- the colours a theme sets
+
+/// Makes [`Palette`] and the list of its colours that the theme editor shows.
+macro_rules! palette {
+    ($($section:literal { $($key:ident: $name:literal, $dark:literal, $light:literal;)* })*) => {
+        /// The colours that a theme sets, for one appearance. All others follow from them.
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        pub struct Palette {
+            $($(pub $key: Color32,)*)*
+        }
+
+        impl Palette {
+            pub const DARK: Palette = Palette { $($($key: hex($dark),)*)* };
+            pub const LIGHT: Palette = Palette { $($($key: hex($light),)*)* };
+
+            pub fn get(&self, key: &str) -> Option<Color32> {
+                match key {
+                    $($(stringify!($key) => Some(self.$key),)*)*
+                    _ => None,
+                }
+            }
+
+            /// False if there is no such colour.
+            pub fn set(&mut self, key: &str, c: Color32) -> bool {
+                match key {
+                    $($(stringify!($key) => self.$key = c,)*)*
+                    _ => return false,
+                }
+                true
+            }
+        }
+
+        /// (section, [(key, name)]), as the theme editor lists them.
+        pub const PALETTE_KEYS: &[(&str, &[(&str, &str)])] = &[$(($section, &[$((stringify!($key), $name),)*]),)*];
+    };
+}
+
+palette! {
+    "Window" {
+        window: "Window", 0x1E1F23, 0xF8F9FB;
+        bar: "Menu, toolbar and side bars", 0x17181B, 0xEFF1F4;
+        view: "Lists, tables and text fields", 0x17181B, 0xFFFFFF;
+        view_alt: "Every other row", 0x1C1D21, 0xF5F6F8;
+        raised: "Cards, menus and pop-ups", 0x26272C, 0xFFFFFF;
+        border: "Borders", 0x33353B, 0xE0E3E8;
+        border_strong: "Borders of controls", 0x474A52, 0xC6CBD3;
+    }
+    "Controls" {
+        control: "Buttons", 0x2B2D32, 0xFFFFFF;
+        hover: "Under the pointer", 0x35373E, 0xE8EBEF;
+        pressed: "While pressed", 0x40434B, 0xDADEE5;
+        selected: "Selected rows and buttons", 0x233A5E, 0xDCE8FE;
+        accent: "Accent", 0x6EA8FE, 0x2563EB;
+        on_accent: "Text on the accent", 0x0B1526, 0xFFFFFF;
+        focus: "Focus ring", 0x6EA8FE, 0x2563EB;
+    }
+    "Text" {
+        text: "Text", 0xE4E6EA, 0x1D2128;
+        dim: "Hints and captions", 0x9FA6B2, 0x5B6472;
+        disabled: "Disabled text", 0x636874, 0xA3A9B4;
+        link: "Links and active icons", 0x86B7FF, 0x1D57D6;
+    }
+    "Status" {
+        success: "Good", 0x4CC38A, 0x1B7F49;
+        warning: "Warning", 0xE8B04B, 0x95600F;
+        danger: "Problem", 0xF2706A, 0xCF3434;
+    }
+    "Timeline" {
+        tl_ruler: "Time ruler", 0x1B1C20, 0xF1F3F6;
+        tl_labels: "Task names", 0x1B1C20, 0xF8F9FB;
+        tl_row: "Rows", 0x1F2025, 0xFFFFFF;
+        tl_row_alt: "Every other row", 0x25262B, 0xF6F7F9;
+        tl_grid: "Lines between rows", 0x2E3036, 0xE4E7EC;
+        tl_text: "Text", 0xD6D9DF, 0x2B313B;
+        tl_sti: "Event rows", 0x1B1E2B, 0xF0F5FB;
+        tl_core: "Core rows", 0x272A3A, 0xE6EDF8;
+    }
+}
+
+impl Palette {
+    pub const fn base(dark: bool) -> Palette {
+        if dark {
+            Palette::DARK
+        } else {
+            Palette::LIGHT
+        }
+    }
+}
+
+/// A theme: its colours in the light and in the dark appearance.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Theme {
+    pub name: String,
+    pub light: Palette,
+    pub dark: Palette,
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Theme { name: "BTFViewer".into(), light: Palette::LIGHT, dark: Palette::DARK }
+    }
+}
+
+impl Theme {
+    pub fn palette(&self, dark: bool) -> &Palette {
+        if dark {
+            &self.dark
+        } else {
+            &self.light
+        }
+    }
+
+    pub fn palette_mut(&mut self, dark: bool) -> &mut Palette {
+        if dark {
+            &mut self.dark
+        } else {
+            &mut self.light
+        }
+    }
+}
+
+/// The tokens of the theme in use: light, dark.
+static ACTIVE: std::sync::RwLock<Option<[Tokens; 2]>> = std::sync::RwLock::new(None);
+
+// Tests run side by side: each has its own theme.
+#[cfg(test)]
+thread_local!(static ACTIVE_IN_TEST: std::cell::Cell<Option<[Tokens; 2]>> = const { std::cell::Cell::new(None) });
+
+/// Uses `theme` for everything drawn from now on; None = the app's own.
+pub fn use_theme(theme: Option<&Theme>) {
+    let sets = theme.map(|t| [Tokens::new(&t.light, false), Tokens::new(&t.dark, true)]);
+    #[cfg(test)]
+    ACTIVE_IN_TEST.with(|a| a.set(sets));
+    #[cfg(not(test))]
+    if let Ok(mut a) = ACTIVE.write() {
+        *a = sets;
+    }
+}
+
+/// The colours of the app in one appearance.
+pub fn tokens(dark: bool) -> Tokens {
+    #[cfg(test)]
+    let sets = ACTIVE_IN_TEST.with(std::cell::Cell::get).or(ACTIVE.read().ok().and_then(|a| *a));
+    #[cfg(not(test))]
+    let sets = ACTIVE.read().ok().and_then(|a| *a);
+    match sets {
+        Some(sets) => sets[usize::from(dark)],
+        None => Tokens::new(&Palette::base(dark), dark),
+    }
+}
+
+/// The colours in use: those of the theme, and those that follow from them.
 #[derive(Clone, Copy)]
 pub struct Tokens {
     pub dark: bool,
+    /// Primary buttons, checked boxes, the marked part of a bar.
     pub accent: Color32,
+    pub accent_hover: Color32,
+    pub on_accent: Color32,
+    /// The accent as text, icons and thin lines on the window.
+    pub accent_ui: Color32,
+    pub focus: Color32,
     pub win_bg: Color32,
     pub win_base: Color32,
+    pub view_alt: Color32,
+    /// The bars around the pages.
+    pub bar: Color32,
+    /// Buttons and other raised controls.
     pub mid: Color32,
     pub fg: Color32,
     pub fg_dim: Color32,
     pub menu_bg: Color32,
     pub sep: Color32,
-    pub tb_hover: Color32,
-    pub tb_pressed: Color32,
-    pub tb_checked_bg: Color32,
-    pub tb_checked_fg: Color32,
+    pub hover: Color32,
+    pub pressed: Color32,
+    pub selected: Color32,
+    /// Text on [`Tokens::selected`].
+    pub on_selected: Color32,
     pub tb_disabled: Color32,
-    pub status_text: Color32,
     pub control_border: Color32,
     pub input_bg: Color32,
-    pub list_hover: Color32,
-    pub tab_bg: Color32,
-    pub tab_fg: Color32,
-    pub tab_sel_bg: Color32,
-    pub tab_sel_fg: Color32,
-    pub tab_hover_bg: Color32,
-    pub sb_bg: Color32,
     pub sb_handle: Color32,
     pub sb_handle_hov: Color32,
-    pub sub_text: Color32,
     pub sem_ok: Color32,
     pub sem_warn: Color32,
     pub sem_err: Color32,
-    pub workspace: Color32,
-    pub surface: Color32,
-    pub divider: Color32,
-    pub accent_ui: Color32,
-    pub on_accent: Color32,
-    pub chip_accent: Color32,
     pub icon_tint: Color32,
-    pub rail_glyph: Color32,
     // timeline scene
     pub c_ruler_bg: Color32,
     pub c_label_bg: Color32,
@@ -77,207 +286,132 @@ pub struct Tokens {
     pub c_core_sub_lbl: Color32,
 }
 
-pub fn tokens(dark: bool) -> Tokens {
-    if dark {
+impl Tokens {
+    pub fn new(p: &Palette, dark: bool) -> Tokens {
         Tokens {
             dark,
-            accent: hex(0x0E4D80),
-            win_bg: hex(0x1E1E1E),
-            win_base: hex(0x121212),
-            mid: hex(0x2D2D2D),
-            fg: hex(0xE6EDF5),
-            fg_dim: hex(0xA6B3C4),
-            menu_bg: hex(0x252526),
-            sep: hex(0x444444),
-            tb_hover: hex(0x3C3C3C),
-            tb_pressed: hex(0x1C5A9E),
-            tb_checked_bg: hex(0x0E4D80),
-            tb_checked_fg: hex(0xFFFFFF),
-            tb_disabled: hex(0x555555),
-            status_text: hex(0xAAAAAA),
-            control_border: hex(0x6B7C93),
-            input_bg: hex(0x2D2D2D),
-            list_hover: hex(0x3A3A3A),
-            tab_bg: hex(0x2D2D2D),
-            tab_fg: hex(0x888888),
-            tab_sel_bg: hex(0x1E1E1E),
-            tab_sel_fg: hex(0xFFFFFF),
-            tab_hover_bg: hex(0x3C3C3C),
-            sb_bg: hex(0x2A2A2A),
-            sb_handle: hex(0x555555),
-            sb_handle_hov: hex(0x777777),
-            sub_text: hex(0x888888),
-            sem_ok: hex(0x7dcea0),
-            sem_warn: hex(0xe67e22),
-            sem_err: hex(0xe74c3c),
-            workspace: hex(0x151A22),
-            surface: hex(0x1D2430),
-            divider: hex(0x344052),
-            accent_ui: hex(0x78A9FF),
-            on_accent: hex(0x0B1220),
-            chip_accent: hex(0x4a9eff),
-            icon_tint: hex(0xCCCCCC),
-            rail_glyph: hex(0x9E9E9E),
-            c_ruler_bg: hex(0x2B2B2B),
-            c_label_bg: hex(0x1E1E1E),
-            c_row_even: hex(0x252526),
-            c_row_odd: hex(0x2D2D2D),
-            c_sep: hex(0x333333),
-            c_label_txt: hex(0xD4D4D4),
-            c_sti_bg: hex(0x1A1A2E),
-            c_sti_lbl: hex(0x88AABB),
-            c_corner_bg: hex(0x1A1A1A),
-            c_header_txt: hex(0x888888),
-            c_core_sum_bg: hex(0x2A2A3E),
-            c_core_sep: hex(0x444466),
-            c_core_hdr_bg: hex(0x2B2B45),
-            c_core_arrow: hex(0x9999CC),
-            c_core_lbl: hex(0xE0E0E0),
-            c_core_sub_even: hex(0x1E1E2C),
-            c_core_sub_odd: hex(0x232330),
-            c_core_sub_sep: hex(0x2E2E3A),
-            c_core_sub_lbl: hex(0xB0B0C0),
+            accent: p.accent,
+            accent_hover: mix(p.accent, if dark { Color32::WHITE } else { Color32::BLACK }, 0.14),
+            on_accent: p.on_accent,
+            accent_ui: p.link,
+            focus: p.focus,
+            win_bg: p.window,
+            win_base: p.view,
+            view_alt: p.view_alt,
+            bar: p.bar,
+            mid: p.control,
+            fg: p.text,
+            fg_dim: p.dim,
+            menu_bg: p.raised,
+            sep: p.border,
+            hover: p.hover,
+            pressed: p.pressed,
+            selected: p.selected,
+            on_selected: readable_on(p.selected, p.text, 4.5),
+            tb_disabled: p.disabled,
+            control_border: p.border_strong,
+            input_bg: p.view,
+            sb_handle: mix(p.window, p.text, 0.26),
+            sb_handle_hov: mix(p.window, p.text, 0.45),
+            sem_ok: p.success,
+            sem_warn: p.warning,
+            sem_err: p.danger,
+            icon_tint: mix(p.dim, p.text, 0.45),
+            c_ruler_bg: p.tl_ruler,
+            c_label_bg: p.tl_labels,
+            c_row_even: p.tl_row,
+            c_row_odd: p.tl_row_alt,
+            c_sep: p.tl_grid,
+            c_label_txt: p.tl_text,
+            c_sti_bg: p.tl_sti,
+            c_sti_lbl: readable_on(p.tl_labels, mix(p.tl_text, p.link, 0.4), 4.5),
+            c_corner_bg: p.tl_ruler,
+            c_header_txt: readable_on(p.tl_ruler, p.dim, 4.0),
+            c_core_sum_bg: p.tl_core,
+            c_core_sep: mix(p.tl_core, p.tl_text, 0.16),
+            c_core_hdr_bg: p.tl_core,
+            c_core_arrow: readable_on(p.tl_core, mix(p.dim, p.link, 0.5), 3.0),
+            c_core_lbl: readable_on(p.tl_core, p.tl_text, 4.5),
+            c_core_sub_even: mix(p.tl_row, p.tl_core, 0.3),
+            c_core_sub_odd: mix(p.tl_row_alt, p.tl_core, 0.3),
+            c_core_sub_sep: p.tl_grid,
+            c_core_sub_lbl: readable_on(p.tl_labels, mix(p.tl_text, p.dim, 0.4), 4.5),
         }
-    } else {
-        Tokens {
-            dark,
-            accent: hex(0x005A9E),
-            win_bg: hex(0xF5F5F5),
-            win_base: hex(0xFFFFFF),
-            mid: hex(0xE0E0E0),
-            fg: hex(0x182230),
-            fg_dim: hex(0x526173),
-            menu_bg: hex(0xF5F5F5),
-            sep: hex(0xC0C0C0),
-            tb_hover: hex(0xD0D0D0),
-            tb_pressed: hex(0xAACCEE),
-            tb_checked_bg: hex(0xB3D1EE),
-            tb_checked_fg: hex(0x005A9E),
-            tb_disabled: hex(0xBBBBBB),
-            status_text: hex(0x555555),
-            control_border: hex(0x7A8799),
-            input_bg: hex(0xFFFFFF),
-            list_hover: hex(0xE8E8E8),
-            tab_bg: hex(0xE0E0E0),
-            tab_fg: hex(0x666666),
-            tab_sel_bg: hex(0xF5F5F5),
-            tab_sel_fg: hex(0x1E1E1E),
-            tab_hover_bg: hex(0xD0D0D0),
-            sb_bg: hex(0xEBEBEB),
-            sb_handle: hex(0xBBBBBB),
-            sb_handle_hov: hex(0x999999),
-            sub_text: hex(0x555555),
-            sem_ok: hex(0x166534),
-            sem_warn: hex(0x9a4d00),
-            sem_err: hex(0xc0392b),
-            workspace: hex(0xF5F7FA),
-            surface: hex(0xFFFFFF),
-            divider: hex(0xDCE3EC),
-            accent_ui: hex(0x2563EB),
-            on_accent: hex(0xFFFFFF),
-            chip_accent: hex(0x005A9E),
-            icon_tint: hex(0x555555),
-            rail_glyph: hex(0x666666),
-            c_ruler_bg: hex(0xE0E0E0),
-            c_label_bg: hex(0xF5F5F5),
-            c_row_even: hex(0xFFFFFF),
-            c_row_odd: hex(0xF2F2F2),
-            c_sep: hex(0xD0D0D0),
-            c_label_txt: hex(0x333333),
-            c_sti_bg: hex(0xEEF3F8),
-            c_sti_lbl: hex(0x3F688F),
-            c_corner_bg: hex(0xE8E8E8),
-            c_header_txt: hex(0x666666),
-            c_core_sum_bg: hex(0xE7ECF3),
-            c_core_sep: hex(0xC9D3E1),
-            c_core_hdr_bg: hex(0xDDE6F2),
-            c_core_arrow: hex(0x5A6E8A),
-            c_core_lbl: hex(0x1E1E1E),
-            c_core_sub_even: hex(0xF7F9FC),
-            c_core_sub_odd: hex(0xEEF2F7),
-            c_core_sub_sep: hex(0xD5DCE7),
-            c_core_sub_lbl: hex(0x4E5A6C),
-        }
+    }
+
+    /// A light wash of `c` over the window, as the background of chips and notes.
+    pub fn wash(&self, c: Color32) -> Color32 {
+        mix(self.win_bg, c, if self.dark { 0.16 } else { 0.1 })
+    }
+
+    /// The border that goes with [`Tokens::wash`].
+    pub fn wash_border(&self, c: Color32) -> Color32 {
+        mix(self.win_bg, c, if self.dark { 0.42 } else { 0.38 })
     }
 }
 
-/// Apply the Qt QSS look to egui visuals.
+/// Hands the look to egui, for the widgets and pop-ups that it draws itself.
 pub fn apply_visuals(ctx: &egui::Context, t: &Tokens, ui_font_px: f32) {
-    use egui::{CornerRadius, FontFamily, FontId, Stroke, TextStyle};
+    use egui::{CornerRadius, FontFamily, FontId, Shadow, Stroke, TextStyle};
     let mut v = if t.dark {
         egui::Visuals::dark()
     } else {
         egui::Visuals::light()
     };
-    // Qt's text is heavier than egui's linear light-mode glyph coverage:
-    // use the dark-mode curve (2c − c²) in both themes.
+    // A little heavier than egui's own light text.
     v.text_options.color_transfer_function = egui::epaint::FontColorTransferFunction::TwoCoverageMinusCoverageSq;
     v.panel_fill = t.win_bg;
     v.window_fill = t.menu_bg;
     v.extreme_bg_color = t.input_bg;
-    v.faint_bg_color = t.mid;
+    v.faint_bg_color = t.view_alt;
     v.override_text_color = Some(t.fg);
-    v.hyperlink_color = t.chip_accent;
-    v.selection.bg_fill = t.accent;
-    v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    v.hyperlink_color = t.accent_ui;
+    v.selection.bg_fill = mix(t.input_bg, t.accent, 0.4);
+    v.selection.stroke = Stroke::new(1.0, t.focus);
+    v.text_cursor.stroke = Stroke::new(1.5, t.focus);
     v.window_stroke = Stroke::new(1.0, t.sep);
-    v.window_corner_radius = CornerRadius::same(9);
-    v.menu_corner_radius = CornerRadius::same(9);
-    let r6 = CornerRadius::same(6);
-    v.widgets.noninteractive.bg_fill = t.mid;
-    v.widgets.noninteractive.weak_bg_fill = t.mid;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, t.sep);
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, t.fg);
-    v.widgets.inactive.bg_fill = t.mid;
-    v.widgets.inactive.weak_bg_fill = t.mid;
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, t.control_border);
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0, t.fg);
-    v.widgets.inactive.corner_radius = r6;
-    v.widgets.hovered.bg_fill = t.tb_hover;
-    v.widgets.hovered.weak_bg_fill = t.tb_hover;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, t.accent_ui);
-    v.widgets.hovered.fg_stroke = Stroke::new(1.0, t.fg);
-    v.widgets.hovered.corner_radius = r6;
-    v.widgets.active.bg_fill = t.tb_pressed;
-    v.widgets.active.weak_bg_fill = t.tb_pressed;
-    v.widgets.active.fg_stroke = Stroke::new(1.0, t.fg);
-    v.widgets.active.corner_radius = r6;
-    v.widgets.open.bg_fill = t.tb_hover;
-    v.widgets.open.weak_bg_fill = t.tb_hover;
-    v.widgets.open.corner_radius = r6;
-    // Qt dialogs on macOS draw no size grip (resizing still works from the
-    // window edges and corners).
+    v.window_corner_radius = CornerRadius::same(R_WIN as u8);
+    v.menu_corner_radius = CornerRadius::same(R_LG as u8);
+    let shade = |a: u8| Color32::from_black_alpha(if t.dark { a } else { a / 3 });
+    v.window_shadow = Shadow { offset: [0, 10], blur: 32, spread: 0, color: shade(130) };
+    v.popup_shadow = Shadow { offset: [0, 6], blur: 18, spread: 0, color: shade(110) };
+    let radius = CornerRadius::same(R_MD as u8);
+    let w = &mut v.widgets;
+    for (w, fill, line) in [
+        (&mut w.noninteractive, t.mid, t.sep),
+        (&mut w.inactive, t.mid, t.control_border),
+        (&mut w.hovered, t.hover, t.control_border),
+        (&mut w.active, t.pressed, t.control_border),
+        (&mut w.open, t.hover, t.control_border),
+    ] {
+        w.bg_fill = fill;
+        w.weak_bg_fill = fill;
+        w.bg_stroke = Stroke::new(1.0, line);
+        w.fg_stroke = Stroke::new(1.0, t.fg);
+        w.corner_radius = radius;
+        w.expansion = 0.0;
+    }
+    // Windows are resized at their edges and corners, without a grip.
     v.resize_corner_size = 0.0;
-    ctx.set_visuals(v);
-    ctx.global_style_mut(|s| {
+    // In both of egui's styles: which one it uses may follow the desktop.
+    ctx.all_styles_mut(|s| {
+        s.visuals = v.clone();
+        let prop = |px: f32| FontId::new(px, FontFamily::Proportional);
         s.text_styles = [
-            (
-                TextStyle::Small,
-                FontId::new(ui_font_px - 1.0, FontFamily::Proportional),
-            ),
-            (
-                TextStyle::Body,
-                FontId::new(ui_font_px, FontFamily::Proportional),
-            ),
-            (
-                TextStyle::Button,
-                FontId::new(ui_font_px, FontFamily::Proportional),
-            ),
-            (
-                TextStyle::Heading,
-                FontId::new(ui_font_px * 18.0 / 11.0, FontFamily::Proportional),
-            ),
-            (
-                TextStyle::Monospace,
-                FontId::new(ui_font_px, FontFamily::Monospace),
-            ),
+            (TextStyle::Small, prop((ui_font_px * 0.88).round())),
+            (TextStyle::Body, prop(ui_font_px)),
+            (TextStyle::Button, prop(ui_font_px)),
+            (TextStyle::Heading, prop((ui_font_px * 1.4).round())),
+            (TextStyle::Monospace, FontId::new(ui_font_px, FontFamily::Monospace)),
         ]
         .into();
-        s.spacing.item_spacing = egui::vec2(6.0, 4.0);
-        s.spacing.button_padding = egui::vec2(8.0, 3.0);
+        s.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        s.spacing.button_padding = egui::vec2(12.0, 5.0);
+        s.spacing.interact_size = egui::vec2(28.0, 26.0);
+        s.spacing.menu_margin = egui::Margin::same(6);
         s.spacing.scroll.bar_width = 10.0;
         s.spacing.scroll.floating = false;
-        // Qt scroll areas neither fade their edges nor rubber-band.
+        // The pages neither fade their edges nor rubber-band.
         s.spacing.scroll.fade.strength = 0.0;
         s.spacing.scroll.kinetic.rubber_band = false;
         s.interaction.tooltip_delay = 0.4;

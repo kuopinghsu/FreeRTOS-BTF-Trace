@@ -58,7 +58,8 @@ class ProductNameTests(unittest.TestCase):
     def test_desktop_app_name(self) -> None:
         cli = _read("btf_viewer_pkg/cli.py")
         self.assertIn('setApplicationName("BTFViewer")', cli)
-        self.assertIn('setApplicationDisplayName("BTFViewer")', cli)
+        # Windows and Linux would add that one to every title once more.
+        self.assertNotIn("setApplicationDisplayName(", cli)
 
 
 class ProductDescriptionTests(unittest.TestCase):

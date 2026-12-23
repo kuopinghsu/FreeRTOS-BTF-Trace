@@ -22,7 +22,6 @@ from btf_viewer_pkg.ai_assistant import (  # noqa: E402
     AI_API_KEY_REQUIRED,
     AI_CHAT_TIMEOUT_S,
     AI_LIST_MODELS_TIMEOUT_S,
-    AI_SEND_ICON_PATH,
     AI_STOP_ICON_PATH,
     AI_CORE_PROMPT,
     AI_SYSTEM_PROMPT,
@@ -1499,7 +1498,6 @@ class AiWebParityTests(unittest.TestCase):
         self.assertIn("stripAiSettingsJsonc(parsed)", js)
         self.assertIn("AI_AUTH_BROWSER", assist)
         self.assertIn("AI_AUTH_BROWSER", js)
-        self.assertIn("Authentication:", stats)
         self.assertIn("Authentication", vue)
         self.assertIn("_ai_signin_btn", stats)
         self.assertIn("onAiSignIn", vue)
@@ -2141,7 +2139,6 @@ class AiWebParityTests(unittest.TestCase):
         self.assertIn("format_investigation_issue_card", assist)
         self.assertIn("formatInvestigationIssueCard", panel)
         self.assertIn("QHBoxLayout(self._guide_stepper)", assist)
-        self.assertIn("guide_now", assist)
         self.assertIn("color: var(--fg, #1E1E1E)", panel)
         self.assertNotIn("Not sure where to start?", panel)
         self.assertNotIn("ai-issue-kicker", panel)
@@ -2212,17 +2209,10 @@ class AiWebParityTests(unittest.TestCase):
         self.assertIn("ai_context_mode_settings_overview", stats)
         self.assertIn("_SettingsHelpLabel", stats)
         self.assertIn("def _tip", stats)
-        self.assertIn("def _ai_help", stats)
-        self.assertIn("def _ai_field", stats)
-        self.assertIn("def _wide_edit", stats)
-        self.assertIn("QComboBox, QLineEdit", stats)
-        self.assertIn("p4_body.addStretch", stats)
-        self.assertIn("p4_tail", stats)
         self.assertIn("qt_wrap_tooltip", stats)
         self.assertIn("When off, the AI tab is hidden.", stats)
         self.assertIn("When off, the AI tab is hidden.", settings)
         self.assertIn("settings-form-field", settings)
-        self.assertIn("spacing:8px", stats)
         self.assertIn("class=\"ai-usage-bar\"", panel)
         self.assertIn('setObjectName("aiUsageBar")', assist)
         self.assertIn('setObjectName("aiSplit")', assist)
@@ -2247,8 +2237,6 @@ class AiWebParityTests(unittest.TestCase):
         self.assertIn('class="ai-composer"', panel)
         self.assertIn('setObjectName("aiComposerIcons")', assist)
         self.assertIn("ai-composer-icons", panel)
-        self.assertIn(AI_SEND_ICON_PATH, assist)
-        self.assertIn(AI_SEND_ICON_PATH, panel)
         self.assertIn(AI_STOP_ICON_PATH, assist)
         self.assertIn(AI_STOP_ICON_PATH, panel)
         self.assertIn("def _on_composer_action", assist)
@@ -2321,7 +2309,6 @@ class AiWebParityTests(unittest.TestCase):
             ("What-if / Optimize", ("what_if", "optimize")),
         )
         self.assertEqual(ai_template_by_id("what_if")[1], "What-if")
-        self.assertIn("_AI_TPL_DISABLED_COLOR", assist)
         self.assertIn("QPushButton:disabled", assist)
         self.assertIn("QPushButton#aiMoreItem:disabled", assist)
         self.assertIn(".ai-more-item:disabled", panel)
@@ -2508,19 +2495,14 @@ class AiWebParityTests(unittest.TestCase):
         self.assertIn("color: var(--fg)", dlg)
         self.assertNotIn("color: #1E1E1E;", dlg)
         self.assertIn("--analysis-ok:", app)
-        self.assertIn("#166534", stats)
         self.assertIn("load_balance_ok", stats)
         self.assertIn("analysisFindingText", stats)
-        self.assertIn('ok_ink = "#7dcea0"', stats)
-        self.assertIn('ok_ink = "#166534"', stats)
         self.assertIn("--analysis-ok:   #7dcea0", app)
         self.assertIn("--analysis-ok:   #166534", app)
         self.assertIn("--analysis-warn: #e67e22", app)
         self.assertIn("--analysis-err:  #e74c3c", app)
         self.assertIn("--analysis-warn: #9a4d00", app)
         self.assertIn("--analysis-err:  #c0392b", app)
-        self.assertIn('ask, err, warn = "#8a8a8a", "#e74c3c", "#e67e22"', stats)
-        self.assertIn('ask, err, warn = "#555555", "#c0392b", "#9a4d00"', stats)
 
     def _node_json(self, source: str) -> object:
         node = shutil.which("node")

@@ -139,7 +139,7 @@ export const COMMAND_PALETTE_META = Object.freeze({
   },
   marks: {
     shortcut: 'Ctrl+B',
-    synonyms: ['bookmarks', 'annotations', 'notes'],
+    synonyms: ['bookmarks', 'annotations', 'notes', 'measurements'],
     requires: 'trace',
     disabled: 'Open a trace first',
   },

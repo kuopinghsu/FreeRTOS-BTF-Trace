@@ -6,9 +6,8 @@
 //! (`{"role", "text", "tools", …}`) or a two-item list (`(role, text)`, what
 //! `_append` stores for a turn without extras). [`entry_value`] gives that
 //! shape for a [`ui_model::Entry`](crate::ai::ui_model::Entry).
-use super::markdown::{ai_message_body_html, fold_toggle_html, MdOptions};
+use super::markdown::{ai_message_body_html, MdOptions};
 use super::pyx::clen;
-use crate::ai::evidence::evidence_fold_id;
 use crate::ai::evidence::pyv::{pystr, rstrip};
 use crate::ai::pyjson;
 use crate::ai::tools::format_tool_action_label;
@@ -21,7 +20,6 @@ use crate::compare::pyfmt::{html_escape, lower, strip};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
 
 static JUMP_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"jump:([0-9]+(?:\.[0-9]+)?)").unwrap());
 
@@ -238,36 +236,20 @@ pub(crate) fn tool_params_text(args: &Value) -> String {
         .join(", ")
 }
 
-fn card_wrap(body: &str, light: bool) -> String {
-    if light {
-        format!(
-            "<div class=\"ai-tool-card\" style=\"margin-top:8px;padding:8px 10px;border-left:3px solid #c9a227;background:#fff8e8;color:#6b5508;\">{body}</div>"
-        )
-    } else {
-        format!(
-            "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"0\"><tr><td bgcolor=\"#2a2418\" class=\"ai-tool-card\" style=\"border-left:3px solid #c9a227;padding:8px 10px;\">{body}</td></tr></table>"
-        )
-    }
+fn card_wrap(body: &str) -> String {
+    format!(
+        "<div class=\"ai-tool-card\" style=\"margin-top:8px;padding:8px 10px;border-left:3px solid #c9a227;background:#fff8e8;color:#6b5508;\">{body}</div>"
+    )
 }
 
-/// The fold of a card: `<details>` in the light export, a ▸/▾ toggle in the
-/// (dark) chat pane.
-fn card_fold(summary: &str, fold_key: &str, rows: &str, light: bool, open_folds: Option<&HashSet<String>>) -> String {
-    let esc = html_escape(summary);
-    if light {
-        return format!("<details class=\"ai-tool-fold\"><summary>{esc}</summary>{rows}</details>");
-    }
-    let fold_id = evidence_fold_id(summary, fold_key);
-    if open_folds.is_some_and(|o| o.contains(&fold_id)) {
-        format!("{}{rows}", fold_toggle_html(&esc, &fold_id, true, true, 1))
-    } else {
-        fold_toggle_html(&esc, &fold_id, false, true, 1)
-    }
+/// The fold of a card.
+fn card_fold(summary: &str, rows: &str) -> String {
+    format!("<details class=\"ai-tool-fold\"><summary>{}</summary>{rows}</details>", html_escape(summary))
 }
 
-/// `_tool_cards_html(tools, batch_id, light=, page=, open_folds=)`; `light`:
-/// both, as an exported page has it.
-pub fn tool_cards_html(tools: &[Value], batch_id: &str, light: bool, open_folds: Option<&HashSet<String>>) -> String {
+/// `_tool_cards_html(tools, batch_id, light=True, page=True)`: tool calls in an
+/// exported page. The chat itself draws its own.
+pub fn tool_cards_html(tools: &[Value], batch_id: &str) -> String {
     if tools.is_empty() {
         return String::new();
     }
@@ -276,7 +258,7 @@ pub fn tool_cards_html(tools: &[Value], batch_id: &str, light: bool, open_folds:
         .filter(|t| t.is_object())
         .find_map(|t| tget(t, "status"))
         .map_or_else(|| "pending".to_string(), pystr);
-    let (st_color, small) = if light { ("#6b7280", "x-small") } else { ("#8b98a8", "small") };
+    let (st_color, small) = ("#6b7280", "x-small");
     let tool_list = dict_tools(tools);
     let detail_of = |t: &Value| -> String {
         let d = tget(t, "result").or_else(|| tget(t, "error")).map(pystr).unwrap_or_default();
@@ -334,19 +316,17 @@ pub fn tool_cards_html(tools: &[Value], batch_id: &str, light: bool, open_folds:
                 fail_rows.push_str(&detail_row(&detail));
             }
         }
-        let key = if batch_id.is_empty() { summary.as_str() } else { batch_id };
-        let fold = card_fold(&summary, key, &name_rows, light, open_folds);
-        return card_wrap(&format!("{fold}{fail_rows}{actions}"), light);
+        let fold = card_fold(&summary, &name_rows);
+        return card_wrap(&format!("{fold}{fail_rows}{actions}"));
     }
 
     // A batch still waiting for Apply / Skip: a lone tool is shown inline.
     if n < 2 {
-        return card_wrap(&format!("{rows}{actions}"), light);
+        return card_wrap(&format!("{rows}{actions}"));
     }
     let summary = tool_batch_summary(tools, batch_id);
-    let key = if batch_id.is_empty() { summary.as_str() } else { batch_id };
-    let fold = card_fold(&summary, key, &rows, light, open_folds);
-    card_wrap(&format!("{fold}{actions}"), light)
+    let fold = card_fold(&summary, &rows);
+    card_wrap(&format!("{fold}{actions}"))
 }
 
 /// `_tool_transcript_lines(entry)`.
@@ -450,7 +430,7 @@ pub fn format_ai_conversation_html_body(entries: &[Value], response_language: &s
             _ => "assistant",
         };
         let body = if strip(&text).is_empty() { String::new() } else { ai_message_body_html(&role, &text, &o) };
-        let cards = tool_cards_html(ai_entry_tools(entry), "", true, None);
+        let cards = tool_cards_html(ai_entry_tools(entry), "");
         let label = html_escape(&ai_role_label(&role, response_language));
         if role == "evidence" {
             has_evidence = true;

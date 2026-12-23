@@ -126,10 +126,7 @@ fn run(kind: &str, a: &Value) -> Value {
                 json!(report::ai_message_body_html(s("role"), s("text"), &o))
             }
         }
-        "tool_cards" => {
-            let open = set(&a["open_folds"]);
-            json!(report::tool_cards_html(&list(&a["tools"]), s("batch_id"), b("light"), open.as_ref()))
-        }
+        "tool_cards" => json!(report::tool_cards_html(&list(&a["tools"]), s("batch_id"))),
         "conv_html" => json!(report::format_ai_conversation_html_body(&list(&a["entries"]), s("lang"), s("font"))),
         "conv_text" => json!(report::format_ai_conversation_text(&list(&a["entries"]), s("lang"), &saved_stamp(s("clock")))),
         "conv_markdown" => json!(report::format_ai_conversation_markdown(&list(&a["entries"]), s("lang"), &saved_stamp(s("clock")))),

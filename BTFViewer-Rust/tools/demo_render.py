@@ -35,6 +35,7 @@ def main() -> int:
     a = ap.parse_args()
     spec = importlib.util.spec_from_file_location("btf_viewer_bundle", os.path.join(PKG, "builds", "btf_viewer.py"))
     mw = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mw  # its dataclasses look there
     spec.loader.exec_module(mw)
     mw._RcSettings.RC_PATH = os.path.abspath(a.rc)
     mw._platform_preflight()

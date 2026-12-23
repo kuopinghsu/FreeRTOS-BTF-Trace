@@ -60,7 +60,7 @@ class H(BaseHTTPRequestHandler):
 
 
 def main():
-    rs = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "..", "target", "release", "btf-ai-settings-dump")
+    rs = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "..", "target", "tools", "btf-ai-settings-dump")
     srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()

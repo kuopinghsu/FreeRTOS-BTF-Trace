@@ -5,6 +5,7 @@
 import { isRestorableViewport, sanitizeTabFilters, snapshotTabFilters, sanitizeOpenPlot, sanitizeSectionCollapsed } from './sessionStore.js'
 import { MAX_CURSORS } from './settingsStore.js'
 import { selectedTaskFromHighlight } from './highlightLock.js'
+import { sanitizeMark } from './marks.js'
 
 export const SESSION_PORTABLE_VERSION = 3
 export const SESSION_MAX_BYTES = 2 * 1024 * 1024
@@ -86,18 +87,10 @@ function sanitizeMarks(marks) {
   const out = []
   let maxId = 1
   for (const m of marks) {
-    if (!m || typeof m !== 'object') continue
-    const id = Number.parseInt(m.id, 10)
-    const ns = Number.parseInt(m.ns, 10)
-    if (!Number.isFinite(id) || !Number.isFinite(ns)) continue
-    const type = m.type === 'annotation' ? 'annotation' : 'bookmark'
-    out.push({
-      id,
-      ns,
-      label: String(m.label ?? ''),
-      type,
-    })
-    maxId = Math.max(maxId, id + 1)
+    const mark = sanitizeMark(m)
+    if (!mark) continue
+    out.push(mark)
+    maxId = Math.max(maxId, mark.id + 1)
   }
   return { marks: out, markNextId: maxId }
 }

@@ -201,66 +201,39 @@ pub const SYMPTOM_CARDS: &[SymptomCard] = &[
     SymptomCard { id: "deadline", title: "Deadline miss", section: "deadline", path: &["Deadline / CPU Budget", "Response Time", "Execution"], requires_sti: false },
 ];
 
-pub const TABLE_DEFAULT_H: f32 = 148.0;
-pub const TABLE_MIG_DEFAULT_H: f32 = 162.0;
-pub const TABLE_ROW_H: f32 = 16.0;
-pub const TABLE_HEADER_H: f32 = 18.0;
+pub const TABLE_DEFAULT_H: f32 = 210.0;
+pub const TABLE_MIG_DEFAULT_H: f32 = 234.0;
+pub const TABLE_ROW_H: f32 = 22.0;
+pub const TABLE_HEADER_H: f32 = 26.0;
 pub const TABLE_ROW_CAP: usize = 2000;
-pub const UTIL_ROW_H: f32 = 16.0;
-pub const UTIL_ROW_GAP: f32 = 1.0;
-pub const UTIL_BAR_H: f32 = 10.0;
+pub const UTIL_ROW_H: f32 = 22.0;
+pub const UTIL_ROW_GAP: f32 = 2.0;
+pub const UTIL_BAR_H: f32 = 8.0;
 pub const UTIL_BAR_MIN_W: f32 = 24.0;
 pub const UTIL_LABEL_MIN_W: f32 = 48.0;
-pub const UTIL_LABEL_W: f32 = 128.0;
-pub const UTIL_PCT_W: f32 = 40.0;
-pub const UTIL_DEFAULT_H: f32 = 137.0;
-pub const CORES_UTIL_DEFAULT_H: f32 = 235.0;
-pub const LB_GAUGE_H: f32 = 200.0;
+pub const UTIL_LABEL_W: f32 = 150.0;
+pub const UTIL_PCT_W: f32 = 50.0;
+pub const UTIL_DEFAULT_H: f32 = 194.0;
+pub const CORES_UTIL_DEFAULT_H: f32 = 320.0;
+/// The least height that is kept for the gauges and the cores.
+pub const LB_GAUGE_H: f32 = 150.0;
 /// Sections whose height is kept in the settings.
 pub const HEIGHT_IDS: &[&str] = &["cores", "tasks", "migrations", "anomalies", "worst", "period", "task_core", "wait_owner", "task_health", "response", "crit_path", "preempt_matrix", "mutex_block", "core_time", "jitter", "distrib", "patterns", "exec", "block", "inter", "activation", "ready_gap", "idle", "sync_level", "preemption", "priority", "intervals", "lifecycle", "core_pairs", "core_breakdown", "affinity", "sync", "queue", "sync_issues", "health", "dispatch", "irq_latency", "switch_overhead", "concurrency", "switch_reason", "sched_load"];
-pub fn default_height(id: &str) -> f32 {
+/// The heights the Python app starts with. It writes them to the settings
+/// file, so there they do not mean that somebody chose them.
+pub fn python_height(id: &str) -> f32 {
     match id {
         "cores" => 235.0,
         "tasks" => 137.0,
-        "migrations" => 162.0,
-        "anomalies" => 148.0,
-        "worst" => 148.0,
-        "period" => 148.0,
-        "task_core" => 148.0,
-        "wait_owner" => 148.0,
-        "task_health" => 148.0,
-        "response" => 148.0,
-        "crit_path" => 148.0,
-        "preempt_matrix" => 148.0,
-        "mutex_block" => 148.0,
-        "core_time" => 148.0,
-        "jitter" => 148.0,
-        "distrib" => 148.0,
-        "patterns" => 148.0,
-        "exec" => 148.0,
-        "block" => 148.0,
-        "inter" => 148.0,
-        "activation" => 148.0,
-        "ready_gap" => 148.0,
-        "idle" => 148.0,
-        "sync_level" => 148.0,
-        "preemption" => 162.0,
-        "priority" => 148.0,
-        "intervals" => 148.0,
-        "lifecycle" => 148.0,
-        "core_pairs" => 148.0,
-        "core_breakdown" => 148.0,
-        "affinity" => 148.0,
-        "sync" => 148.0,
-        "queue" => 148.0,
-        "sync_issues" => 162.0,
-        "health" => 148.0,
-        "dispatch" => 148.0,
-        "irq_latency" => 148.0,
-        "switch_overhead" => 148.0,
-        "concurrency" => 148.0,
-        "switch_reason" => 148.0,
-        "sched_load" => 148.0,
+        "migrations" | "preemption" | "sync_issues" => 162.0,
         _ => 148.0,
+    }
+}
+pub fn default_height(id: &str) -> f32 {
+    match id {
+        "cores" => CORES_UTIL_DEFAULT_H,
+        "tasks" => UTIL_DEFAULT_H,
+        "migrations" | "preemption" | "sync_issues" => TABLE_MIG_DEFAULT_H,
+        _ => TABLE_DEFAULT_H,
     }
 }

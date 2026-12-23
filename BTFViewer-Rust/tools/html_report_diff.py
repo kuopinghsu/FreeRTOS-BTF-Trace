@@ -4,19 +4,14 @@ btf-html-report byte for byte.
 
     python3 tools/html_report_diff.py OUTDIR LABEL
 
-The generation time is fixed in both. If the Python app version differs from
-the one compiled into Rust, the Python text is rewritten to the Rust version
-first, and a note says so. For a failing case the first differing line is
-printed with the card it is in; VERBOSE=1 prints every differing line.
+The generation time is fixed in both. For a failing case the first differing
+line is printed with the card it is in; VERBOSE=1 prints every differing line.
 """
 import difflib
 import json
 import os
 import re
 import sys
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-RS_VERSION = os.path.join(HERE, "..", "crates", "btf-core", "src", "compare", "assets", "app_version.txt")
 
 
 def card_of(lines, i):
@@ -37,7 +32,6 @@ def around(line, other):
 def main():
     outdir, label = sys.argv[1:3]
     meta = json.load(open(os.path.join(outdir, "cases.json"), encoding="utf-8"))
-    rs_version = open(RS_VERSION, encoding="utf-8").read()
     bad = []
     size = 0
     for name in meta["cases"]:
@@ -46,9 +40,6 @@ def main():
             b = open(os.path.join(outdir, f"{name}.rs.html"), "rb").read()
         except OSError:
             b = b""
-        if meta["app_version"] != rs_version:
-            for pat in ("v%s", "BTFViewer %s"):
-                a = a.replace((pat % meta["app_version"]).encode(), (pat % rs_version).encode())
         size += len(a)
         if a == b:
             continue
@@ -63,8 +54,7 @@ def main():
             print(f"      py {around(p, r)}")
             print(f"      rs {around(r, p)}")
     n = len(meta["cases"])
-    note = "" if meta["app_version"] == rs_version else f" (app version {meta['app_version']} vs {rs_version} ignored)"
-    print(f"{'FAIL' if bad else 'OK  '} {label}: {n - len(bad)}/{n} reports identical, {size} bytes{note}")
+    print(f"{'FAIL' if bad else 'OK  '} {label}: {n - len(bad)}/{n} reports identical, {size} bytes")
     return 1 if bad else 0
 
 

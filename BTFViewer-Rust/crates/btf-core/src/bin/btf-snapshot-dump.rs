@@ -9,7 +9,7 @@ use btf_core::snapshot::model::{color_name, color_name_argb, inspector_dims, Kin
 use btf_core::snapshot::pymath::round_int;
 use btf_core::snapshot::render::{decode_png, encode_png, render_canvas, render_export, Glyphs};
 use btf_core::snapshot::ops::{run_op, Run};
-use btf_core::snapshot::{Editor, Eyedrop, Image};
+use btf_core::snapshot::{Editor, Image};
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
@@ -63,34 +63,30 @@ fn shape_json(s: &Shape) -> Value {
     Value::Object(m)
 }
 
+/// The settings of the shape they are about, as the panel shows them.
 fn insp_json(ed: &Editor) -> Value {
-    let Some(snap) = &ed.insp else {
+    let Some(s) = ed.shown_shape() else {
         return Value::Null;
     };
-    let s = &snap.shape;
     let t = s.kind;
-    let (px, py) = ed.position_inspector(s, 250, 200);
     let is_text = t == Kind::Text;
     let show_label = t.is_dashable();
-    let dashed = s.dashed.unwrap_or(false) || t == Kind::Dash;
-    let show_font = is_text || (show_label && s.label_str().is_some());
-    let font = if is_text { s.font_size.unwrap_or(ed.font_size) } else { s.label_font_size.unwrap_or(ed.font_size) };
+    let font = if is_text { s.font_size } else { s.label_font_size }.unwrap_or(ed.font_size);
     let some_if = |c: bool, v: Value| if c { v } else { Value::Null };
     json!({
         "title": t.label(),
         "dims": inspector_dims(s),
-        "pos": [px, py],
-        "color": t != Kind::Blur,
-        "recent": some_if(!snap.recent.is_empty() && t != Kind::Blur, json!(snap.recent)),
+        "color": some_if(t != Kind::Blur, json!(color_name(s.color_or_white()))),
         "stroke": some_if(t.is_stroke(), json!(s.width.unwrap_or(3).clamp(1, 20))),
+        "size": some_if(t == Kind::Badge, json!(round_int(2.0 * s.r_or_15()).clamp(16, 100))),
         "strength": some_if(t == Kind::Blur, json!(s.strength.unwrap_or(4).clamp(1, 10))),
         "opacity": some_if(t != Kind::Blur, json!(round_int(s.opacity.unwrap_or(1.0) * 100.0).clamp(10, 100))),
-        "dash": some_if(t.is_dashable(), json!([!dashed, dashed])),
+        "dash": some_if(t.is_dashable(), json!(s.is_dashed())),
         "text": some_if(is_text || show_label, json!([
             if is_text { "Text" } else { "Label" },
             if is_text { s.text.clone().unwrap_or_default() } else { s.label.clone().unwrap_or_default() }
         ])),
-        "font": some_if(show_font, json!(font.clamp(10, 72))),
+        "font": some_if(is_text || (show_label && s.label_str().is_some()), json!(font.clamp(10, 72))),
     })
 }
 
@@ -113,17 +109,17 @@ fn state(ed: &Editor, r: &Run) -> Value {
         "redo": ed.redo_enabled,
         "drag_mode": match ed.drag_mode { DragMode::None => "none", DragMode::Move => "move", DragMode::Handle => "handle" },
         "space": ed.space_down,
-        "eyedrop": ed.eyedrop.map(|e| if e == Eyedrop::Default { "default" } else { "shape" }),
+        "eyedrop": ed.eyedrop,
         "cursor": format!("{:?}", ed.cursor),
         "text_edit": ed.text_edit.as_ref().filter(|_| !r.closed).map(|t| json!({
             "shape_idx": t.shape_idx, "img_x": t.img_x, "img_y": t.img_y, "text": t.text,
-            "geom": [t.geom.0, t.geom.1, t.geom.2, t.geom.3],
         })),
         "insp": if r.closed { Value::Null } else { insp_json(ed) },
         "zoom": ed.zoom,
         "scale": ed.scale,
         "disp": [ed.disp_w, ed.disp_h],
-        "crop_chip": if r.closed { None } else { ed.crop_chip_text() },
+        "size_info": ed.size_info(),
+        "badge_size": ed.badge_size,
     })
 }
 

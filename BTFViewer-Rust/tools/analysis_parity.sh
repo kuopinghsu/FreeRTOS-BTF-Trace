@@ -14,8 +14,8 @@ export QT_QPA_PLATFORM=offscreen
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 TD="${TRACEDATA:-$HERE/../tracedata}"
 OUT="$(mktemp -d "${TMPDIR:-/tmp}/btf-analysis-parity.XXXXXX")"
-[ -n "${SKIP_BUILD:-}" ] || cargo build --release -q -p btf-core --bin btf-analysis-dump --manifest-path "$HERE/Cargo.toml" || exit 1
-RS="$HERE/target/release/btf-analysis-dump"
+[ -n "${SKIP_BUILD:-}" ] || cargo build --profile tools -q -p btf-core --features parity-tools --bin btf-analysis-dump --manifest-path "$HERE/Cargo.toml" || exit 1
+RS="$HERE/target/tools/btf-analysis-dump"
 if [ $# -gt 0 ]; then TRACES=("$@"); else
   TRACES=(); for f in "$TD"/*.btf "$TD"/*.btf.gz "$TD"/*.zip; do [ -f "$f" ] && TRACES+=("$f"); done
 fi

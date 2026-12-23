@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
     QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from .config import _ui_px
+from .config import UI_RADIUS_XL, _ui_px
 from .config import (
     _IC_DEMO_NEXT, _IC_DEMO_PAUSE, _IC_DEMO_PLAY, _IC_DEMO_PREV, _svg_icon,
 )
@@ -730,13 +730,13 @@ class DemoMessageOverlay(QWidget):
             QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum,
         )
         self._label.setStyleSheet(
-            "color: #e8f4ff; font-size: 14pt; background: transparent; border: none;")
+            f"color: #e8f4ff; font-size: {_ui_px(15)}; background: transparent; border: none;")
         self._card.setStyleSheet(
             "QWidget#demo_message_card {"
-            " background: rgba(20, 28, 38, 0.88);"
+            " background: rgba(20, 28, 38, 0.92);"
             " color: #e8f4ff;"
             " border: 1px solid #4a6a8a;"
-            " border-radius: 9px;"
+            f" border-radius: {UI_RADIUS_XL}px;"
             "}")
         card_lay.addWidget(self._label)
         self._opacity = QGraphicsOpacityEffect(self._card)
@@ -899,7 +899,7 @@ class DemoStatusBanner(QWidget):
         lang_lay.setContentsMargins(6, 0, 0, 0)
         lang_lay.setSpacing(4)
         lab = QLabel("Voice")
-        lab.setStyleSheet(f"color:{fg}; font-size:{_ui_px(11)};")
+        lab.setStyleSheet(f"color:{fg}; font-size:{_ui_px(12)};")
         self._lang = QComboBox()
         self._lang.setObjectName("demo_lang_select")
         # macOS clips the current-item text / popup rows when the combo is forced
@@ -915,7 +915,7 @@ class DemoStatusBanner(QWidget):
         lay.addWidget(self._lang_wrap)
         self._hint = QLabel("Esc twice to stop")
         self._hint.setObjectName("demo_status_hint")
-        self._hint.setStyleSheet(f"color:{fg}; font-size:{_ui_px(11)};")
+        self._hint.setStyleSheet(f"color:{fg}; font-size:{_ui_px(12)};")
         lay.addWidget(self._hint)
         self._updating_lang = False
 

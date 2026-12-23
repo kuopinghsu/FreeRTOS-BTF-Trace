@@ -262,11 +262,29 @@ def _headless_cli_invocation(argv: list[str] | None = None) -> bool:
     args = (sys.argv if argv is None else argv)[1:]
     return bool(args) and args[0] in _HEADLESS_CLI_COMMANDS
 
+def _find_windows_fonts() -> None:
+    """Without a screen Qt looks for fonts in a folder of its own, which it does
+    not have in Windows: pictures would be without any text."""
+    if (sys.platform == "win32"
+            and os.environ.get("QT_QPA_PLATFORM", "").strip().lower() in _HEADLESS_QPA_PLATFORMS):
+        os.environ.setdefault(
+            "QT_QPA_FONTDIR", os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts"))
+
+
 def _configure_qt_startup(argv: list[str] | None = None) -> None:
     # QT_FONT_DPI=96 was a PyQt5 workaround. Qt6 applies per-monitor DPI scaling
     # natively; forcing 96 DPI makes application fonts too small on Windows HiDPI.
     if sys.platform in ("win32", "linux"):
         os.environ.pop("QT_FONT_DPI", None)
+
+    _find_windows_fonts()
+    if sys.platform == "win32":
+        # Its own icon in the taskbar, not the one of Python.
+        import ctypes
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("btf_viewer.BTFViewer")
+        except (AttributeError, OSError):
+            pass
 
     _configure_wsl_wayland_dpi()
 

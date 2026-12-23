@@ -415,7 +415,7 @@ mod tests {
     fn text_is_escaped_and_clipped() {
         let s = export(|p| {
             p.text(Pos2::new(20.0, 40.0), Align2::LEFT_CENTER, "a & <b>\u{1}", FontId::monospace(11.0), Color32::WHITE);
-            p.text(Pos2::new(205.0, 80.0), Align2::LEFT_CENTER, "sticks out", crate::fonts::bold(11.0), Color32::WHITE);
+            p.text(Pos2::new(205.0, 80.0), Align2::LEFT_CENTER, "sticks out", crate::notebook_dialog::bld(11.0), Color32::WHITE);
             p.text(Pos2::new(900.0, 80.0), Align2::LEFT_CENTER, "outside", FontId::monospace(11.0), Color32::WHITE);
         });
         assert!(s.contains("font-family=\"Menlo, "), "{s}");

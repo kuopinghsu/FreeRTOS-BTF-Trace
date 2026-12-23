@@ -2,15 +2,15 @@
 //! `btf_viewer.hlp` behind the "i" of every Statistics section, with a list
 //! of the sections, a search field, back and forward, and two languages.
 
-use egui::{Align, Color32, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use egui::{Align, Color32, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use std::collections::HashMap;
 
 use crate::app::BtfApp;
 use crate::compare_dialog::qt_text;
 use crate::help_doc::{self, Block, Doc, Item, Layout};
-use crate::notebook_dialog::{adv, bld, line_edit_at, qt_scroll_bars, qt_scroll_style, qtool_at, reg, text_at, tool_w};
+use crate::notebook_dialog::{bld, chevron, qt_scroll_bars, qt_scroll_style, qtool_at, reg, text_at, tool_w};
 use crate::stats_catalog as cat;
-use crate::theme::Tokens;
+use crate::theme::{control_h, row_h, Tokens, R_MD};
 
 pub(crate) const HELP_FILENAME: &str = "btf_viewer.hlp";
 
@@ -49,7 +49,7 @@ pub struct HelpRef {
 }
 
 /// Language, width, dark, pixels per point.
-type LayoutKey = (String, u32, bool, u32);
+type LayoutKey = (String, u32, bool, u32, u32);
 
 impl HelpRef {
     pub fn new(rc: &crate::settings::Rc) -> HelpRef {
@@ -65,7 +65,7 @@ impl HelpRef {
             at: 0,
             search: String::new(),
             goto: None,
-            list_w: 256.0,
+            list_w: 0.0,
             layout: None,
             pictures: HashMap::new(),
             offset: 0.0,
@@ -164,48 +164,47 @@ impl HelpRef {
 
     fn chrome(&mut self, ui: &mut Ui, tk: &Tokens, base: f32, r: Rect) -> bool {
         let id = window_id();
-        let h = 23.0;
+        let h = control_h(base);
+        let top = r.top() + 9.0;
         let mut lang_changed = false;
         let tool = |ui: &mut Ui, x: f32, w: f32, s: &str, on: bool, tip: &str, key: &str| {
-            let r = Rect::from_min_size(Pos2::new(x, r.top() + 7.0), Vec2::new(w, h));
-            qtool_at(ui, tk, base, r, s, on, false, id.with(key)).on_hover_text(tip).clicked() && on
+            let r = Rect::from_min_size(Pos2::new(x, top), Vec2::new(w, h));
+            let resp = qtool_at(ui, tk, base, r, s, on, false, id.with(key));
+            crate::win::mark(ui.ctx(), &format!("ref/{key}"), r);
+            if s.is_empty() {
+                let ink = if on { tk.fg } else { tk.tb_disabled };
+                chevron(ui.painter(), r.center(), 11.0, if key == "back" { 0.25 } else { 0.75 }, ink);
+            }
+            resp.on_hover_text(tip).clicked() && on
         };
-        let width = |ui: &Ui, s: &str| tool_w(ui, base, s);
-        let mut x = r.left() + 8.0;
-        let w = width(ui, "←").max(24.0);
-        if tool(ui, x, w, "←", self.at > 0, "Back", "back") {
+        let mut x = r.left() + 10.0;
+        if tool(ui, x, h, "", self.at > 0, "Back", "back") {
             self.step(-1);
         }
-        x += w + 4.0;
-        if tool(ui, x, w, "→", self.at + 1 < self.history.len(), "Forward", "forward") {
+        x += h + 2.0;
+        if tool(ui, x, h, "", self.at + 1 < self.history.len(), "Forward", "forward") {
             self.step(1);
         }
-        x += w + 4.0;
+        x += h + 8.0;
         // From the right.
-        let mut end = r.right() - 8.0;
+        let mut end = r.right() - 10.0;
         let mut place = |w: f32| {
-            end -= w + 4.0;
-            end + 4.0
+            end -= w + 6.0;
+            end + 6.0
         };
-        let w = width(ui, "✕").max(23.0);
-        if tool(ui, place(w), w, "✕", true, "Close", "close") {
-            self.open = false;
-        }
-        let w = width(ui, "↗").max(25.0);
-        if tool(ui, place(w), w, "↗", true, "Open in system browser", "browser") {
+        let w = tool_w(ui, base, "Open in browser");
+        if tool(ui, place(w), w, "Open in browser", true, "Open this page in the system browser", "browser") {
             let _ = self.open_in_browser();
         }
-        let (label, tip) = if self.lang == "zh-tw" { ("繁中", "Switch to English") } else { ("EN", "Switch to 繁體中文") };
-        let w = width(ui, label).max(30.0);
+        let (label, tip) = if self.lang == "zh-tw" { ("English", "Switch to English") } else { ("繁體中文", "Switch to 繁體中文") };
+        let w = tool_w(ui, base, label);
         if tool(ui, place(w), w, label, true, tip, "lang") {
             lang_changed = self.toggle_lang();
         }
-        let field = Rect::from_min_size(Pos2::new(place(190.0), r.top() + 6.0), Vec2::new(190.0, 26.0));
-        line_edit_at(ui, tk, field, &mut self.search, id.with("search"), "Search reference…", base);
-        let crumb = Rect::from_min_max(Pos2::new(x, r.top() + 6.0), Pos2::new(field.left() - 4.0, r.top() + 32.0));
+        let crumb = Rect::from_min_max(Pos2::new(x, top), Pos2::new(end - 6.0, top + h));
         let mut cu = ui.new_child(egui::UiBuilder::new().max_rect(crumb));
         cu.set_clip_rect(crumb.intersect(ui.clip_rect()));
-        text_at(&cu, crumb, &self.crumb(), reg(base), tk.fg);
+        text_at(&cu, crumb, &self.crumb(), reg(base), tk.fg_dim);
         lang_changed
     }
 
@@ -231,33 +230,40 @@ impl HelpRef {
     }
 
     fn list(&mut self, ui: &mut Ui, tk: &Tokens, base: f32, r: Rect) {
-        ui.painter().rect(r.shrink(0.5), 5.5, tk.win_base, Stroke::new(1.0, tk.control_border), StrokeKind::Middle);
+        let field = Rect::from_min_size(r.min, Vec2::new(r.width(), control_h(base)));
+        crate::form::search_at(ui, tk, base, field, window_id().with("search"), &mut self.search, "Search the reference");
+        let r = r.with_min_y(field.bottom() + 8.0);
         let rows = self.rows();
-        let small = ((base * 0.75).round() - 1.0).max(7.0) / 0.75;
-        let mut lu = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink(1.0)).layout(egui::Layout::top_down(Align::Min)));
-        lu.set_clip_rect(r.shrink(1.0).intersect(ui.clip_rect()));
+        let small = (base * 0.92).round();
+        let mut lu = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::top_down(Align::Min)));
+        lu.set_clip_rect(r.intersect(ui.clip_rect()));
         qt_scroll_style(&mut lu, tk);
         let mut go = None;
         let out = egui::ScrollArea::vertical().id_salt("stats_ref_toc").auto_shrink([false, false]).show(&mut lu, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             for row in &rows {
+                let head = matches!(row, Row::Head(_));
                 let (text, indent, font, chosen) = match row {
-                    Row::Head(t) => (t, 0, bld(base), false),
-                    Row::Section(id, t) => (t, 4, reg(base), self.sub.is_none() && self.section.as_ref() == Some(id)),
-                    Row::Sub(id, t) => (t, 8, reg(small), self.sub.as_ref() == Some(id)),
+                    Row::Head(t) => (t, 0.0, bld((base * 0.82).round()), false),
+                    Row::Section(id, t) => (t, 0.0, reg(base), self.sub.is_none() && self.section.as_ref() == Some(id)),
+                    Row::Sub(id, t) => (t, 14.0, reg(small), self.sub.as_ref() == Some(id)),
                 };
-                let (qh, link) = (crate::compare_dialog::qt_line_h(ui, font.size), !matches!(row, Row::Head(_)));
-                let (rr, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), qh + 2.0), if link { Sense::click() } else { Sense::hover() });
+                let h = if head { row_h(base) + 8.0 } else { row_h(base) - 1.0 };
+                let (rr, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), if head { Sense::hover() } else { Sense::click() });
                 if !ui.is_rect_visible(rr) {
                     continue;
                 }
+                let pill = rr.with_max_x(rr.right() - 4.0);
                 if chosen {
-                    ui.painter().rect_filled(rr, 0.0, tk.accent);
-                } else if link && resp.hovered() {
-                    ui.painter().rect_filled(rr, 0.0, tk.list_hover);
+                    ui.painter().rect_filled(pill, R_MD, tk.selected);
+                } else if !head && resp.hovered() {
+                    ui.painter().rect_filled(pill, R_MD, tk.hover);
                 }
-                let x = rr.left() + 5.0 + adv(ui, &" ".repeat(indent), &font);
-                qt_text(ui, ui.painter(), x, rr.translate(Vec2::new(0.0, -0.5)), Align::Min, text, font, if chosen { Color32::WHITE } else { tk.fg });
+                let at = if head { rr.with_min_y(rr.top() + 8.0) } else { rr };
+                let ink = if chosen { tk.on_selected } else if head { tk.fg_dim } else { tk.fg };
+                let room = pill.right() - 8.0 - (rr.left() + 9.0 + indent);
+                let text = crate::compare_dialog::elide_f(ui, text, font.clone(), room.max(1.0));
+                qt_text(ui, ui.painter(), rr.left() + 9.0 + indent, at, Align::Min, &text, font, ink);
                 if resp.clicked() {
                     go = Some(row.clone());
                 }
@@ -272,7 +278,7 @@ impl HelpRef {
     }
 
     /// The page; the document a link in it names.
-    fn content(&mut self, ui: &mut Ui, tk: &Tokens, r: Rect) -> Option<String> {
+    fn content(&mut self, ui: &mut Ui, tk: &Tokens, base: f32, r: Rect) -> Option<String> {
         let c = help_doc::colors(tk.dark);
         let tc = self.lang == "zh-tw";
         ui.painter().rect_filled(r, 0.0, c.bg);
@@ -282,9 +288,13 @@ impl HelpRef {
         }
         let ctx = ui.ctx().clone();
         let ppp = ctx.pixels_per_point();
-        let key: LayoutKey = (self.lang.clone(), r.width().to_bits(), tk.dark, ppp.to_bits());
+        let key: LayoutKey = (self.lang.clone(), r.width().to_bits(), tk.dark, ppp.to_bits(), base.to_bits());
         if self.layout.as_ref().is_none_or(|l| l.0 != key) {
-            self.layout = Some((key, help_doc::lay_out(&ctx, &self.pages[page].doc, r.width(), tk.dark, tc)));
+            if self.layout.as_ref().is_some_and(|l| l.0 .4 != key.4) {
+                // The formulas are drawn for the size of the text.
+                self.pictures.clear();
+            }
+            self.layout = Some((key, help_doc::lay_out(&ctx, &self.pages[page].doc, r.width(), tk.dark, tc, base / crate::app::UI_FONT_PX)));
         }
         let lay = &self.layout.as_ref().expect("just made").1;
         let doc = &self.pages[page].doc;
@@ -301,9 +311,12 @@ impl HelpRef {
         cu.spacing_mut().scroll = egui::style::ScrollStyle::floating();
         let pictures = &mut self.pictures;
         let lang = &self.lang;
+        // A graphics card has a largest picture.
+        let most = ctx.input(|i| i.max_texture_side) as f32;
+        let fit = |s: Vec2| (most / s.max_elem()).min(1.0);
         let mut picture = |block: usize, svg: &str, size: Vec2, dark: bool| {
             let at = (lang.clone(), block, dark, ppp.to_bits());
-            let t = pictures.entry(at).or_insert_with(|| ctx.load_texture(format!("help {block}"), draw_svg(svg, size * ppp), egui::TextureOptions::LINEAR));
+            let t = pictures.entry(at).or_insert_with(|| ctx.load_texture(format!("help {block}"), draw_svg(svg, size * fit(size * ppp) * ppp), egui::TextureOptions::LINEAR));
             t.id()
         };
         let mut link = None;
@@ -445,18 +458,28 @@ impl BtfApp {
         let mut open = true;
         let (mut lang, mut link) = (false, None);
         let opened = !ctx.memory(|m| m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, id)));
-        let w = crate::win::Client { id, title: "Statistics Reference", size: Vec2::new(1040.0, 760.0), min: Vec2::new(720.0, 320.0), modal: false, fill: tk.win_bg };
+        let w = crate::win::Client { id, title: "Statistics Reference", size: Vec2::new(1100.0, 780.0), min: Vec2::new(720.0, 320.0), modal: false, fill: tk.win_bg };
         let h = &mut self.help;
         crate::win::client(ctx, w, &mut open, |ui, c| {
-            let (bar, body) = c.split_top_bottom_at_y(c.top() + 38.0);
+            let (bar, body) = c.split_top_bottom_at_y(c.top() + control_h(base) + 18.0);
             lang = h.chrome(ui, &tk, base, bar);
-            // `QSplitter`: the list is 200 to 260 points wide.
-            let split = Rect::from_min_max(Pos2::new(body.left() + h.list_w, body.top()), Pos2::new(body.left() + h.list_w + 6.0, body.bottom()));
+            const HANDLE: f32 = 9.0;
+            // Wide enough for the names, until it is dragged.
+            let k = (base / crate::app::UI_FONT_PX).max(1.0);
+            let usual = h.list_w == 0.0;
+            let list_w = if usual { (280.0 * k).round() } else { h.list_w };
+            // The list, and a line that can be dragged beside it.
+            let split = Rect::from_min_size(Pos2::new(body.left() + list_w, body.top()), Vec2::new(HANDLE, body.height()));
             let drag = ui.interact(split, id.with("splitter"), Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-            h.list_w = (h.list_w + drag.drag_delta().x).clamp(200.0, 260.0);
-            ui.painter().rect_filled(split, 0.0, if drag.hovered() || drag.dragged() { tk.accent_ui } else { tk.sep });
-            h.list(ui, &tk, base, body.with_max_x(split.left()));
-            link = h.content(ui, &tk, body.with_min_x(split.right()));
+            if drag.dragged() || !usual {
+                h.list_w = (list_w + drag.drag_delta().x).clamp(220.0, 360.0 * k);
+            }
+            let page = body.with_min_x(split.right());
+            ui.painter().hline(c.x_range(), body.top() - 0.5, Stroke::new(1.0, tk.sep));
+            h.list(ui, &tk, base, Rect::from_min_max(body.min + Vec2::new(12.0, 10.0), Pos2::new(split.left(), body.bottom() - 6.0)));
+            link = h.content(ui, &tk, base, page);
+            let hot = drag.hovered() || drag.dragged();
+            ui.painter().vline(split.right() - 0.5, body.y_range(), Stroke::new(if hot { 2.0 } else { 1.0 }, if hot { tk.accent_ui } else { tk.sep }));
         });
         h.open &= open;
         if std::mem::take(&mut h.raise) {

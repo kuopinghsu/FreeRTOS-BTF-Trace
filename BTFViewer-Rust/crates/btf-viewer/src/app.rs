@@ -7,19 +7,26 @@ use crate::loader::LoadJob;
 use crate::panels;
 use crate::settings::{recent_label, Rc, Recent};
 use crate::theme::*;
+use crate::themes::{Look, Mode};
 use crate::timeline::{self, ColorCache, Interact, TlAction};
 use btf_core::timefmt::{format_time, format_timescale_per_px};
 use egui::{
     FontId,
-    Align, Color32, CornerRadius, Key, KeyboardShortcut, Layout, Modifiers, Pos2, Rect, RichText,
+    Align, Color32, CornerRadius, Key, KeyboardShortcut, Layout, Modifiers, Pos2, Rect,
     Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "1.0.2";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const ACTIVITY_RAIL_W: f32 = 44.0;
-/// The tabs of the traces, and the title of a right panel page.
-const TAB_H: f32 = 30.0;
+/// The height of the row with the tabs of the traces.
+fn tab_h(px: f32) -> f32 {
+    control_h(px) + 6.0
+}
+/// The close button in a tab.
+fn tab_close(tab: Rect) -> Rect {
+    Rect::from_center_size(Pos2::new(tab.right() - 17.0, tab.center().y), Vec2::splat(18.0))
+}
 pub const ICON_RAIL_W: f32 = 44.0;
 pub const RIGHT_DOCK_MIN_W: f32 = 180.0;
 pub const RIGHT_DOCK_DEFAULT_W: f32 = 450.0;
@@ -35,8 +42,7 @@ pub struct ViewCfg {
     pub sti_row_h: f32,
     pub sti_waveform_h: f32,
     pub sti_step: bool,
-    /// Timeline labels: Settings → Appearance, in points and in pixels.
-    pub font_pt: f32,
+    /// Timeline labels: Settings → Appearance, in pixels.
     pub font_px: f32,
     /// Width of the names' column.
     pub label_width: f32,
@@ -73,8 +79,7 @@ impl Default for ViewCfg {
             sti_row_h: 18.0,
             sti_waveform_h: 80.0,
             sti_step: false,
-            font_pt: 8.0,
-            font_px: font_px(8.0),
+            font_px: TIMELINE_FONT_PX,
             label_width: 160.0,
             tpp_ns: 2.0,
             hover_highlight: false,
@@ -89,39 +94,45 @@ impl Default for ViewCfg {
             incident_marks: false,
             overview_map: true,
             ai: true,
-            ui_px: 11.0,
+            ui_px: UI_FONT_PX,
         }
     }
 }
 
-/// The pixels Qt gives a font of `pt` points.
+/// The pixels of a font of `pt` points, as the settings of the Python app
+/// count them.
 pub(crate) fn font_px(pt: f32) -> f32 {
     (11.0 * pt / 8.0).round_ties_even().max(6.0)
 }
 
-/// The lines around the timeline; returns what is inside, and inside the
-/// outer line, which the CPU load graph fills.
-fn timeline_frame(ui: &Ui, tk: &Tokens) -> (Rect, Rect) {
-    let r = ui.available_rect_before_wrap();
-    let p = ui.painter();
-    let line = |r: Rect, c: Color32| p.rect_stroke(r.shrink(0.5), 0.0, Stroke::new(1.0, c), egui::StrokeKind::Middle);
-    p.rect_filled(r.with_min_x(r.right() - 1.0), 0.0, tk.sep);
-    let pane = r.with_max_x(r.right() - 1.0);
-    line(pane, tk.sep);
-    let view = Rect::from_min_max(pane.min + Vec2::splat(1.0), pane.max - Vec2::new(1.0, 5.0));
-    line(view, if tk.dark { hex(0x171717) } else { hex(0xBDBDBD) });
-    (view.shrink(1.0), pane.shrink(1.0))
+/// The text sizes the app starts with, in pixels.
+pub(crate) const UI_FONT_PX: f32 = 13.0;
+pub(crate) const TIMELINE_FONT_PX: f32 = 12.0;
+/// The smallest and the largest text size that is taken from the settings file.
+pub(crate) const FONT_PX: std::ops::RangeInclusive<f32> = 9.0..=28.0;
+/// The stops of the text size sliders: so many times the usual size.
+pub(crate) const TEXT_SCALES: [f32; 5] = [0.9, 1.0, 1.1, 1.2, 1.5];
+/// The text sizes to pick from a list, in pixels.
+pub(crate) const TEXT_SIZES: [f32; 13] = [9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 18.0, 20.0, 22.0, 24.0, 28.0];
+
+/// The size of an icon beside text of `px` pixels: it grows less than the text.
+pub(crate) fn icon_px(usual: f32, px: f32) -> f32 {
+    (usual * (1.0 + (px / UI_FONT_PX - 1.0) * 0.6)).round()
 }
 
-/// The red "×" of a tab.
-fn close_box(p: &egui::Painter, r: Rect, hover: bool) {
-    let c = if hover { [0xB71C1C, 0xE57373, 0xE05A2B] } else { [0xD73727, 0xEF9D8E, 0xEA8F60] };
-    p.rect_filled(r, 1.0, hex(c[0]));
-    p.rect_filled(r.shrink(1.0), 0.0, hex(c[1]));
-    p.rect_filled(r.shrink(2.0), 0.0, hex(c[2]));
-    for s in [1.0, -1.0] {
-        p.line_segment([r.center() - Vec2::new(2.5, 2.5 * s), r.center() + Vec2::new(2.5, 2.5 * s)], Stroke::new(1.75, Color32::WHITE));
-    }
+/// `usual` pixels made larger or smaller, in whole pixels.
+pub(crate) fn scaled_px(usual: f32, scale: f32) -> f32 {
+    (usual * scale).round()
+}
+
+/// A text size of the settings. `key` is this app's own; a size that was
+/// chosen in the Python app (`old`, in points, 8 unless changed) is taken over
+/// a little larger, as the usual size also is.
+fn saved_font_px(rc: &Rc, key: &str, old: &str, usual: f32) -> f32 {
+    let old = rc.get_int("view", old, 8) as f32;
+    let start = if old == 8.0 { usual } else { font_px(old) + usual - font_px(8.0) };
+    let px = rc.get_float("view", key, f64::from(start)) as f32;
+    if px.is_nan() { usual } else { px.round().clamp(*FONT_PX.start(), *FONT_PX.end()) }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -140,7 +151,7 @@ impl RightTab {
             RightTab::Marks => "Marks",
             RightTab::Find => "Find",
             RightTab::Legend => "Legend",
-            RightTab::Ai => "AI",
+            RightTab::Ai => "AI Assistant",
         }
     }
 }
@@ -158,6 +169,7 @@ pub(crate) enum Dialog {
     JumpToTime(String),
     Health,
     Settings,
+    Theme,
     Info(String, String),
 }
 
@@ -191,6 +203,10 @@ pub struct BtfApp {
     /// Another tab opens at the same part of its trace.
     pub(crate) link_viewports: bool,
     pub settings_ui: Option<crate::settings_dialog::SettingsUi>,
+    pub(crate) theme_editor: Option<crate::theme_editor::ThemeEditor>,
+    /// Light, dark or as the desktop is: decides `dark`.
+    pub(crate) mode: Mode,
+    pub(crate) look: Look,
     /// CPU budget and task deadlines in force (Settings → Display).
     pub(crate) thresholds: crate::settings::Thresholds,
     pub limit_to_cursors: bool,
@@ -255,6 +271,8 @@ pub struct BtfApp {
     shot: Option<(String, u32, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     /// Input frames replayed by `BTF_VIEWER_TEST_DRAG`.
     drag_step: usize,
+    /// The size of the window is to be checked; whether none was open before.
+    first_window: Option<bool>,
 }
 
 impl BtfApp {
@@ -271,16 +289,15 @@ impl BtfApp {
         let dock = if rc.get("window", "dock_layout_version") == DOCK_LAYOUT_VERSION { rc.get("window", "dock_metrics") } else { String::new() };
         let dock: Vec<f32> = dock.split(',').filter_map(|x| x.trim().parse().ok()).collect();
         let dock_w = if dock.len() == 5 && dock[0] > 0.0 { dock[0].clamp(RIGHT_DOCK_MIN_W, RIGHT_DOCK_MAX_W) } else { RIGHT_DOCK_DEFAULT_W };
-        let ui_font_pt = rc.get_int("view", "ui_font_size", 8).clamp(6, 24) as f32;
-        let font_pt = rc.get_int("view", "font_size", 8).clamp(6, 24) as f32;
+        let ui_font_pt = saved_font_px(&rc, "interface_font_px", "ui_font_size", UI_FONT_PX) * 8.0 / 11.0;
+        let timeline_px = saved_font_px(&rc, "timeline_font_px", "font_size", TIMELINE_FONT_PX);
         let cfg = ViewCfg {
             row_h: rc.get_int("view", "row_height", 22).clamp(12, 60) as f32,
             row_gap: rc.get_int("view", "row_gap", 4).clamp(0, 20) as f32,
             sti_row_h: rc.get_int("view", "sti_row_h", 18).clamp(12, 60) as f32,
             sti_waveform_h: rc.get_int("view", "sti_waveform_h", 80).clamp(40, 300) as f32,
             sti_step: rc.get("view", "sti_line_style") == "step",
-            font_pt,
-            font_px: font_px(font_pt),
+            font_px: timeline_px,
             label_width: rc.get_int("view", "label_width", 160).clamp(60, 600) as f32,
             tpp_ns: Some(rc.get_float("view", "timescale_per_px_default", 2.0)).filter(|v| (0.5..=200.0).contains(v)).unwrap_or(2.0),
             hover_highlight: rc.get_bool("view", "hover_highlight"),
@@ -314,6 +331,9 @@ impl BtfApp {
             show_ai: rc.get_bool("view", "show_ai"),
             link_viewports: rc.get_bool("view", "link_compare_viewports"),
             settings_ui: None,
+            theme_editor: None,
+            mode: if rc.get_bool("view", "follow_system") { Mode::System } else if dark { Mode::Dark } else { Mode::Light },
+            look: Look::load(&rc),
             thresholds: crate::settings::Thresholds::load(&rc),
             limit_to_cursors: true,
             palette: None,
@@ -357,6 +377,7 @@ impl BtfApp {
             egui_ctx: Some(cc.egui_ctx.clone()),
             inspector_snap: None,
             drag_step: 0,
+            first_window: cc.storage.filter(|_| std::env::var_os("BTF_VIEWER_TEST_SIZE").is_none()).map(|s| s.get_string("window").is_none()),
             shot: std::env::var("BTF_VIEWER_SCREENSHOT")
                 .ok()
                 .map(|p| (p, 0, Default::default())),
@@ -376,9 +397,9 @@ impl BtfApp {
         font_px(self.ui_font_pt)
     }
 
-    /// Settings → UI / menus; call [`Self::apply_theme`] to show it.
-    pub(crate) fn set_ui_font_pt(&mut self, pt: f32) {
-        self.ui_font_pt = pt;
+    /// Settings → Interface text; call [`Self::apply_theme`] to show it.
+    pub(crate) fn set_ui_font_px(&mut self, px: f32) {
+        self.ui_font_pt = px * 8.0 / 11.0;
     }
 
     /// The user goes to another tab. With linked zoom it shows the same part
@@ -411,8 +432,30 @@ impl BtfApp {
         tokens(self.dark)
     }
 
-    pub(crate) fn apply_theme(&self, ctx: &egui::Context) {
+    pub(crate) fn apply_theme(&mut self, ctx: &egui::Context) {
+        if self.mode == Mode::System {
+            self.dark = crate::themes::desktop_is_dark(ctx).unwrap_or(self.dark);
+        }
+        use_theme(self.look.theme().as_ref());
+        crate::themes::set_window_theme(ctx, (self.mode != Mode::System).then_some(self.dark));
         apply_visuals(ctx, &self.tokens(), self.ui_font_px());
+    }
+
+    /// A window that takes all of the screen opens maximized: the first one,
+    /// when the screen is smaller than its usual size, and a later one that
+    /// would be partly outside.
+    fn fit_first_window(&mut self, ctx: &egui::Context) {
+        let (screen, window, full) = ctx.input(|i| (i.viewport().monitor_size, i.viewport().inner_rect, i.viewport().fullscreen == Some(true)));
+        if let (Some(first), Some(screen), Some(window)) = (self.first_window, screen, window) {
+            self.first_window = None;
+            if full {
+                return;
+            }
+            let all = window.width() >= screen.x && window.height() >= screen.y - 48.0;
+            if all || first && (window.width() > screen.x - 16.0 || window.height() > screen.y - 90.0) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
+        }
     }
 
     /// Settings dialog (`_open_settings("AI")`).
@@ -424,6 +467,12 @@ impl BtfApp {
     pub fn open_settings_at(&mut self, page: &str) {
         self.settings_ui = Some(crate::settings_dialog::SettingsUi::new(self, page));
         self.dialog = Dialog::Settings;
+    }
+
+    /// The theme editor, over the settings if they are open.
+    pub(crate) fn open_theme_editor(&mut self) {
+        self.theme_editor = Some(crate::theme_editor::ThemeEditor::new(self));
+        self.dialog = Dialog::Theme;
     }
 
     /// `_on_stats_query_ai`: run a template on the AI tab (Settings → AI when off).
@@ -875,8 +924,9 @@ impl BtfApp {
 
     pub(crate) fn toggle_theme(&mut self, ctx: &egui::Context) {
         self.dark = !self.dark;
-        self.rc
-            .set("view", "theme", if self.dark { "dark" } else { "light" });
+        self.mode = if self.dark { Mode::Dark } else { Mode::Light };
+        self.rc.set("view", "theme", if self.dark { "dark" } else { "light" });
+        self.rc.set_bool("view", "follow_system", false);
         self.apply_theme(ctx);
     }
 
@@ -1300,7 +1350,11 @@ impl BtfApp {
                     ui.close();
                 }
                 ui.separator();
-                if ui.add(egui::Button::new("⚙ Settings…").shortcut_text("Ctrl+,")).clicked() {
+                if ui.button("Theme Editor…").clicked() {
+                    self.open_theme_editor();
+                    ui.close();
+                }
+                if ui.add(egui::Button::new("Settings…").shortcut_text("Ctrl+,")).clicked() {
                     self.open_settings();
                     ui.close();
                 }
@@ -1353,6 +1407,12 @@ impl BtfApp {
                             d.push_undo();
                             d.annotations.clear();
                         }
+                    }
+                    ui.close();
+                }
+                if ui.button("Clear all Measurements").clicked() {
+                    if let Some(d) = self.doc_mut() {
+                        d.clear_measurements();
                     }
                     ui.close();
                 }
@@ -1431,55 +1491,49 @@ impl BtfApp {
     ) -> bool {
         let (tk, px) = (self.tokens(), self.ui_font_px());
         let f = FontId::proportional(px);
-        let bar_h = ui.max_rect().height();
-        let l = crate::notebook_dialog::label_h(ui, px);
-        // The text and two spaces.
-        let text_w = text.map(|t| crate::notebook_dialog::adv(ui, t, &f).floor() + 2.0 * crate::notebook_dialog::adv(ui, " ", &f).round());
-        // As the native buttons: smaller while they are checked.
-        let (size, icon_x) = match (checked, text_w) {
-            (true, None) => (Vec2::splat(21.0), 2.5),
-            (true, Some(w)) => (Vec2::new(w + 26.0, l.max(18.0) + 3.0), 4.0),
-            (false, None) => (Vec2::new(28.0, 27.0), 6.0),
-            (false, Some(w)) => (Vec2::new(w + 33.0, bar_h), 5.0),
-        };
-        let (slot, resp) = ui.allocate_exact_size(Vec2::new(size.x, bar_h), if enabled { Sense::click() } else { Sense::hover() });
-        let rect = Rect::from_center_size(slot.center(), size);
+        let h = control_h(px);
+        let text_w = text.map_or(0.0, |t| crate::notebook_dialog::adv(ui, t, &f).ceil() + 14.0);
+        let (slot, resp) = ui.allocate_exact_size(Vec2::new(h + text_w, ui.max_rect().height()), if enabled { Sense::click() } else { Sense::hover() });
+        let rect = Rect::from_center_size(slot.center(), Vec2::new(slot.width(), h));
         if let Some(n) = crate::demo_host::toolbar_name(name) {
             crate::demo_host::mark(ui.ctx(), n, rect);
         }
-        let bg = if checked {
-            Some(tk.tb_checked_bg)
-        } else if resp.is_pointer_button_down_on() && enabled {
-            Some(tk.tb_pressed)
-        } else if resp.hovered() && enabled {
-            Some(tk.tb_hover)
+        let bg = if enabled && resp.is_pointer_button_down_on() {
+            Some(tk.pressed)
+        } else if checked {
+            Some(tk.selected)
+        } else if enabled && resp.hovered() {
+            Some(tk.hover)
         } else {
             None
         };
         if let Some(bg) = bg {
-            ui.painter().rect_filled(rect, 3.0, bg);
+            ui.painter().rect_filled(rect, R_MD, bg);
         }
-        let icon = Rect::from_center_size(Pos2::new(rect.left() + icon_x + 8.0, rect.center().y), Vec2::splat(16.0));
-        let faded = Color32::WHITE.gamma_multiply(if enabled { 1.0 } else { 0.37 });
-        ic(name, data, tk.icon_tint, 16.0).tint(faded).paint_at(ui, icon);
+        if resp.has_focus() {
+            crate::notebook_dialog::focus_ring(ui.painter(), &tk, rect, R_MD);
+        }
+        let icon = Rect::from_center_size(Pos2::new(rect.left() + h / 2.0, rect.center().y), Vec2::splat(icon_px(17.0, px)));
+        let ink = if !enabled { tk.tb_disabled } else if checked { tk.accent_ui } else { tk.icon_tint };
+        ic(name, data, ink, icon.width()).paint_at(ui, icon);
         if let Some(t) = text {
-            let c = if enabled { tk.fg } else { tk.tb_disabled };
-            crate::compare_dialog::qt_text(ui, ui.painter(), icon.right() + 3.0, rect, Align::Min, t, f, c);
+            let c = if !enabled { tk.tb_disabled } else if checked { tk.on_selected } else { tk.fg };
+            crate::compare_dialog::qt_text(ui, ui.painter(), icon.right() + 6.0, rect, Align::Min, t, f, c);
         }
         let resp = resp.on_hover_text(tip);
         enabled && resp.clicked()
     }
 
     fn tb_sep(&self, ui: &mut Ui) {
-        let (r, _) = ui.allocate_exact_size(Vec2::new(5.0, ui.max_rect().height()), Sense::hover());
-        let line = Rect::from_min_max(Pos2::new(r.left() + 2.0, r.top() + 4.0), Pos2::new(r.left() + 3.0, r.bottom() - 4.0));
+        let (r, _) = ui.allocate_exact_size(Vec2::new(9.0, ui.max_rect().height()), Sense::hover());
+        let line = Rect::from_center_size(r.center(), Vec2::new(1.0, 18.0));
         ui.painter().rect_filled(line, 0.0, self.tokens().sep);
     }
 
     fn toolbar(&mut self, ui: &mut Ui) {
         let has = self.has_trace();
         ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.x = 2.0;
             if self.tool_btn(ui, "open", icons::IC_OPEN, None, false, true, "Open BTF trace file  (Ctrl+O)") {
                 self.open_dialog();
             }
@@ -1571,8 +1625,7 @@ impl BtfApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let tk = self.tokens();
                 if let Some(fl) = self.doc().and_then(|d| d.filter_summary()) {
-                    let (fg, bg, bd) = if self.dark { (hex(0xE0C070), hex(0x3A3420), hex(0x8A7040)) } else { (hex(0x7D6608), hex(0xF9E79F), hex(0xD4AC0D)) };
-                    if pill(ui, "Filtered", fg, bg, bd).on_hover_text(format!("Filtered: {fl} — click to clear all filters")).clicked() {
+                    if pill(ui, &tk, "Filtered", tk.sem_warn).on_hover_text(format!("Filtered: {fl} — click to clear all filters")).clicked() {
                         if self.doc().is_some_and(|d| d.heatmap_filter.is_some()) {
                             self.clear_timeline_filter();
                         }
@@ -1584,25 +1637,23 @@ impl BtfApp {
                 }
                 let c2 = self.doc().map(|d| d.cursor_range().is_some()).unwrap_or(false);
                 if c2 && self.limit_to_cursors {
-                    let (fg, bg, bd) = if self.dark { (hex(0x9EC5E8), hex(0x283A47), hex(0x3A6A8A)) } else { (hex(0x1A5276), hex(0xD6EAF8), hex(0x85C1E9)) };
-                    let r = pill(ui, "C1–Cn", fg, bg, bd);
+                    let r = pill(ui, &tk, "C1–Cn", tk.accent);
                     crate::demo_host::mark(ui.ctx(), "tb:limit", r.rect);
                     if r.on_hover_text("Limit to C1–Cn is On — Statistics use the cursor range. Click to turn off.").clicked() {
                         self.limit_to_cursors = false;
                     }
                 }
-                let _ = tk;
             });
         });
     }
 
     fn zoom_combo(&mut self, ui: &mut Ui) {
         let (tk, px) = (self.tokens(), self.ui_font_px());
-        let h = crate::notebook_dialog::label_h(ui, px) + 6.0;
-        let (slot, _) = ui.allocate_exact_size(Vec2::new(100.0, ui.max_rect().height()), Sense::hover());
-        let slot = Rect::from_center_size(slot.center(), Vec2::new(100.0, h));
+        let w = 72.0 + 2.0 * px;
+        let (slot, _) = ui.allocate_exact_size(Vec2::new(w + 8.0, ui.max_rect().height()), Sense::hover());
+        let slot = Rect::from_center_size(slot.center(), Vec2::new(w, control_h(px) - 2.0));
         let id = ui.scope_id().with("zoom_preset");
-        let combo = |ui: &mut Ui, items: &[String], sel: usize| crate::notebook_dialog::qcombo_padded(ui, &tk, px, slot, items, sel, id, crate::notebook_dialog::Combo { pad: (5.0, 9.0), tip: "Zoom preset — pick a fixed scale or Fit", ..Default::default() });
+        let combo = |ui: &mut Ui, items: &[String], sel: usize| crate::notebook_dialog::qcombo_padded(ui, &tk, px, slot, items, sel, id, crate::notebook_dialog::Combo { tip: "Zoom preset — pick a fixed scale or Fit", ..Default::default() });
         let Some(d) = self.doc() else {
             combo(ui, &["Fit".into()], 0);
             return;
@@ -1644,37 +1695,23 @@ impl BtfApp {
         tip: &str,
         enabled: bool,
         checked: bool,
-        accent_glyph: bool,
     ) -> bool {
         let tk = self.tokens();
-        let (rect, resp) = ui.allocate_exact_size(
-            Vec2::new(44.0, 40.0),
-            if enabled {
-                Sense::click()
-            } else {
-                Sense::hover()
-            },
-        );
+        let (slot, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), if enabled { Sense::click() } else { Sense::hover() });
+        let rect = Rect::from_center_size(slot.center(), Vec2::splat(36.0));
         if let Some(n) = crate::demo_host::rail_name(name) {
             crate::demo_host::mark(ui.ctx(), n, rect);
         }
-        if checked {
-            ui.painter().rect_filled(rect, 4.0, tk.list_hover);
-            let (x, y0, y1) = (rect.left() + 1.0, rect.top(), rect.bottom());
-            let bar = [Pos2::new(x + 1.5, y0 + 0.75), Pos2::new(x, y0 + 2.5), Pos2::new(x, y1 - 2.5), Pos2::new(x + 1.5, y1 - 0.75)];
-            ui.painter().add(egui::Shape::line(bar.to_vec(), Stroke::new(2.0, tk.accent_ui)));
-        } else if resp.hovered() && enabled {
-            ui.painter()
-                .rect_filled(rect.shrink2(Vec2::new(2.0, 0.0)), 6.0, tk.list_hover);
+        let hot = resp.hovered() && enabled;
+        if checked || hot {
+            ui.painter().rect_filled(rect, R_MD + 1.0, if checked { tk.selected } else { tk.hover });
         }
-        let col = if checked && accent_glyph {
-            tk.chip_accent
-        } else {
-            tk.rail_glyph
-        };
-        // The buttons of the right rail have a line on their left.
-        let center = rect.center() + Vec2::new(if accent_glyph { 1.0 } else { 0.0 }, 0.0);
-        rg(name, glyph, col, 18.0, if enabled { 1.0 } else { 0.38 }).paint_at(ui, Rect::from_center_size(center, Vec2::splat(18.0)));
+        if resp.has_focus() {
+            crate::notebook_dialog::focus_ring(ui.painter(), &tk, rect, R_MD + 1.0);
+        }
+        let ink = if checked { tk.accent_ui } else if hot { tk.fg } else { tk.icon_tint };
+        let side = icon_px(19.0, self.ui_font_px());
+        rg(name, glyph, ink, side, if enabled { 1.0 } else { 0.38 }).paint_at(ui, Rect::from_center_size(rect.center(), Vec2::splat(side)));
         let resp = resp.on_hover_text(tip);
         if !enabled && resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
@@ -1690,38 +1727,14 @@ impl BtfApp {
             ui.add_space(4.0);
             let insp = self.inspector.open;
             if (!has || multi)
-                && self.rail_button(
-                    ui,
-                    "heatmap",
-                    icons::RG_HEATMAP,
-                    "Migration & Corridor Inspector",
-                    has,
-                    insp,
-                    false,
-                )
+                && self.rail_button(ui, "heatmap", icons::RG_HEATMAP, "Migration & Corridor Inspector", has, insp)
             {
                 self.open_inspector("heatmap");
             }
-            if self.rail_button(
-                ui,
-                "analysis",
-                icons::RG_ANALYSIS,
-                "Analysis findings",
-                true,
-                false,
-                false,
-            ) {
+            if self.rail_button(ui, "analysis", icons::RG_ANALYSIS, "Analysis findings", true, false) {
                 self.open_analysis();
             }
-            if self.rail_button(
-                ui,
-                "notebook",
-                icons::RG_NOTEBOOK,
-                "Investigation notebook",
-                true,
-                false,
-                false,
-            ) {
+            if self.rail_button(ui, "notebook", icons::RG_NOTEBOOK, "Investigation notebook", true, false) {
                 self.open_investigation_notebook();
             }
             let two = self.tabs.len() >= 2;
@@ -1730,50 +1743,18 @@ impl BtfApp {
             } else {
                 "Compare traces — open a second trace to enable"
             };
-            if self.rail_button(
-                ui,
-                "compare",
-                icons::RG_COMPARE,
-                tip,
-                two || !has,
-                false,
-                false,
-            ) {
+            if self.rail_button(ui, "compare", icons::RG_COMPARE, tip, two || !has, false) {
                 self.open_trace_compare();
             }
-            if self.rail_button(
-                ui,
-                "snapshot",
-                icons::RG_SNAPSHOT,
-                "Snapshot Editor",
-                true,
-                false,
-                false,
-            ) {
+            if self.rail_button(ui, "snapshot", icons::RG_SNAPSHOT, "Snapshot Editor", true, false) {
                 self.open_snapshot_editor();
             }
             let rest = ui.available_height() - 2.0 * 42.0 - 4.0;
             ui.add_space(rest.max(0.0));
-            if self.rail_button(
-                ui,
-                "help",
-                icons::RG_HELP,
-                "Help & keyboard shortcuts",
-                true,
-                false,
-                false,
-            ) {
+            if self.rail_button(ui, "help", icons::RG_HELP, "Help & keyboard shortcuts", true, false) {
                 self.dialog = Dialog::Shortcuts;
             }
-            if self.rail_button(
-                ui,
-                "settings",
-                icons::RG_SETTINGS,
-                "Settings",
-                true,
-                false,
-                false,
-            ) {
+            if self.rail_button(ui, "settings", icons::RG_SETTINGS, "Settings", true, false) {
                 self.open_settings();
             }
         });
@@ -1795,7 +1776,7 @@ impl BtfApp {
                     continue;
                 }
                 let checked = !self.panel_collapsed && self.right_tab == t;
-                if self.rail_button(ui, n, g, t.title(), true, checked, true) {
+                if self.rail_button(ui, n, g, t.title(), true, checked) {
                     self.panel_collapsed = false;
                     self.right_tab = t;
                     if t == RightTab::Find {
@@ -1803,43 +1784,17 @@ impl BtfApp {
                     }
                 }
             }
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.add_space((ui.available_height() - 36.0).max(0.0));
-            let tk = self.tokens();
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(44.0, 32.0), Sense::click());
-            ui.painter().line_segment(
-                [rect.left_top(), rect.right_top()],
-                Stroke::new(1.0, tk.sep),
-            );
-            if resp.hovered() {
-                ui.painter()
-                    .rect_filled(rect.shrink(2.0), 6.0, tk.list_hover);
-            }
-            let (g, tip) = if self.panel_collapsed {
-                (icons::RG_EXPAND, "Expand panel")
-            } else {
-                (icons::RG_COLLAPSE, "Collapse panel")
-            };
-            rg(
-                if self.panel_collapsed {
-                    "expandp"
-                } else {
-                    "collapsep"
-                },
-                g,
-                tk.rail_glyph,
-                16.0,
-                1.0,
-            )
-            .paint_at(ui, Rect::from_center_size(rect.center(), Vec2::splat(16.0)));
-            if resp.on_hover_text(tip).clicked() {
+            ui.add_space((ui.available_height() - 46.0).max(0.0));
+            let (name, g, tip) = if self.panel_collapsed { ("expandp", icons::RG_EXPAND, "Expand panel") } else { ("collapsep", icons::RG_COLLAPSE, "Collapse panel") };
+            if self.rail_button(ui, name, g, tip, true, false) {
                 self.panel_collapsed = !self.panel_collapsed;
             }
         });
     }
 
-    /// `#rp_expand_btn`: quiet outlined header button (`report_expand_button`).
-    fn report_expand_button(&mut self, ui: &mut Ui, tk: &Tokens) {
+    /// The button in the head of the side panel that gives a report most of
+    /// the window. Where `room` is small its name is a single word.
+    fn report_expand_button(&mut self, ui: &mut Ui, tk: &Tokens, room: f32) {
         let (label, tip) = if self.report_expanded {
             ("Restore layout", "Restore the previous panel width")
         } else if self.report_return_pending {
@@ -1847,15 +1802,12 @@ impl BtfApp {
         } else {
             ("Expand report", "Give the report most of the workspace")
         };
-        let font = egui::TextStyle::Body.resolve(ui.style());
-        let tw = ui.painter().layout_no_wrap(label.to_string(), font.clone(), tk.fg).size().x;
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(tw.ceil() + 18.0, 30.0), egui::Sense::click());
-        let hover = resp.hovered();
-        let (fg, border) = if hover { (tk.fg, tk.accent_ui) } else { (tk.fg_dim, tk.control_border) };
-        ui.painter().rect_stroke(rect.shrink(0.5), 5.5, Stroke::new(1.0, border), egui::StrokeKind::Middle);
-        crate::compare_dialog::qt_text(ui, ui.painter(), rect.center().x, rect, Align::Center, label, font, fg);
-        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
-        if resp.clicked() {
+        let px = self.ui_font_px();
+        let short = label.split(' ').next().unwrap_or(label);
+        let label = if crate::notebook_dialog::btn_w(ui, px, label) <= room { label } else { short };
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(crate::notebook_dialog::btn_w(ui, px, label), control_h(px) - 2.0), Sense::hover());
+        let resp = crate::notebook_dialog::qbtn_at(ui, tk, px, rect, label, true, ui.scope_id().with("report_expand"));
+        if resp.on_hover_text(tip).clicked() {
             // `_toggle_report_expanded`.
             let on = !self.report_expanded;
             self.set_report_expanded(on, true);
@@ -1865,39 +1817,48 @@ impl BtfApp {
     // ------------------------------------------------------------ status bar
     // ------------------------------------------------------------ central
     fn tab_bar(&mut self, ui: &mut Ui) {
-        let tk = self.tokens();
+        let (tk, px) = (self.tokens(), self.ui_font_px());
         let mut close: Option<usize> = None;
         let mut go = self.active;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
+        let row = ui.available_rect_before_wrap();
+        let row = row.with_max_y(row.top() + tab_h(px));
+        ui.painter().rect_filled(row, 0.0, tk.bar);
+        ui.painter().rect_filled(row.with_min_y(row.bottom() - 1.0), 0.0, tk.sep);
+        ui.allocate_ui_with_layout(row.size(), Layout::left_to_right(Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.add_space(6.0);
+            let f = FontId::proportional(px);
+            // Many tabs share the row.
+            let room = ((row.width() - 12.0) / self.tabs.len().max(1) as f32 - 2.0).max(70.0);
             for (i, t) in self.tabs.iter().enumerate() {
                 let sel = i == self.active;
-                let f = FontId::proportional(self.ui_font_px());
-                let w = crate::notebook_dialog::adv(ui, &t.doc.name, &f).ceil() + 48.0;
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, TAB_H), Sense::click());
-                let bg = if sel {
-                    tk.tab_sel_bg
-                } else if resp.hovered() {
-                    tk.tab_hover_bg
-                } else {
-                    tk.tab_bg
-                };
-                ui.painter().rect_filled(rect, 0.0, bg);
+                let w = (crate::notebook_dialog::adv(ui, &t.doc.name, &f).ceil() + 48.0).min(room);
+                let (slot, resp) = ui.allocate_exact_size(Vec2::new(w, row.height()), Sense::click());
+                let rect = slot.with_min_y(slot.top() + 4.0);
+                let top = CornerRadius { nw: R_MD as u8, ne: R_MD as u8, sw: 0, se: 0 };
+                let p = ui.painter();
                 if sel {
-                    ui.painter().rect_filled(rect.with_min_y(rect.bottom() - 2.0), 0.0, tk.accent);
+                    p.rect(rect.with_max_y(rect.bottom() + 1.0), top, tk.win_bg, Stroke::new(1.0, tk.sep), StrokeKind::Inside);
+                    p.rect_filled(Rect::from_min_max(Pos2::new(rect.left() + 1.0, rect.bottom() - 1.0), Pos2::new(rect.right() - 1.0, rect.bottom() + 1.0)), 0.0, tk.win_bg);
+                    p.rect_filled(Rect::from_min_size(rect.min + Vec2::new(R_MD, 0.0), Vec2::new(rect.width() - 2.0 * R_MD, 2.0)), 1.0, tk.accent);
+                } else if resp.hovered() {
+                    p.rect_filled(rect.with_max_y(rect.bottom() - 1.0), top, tk.hover);
                 }
-                let line = rect.with_max_y(rect.bottom() - 2.0);
-                crate::compare_dialog::qt_text(ui, ui.painter(), rect.left() + 12.0, line, Align::Min, &t.doc.name, f, if sel { tk.tab_sel_fg } else { tk.tab_fg });
-                let cr = Rect::from_center_size(Pos2::new(rect.right() - 11.0, rect.center().y), Vec2::splat(14.0));
-                let chov = crate::win::pointer(ui).is_some_and(|p| cr.expand(3.0).contains(p));
-                close_box(ui.painter(), cr, chov);
-                let resp = resp.on_hover_text(&t.doc.path);
-                if resp.clicked() {
-                    if chov {
-                        close = Some(i);
-                    } else {
-                        go = i;
-                    }
+                let name = crate::compare_dialog::elide_f(ui, &t.doc.name, f.clone(), w - 46.0);
+                crate::compare_dialog::qt_text(ui, p, rect.left() + 14.0, rect, Align::Min, &name, f.clone(), if sel { tk.fg } else { tk.fg_dim });
+                let cr = tab_close(rect);
+                let chov = crate::win::pointer(ui).is_some_and(|q| cr.contains(q));
+                if chov {
+                    p.rect_filled(cr, R_SM, if sel { tk.hover } else { tk.pressed });
+                }
+                if sel || resp.hovered() {
+                    crate::win::cross(p, cr.center(), 3.6, if chov { tk.fg } else { tk.fg_dim });
+                }
+                let resp = resp.on_hover_text(if chov { "Close tab  (Ctrl+W)" } else { &t.doc.path });
+                if resp.middle_clicked() || (resp.clicked() && chov) {
+                    close = Some(i);
+                } else if resp.clicked() {
+                    go = i;
                 }
             }
         });
@@ -1907,65 +1868,76 @@ impl BtfApp {
         }
     }
 
+    /// What the window shows before a trace is open.
     fn welcome(&mut self, ui: &mut Ui) {
-        let tk = self.tokens();
-        let r = ui.available_rect_before_wrap();
-        ui.painter().rect_filled(r, 0.0, tk.workspace);
-        ui.vertical_centered(|ui| {
-            ui.add_space(r.height() / 3.0 - 40.0);
-            ui.label(
-                RichText::new("BTF Trace Viewer")
-                    .font(crate::fonts::bold((18.0 * self.ui_font_pt / 8.0).max(18.0)))
-                    .color(tk.fg),
-            );
-            ui.add_space(12.0);
-            ui.label(RichText::new("Open a BTF trace to begin.").color(tk.fg_dim));
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                let w = 230.0;
-                ui.add_space((ui.available_width() - w) / 2.0);
-                let open = egui::Button::new(RichText::new("Open…").color(tk.on_accent))
-                    .fill(tk.accent_ui)
-                    .corner_radius(6)
-                    .min_size(Vec2::new(0.0, 28.0));
-                if ui
-                    .add(open)
-                    .on_hover_text("Open a BTF trace, demo pack, or workspace")
-                    .clicked()
-                {
-                    self.open_dialog();
-                }
-                let demo = egui::Button::new(RichText::new("Load bundled demo").color(tk.fg))
-                    .fill(tk.surface)
-                    .stroke(Stroke::new(1.0, tk.control_border))
-                    .corner_radius(6)
-                    .min_size(Vec2::new(0.0, 28.0));
-                if ui
-                    .add(demo)
-                    .on_hover_text("Load the bundled demo trace")
-                    .clicked()
-                {
-                    match bundled_demo() {
-                        Some(p) => self.open_file(p),
-                        None => self.open_guided_demo(),
-                    }
-                }
-            });
-        });
+        use crate::notebook_dialog::{adv, btn_w, label_h, qbtn_at, qprimary_at, reg, semi, text_at};
+        let (tk, px) = (self.tokens(), self.ui_font_px());
+        let page = ui.available_rect_before_wrap();
+        ui.allocate_rect(page, Sense::hover());
+        let recent: Vec<Recent> = serde_json::from_str(&self.rc.get("files", "recent_json")).unwrap_or_default();
+        let (btn, row) = (control_h(px) + 4.0, row_h(px) + 4.0);
+        let shown = recent.len().min(6).min(((page.height() - 300.0) / row).max(0.0) as usize);
+        let list_h = if shown > 0 { 28.0 + label_h(ui, px) + 8.0 + shown as f32 * row } else { 0.0 };
+        let title_px = (px * 1.7).round();
+        let h = 64.0 + 18.0 + label_h(ui, title_px) + 8.0 + label_h(ui, px) + 22.0 + btn + list_h;
+        let w = 460.0_f32.min(page.width() - 32.0);
+        let mut y = (page.top() + (page.height() - h) * 0.42).max(page.top() + 16.0).round();
+        let left = (page.center().x - w / 2.0).round();
+        let mut line = |h: f32, gap: f32| {
+            let r = Rect::from_min_size(Pos2::new(left, y), Vec2::new(w, h));
+            y += h + gap;
+            r
+        };
+        let center = |ui: &Ui, r: Rect, s: &str, f: FontId, c: Color32| {
+            crate::compare_dialog::qt_text(ui, ui.painter(), r.center().x, r, Align::Center, s, f, c);
+        };
+        let icon = line(64.0, 18.0);
+        crate::help_dialogs::app_icon(ui, Rect::from_center_size(icon.center(), Vec2::splat(64.0)));
+        let r = line(label_h(ui, title_px), 8.0);
+        center(ui, r, "BTF Trace Viewer", semi(title_px), tk.fg);
+        let r = line(label_h(ui, px), 22.0);
+        center(ui, r, "Open a BTF trace to begin, or drop one here.", reg(px), tk.fg_dim);
+        let r = line(btn, 28.0);
+        let (open_w, demo_w) = ((adv(ui, "Open…", &semi(px)).ceil() + 34.0).max(110.0), btn_w(ui, px, "Load bundled demo") + 8.0);
+        let first = Rect::from_min_size(Pos2::new((r.center().x - (open_w + demo_w + 10.0) / 2.0).round(), r.top()), Vec2::new(open_w, btn));
+        let second = Rect::from_min_size(Pos2::new(first.right() + 10.0, r.top()), Vec2::new(demo_w, btn));
+        let id = ui.scope_id();
+        if qprimary_at(ui, &tk, px, first, "Open…", true, id.with("welcome_open")).on_hover_text("Open a BTF trace, demo pack, or workspace").clicked() {
+            self.open_dialog();
+        }
+        if qbtn_at(ui, &tk, px, second, "Load bundled demo", true, id.with("welcome_demo")).on_hover_text("Load the bundled demo trace").clicked() {
+            match bundled_demo() {
+                Some(p) => self.open_file(p),
+                None => self.open_guided_demo(),
+            }
+        }
+        if shown == 0 {
+            return;
+        }
+        let r = line(label_h(ui, px), 8.0);
+        text_at(ui, r, "Recent", semi(px), tk.fg_dim);
+        for (i, item) in recent.iter().take(shown).enumerate() {
+            let r = line(row, 0.0);
+            let resp = ui.interact(r, id.with(("welcome_recent", i)), Sense::click());
+            let r = r.expand2(Vec2::new(10.0, 0.0));
+            if resp.hovered() {
+                ui.painter().rect_filled(r, R_MD, tk.hover);
+            }
+            ic("open", icons::IC_OPEN, tk.icon_tint, 16.0).paint_at(ui, Rect::from_center_size(Pos2::new(r.left() + 18.0, r.center().y), Vec2::splat(16.0)));
+            let text = r.with_min_x(r.left() + 36.0).with_max_x(r.right() - 10.0);
+            let label = crate::compare_dialog::elide_f(ui, &recent_label(item), reg(px), text.width());
+            text_at(ui, text, &label, reg(px), tk.fg);
+            if resp.on_hover_text(&item.path).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                self.open_file(item.path.clone());
+            }
+        }
     }
 
     fn skeleton(&self, ui: &mut Ui) {
         let rect = ui.available_rect_before_wrap();
         let p = ui.painter_at(rect);
-        let (fill, track, seg) = if self.dark {
-            (
-                hex(0x1E1E1E),
-                rgba(255, 255, 255, 16),
-                rgba(120, 160, 220, 46),
-            )
-        } else {
-            (hex(0xFFFFFF), rgba(0, 0, 0, 14), rgba(0, 90, 160, 32))
-        };
+        let tk = self.tokens();
+        let (fill, track, seg) = (tk.c_row_even, with_alpha(tk.fg, 15), with_alpha(tk.accent, 46));
         p.rect_filled(rect, 0.0, fill);
         let (x0, y0, w, h) = (rect.left(), rect.top(), rect.width(), rect.height());
         p.rect_filled(
@@ -2020,16 +1992,22 @@ impl BtfApp {
             }
             return;
         }
+        if matches!(self.dialog, Dialog::Theme) {
+            if crate::theme_editor::show(self, ctx) {
+                self.dialog = if self.settings_ui.is_some() { Dialog::Settings } else { Dialog::None };
+            }
+            return;
+        }
         let mut open = true;
         let mut close = false;
         match &mut self.dialog {
             Dialog::None => return,
             Dialog::Health => {
                 let r = self.trace_health().clone();
-                open = crate::health_dialog::show(ctx, &r, &self.tokens(), self.ui_font_pt());
+                open = crate::health_dialog::show(ctx, &r, &self.tokens(), self.ui_font_px());
             }
-            Dialog::About => open = crate::help_dialogs::about(ctx, &tokens(self.dark), self.ui_font_pt),
-            Dialog::Shortcuts => match crate::help_dialogs::shortcuts(ctx, &tokens(self.dark), (11.0 * self.ui_font_pt / 8.0).round()) {
+            Dialog::About => open = crate::help_dialogs::about(ctx, &tokens(self.dark), self.ui_font_px()),
+            Dialog::Shortcuts => match crate::help_dialogs::shortcuts(ctx, &tokens(self.dark), self.ui_font_px()) {
                 crate::help_dialogs::Shortcuts::Open => {}
                 crate::help_dialogs::Shortcuts::Closed => close = true,
                 crate::help_dialogs::Shortcuts::Reference => {
@@ -2039,11 +2017,15 @@ impl BtfApp {
             },
             Dialog::JumpToTime(text) => {
                 let mut go: Option<String> = None;
-                crate::win::dialog(ctx, egui::Id::unique("jump_dialog"), "Jump to Time", &mut open, 320.0, None, |ui| {
+                crate::win::dialog(ctx, egui::Id::unique("jump_dialog"), "Jump to Time", &mut open, 360.0, None, |ui| {
+                        use crate::notebook_dialog::line_edit_at;
+                        let px = crate::fonts::px(ui);
                         ui.label("Time (e.g. 1.5 ms, 1500 us, 1500000):");
-                        let r = ui.add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY));
+                        let (field, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), control_h(px)), Sense::hover());
+                        let tk = tokens(ui.visuals().dark_mode);
+                        let r = line_edit_at(ui, &tk, field, text, ui.scope_id().with("time"), "", px);
                         r.request_focus();
-                        if ui.button("Go").clicked()
+                        if crate::win::buttons(ui, &[], "Go").is_some()
                             || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
                         {
                             go = Some(text.clone());
@@ -2062,7 +2044,7 @@ impl BtfApp {
                     }
                 }
             }
-            Dialog::Settings => unreachable!(),
+            Dialog::Settings | Dialog::Theme => unreachable!(),
             Dialog::Info(title, msg) => {
                 let (t, m) = (title.clone(), msg.clone());
                 crate::win::dialog(ctx, egui::Id::unique(("info_dialog", &t)), &t, &mut open, 420.0, None, |ui| {
@@ -2070,7 +2052,7 @@ impl BtfApp {
                             ui.label(m);
                             ui.add_space(4.0);
                         });
-                        if ui.button("OK").clicked() {
+                        if crate::win::buttons(ui, &[], "OK").is_some() {
                             close = true;
                         }
                     });
@@ -2082,17 +2064,31 @@ impl BtfApp {
     }
 }
 
+/// The strip between two parts of a window that can be dragged: a thin line
+/// with a short grip in the middle.
+pub(crate) fn splitter(p: &egui::Painter, tk: &Tokens, r: Rect, hot: bool) {
+    let across = r.width() > r.height();
+    let line = Rect::from_center_size(r.center(), if across { Vec2::new(r.width(), 1.0) } else { Vec2::new(1.0, r.height()) });
+    p.rect_filled(r, 0.0, tk.win_bg);
+    p.rect_filled(line, 0.0, if hot { tk.accent } else { tk.sep });
+    let grip = Rect::from_center_size(r.center(), if across { Vec2::new(36.0, 3.0) } else { Vec2::new(3.0, 36.0) });
+    p.rect_filled(grip, 1.5, if hot { tk.accent } else { tk.sb_handle });
+}
+
 fn sc_text(ui: &Ui, m: Modifiers, k: Key) -> String {
     ui.ctx().format_shortcut(&KeyboardShortcut::new(m, k))
 }
 
-fn pill(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, border: Color32) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new(text).color(fg))
-            .fill(bg)
-            .stroke(Stroke::new(1.0, border))
-            .corner_radius(CornerRadius::same(6)),
-    )
+/// A round button in a wash of `c`.
+fn pill(ui: &mut Ui, tk: &Tokens, text: &str, c: Color32) -> egui::Response {
+    let px = crate::fonts::px(ui);
+    let f = crate::fonts::semibold((px * 0.92).round());
+    let h = control_h(px) - 6.0;
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(crate::notebook_dialog::adv(ui, text, &f).ceil() + 22.0, h), Sense::click());
+    let fill = if resp.hovered() { tk.wash_border(c) } else { tk.wash(c) };
+    ui.painter().rect(r, h / 2.0, fill, Stroke::new(1.0, tk.wash_border(c)), StrokeKind::Inside);
+    crate::compare_dialog::qt_text(ui, ui.painter(), r.center().x, r, Align::Center, text, f, readable_on(fill, c, 4.5));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn bundled_demo() -> Option<String> {
@@ -2288,39 +2284,50 @@ impl eframe::App for BtfApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
         }
+        crate::themes::note_system_theme(&ctx);
+        crate::themes::settle_title_bar(&ctx);
+        self.fit_first_window(&ctx);
+        if self.mode == Mode::System && self.theme_editor.is_none() && crate::themes::desktop_is_dark(&ctx).is_some_and(|d| d != self.dark) {
+            self.apply_theme(&ctx);
+        }
         let tk = self.tokens();
 
         // The heights of the toolbar and the status bar.
         let bar_h = {
             let px = self.ui_font_px();
-            ((crate::notebook_dialog::label_h(root, px) + 9.0).max(27.0), (0.8 * px + 28.2).round())
+            (control_h(px) + 10.0, control_h(px))
         };
         egui::Panel::top("menubar")
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(tk.mid)
-                    .inner_margin(egui::Margin::symmetric(4, 2)),
+                    .fill(tk.bar)
+                    .inner_margin(egui::Margin { left: 6, right: 6, top: 4, bottom: 0 }),
             )
             .show(root, |ui| self.menu_bar(ui));
         egui::Panel::top("toolbar")
             .frame(
                 egui::Frame::new()
-                    .fill(tk.mid),
+                    .fill(tk.bar)
+                    .inner_margin(egui::Margin::symmetric(8, 0)),
             )
             .show_separator_line(false)
             .exact_size(bar_h.0)
-            .show(root, |ui| self.toolbar(ui));
+            .show(root, |ui| {
+                let line = ui.max_rect().expand2(Vec2::new(8.0, 0.0));
+                ui.painter().with_clip_rect(line).rect_filled(line.with_min_y(line.bottom() - 1.0), 0.0, tk.sep);
+                self.toolbar(ui)
+            });
         egui::Panel::bottom("statusbar")
             .frame(
                 egui::Frame::new()
-                    .fill(tk.win_bg)
-                    .inner_margin(egui::Margin { left: 2, right: 11, top: 0, bottom: 0 }),
+                    .fill(tk.bar)
+                    .inner_margin(egui::Margin { left: 4, right: 12, top: 0, bottom: 0 }),
             )
             .show_separator_line(false)
             .exact_size(bar_h.1)
             .show(root, |ui| {
-                let line = ui.max_rect().expand2(Vec2::new(11.0, 0.0));
+                let line = ui.max_rect().expand2(Vec2::new(12.0, 0.0));
                 ui.painter().with_clip_rect(line).rect_filled(line.with_max_y(line.top() + 1.0), 0.0, tk.sep);
                 self.status_bar(ui)
             });
@@ -2340,7 +2347,7 @@ impl eframe::App for BtfApp {
                 }
             }
             egui::Panel::right("icon_rail")
-                .frame(egui::Frame::new().fill(tk.mid))
+                .frame(egui::Frame::new().fill(tk.bar))
                 .show_separator_line(false)
                 .exact_size(ICON_RAIL_W)
                 .resizable(false)
@@ -2365,21 +2372,21 @@ impl eframe::App for BtfApp {
                         // Narrow content does not narrow the panel.
                         ui.set_min_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        let line = crate::notebook_dialog::label_h(ui, self.ui_font_px());
-                        // The report button makes it higher.
-                        let head_h = 12.0 + if self.report_expand_allowed() { line.max(30.0) } else { line };
-                        let (head, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), head_h), Sense::hover());
-                        ui.painter().rect_filled(head, 0.0, tk.win_base);
+                        let px = self.ui_font_px();
+                        let (head, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), control_h(px) + 14.0), Sense::hover());
                         ui.painter().rect_filled(head.with_min_y(head.bottom() - 1.0), 0.0, tk.sep);
-                        let inner = Rect::from_min_max(head.min + Vec2::new(10.0, 6.0), head.max - Vec2::new(10.0, 6.0));
+                        let inner = head.shrink2(Vec2::new(14.0, 4.0));
                         let mut row = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::right_to_left(Align::Center)));
+                        let title = crate::fonts::semibold((px * 1.1).round());
                         if self.report_expand_allowed() {
-                            self.report_expand_button(&mut row, &tk);
+                            let room = inner.width() - crate::notebook_dialog::adv(ui, self.right_tab.title(), &title) - 10.0;
+                            self.report_expand_button(&mut row, &tk, room);
                         }
-                        crate::notebook_dialog::text_at(ui, inner, self.right_tab.title(), crate::fonts::semibold(self.ui_font_px()), tk.fg);
-                        // The page has a line around it.
-                        let page = ui.available_rect_before_wrap();
-                        ui.painter().rect_stroke(page.shrink(0.5), 0.0, Stroke::new(1.0, tk.sep), egui::StrokeKind::Middle);
+                        let left = (inner.width() - row.min_rect().width() - 6.0).max(1.0);
+                        let name = crate::compare_dialog::elide_f(ui, self.right_tab.title(), title.clone(), left);
+                        crate::notebook_dialog::text_at(ui, inner, &name, title, tk.fg);
+                        let edge = head.with_max_y(ui.max_rect().bottom()).with_max_x(head.left() + 1.0);
+                        ui.painter().rect_filled(edge, 0.0, tk.sep);
                         ui.reset_style();
                         panels::right_panel(ui, self);
                     });
@@ -2391,7 +2398,7 @@ impl eframe::App for BtfApp {
         self.context_strip(root);
         if !self.focus_mode {
             egui::Panel::left("activity_rail")
-                .frame(egui::Frame::new().fill(tk.mid))
+                .frame(egui::Frame::new().fill(tk.bar))
                 .show_separator_line(false)
                 .exact_size(ACTIVITY_RAIL_W)
                 .resizable(false)
@@ -2414,12 +2421,15 @@ impl eframe::App for BtfApp {
                 }
                 if !self.focus_mode {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    let row = ui.available_rect_before_wrap();
-                    ui.painter().rect_filled(row.with_max_y(row.top() + TAB_H), 0.0, tk.mid);
                     self.tab_bar(ui);
+                    if self.tabs.is_empty() {
+                        // The last one has just been closed there.
+                        ui.ctx().request_repaint();
+                        return;
+                    }
                 }
                 self.refresh_incident_marks(ui.ctx());
-                let (avail, pane) = if self.focus_mode { [ui.available_rect_before_wrap(); 2].into() } else { timeline_frame(ui, &tk) };
+                let avail = ui.available_rect_before_wrap();
                 let mut cfg = self.cfg.clone();
                 if self.export.svg_req.is_none() {
                     cfg.hair = 1.0 / ui.ctx().pixels_per_point();
@@ -2442,18 +2452,12 @@ impl eframe::App for BtfApp {
                 } else {
                     0.0
                 };
-                let handle_h = if show_cpu { 6.0 } else { 0.0 };
+                let handle_h = if show_cpu { 7.0 } else { 0.0 };
                 let tl_rect = Rect::from_min_max(
                     avail.min,
-                    Pos2::new(avail.right(), if show_cpu { pane.bottom() - cpu_h - handle_h } else { avail.bottom() }),
+                    Pos2::new(avail.right(), if show_cpu { avail.bottom() - cpu_h - handle_h } else { avail.bottom() }),
                 );
                 cfg.vbar_to = (show_cpu && !tab.doc.vertical).then_some(avail.bottom() - VSCROLL_W);
-                if cfg.vbar_to.is_some() {
-                    // The corner under the scroll bar.
-                    let corner = Rect::from_min_max(avail.max - Vec2::splat(VSCROLL_W), avail.max);
-                    let line = if tk.dark { hex(0x171717) } else { tk.sep };
-                    ui.painter().rect_stroke(corner.shrink(0.5), 0.0, Stroke::new(1.0, line), egui::StrokeKind::Middle);
-                }
                 let shape0 = ui.ctx().graphics(|g| g.get(ui.layer_id()).map_or(0, |l| l.all_entries().len()));
                 let actions = timeline::show(
                     ui,
@@ -2471,19 +2475,11 @@ impl eframe::App for BtfApp {
                 let mut new_cpu_h = None;
                 if show_cpu {
                     let hr = Rect::from_min_max(
-                        Pos2::new(pane.left(), tl_rect.bottom()),
+                        Pos2::new(avail.left(), tl_rect.bottom()),
                         Pos2::new(avail.right() - doc_vscroll(), tl_rect.bottom() + handle_h),
                     );
                     let hresp = ui.interact(hr, ui.scope_id().with("cpu_handle"), Sense::drag());
-                    ui.painter().rect_filled(
-                        hr,
-                        0.0,
-                        if hresp.hovered() || hresp.dragged() {
-                            tk.accent
-                        } else {
-                            tk.sep
-                        },
-                    );
+                    splitter(ui.painter(), &tk, hr, hresp.hovered() || hresp.dragged());
                     if hresp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
                     }
@@ -2492,12 +2488,14 @@ impl eframe::App for BtfApp {
                     }
                     let cr = Rect::from_min_max(
                         Pos2::new(avail.left(), hr.bottom()),
-                        Pos2::new(avail.right() - doc_vscroll(), pane.bottom()),
+                        Pos2::new(avail.right() - doc_vscroll(), avail.bottom()),
                     );
-                    ui.painter().rect_filled(Rect::from_min_max(Pos2::new(pane.left(), cr.top()), cr.max), 0.0, tk.win_bg);
+                    ui.painter().rect_filled(Rect::from_min_max(Pos2::new(avail.left(), cr.top()), cr.max), 0.0, tk.win_bg);
                     let plot_right = tl_rect.left() + tab.doc.screen_size().x;
                     cpuload::show(ui, &mut tab.doc, &tk, &cfg, cr, plot_right);
                     self.cpu_capture = Some(cr);
+                } else {
+                    tab.doc.load_rect = Rect::NOTHING;
                 }
                 if new_cpu_h.is_some() {
                     self.cpu_pane_h = new_cpu_h;
@@ -2528,6 +2526,7 @@ impl eframe::App for BtfApp {
                                 d.cursors.clear();
                                 d.bookmarks.clear();
                                 d.annotations.clear();
+                                d.measurements.clear();
                             }
                         }
                         TlAction::ClearBookmarks => {
@@ -2540,6 +2539,11 @@ impl eframe::App for BtfApp {
                             if let Some(d) = self.doc_mut() {
                                 d.push_undo();
                                 d.annotations.clear();
+                            }
+                        }
+                        TlAction::ClearMeasurements => {
+                            if let Some(d) = self.doc_mut() {
+                                d.clear_measurements();
                             }
                         }
                     }
@@ -3119,9 +3123,6 @@ impl BtfApp {
         if var("SHORTCUTS").is_some() {
             se.shortcuts_open = true;
         }
-        if var("MENU").is_some() {
-            se.test_menu = true;
-        }
         if let Some(m) = var("TOAST") {
             se.show_toast(ctx, &m);
         }
@@ -3167,7 +3168,7 @@ impl BtfApp {
         }
         if let Some(mut se) = self.snap.take() {
             let tk = self.tokens();
-            let inp = crate::snapshot_editor::SnapInput { tk: &tk, base: self.ui_font_px(), ui_pt: self.ui_font_pt };
+            let inp = crate::snapshot_editor::SnapInput { tk: &tk, base: self.ui_font_px() };
             se.show(ctx, &inp);
             if se.open {
                 self.snap = Some(se);
@@ -3232,8 +3233,8 @@ impl BtfApp {
                 Ok("ai") => self.right_tab = RightTab::Ai,
                 _ => {}
             }
-            // BTF_VIEWER_TEST_SNAPSHOT=img.png [+ _FIT / _SIZE / _OPS / _MENU /
-            // _TOAST] — open the Snapshot Editor on an image and replay ops
+            // BTF_VIEWER_TEST_SNAPSHOT=img.png [+ _FIT / _SIZE / _OPS / _TOAST /
+            // _SHORTCUTS] — open the Snapshot Editor on an image and replay ops
             // (tools/snapshot_render.py renders the same state in Python).
             if let Ok(v) = std::env::var("BTF_VIEWER_TEST_SNAPSHOT") {
                 self.test_snapshot(ctx, &v);

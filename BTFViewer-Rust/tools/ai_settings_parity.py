@@ -3,7 +3,7 @@
 ``btf_core::ai::settings_page``. Also checks ``parse_ai_settings_json`` on
 every examples/ai file plus a synthetic corpus.
 
-    python3 tools/ai_settings_parity.py [--rs target/release/btf-ai-settings-dump]
+    python3 tools/ai_settings_parity.py [--rs target/tools/btf-ai-settings-dump]
 
 Real ``*_API_KEY`` env vars are removed; fake test values are set for the
 env-source branches. No network.
@@ -83,8 +83,7 @@ for _f in sorted(glob.glob(os.path.join(EXAMPLES, "*.json"))):
 
 def py_snap(d):
     d._update_ai_auth_ui()
-    ss = d._ollama_test_status.styleSheet()
-    kind = "ok" if "#1e8449" in ss else ("error" if "#c0392b" in ss else "info")
+    kind = {"ok": "ok", "err": "error"}.get(d._ollama_test_status.property("tone"), "info")
     combo = d._ai_model_combo
     return {
         "active": d._ai_active_preset, "url": d._ai_url_edit.text(), "model": d._ai_model_text(),
@@ -98,7 +97,7 @@ def py_snap(d):
         "models": [combo.itemText(i) for i in range(combo.count())],
         "placeholders": [d._ai_url_edit.placeholderText(), combo.lineEdit().placeholderText()],
         "auth": {
-            "show_cred": not d._ai_cred_wrap.isHidden(), "cred_label": d._ai_cred_label.text(),
+            "show_cred": not d._ai_cred_wrap.isHidden(), "cred_label": d._ai_cred_label.text() + ":",
             "signin_visible": not d._ai_signin_btn.isHidden(), "signin_label": d._ai_signin_btn.text(),
             "logout_visible": not d._ai_logout_btn.isHidden(), "env_btn_visible": not d._ai_env_btn.isHidden(),
             "status": d._ai_auth_status.text(), "key_placeholder": d._ai_api_key_edit.placeholderText(),
@@ -118,7 +117,7 @@ def open_dialog(cfg, enabled):
         acfg["response_language"] = A.DEFAULT_AI_RESPONSE_LANGUAGE
     return S._SettingsDialog(
         None, font_size=12, ui_font_size=13, max_cursors=4, show_sti=True, show_grid=True,
-        show_legend=True, show_stats=True, show_marks=True, show_hover_highlight=True, zoom_unit="us",
+        show_legend=True, show_stats=True, show_marks=True, show_hover_highlight=True,
         label_width=160, row_height=24, row_gap=4, sti_row_h=24, sti_waveform_h=40, sti_line_style="step",
         timescale_per_px_default=1.0, is_dark=True,
         ai_enabled=enabled, ai_preset=acfg["preset"],
@@ -233,7 +232,7 @@ def run_python():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--rs", default=os.path.join(HERE, "..", "target", "release", "btf-ai-settings-dump"))
+    ap.add_argument("--rs", default=os.path.join(HERE, "..", "target", "tools", "btf-ai-settings-dump"))
     args = ap.parse_args()
     py = run_python()
     with tempfile.TemporaryDirectory() as td:

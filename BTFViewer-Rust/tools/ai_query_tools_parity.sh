@@ -16,10 +16,10 @@ set -u
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 TD="${TRACEDATA:-$HERE/../tracedata}"
 OUT="${AI_QUERY_TOOLS_PARITY_OUT:-$(mktemp -d "${TMPDIR:-/tmp}/btf-ai-query-tools-parity.XXXXXX")}"
-PROFILE="${PROFILE:-release}"
+PROFILE="${PROFILE:-tools}"
 mkdir -p "$OUT"
-flag=--release; [ "$PROFILE" = debug ] && flag=
-[ -n "${SKIP_BUILD:-}" ] || cargo build $flag --offline -q -p btf-core --bin btf-ai-query-tools-dump --manifest-path "$HERE/Cargo.toml" || exit 1
+flag="--profile $PROFILE"; [ "$PROFILE" = debug ] && flag=
+[ -n "${SKIP_BUILD:-}" ] || cargo build $flag --offline -q -p btf-core --features parity-tools --bin btf-ai-query-tools-dump --manifest-path "$HERE/Cargo.toml" || exit 1
 RS="$HERE/target/$PROFILE/btf-ai-query-tools-dump"
 if [ $# -gt 0 ]; then TRACES=("$@"); else
   TRACES=(); for f in "$TD"/*.btf "$TD"/*.btf.gz "$TD"/*.zip; do [ -f "$f" ] && TRACES+=("$f"); done

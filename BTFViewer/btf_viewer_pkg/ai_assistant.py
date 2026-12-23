@@ -22,10 +22,15 @@ import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from ._imports import *  # noqa: F403,F401
-from .config import UI_FONT_SIZE, _application_ui_font, _svg_icon, rasterize_svg_pixmap
-from .config import _ui_px
+from .config import (
+    UI_FONT_SIZE, UI_RADIUS_LG, UI_RADIUS_MD, UI_RADIUS_SM, UI_TEXT_MIN_PX,
+    _application_ui_font, _ctrl_h, _glyph_icon, _qss_pad, _row_h, _svg_icon,
+    _ui_font_px, _ui_px, rasterize_svg_pixmap,
+)
 from .empty_state import empty_state_message
-from .ui_theme import status_cue_text, ui_theme_tokens
+from .ui_theme import (
+    readable_on, skin_tokens, status_cue_text, ui_theme_tokens, wash, wash_border,
+)
 from .ai_mermaid import (
     _link_row_html,
     decode_mermaid_zoom_token,
@@ -293,8 +298,7 @@ class _MermaidZoomDialog(QDialog):
         hint = QLabel(
             "Scroll to zoom. Click a task/core in the figure or a name below."
         )
-        hint_fg = "#8b98a8" if self._is_dark else "#555555"
-        hint.setStyleSheet(f"color:{hint_fg};font-size:{_ui_px(11)};")
+        hint.setProperty("tone", "dim")
         hint.setWordWrap(True)
         lay.addWidget(hint)
         self._scroll = QScrollArea()
@@ -314,7 +318,7 @@ class _MermaidZoomDialog(QDialog):
             links.setOpenExternalLinks(False)
             links.setOpenLinks(False)
             links.setMaximumHeight(80)
-            link_fg = "#5b9bd5" if self._is_dark else "#0066CC"
+            link_fg = str(ui_theme_tokens(self._is_dark)["accent_ui"])
             links.setHtml(
                 f"<html><head><style>a{{color:{link_fg};}}</style></head>"
                 f"<body style=\"background:{pal['bg']};color:{pal['node_text']};\">"
@@ -1047,7 +1051,6 @@ DEFAULT_AI_PRESET = AI_PRESET_OLLAMA
 DEFAULT_AI_BASE_URL = "http://localhost:11434/v1"
 DEFAULT_AI_MODEL = "qwen3.5:9b"
 # Composer icons (16x16). Keep in sync with AiAssistantPanel.vue.
-AI_SEND_ICON_PATH = "M8 2.5l4.5 5H9.25v6.5h-2.5V7.5H3.5L8 2.5z"
 AI_STOP_ICON_PATH = "M5 5h6v6H5z"
 # Keep in sync with web/src/utils/aiClient.js (ms equivalents).
 AI_CHAT_TIMEOUT_S = 120.0
@@ -3043,24 +3046,57 @@ def _ai_message_body_html(
     return linked.replace("\n", "<br>")
 
 
+def _chat_colors(markup: str, is_dark: bool) -> str:
+    """The body of a chat message in the colors of the app.
+
+    ``_ai_message_body_html`` writes the markup that saved pages have too, with
+    the colors of those pages; only the tags are changed here, never the text.
+    """
+    c = skin_tokens(is_dark)
+    line, fg, dim, view, alt = (
+        c["sep"], c["text"], c["fg_dim"], c["win_base"], c["view_alt"])
+    if is_dark:
+        colors = (
+            ('bgcolor="#1a2230"', f'bgcolor="{alt}"'), ("#3a4658", line),
+            ("#2f3848", line), ("#243044", alt), ("#161c28", view),
+            ("#1a2230", view), ("#e8eef6", fg), ("#dbe2ea", fg),
+            ("#c5d0dc", fg), ("#a8b4c4", dim))
+    else:
+        colors = (
+            ('bgcolor="#ffffff"', f'bgcolor="{alt}"'), ("#DDDDDD", line),
+            ("#c5ced9", line), ("#d9e0ea", line), ("#E8EEF4", alt),
+            ("#f4f6f9", view), ("#FFFFFF", view), ("#1E1E1E", fg),
+            ("#333333", fg), ("#555555", dim))
+
+    def _tag(m: "re.Match") -> str:
+        tag = m.group(0)
+        if tag.startswith(("<th", "<td")):
+            # Cells of a table get a line below, not a box.
+            tag = tag.replace("border:1px solid", "border-bottom:1px solid", 1) \
+                if "padding:4px 8px;background:" in tag else tag
+        for old, new in colors:
+            tag = tag.replace(old, new)
+        return tag
+
+    markup = re.sub(r"<(?:td|th|a|table|p|span|div)\b[^>]*>", _tag, markup)
+    # Qt gives a block of code no room at its edges.
+    return re.sub(
+        r"<pre\b.*?</pre>",
+        lambda m: (
+            '<table width="100%" cellspacing="0" cellpadding="0" class="ai-code">'
+            f'<tr><td bgcolor="{alt}" style="border:1px solid {line};padding:8px 10px;">'
+            f"{m.group(0)}</td></tr></table>"),
+        markup, flags=re.S)
+
+
 # QTextBrowser CSS is limited; keep selectors simple (no descendant chains).
 def _ai_log_style(is_dark: bool = True) -> str:
-    if is_dark:
-        pre_bg, pre_bd, quote, hr, link = (
-            "#1a2230", "#3a4658", "#a8b4c4", "#3a4658", "#5b9bd5")
-        user, asst, tool = "#6ea8e0", "#6fbf9a", "#e6d48a"
-        evidence = "#8a96a8"
-    else:
-        pre_bg, pre_bd, quote, hr, link = (
-            "#FFFFFF", "#DDDDDD", "#555555", "#DDDDDD", "#0066CC")
-        user, asst, tool = "#0066CC", "#2e7d57", "#6b5508"
-        evidence = "#5a6a7c"
-    # Prefer a Hangul-capable face so Korean replies are not tofu (Linux/WSL).
-    try:
-        from .timeline_util import _get_sans_font_family
-        fam = str(_get_sans_font_family() or "Arial").replace("'", "")
-    except Exception:
-        fam = "Arial"
+    c = skin_tokens(is_dark)
+    view, link = c["win_base"], c["accent_ui"]
+    user, asst, tool, evidence = (
+        readable_on(view, color, 4.5)
+        for color in (link, c["success"], c["text"], c["fg_dim"]))
+    fam = _application_ui_font().family().replace("'", "")
     # Font sizes use CSS keyword scales (small … large), NOT px. QTextBrowser
     # resolves keywords against the widget's current base font, so Ctrl+Wheel
     # zoom and the Settings UI-font size scale the whole reply — inline `code`
@@ -3073,14 +3109,15 @@ def _ai_log_style(is_dark: bool = True) -> str:
         "p{margin:4px 0;}"
         "ul,ol{margin:4px 0 4px 20px;padding:0;}"
         "li{margin:2px 0;}"
-        f"pre{{background:{pre_bg};border:1px solid {pre_bd};border-radius:4px;"
-        "padding:8px;margin:6px 0;white-space:pre-wrap;}"
+        "table.ai-code{margin:6px 0;table-layout:fixed;}"
+        "pre{margin:0;white-space:pre-wrap;}"
         "code{font-family:Menlo,Consolas,Monaco,'Courier New',monospace;font-size:small;}"
-        "p code,li code{background:rgba(127,127,127,0.18);padding:1px 4px;border-radius:3px;}"
-        f"blockquote{{margin:6px 0;padding:4px 10px;border-left:3px solid {link};"
-        f"color:{quote};}}"
+        "p code,li code{background:rgba(127,127,127,0.18);padding:1px 4px;}"
+        f"blockquote{{margin:6px 0;padding:4px 10px;border-left:3px solid {c['sep']};"
+        f"color:{c['fg_dim']};}}"
         # Qt draws the line in the background color, whatever the border says.
-        f"hr{{border:none;border-top:1px solid {hr};background-color:{hr};margin:8px 0;}}"
+        f"hr{{border:none;border-top:1px solid {c['sep']};background-color:{c['sep']};margin:8px 0;}}"
+        "p.ai-turn-sep{margin:0;font-size:small;}"
         f"a{{color:{link};}}"
         "a.ai-fold-toggle{text-decoration:none;font-weight:600;}"
         "a.ai-fold-toggle-l1{font-size:medium;}"
@@ -3094,13 +3131,12 @@ def _ai_log_style(is_dark: bool = True) -> str:
         f".ai-role-assistant{{color:{asst};}}"
         f".ai-tool-card{{color:{tool};}}"
         # Qt takes the percentage of the page, not of the box around it.
-        "img.ai-mermaid-img{max-width:90%;height:auto;border-radius:4px;}"
+        "img.ai-mermaid-img{max-width:90%;height:auto;}"
         "a.ai-mermaid-zoom,.ai-mermaid-zoom{cursor:zoom-in;text-decoration:none;}"
         ".ai-evidence-score{font-family:Menlo,Consolas,Monaco,'Courier New',monospace;}"
     )
 
 
-_AI_LOG_STYLE = _ai_log_style(True)
 
 
 def ai_entry_role(entry: Any) -> str:
@@ -3191,17 +3227,18 @@ def _tool_params_text(args: Any) -> str:
 
 
 def _tool_card_box(body: str, *, light: bool, page: bool, pad: int = 8) -> str:
-    """The yellow card around tool calls. *page*: for an exported page."""
+    """The card around tool calls. *page*: for an exported page."""
     if page:
         return (
             '<div class="ai-tool-card" style="margin-top:8px;padding:8px 10px;'
             'border-left:3px solid #c9a227;background:#fff8e8;color:#6b5508;">'
             f"{body}</div>"
         )
+    c = skin_tokens(not light)
     return (
         '<table width="100%" cellspacing="0" cellpadding="0">'
-        f'<tr><td bgcolor="{"#fff8e8" if light else "#2a2418"}" class="ai-tool-card" '
-        f'style="border-left:3px solid #c9a227;padding:{pad}px 10px;">'
+        f'<tr><td bgcolor="{c["control"]}" class="ai-tool-card" '
+        f'style="border:1px solid {c["sep"]};padding:{pad}px 12px;">'
         f"{body}</td></tr></table>"
     )
 
@@ -3215,8 +3252,8 @@ def _tool_fold_html(summary: str, fold_id: str, rows: str, *, opened: Set[str], 
             f"</summary>{rows}</details>"
         )
     is_open = fold_id in opened
-    head = _ai_fold_toggle_html(
-        html.escape(summary), fold_id, expanded=is_open, is_dark=not light)
+    head = _chat_colors(_ai_fold_toggle_html(
+        html.escape(summary), fold_id, expanded=is_open, is_dark=not light), not light)
     return head + rows if is_open else head
 
 
@@ -3237,7 +3274,7 @@ def _tool_usage_summary_fold_html(
         return ""
     fold_id = _ev_fold_id(summary, "toolusage:" + summary)
     opened = open_folds if isinstance(open_folds, set) else set()
-    st_color = "#6b7280" if not is_dark else "#8b98a8"
+    st_color = str(ui_theme_tokens(is_dark)["fg_dim"])
     rows: List[str] = []
     for g in groups:
         tag = (
@@ -3444,28 +3481,19 @@ def _format_ai_log_html(
     ``embed_ev_toggle`` is False for the live chat log: Expand/Collapse is a
     viewport-fixed QToolButton so wide Expand-all tables cannot push it aside.
     Tool cards are a following row (Web: sibling ``.ai-tool-card``), not nested
-    in the assistant bubble.
+    in the answer.
     """
     is_user = role == "user"
     role_label = ai_role_label(role, response_language)
     role_cls = "ai-role-user" if is_user else (
         "ai-role-evidence" if role == "evidence" else "ai-role-assistant")
     # bgcolor is more reliable in QTextBrowser than CSS background on divs.
-    if is_dark:
-        bg = "#1e3348" if is_user else (
-            "#1f2430" if role == "evidence" else "#1a2620")
-        fg = "#e8eef7" if is_user else (
-            "#c5d0dc" if role == "evidence" else "#d5e4f7")
-    else:
-        bg = "#e8f1fa" if is_user else (
-            "#eef0f3" if role == "evidence" else "#e8f6ee")
-        fg = "#1E1E1E"
-    bar = "#5b9bd5" if is_user else (
-        "#8a96a8" if role == "evidence" else "#3d9a72")
+    c = skin_tokens(is_dark)
+    fg = c["text"]
     opened = open_folds if isinstance(open_folds, set) else set()
     if role == "evidence":
         # Explicit color: QTextBrowser often ignores color:inherit on nested <td>.
-        ev_color = "#8a96a8" if is_dark else "#5a6a7c"
+        ev_color = c["fg_dim"]
         # Leave room on the right for the viewport-fixed Expand/Collapse button.
         pad_right = "40px" if not embed_ev_toggle else "0"
         title_html = (
@@ -3493,9 +3521,9 @@ def _format_ai_log_html(
     body = ""
     cards = ""
     body = (
-        _ai_message_body_html(
+        _chat_colors(_ai_message_body_html(
             role, text, is_dark=is_dark,
-            open_folds=open_folds, closed_folds=closed_folds)
+            open_folds=open_folds, closed_folds=closed_folds), is_dark)
         if (text or "").strip() else ""
     )
     cards = _tool_cards_html(
@@ -3504,13 +3532,13 @@ def _format_ai_log_html(
         body = "<p></p>"
     _align = ' align="right"' if is_user else ""
     rows = (
-        f'<tr><td class="ai-role {role_cls}"{_align} style="padding:10px 0 4px 0;">'
+        f'<tr><td class="ai-role {role_cls}"{_align} style="padding:2px 0 4px 0;">'
         f"{label}</td></tr>"
     )
     # "Analysis completed · N.N s" then a collapsed "Tool usage · X calls /
     # Y tools" fold, immediately before the answer.
     if analysis_line:
-        acc = "#8b98a8" if is_dark else "#5a6a7c"
+        acc = c["fg_dim"]
         rows += (
             f'<tr><td style="padding:2px 0 4px 0;font-size:small;font-weight:600;'
             f'color:{acc};">✨ {html.escape(analysis_line)}</td></tr>'
@@ -3526,8 +3554,7 @@ def _format_ai_log_html(
                 f"{usage_html}</td></tr>"
             )
     # Written reply and tool cards are siblings (Web: .ai-msg-body then
-    # .ai-tool-card). Nesting cards inside the green bubble made Calculation
-    # cards look like the last line of the assistant answer.
+    # .ai-tool-card): a card in the answer looked like its last line.
     if body and is_user:
         # "Your prompt" hugs the right; "AI Assistant" stays left (web parity).
         # Qt ignores the width of a table inside a table, so an empty column
@@ -3536,15 +3563,16 @@ def _format_ai_log_html(
             '<tr><td style="padding:0;"><table width="100%" '
             'cellspacing="0" cellpadding="0" style="table-layout:fixed;"><tr>'
             '<td width="18%"></td>'
-            f'<td class="ai-bubble" width="82%" bgcolor="{bg}" '
-            f'style="border:1px solid {bar};padding:8px 10px;color:{fg};">'
+            f'<td class="ai-bubble" width="82%" bgcolor="{wash(is_dark, c["accent_ui"])}" '
+            f'style="padding:9px 12px;color:{fg};">'
             f"{body}</td></tr></table></td></tr>"
         )
     elif body:
+        box = (
+            f'bgcolor="{c["control"]}" style="border:1px solid {c["sep"]};padding:9px 12px;'
+            if role == "evidence" else 'style="padding:0;')
         rows += (
-            f'<tr><td class="ai-bubble" bgcolor="{bg}" '
-            f'style="border-left:3px solid {bar};padding:8px 10px;color:{fg};">'
-            f"{body}</td></tr>"
+            f'<tr><td class="ai-bubble" {box}color:{fg};">{body}</td></tr>'
         )
     if cards:
         rows += (
@@ -3588,7 +3616,7 @@ def _ai_log_document_html(
         if idx in hidden:
             continue
         if parts:
-            parts.append('<hr class="ai-turn-sep">')
+            parts.append('<p class="ai-turn-sep">&nbsp;</p>')
         ctx_href = (
             request_context_href(idx)
             if isinstance(entry, dict) and isinstance(entry.get("request_context"), dict)
@@ -4779,6 +4807,23 @@ def ai_test_connection(
     )
 
 
+class _RoundPopup(QFrame):
+    """A menu with round corners. Qt draws no background for a window that is
+    see-through behind them."""
+
+    fill = line = "#000000"
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(QColor(self.line))
+        p.setBrush(QColor(self.fill))
+        p.drawRoundedRect(
+            QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5),
+            UI_RADIUS_LG, UI_RADIUS_LG)
+        p.end()
+
+
 class _FlowLayout(QLayout):
     """Wrap chips like web ``display:flex; flex-wrap:wrap; gap:4px``.
 
@@ -4871,6 +4916,16 @@ class _FlowLayout(QLayout):
         y = effective.y()
         line_height = 0
         space = self.spacing()
+        row: List[Tuple[Any, QSize, int]] = []
+
+        def _place() -> None:
+            """Put the items of a finished row in the middle of its height."""
+            if not test_only:
+                for it, sz, left_x in row:
+                    it.setGeometry(QRect(
+                        QPoint(left_x, y + (line_height - sz.height()) // 2), sz))
+            row.clear()
+
         for idx, item in enumerate(self._items):
             hint = item.sizeHint()
             mins = item.minimumSize()
@@ -4886,14 +4941,15 @@ class _FlowLayout(QLayout):
                 or next_x - space > effective.right() + 1
             )
             if wrap:
+                _place()
                 x = effective.x()
                 y = y + line_height + space
                 next_x = x + size.width() + space
                 line_height = 0
-            if not test_only:
-                item.setGeometry(QRect(QPoint(x, y), size))
+            row.append((item, size, x))
             x = next_x
             line_height = max(line_height, size.height())
+        _place()
         return y + line_height - rect.y() + bottom
 
 
@@ -4967,19 +5023,10 @@ class _FlowHost(QWidget):
 
 
 def _intent_chip_pixel_width(btn: QPushButton, label: str = "") -> int:
-    """Stable chip width — do not trust QPushButton.sizeHint after theme polish."""
+    """The width of a question of the empty page, in its own font."""
     text = label or btn.text() or ""
-    cached = btn.property("aiChipWidth")
-    if cached is not None:
-        try:
-            w = int(cached)
-            if w >= 32:
-                return w
-        except (TypeError, ValueError):
-            pass
-    fm = btn.fontMetrics()
-    # padding 3px 8px + border (web `.ai-chip`)
-    return max(48, int(fm.horizontalAdvance(text)) + 20)
+    fm = QFontMetrics(_application_ui_font(_ai_small_px()))
+    return max(48, int(fm.horizontalAdvance(text)) + 26)
 
 
 def _make_intent_chip_button(
@@ -4997,8 +5044,7 @@ def _make_intent_chip_button(
     btn.setDefault(False)
     btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
     w = _intent_chip_pixel_width(btn, label)
-    btn.setProperty("aiChipWidth", w)
-    btn.setFixedSize(w, _AI_INTENT_CHIP_HEIGHT)
+    btn.setFixedSize(w, _ai_intent_chip_height())
     btn.clicked.connect(on_click)
     return btn
 
@@ -5011,6 +5057,7 @@ def _ai_more_heading(label: str) -> QLabel:
     """
     hdr = QLabel(label)
     hdr.setObjectName("aiMoreHeading")
+    hdr.setIndent(0)
     hdr.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
     fusion = QStyleFactory.create("Fusion")
     if fusion is not None:
@@ -5075,7 +5122,6 @@ def _ai_more_item(label: str, tooltip: str = "") -> QPushButton:
     btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
     btn.setCursor(Qt.CursorShape.PointingHandCursor)
     btn.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-    btn.setMinimumHeight(22)
     fusion = QStyleFactory.create("Fusion")
     if fusion is not None:
         btn.setStyle(fusion)
@@ -5112,14 +5158,21 @@ def _clear_layout(layout) -> None:
 
 
 # Chip / More-menu colors match web `.ai-tpl-btn` / `.ai-more-item` (enabled vs disabled).
-_AI_TPL_DISABLED_COLOR = str(ui_theme_tokens(True)["fg_dim"])
 _AI_CHIP_MIN_HEIGHT = 28  # match web `.ai-tpl-btn { min-height: 28px }`
-# Intent empty-state chips match web `.ai-chip` (compact, transparent).
-_AI_INTENT_CHIP_HEIGHT = 24
+
+
+def _ai_small_px() -> int:
+    """The size of notes and chips of the AI page, in pixels."""
+    return max(UI_TEXT_MIN_PX, round(_ui_font_px() * 0.92))
+
+
+def _ai_intent_chip_height() -> int:
+    """The height of a question of the empty page, in pixels."""
+    return _ctrl_h(_ai_small_px()) - 2
 
 
 class _AiSplitHandle(QSplitterHandle):
-    """Hairline grip matching Statistics ``_StatsSectionGrip`` / web resizer."""
+    """A short bar to drag, as below the sections of the Statistics page."""
 
     def __init__(self, orientation, parent: QSplitter) -> None:
         super().__init__(orientation, parent)
@@ -5134,113 +5187,94 @@ class _AiSplitHandle(QSplitterHandle):
 
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-        # Transparent hit area; draw the same 1px mid-line as Statistics grips.
-        if self.underMouse():
-            color = QColor("#6688CC")
-        else:
-            color = QColor("#3C3C3C" if self._is_dark() else "#DDDDDD")
-        y = self.height() // 2
-        p.setPen(QPen(color, 1))
-        p.drawLine(0, y, self.width(), y)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        tk = ui_theme_tokens(self._is_dark())
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(str(tk["accent_ui" if self.underMouse() else "control_border"])))
+        p.drawRoundedRect(
+            QRectF((self.width() - 32) / 2, (self.height() - 3) / 2, 32, 3), 1.5, 1.5)
         p.end()
 
 
 class _AiSplitter(QSplitter):
-    """Vertical AI log/composer splitter with Statistics-matching handle paint."""
+    """The answers above, the question box below."""
 
     def createHandle(self) -> QSplitterHandle:  # noqa: N802
         return _AiSplitHandle(self.orientation(), self)
 
 
 def _ai_chrome_colors(is_dark: bool) -> dict:
-    ui = ui_theme_tokens(is_dark)
-    if is_dark:
-        return dict(
-            panel="#1a2230",
-            btn="#243044",
-            text=ui["fg"],
-            muted=_AI_TPL_DISABLED_COLOR,
-            border="#3a4658",
-            hover="#243044",
-            accent="#2a6fb2",
-            chip_hover=ui["fg"],
-            guide_now=ui["fg"],
-            guide_done="#6fbf9a",
-        )
+    c = skin_tokens(is_dark)
     return dict(
-        panel="#F5F5F5",
-        btn="#E8E8E8",
-        text=ui["fg"],
-        muted=ui["fg_dim"],
-        border="#DDDDDD",
-        hover="#E0E8F0",
-        accent="#0066CC",
-        chip_hover=ui["fg"],
-        guide_now=ui["fg"],
-        guide_done="#2e7d57",
+        panel=c["win_base"],
+        menu=c["menu_bg"],
+        btn=c["control"],
+        text=c["text"],
+        muted=c["fg_dim"],
+        border=c["sep"],
+        control_border=c["control_border"],
+        hover=c["hover"],
+        accent=c["accent_ui"],
+        guide_done=c["success"],
     )
 
 
 def _ai_tpl_btn_style(is_dark: bool = True) -> str:
+    """The questions below the answers."""
     c = _ai_chrome_colors(is_dark)
-    muted = c["muted"]
-    accent = c["accent"]
+    pad = _qss_pad(_ui_font_px(), _AI_CHIP_MIN_HEIGHT + _ui_font_px() - UI_FONT_SIZE)
+    line = QFontMetrics(_application_ui_font()).height()
     return (
         "QPushButton {"
         f"  color: {c['text']};"
         f"  background: {c['btn']};"
         f"  border: 1px solid {c['border']};"
-        "  border-radius: 6px;"
-        "  padding: 4px 8px;"
+        f"  border-radius: {(line + 2 * pad + 2) // 2}px;"
+        f"  padding: {pad}px 11px;"
         "}"
         "QPushButton:disabled {"
-        f"  color: {muted};"
-        f"  background: {c['panel']};"
-        f"  border-color: {c['border']};"
+        f"  color: {c['muted']};"
+        "  background: transparent;"
         "}"
         "QPushButton:hover:!disabled {"
-        f"  border-color: {accent};"
+        f"  background: {c['hover']};"
         "}"
         "QPushButton#aiTplSuggested:!disabled {"
-        f"  border: 2px solid {accent};"
-        "  padding: 4px 8px;"
-        "}"
-    )
-
-
-def _ai_intent_chip_style(is_dark: bool = True) -> str:
-    """Match web ``.ai-chip`` (transparent, compact) for empty-state intent chips."""
-    c = _ai_chrome_colors(is_dark)
-    muted = c["muted"]
-    return (
-        "QPushButton {"
-        f"  color: {c['text']};"
-        "  background: transparent;"
-        f"  border: 1px solid {c['border']};"
-        "  border-radius: 4px;"
-        "  padding: 4px 8px;"
-        f"  font-size: {_ui_px(11)};"
-        "}"
-        "QPushButton:disabled {"
-        f"  color: {muted};"
-        "  background: transparent;"
-        f"  border-color: {c['border']};"
-        "}"
-        "QPushButton:hover:!disabled {"
         f"  border-color: {c['accent']};"
         "}"
     )
 
 
+def _ai_intent_chip_style(is_dark: bool = True) -> str:
+    """The questions of the empty page."""
+    c = _ai_chrome_colors(is_dark)
+    return (
+        "QPushButton {"
+        f"  color: {c['text']};"
+        f"  background: {c['btn']};"
+        f"  border: 1px solid {c['border']};"
+        f"  border-radius: {_ai_intent_chip_height() // 2}px;"
+        "  padding: 0;"
+        f"  font-size: {_ai_small_px()}px;"
+        "}"
+        "QPushButton:disabled {"
+        f"  color: {c['muted']};"
+        "  background: transparent;"
+        "}"
+        "QPushButton:hover:!disabled {"
+        f"  background: {c['hover']};"
+        "}"
+    )
+
+
 def _ai_log_frame_style(is_dark: bool = True) -> str:
-    """Match web ``.ai-log`` — bordered inset box for conversation + empty intent."""
+    """The box around the conversation or the questions of the empty page."""
     c = _ai_chrome_colors(is_dark)
     return (
         "QFrame#aiLogFrame {"
         f"  background-color: {c['panel']};"
         f"  border: 1px solid {c['border']};"
-        "  border-radius: 9px;"
+        f"  border-radius: {UI_RADIUS_LG}px;"
         "}"
         # What is inside lets the frame's color through, so that it does not
         # cover the rounded corners.
@@ -5257,6 +5291,7 @@ def _ai_log_frame_style(is_dark: bool = True) -> str:
         "  background: transparent;"
         f"  color: {c['text']};"
         "  border: none;"
+        "  padding: 0;"
         "}"
         "QWidget#aiIntentEmpty {"
         "  background: transparent;"
@@ -5267,27 +5302,23 @@ def _ai_log_frame_style(is_dark: bool = True) -> str:
 def _ai_more_menu_style(is_dark: bool = True) -> str:
     c = _ai_chrome_colors(is_dark)
     muted = c["muted"]
+    pad = _qss_pad(_ui_font_px(), _row_h() + 4)
     return (
-        "QFrame#aiMoreMenu {"
-        f"  background: {c['panel']};"
-        f"  border: 1px solid {c['border']};"
-        "  border-radius: 6px;"
-        "}"
+        "QFrame#aiMoreMenu { background: transparent; border: none; }"
         "QWidget#aiMoreCol { min-width: 168px; }"
         "QLabel#aiMoreHeading, QLabel#aiMoreHeading:disabled {"
         f"  color: {muted};"
-        f"  background: {c['panel']};"
-        f"  font-size: {_ui_px(11)};"
+        f"  background: {c['menu']};"
+        f"  font-size: {_ai_small_px()}px;"
         "  font-weight: 600;"
         "  padding: 6px 10px 2px;"
         "}"
         "QPushButton#aiMoreItem {"
         f"  color: {c['text']};"
-        f"  background: {c['panel']};"
+        f"  background: {c['menu']};"
         "  border: none;"
-        "  border-radius: 4px;"
-        "  padding: 6px 10px;"
-        "  min-height: 22px;"
+        f"  border-radius: {UI_RADIUS_SM}px;"
+        f"  padding: {pad}px 10px;"
         "  text-align: left;"
         "}"
         "QPushButton#aiMoreItem:hover:!disabled {"
@@ -5297,8 +5328,6 @@ def _ai_more_menu_style(is_dark: bool = True) -> str:
     )
 
 
-_AI_TPL_BTN_STYLE = _ai_tpl_btn_style(True)
-_AI_MORE_MENU_STYLE = _ai_more_menu_style(True)
 
 
 def _qtextline_cursor_x(line, pos: int) -> float:
@@ -5346,6 +5375,8 @@ def create_ai_assistant_panel(
             self.setModal(True)
             self.setMinimumWidth(360)
             lay = QVBoxLayout(self)
+            lay.setContentsMargins(18, 16, 18, 16)
+            lay.setSpacing(8)
             lay.addWidget(QLabel("Preferred language for assistant replies:"))
             self._combo = QComboBox()
             self._combo.addItems(list(AI_RESPONSE_LANGUAGES))
@@ -5366,6 +5397,7 @@ def create_ai_assistant_panel(
             )
             buttons.accepted.connect(self.accept)
             buttons.rejected.connect(self.reject)
+            lay.addSpacing(6)
             lay.addWidget(buttons)
 
         def selected_language(self) -> str:
@@ -5380,8 +5412,11 @@ def create_ai_assistant_panel(
             self.setModal(True)
             self.setMinimumWidth(420)
             lay = QVBoxLayout(self)
+            lay.setContentsMargins(18, 16, 18, 16)
+            lay.setSpacing(10)
             lay.addWidget(QLabel("Choose two open traces to compare:"))
             row = QHBoxLayout()
+            row.setSpacing(8)
             row.addWidget(QLabel("Trace A:"))
             self._combo_a = QComboBox()
             row.addWidget(self._combo_a, 1)
@@ -5404,6 +5439,7 @@ def create_ai_assistant_panel(
                 ok_btn.setText("Compare")
             buttons.accepted.connect(self.accept)
             buttons.rejected.connect(self.reject)
+            lay.addSpacing(6)
             lay.addWidget(buttons)
 
         def selected_indices(self) -> Tuple[int, int]:
@@ -5500,8 +5536,8 @@ def create_ai_assistant_panel(
             self._cost_started = 0.0
 
             root = QVBoxLayout(self)
-            root.setContentsMargins(6, 6, 6, 6)
-            root.setSpacing(6)
+            root.setContentsMargins(12, 10, 12, 8)
+            root.setSpacing(8)
 
             header_host = QWidget()
             header_host.setObjectName("aiHeader")
@@ -5509,25 +5545,14 @@ def create_ai_assistant_panel(
             header_bar.setContentsMargins(0, 0, 0, 0)
             header_bar.setSpacing(4)
             header_chips = QWidget()
-            header_row = _FlowLayout(header_chips, spacing=8)
+            header_row = _FlowLayout(header_chips, spacing=6)
             header_bar.addWidget(header_chips, 1)
-            title = QLabel("AI Assistant")
-            title.setStyleSheet("font-weight:600;")
-            header_row.addWidget(title)
             self._auth_chip = QPushButton("")
             self._auth_chip.setObjectName("ai_auth_chip")
             self._auth_chip.setCursor(Qt.CursorShape.PointingHandCursor)
             self._auth_chip.setToolTip("Open Settings → AI to sign in or change the API key")
             self._auth_chip.setSizePolicy(
                 QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
-            self._auth_chip.setStyleSheet(
-                "QPushButton#ai_auth_chip {"
-                "  background: transparent; color: #8b98a8;"
-                "  border: 1px solid #3a4658; border-radius: 9px;"
-                f"  padding: 1px 8px; font-size: {_ui_px(11)};"
-                "}"
-                "QPushButton#ai_auth_chip:hover { color: #dbe2ea; border-color: #5b9bd5; }"
-            )
             self._auth_chip.clicked.connect(self._on_auth_chip)
             header_row.addWidget(self._auth_chip)
             self._privacy_chip = QPushButton("")
@@ -5537,35 +5562,17 @@ def create_ai_assistant_panel(
                 "Trace privacy for the current AI endpoint")
             self._privacy_chip.setSizePolicy(
                 QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
-            self._privacy_chip.setStyleSheet(
-                "QPushButton#ai_privacy_chip {"
-                "  background: transparent; color: #8b98a8;"
-                "  border: 1px solid #3a4658; border-radius: 9px;"
-                f"  padding: 1px 8px; font-size: {_ui_px(11)};"
-                "}"
-                "QPushButton#ai_privacy_chip:hover { color: #dbe2ea; "
-                "border-color: #5b9bd5; }"
-            )
             self._privacy_chip.clicked.connect(self._on_auth_chip)
             header_row.addWidget(self._privacy_chip)
 
             # Context mode inline on the header line
             # (e.g. "AI Assistant · Google Gemini · Cloud · Compact").
-            _chip_css = (
-                "QPushButton#%s {"
-                "  background: transparent; color: #8b98a8;"
-                "  border: 1px solid #3a4658; border-radius: 9px;"
-                f"  padding: 1px 8px; font-size: {_ui_px(11)};"
-                "}"
-                "QPushButton#%s:hover { color: #dbe2ea; border-color: #5b9bd5; }"
-            )
             self._mode_chip = QPushButton("")
             self._mode_chip.setObjectName("ai_mode_chip")
             self._mode_chip.setCursor(Qt.CursorShape.PointingHandCursor)
             self._mode_chip.setToolTip("Context mode — change in Settings → AI")
             self._mode_chip.setSizePolicy(
                 QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
-            self._mode_chip.setStyleSheet(_chip_css % ("ai_mode_chip", "ai_mode_chip"))
             self._mode_chip.clicked.connect(self._on_auth_chip)
             header_row.addWidget(self._mode_chip)
             root.addWidget(header_host)
@@ -5582,7 +5589,6 @@ def create_ai_assistant_panel(
                 btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 btn.setSizePolicy(
                     QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
-                btn.setMinimumHeight(24)
                 return btn
 
             self._lang_btn = _toolbar_btn(
@@ -5619,20 +5625,9 @@ def create_ai_assistant_panel(
                 btn.setToolTip(tip)
                 btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
-                btn.setMinimumHeight(24)
                 if primary:
                     btn.setDefault(True)
-                    btn.setStyleSheet(
-                        "QPushButton#ai_action_btn {"
-                        "  background: #2a6fb2; color: #ffffff;"
-                        "  border: 1px solid #1a5a9a; border-radius: 6px;"
-                        "  padding: 4px 10px; font-weight: 600;"
-                        "}"
-                        "QPushButton#ai_action_btn:hover { background: #1a5a9a; }"
-                        "QPushButton#ai_action_btn:disabled {"
-                        "  background: #555555; color: #bbbbbb; border-color: #555555;"
-                        "}"
-                    )
+                    btn.setProperty("role", "primary")
                 return btn
 
             split_top = QWidget()
@@ -5671,26 +5666,21 @@ def create_ai_assistant_panel(
             self._intent_host.setSizePolicy(
                 QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
             intent_lay = QVBoxLayout(self._intent_host)
-            intent_lay.setContentsMargins(8, 8, 8, 8)
-            intent_lay.setSpacing(6)
+            intent_lay.setContentsMargins(14, 14, 14, 14)
+            intent_lay.setSpacing(14)
             self._intent_context = QLabel("")
             self._intent_context.setTextFormat(Qt.TextFormat.RichText)
             self._intent_context.setWordWrap(True)
-            self._intent_context.setStyleSheet(
-                f"QLabel {{ color:#8a96a8; font-size:{_ui_px(11)}; padding:2px 0; }}")
             self._intent_prompt = QLabel(empty_state_message("no_ai"))
             self._intent_prompt.setWordWrap(True)
-            self._intent_prompt.setStyleSheet(
-                f"QLabel {{ color:#dbe2ea; font-size:{_ui_px(12)}; font-weight:600; padding:2px 0; }}")
             # Intent chip groups live inside the empty log (Web `.ai-log > .ai-empty`).
             self._intent_groups = QWidget()
             self._intent_groups.setObjectName("aiIntentGroups")
             self._intent_groups.setSizePolicy(
                 QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
-            self._intent_groups.setStyleSheet(_ai_intent_chip_style(True))
             self._intent_groups_lay = QVBoxLayout(self._intent_groups)
             self._intent_groups_lay.setContentsMargins(0, 0, 0, 0)
-            self._intent_groups_lay.setSpacing(8)  # web `.ai-intent-group` margin
+            self._intent_groups_lay.setSpacing(6)
             self._rebuild_intent_landing()
             self._intent_hint = QLabel(
                 "Replies use the current Analysis Findings. "
@@ -5702,8 +5692,6 @@ def create_ai_assistant_panel(
                 "Configure the endpoint in Settings \u2192 AI."
             ))
             self._intent_hint.setWordWrap(True)
-            self._intent_hint.setStyleSheet(
-                f"QLabel {{ color:#8a96a8; font-size:{_ui_px(11)}; padding:6px 0 0; }}")
             intent_lay.addWidget(self._intent_context)
             intent_lay.addWidget(self._intent_prompt)
             intent_lay.addWidget(self._intent_groups)
@@ -5714,7 +5702,7 @@ def create_ai_assistant_panel(
             self._log.setSizePolicy(
                 QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
             self._log.setFrameShape(QFrame.Shape.NoFrame)
-            self._log.document().setDefaultStyleSheet(_AI_LOG_STYLE)
+            self._log.document().setDocumentMargin(12)
             self._log.anchorClicked.connect(self._on_jump_link)
             self._log.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             self._log.customContextMenuRequested.connect(self._show_log_menu)
@@ -5757,14 +5745,11 @@ def create_ai_assistant_panel(
                 QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
             self._log_frame.setAttribute(
                 Qt.WidgetAttribute.WA_StyledBackground, True)
-            self._log_frame.setAutoFillBackground(True)
             log_frame_lay = QVBoxLayout(self._log_frame)
-            # Web `.ai-log { padding: 8px }` — keep a thin inset so the radius
-            # clips cleanly; intent host / log supply the inner 8px padding.
-            log_frame_lay.setContentsMargins(0, 0, 0, 0)
+            # The scroll bar keeps clear of the round corners.
+            log_frame_lay.setContentsMargins(1, 4, 1, 4)
             log_frame_lay.setSpacing(0)
             log_frame_lay.addWidget(self._log_stack, 1)
-            self._log_frame.setStyleSheet(_ai_log_frame_style(True))
 
             self._guide_host = QWidget()
             self._guide_host.setObjectName("aiGuide")
@@ -5790,12 +5775,6 @@ def create_ai_assistant_panel(
                 btn.setSizePolicy(
                     QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
                 btn.setMinimumHeight(20)
-                btn.setStyleSheet(
-                    f"QPushButton {{ color:#8a96a8; font-size:{_ui_px(10)}; border:none;"
-                    " border-top:3px solid #3a4658;"
-                    " padding:4px 2px 0; text-align:center;"
-                    " background:transparent; }"
-                )
                 btn.clicked.connect(
                     lambda _=False, s=sid: self._jump_guide_stage(s))
                 self._guide_step_row.addWidget(btn, 1)
@@ -5824,23 +5803,14 @@ def create_ai_assistant_panel(
             g_lay.addWidget(self._start_inv_host)
             self._issue_view = QLabel("")
             self._issue_view.setWordWrap(True)
-            self._issue_view.setStyleSheet(
-                f"color:#dbe2ea;font-size:{_ui_px(12)};padding:4px 6px;"
-                "border:1px solid #3a4658;border-radius:6px;"
-            )
             self._issue_view.hide()
             g_lay.addWidget(self._issue_view)
             self._verify_hint = QLabel(VERIFY_HINT)
             self._verify_hint.setWordWrap(True)
-            self._verify_hint.setStyleSheet(f"color:#8a96a8;font-size:{_ui_px(11)};")
             self._verify_hint.hide()
             g_lay.addWidget(self._verify_hint)
             self._estimate_banner = QLabel(ESTIMATE_BANNER)
             self._estimate_banner.setWordWrap(True)
-            self._estimate_banner.setStyleSheet(
-                "color:#e6d48a;background:#2a2418;border:1px solid #c9a227;"
-                f"padding:4px 6px;font-size:{_ui_px(11)};"
-            )
             self._estimate_banner.hide()
             g_lay.addWidget(self._estimate_banner)
             # §9 — compact Investigation Notebook context banner (mirrors the web
@@ -5851,17 +5821,17 @@ def create_ai_assistant_panel(
             self._nb_collab_banner.setAttribute(
                 Qt.WidgetAttribute.WA_StyledBackground, True)
             _nbc_col = QVBoxLayout(self._nb_collab_banner)
-            _nbc_col.setContentsMargins(10, 8, 10, 8)
+            _nbc_col.setContentsMargins(14, 11, 10, 11)
             _nbc_col.setSpacing(6)
             _nbc_row = QHBoxLayout()
             _nbc_row.setSpacing(8)
             self._nb_collab_lbl = QLabel("")
             self._nb_collab_lbl.setWordWrap(True)
             self._nb_collab_lbl.setTextFormat(Qt.TextFormat.RichText)
-            self._nb_collab_lbl.setStyleSheet(f"font-size:{_ui_px(11)};")
-            _nbc_clear = QToolButton()
-            _nbc_clear.setText("✕")
-            _nbc_clear.setAutoRaise(True)
+            self._nb_collab_clear = _nbc_clear = QToolButton()
+            _nbc_clear.setAccessibleName("Close")
+            _nbc_clear.setIconSize(QSize(14, 14))
+            _nbc_clear.setFixedSize(24, 24)
             _nbc_clear.setCursor(Qt.CursorShape.PointingHandCursor)
             _nbc_clear.setToolTip("Stop sending Notebook context with new questions")
             _nbc_clear.clicked.connect(self.clear_notebook_collab)
@@ -5876,11 +5846,11 @@ def create_ai_assistant_panel(
             _nbc_row.addWidget(_nbc_clear, 0, Qt.AlignmentFlag.AlignTop)
             _nbc_col.addLayout(_nbc_row)
             self._nb_collab_toggle = QToolButton()
-            self._nb_collab_toggle.setText("▸ What the AI receives")
-            self._nb_collab_toggle.setAutoRaise(True)
+            self._nb_collab_toggle.setText("What the AI receives")
+            self._nb_collab_toggle.setToolButtonStyle(
+                Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            self._nb_collab_toggle.setIconSize(QSize(14, 14))
             self._nb_collab_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
-            self._nb_collab_toggle.setStyleSheet(
-                f"QToolButton{{border:none;color:#4F8BFF;font-size:{_ui_px(11)};font-weight:600;}}")
             self._nb_collab_toggle.clicked.connect(
                 self._toggle_notebook_collab_digest)
             self._nb_collab_toggle.setVisible(False)
@@ -5889,21 +5859,8 @@ def create_ai_assistant_panel(
             self._nb_collab_digest_lbl = QLabel("")
             self._nb_collab_digest_lbl.setWordWrap(True)
             self._nb_collab_digest_lbl.setTextFormat(Qt.TextFormat.RichText)
-            # rgba (not a literal hex) so both cards stay theme-adaptive —
-            # they tint whatever the real window background is instead of
-            # hardcoding a dark-only look (reported live: the "Collaborating
-            # on" banner stayed dark navy after switching to light theme).
-            self._nb_collab_digest_lbl.setStyleSheet(
-                "QLabel{background:rgba(127,127,127,0.14);"
-                "border:1px solid rgba(127,127,127,0.35);border-radius:6px;"
-                f"padding:6px 8px;font-size:{_ui_px(11)};}}")
             self._nb_collab_digest_lbl.setVisible(False)
             _nbc_col.addWidget(self._nb_collab_digest_lbl)
-            self._nb_collab_banner.setStyleSheet(
-                "QWidget#aiNbCollab{background:rgba(79,139,255,0.12);"
-                "border:1px solid rgba(79,139,255,0.35);"
-                "border-left:3px solid #4F8BFF;border-radius:9px;}"
-            )
             self._nb_collab_banner.hide()
             self._nb_collab = None
             self._nb_collab_digest = ""
@@ -5923,9 +5880,6 @@ def create_ai_assistant_panel(
                 Qt.TextInteractionFlag.NoTextInteraction)
             self._plan_view.setSizePolicy(
                 QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            self._plan_view.setStyleSheet(
-                f"color:#8a96a8;font-size:{_ui_px(11)};padding:1px 0;"
-            )
             plan_row.addWidget(self._plan_view)
             self._plan_host.hide()
             top_lay.addWidget(self._plan_host)
@@ -5937,9 +5891,8 @@ def create_ai_assistant_panel(
             tpl_host = _FlowHost()
             self._tpl_host = tpl_host
             tpl_host.setObjectName("aiTemplates")
-            tpl_host.setStyleSheet(_AI_TPL_BTN_STYLE)
             # One dynamic row (≤3 chips + More); wraps at narrow width.
-            tpl_row = _FlowLayout(tpl_host, spacing=4)
+            tpl_row = _FlowLayout(tpl_host, spacing=6)
             self._tpl_flow = tpl_row
 
             self._template_btns: List[QPushButton] = []
@@ -5964,17 +5917,20 @@ def create_ai_assistant_panel(
             more_btn.setSizePolicy(
                 QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
             more_btn.setMinimumHeight(_AI_CHIP_MIN_HEIGHT)
-            more_menu = QFrame(self, Qt.WindowType.Popup)
+            more_menu = _RoundPopup(self, Qt.WindowType.Popup)
             more_menu.setObjectName("aiMoreMenu")
             fusion = QStyleFactory.create("Fusion")
             if fusion is not None:
                 more_menu.setStyle(fusion)
-            more_menu.setStyleSheet(_AI_MORE_MENU_STYLE)
-            more_menu.setAutoFillBackground(True)
-            more_menu.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            # The window behind the round corners.
+            more_menu.setWindowFlags(
+                more_menu.windowFlags() | Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.NoDropShadowWindowHint)
+            more_menu.setAttribute(
+                Qt.WidgetAttribute.WA_TranslucentBackground, True)
             more_menu.setMinimumWidth(360)
             more_grid = QGridLayout(more_menu)
-            more_grid.setContentsMargins(4, 4, 4, 4)
+            more_grid.setContentsMargins(6, 6, 6, 6)
             more_grid.setHorizontalSpacing(8)
             more_grid.setVerticalSpacing(0)
             more_grid.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
@@ -6021,9 +5977,6 @@ def create_ai_assistant_panel(
             self._tpl_prereq = QLabel("")
             self._tpl_prereq.setObjectName("aiTplPrereq")
             self._tpl_prereq.setWordWrap(True)
-            self._tpl_prereq.setStyleSheet(
-                f"QLabel#aiTplPrereq {{ color:#b08900; font-size:{_ui_px(11)}; padding:0 2px; }}"
-            )
             self._tpl_prereq.hide()
             top_lay.addWidget(self._tpl_prereq)
 
@@ -6073,18 +6026,9 @@ def create_ai_assistant_panel(
                 btn.setObjectName(name)
                 btn.setToolTip(tip)
                 btn.setCursor(Qt.CursorShape.PointingHandCursor)
-                btn.setFixedSize(28, 28)
+                btn.setFixedSize(30, 30)
                 btn.setIconSize(QSize(16, 16))
                 btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-                btn.setStyleSheet(
-                    f"QPushButton#{name} {{"
-                    "  background: #2a6fb2; border: none; border-radius: 14px;"
-                    "}"
-                    f"QPushButton#{name}:hover {{ background: #1a5a9a; }}"
-                    f"QPushButton#{name}:disabled {{"
-                    "  background: #555555;"
-                    "}"
-                )
                 return btn
 
             icons = QWidget(composer)
@@ -6092,8 +6036,7 @@ def create_ai_assistant_panel(
             icon_row = QHBoxLayout(icons)
             icon_row.setContentsMargins(0, 0, 0, 0)
             icon_row.setSpacing(0)
-            self._icon_send = _svg_icon(AI_SEND_ICON_PATH, "#ffffff", 16)
-            self._icon_stop = _svg_icon(AI_STOP_ICON_PATH, "#ffffff", 16)
+            self._icon_send = self._icon_stop = QIcon()   # see apply_theme
             self._send_btn = _ai_icon_btn(
                 "aiSendBtn", "Send the question (Enter; Shift+Enter for a new line)")
             self._send_btn.setIcon(self._icon_send)
@@ -6126,15 +6069,12 @@ def create_ai_assistant_panel(
             status_row.setObjectName("aiStatusRow")
             status_row.setAttribute(
                 Qt.WidgetAttribute.WA_StyledBackground, True)
-            status_row.setStyleSheet(
-                "QWidget#aiStatusRow { border-top:1px solid #3a4658; }")
             self._status_row = status_row
             sr_lay = QHBoxLayout(status_row)
-            sr_lay.setContentsMargins(0, 2, 0, 0)
+            sr_lay.setContentsMargins(0, 4, 0, 0)
             sr_lay.setSpacing(8)
             self._status = QLabel("")
             self._status.setObjectName("aiStatus")
-            self._status.setStyleSheet(f"color:#999;font-size:{_ui_px(11)};")
             self._status.setWordWrap(False)
             self._status.setSizePolicy(
                 QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -6142,7 +6082,6 @@ def create_ai_assistant_panel(
 
             self._usage = QLabel("")
             self._usage.setObjectName("aiUsageBar")
-            self._usage.setStyleSheet(f"color:#8a96a8;font-size:{_ui_px(11)};")
             self._usage.setAlignment(
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self._usage.setTextInteractionFlags(
@@ -6189,72 +6128,59 @@ def create_ai_assistant_panel(
             if getattr(self, "_tpl_host", None) is not None:
                 self._tpl_host.setStyleSheet(_ai_tpl_btn_style(self._is_dark))
             self._paint_more_menu()
+            tk = skin_tokens(self._is_dark)
+            small = _ai_small_px()
+            note = f"color:{c['muted']};font-size:{small}px;"
+            fm = QFontMetrics(_application_ui_font(small))
             chip = (
-                "QPushButton#%s {"
-                "  background: transparent; color: %s;"
-                "  border: 1px solid %s; border-radius: 9px;"
-                f"  padding: 1px 8px; font-size: {_ui_px(11)};"
+                "QPushButton {"
+                f"  background: transparent; color: {c['muted']};"
+                f"  border: 1px solid {c['border']};"
+                f"  border-radius: {(fm.height() + 6) // 2}px;"
+                f"  padding: 2px 10px; font-size: {small}px;"
                 "}"
-                "QPushButton#%s:hover { color: %s; border-color: %s; }"
+                f"QPushButton:hover {{ color: {c['text']}; background: {c['hover']}; }}"
             )
-            if getattr(self, "_auth_chip", None) is not None:
-                self._auth_chip.setStyleSheet(chip % (
-                    "ai_auth_chip", c["muted"], c["border"],
-                    "ai_auth_chip", c["chip_hover"], c["accent"],
-                ))
-            if getattr(self, "_privacy_chip", None) is not None:
-                self._privacy_chip.setStyleSheet(chip % (
-                    "ai_privacy_chip", c["muted"], c["border"],
-                    "ai_privacy_chip", c["chip_hover"], c["accent"],
-                ))
-            if getattr(self, "_mode_chip", None) is not None:
-                self._mode_chip.setStyleSheet(chip % (
-                    "ai_mode_chip", c["muted"], c["border"],
-                    "ai_mode_chip", c["chip_hover"], c["accent"],
-                ))
+            for btn in (self._auth_chip, self._privacy_chip, self._mode_chip):
+                btn.setStyleSheet(chip)
             action = (
-                "QPushButton#%s {"
-                "  background: transparent; color: %s;"
-                "  border: 1px solid %s; border-radius: 6px;"
-                "  padding: 2px 8px;"
+                "QPushButton {"
+                f"  padding: {_qss_pad(_ui_font_px(), _ctrl_h() - 2)}px 11px;"
                 "}"
-                "QPushButton#%s:hover { color: %s; border-color: %s; }"
             )
-            for name, btn in (
-                ("aiLanguageBtn", getattr(self, "_lang_btn", None)),
-                ("aiSettingsBtn", getattr(self, "_settings_btn", None)),
-                ("aiClearBtn", getattr(self, "_clear_btn", None)),
-            ):
-                if btn is not None:
-                    btn.setStyleSheet(action % (
-                        name, c["text"], c["border"],
-                        name, c["chip_hover"], c["accent"],
-                    ))
-            if getattr(self, "_lang_value", None) is not None:
-                self._lang_value.setStyleSheet(
-                    f"color:{c['muted']};font-size:{_ui_px(11)};")
-            if getattr(self, "_plan_view", None) is not None:
-                self._plan_view.setStyleSheet(
-                    f"color:{c['muted']};font-size:{_ui_px(11)};padding:1px 0;"
-                )
-            if getattr(self, "_issue_view", None) is not None:
-                self._issue_view.setStyleSheet(
-                    f"color:{c['text']};font-size:{_ui_px(12)};padding:4px 6px;"
-                    f"border:1px solid {c['border']};border-radius:6px;"
-                )
-            if getattr(self, "_verify_hint", None) is not None:
-                self._verify_hint.setStyleSheet(
-                    f"color:{c['muted']};font-size:{_ui_px(11)};"
-                )
-            if getattr(self, "_status_row", None) is not None:
-                self._status_row.setStyleSheet(
-                    f"QWidget#aiStatusRow {{ border-top:1px solid {c['border']}; }}")
+            for btn in (self._lang_btn, self._settings_btn, self._clear_btn):
+                btn.setStyleSheet(action)
+            for lab in (self._lang_value, self._plan_view, self._verify_hint):
+                lab.setStyleSheet(note)
+            self._tpl_prereq.setStyleSheet(
+                f"color:{readable_on(tk['workspace'], tk['warning'], 4.5)};"
+                f"font-size:{small}px;")
+            self._issue_view.setStyleSheet(
+                f"color:{c['text']};background:{c['panel']};padding:8px 12px;"
+                f"border:1px solid {c['border']};border-radius:{UI_RADIUS_MD}px;")
+            warn = wash(self._is_dark, tk["warning"])
+            self._estimate_banner.setStyleSheet(
+                f"color:{readable_on(warn, c['text'], 4.5)};background:{warn};"
+                f"border:1px solid {wash_border(self._is_dark, tk['warning'])};"
+                f"border-radius:{UI_RADIUS_MD}px;padding:8px 12px;font-size:{small}px;")
+            self._status_row.setStyleSheet(
+                f"QWidget#aiStatusRow {{ border-top:1px solid {c['border']}; }}")
+            self._send_btn.setStyleSheet(
+                f"QPushButton {{ background: {tk['accent']}; border: none;"
+                "  border-radius: 15px; padding: 0; min-width: 30px; max-width: 30px;"
+                "  min-height: 30px; max-height: 30px; }"
+                f"QPushButton:hover {{ background: {tk['accent_hover']}; }}"
+                f"QPushButton:disabled {{ background: {c['btn']}; }}")
+            self._icon_stop = _svg_icon(AI_STOP_ICON_PATH, tk["on_accent"], 16)
+            self._icon_send = _glyph_icon("send", tk["on_accent"], 16)
+            self._icon_send.addPixmap(
+                _glyph_icon("send", tk["disabled"], 16).pixmap(16, 16),
+                QIcon.Mode.Disabled)
+            self._refresh_send_btn()
             self._style_status()
             if getattr(self, "_usage", None) is not None:
-                self._usage.setStyleSheet(f"color:{c['muted']};font-size:{_ui_px(11)};")
+                self._usage.setStyleSheet(note)
             if getattr(self, "_split", None) is not None:
-                # Hairline grip paints itself (Statistics ``_StatsSectionGrip`` lockstep).
-                self._split.setStyleSheet("")
                 for i in range(1, self._split.count()):
                     handle = self._split.handle(i)
                     if handle is not None:
@@ -6267,30 +6193,25 @@ def create_ai_assistant_panel(
                 pal.setColor(QPalette.Window, QColor(c["panel"]))
                 inp.setPalette(pal)
                 inp.setStyleSheet(
-                    f"QPlainTextEdit#aiInput {{"
+                    "QPlainTextEdit#aiInput {"
                     f"  background: {c['panel']}; color: {c['text']};"
-                    f"  border: 1px solid {c['border']}; border-radius: 6px;"
+                    f"  border: 1px solid {c['control_border']};"
+                    f"  border-radius: {UI_RADIUS_LG}px; padding: 4px 6px;"
                     "}"
+                    f"QPlainTextEdit#aiInput:focus {{ border-color: {c['accent']}; }}"
                 )
-            # §9 Investigation Notebook collaboration banner — was hardcoded
-            # to the dark-theme colors and never restyled here, so it stayed
-            # dark navy after switching to light theme (reported live).
-            banner = getattr(self, "_nb_collab_banner", None)
-            if banner is not None:
-                banner.setStyleSheet(
-                    f"QWidget#aiNbCollab{{background:{c['hover']};"
-                    f"border:1px solid {c['border']};"
-                    f"border-left:3px solid {c['accent']};border-radius:9px;}}")
-            digest_lbl = getattr(self, "_nb_collab_digest_lbl", None)
-            if digest_lbl is not None:
-                digest_lbl.setStyleSheet(
-                    f"QLabel{{background:{c['panel']};border:1px solid {c['border']};"
-                    f"border-radius:6px;padding:6px 8px;font-size:{_ui_px(11)};}}")
-            toggle = getattr(self, "_nb_collab_toggle", None)
-            if toggle is not None:
-                toggle.setStyleSheet(
-                    f"QToolButton{{border:none;color:{c['accent']};"
-                    f"font-size:{_ui_px(11)};font-weight:600;}}")
+            self._nb_collab_banner.setStyleSheet(
+                f"QWidget#aiNbCollab{{background:{wash(self._is_dark, c['accent'])};"
+                f"border:1px solid {wash_border(self._is_dark, c['accent'])};"
+                f"border-radius:{UI_RADIUS_LG}px;}}")
+            self._nb_collab_digest_lbl.setStyleSheet(
+                f"background:{c['panel']};border:1px solid {c['border']};"
+                f"border-radius:{UI_RADIUS_MD}px;padding:8px 10px;font-size:{small}px;")
+            self._nb_collab_clear.setIcon(_glyph_icon("close", c["text"], 14))
+            self._nb_collab_toggle.setStyleSheet(
+                f"QToolButton{{background:transparent;padding:0;color:{c['accent']};"
+                f"font-size:{small}px;font-weight:600;}}")
+            self._sync_nb_digest_arrow()
             if getattr(self, "_nb_collab", None):
                 # Re-render the inline HTML content too — its colors are
                 # baked into the text at set_notebook_collab() time.
@@ -6318,17 +6239,21 @@ def create_ai_assistant_panel(
                 self._refresh_intent_landing()
             self._refresh_guide_ui()
 
+        def _sync_nb_digest_arrow(self) -> None:
+            way = "down" if self._nb_collab_digest_lbl.isVisibleTo(self) else "right"
+            self._nb_collab_toggle.setIcon(_glyph_icon(
+                way, _ai_chrome_colors(self._is_dark)["accent"], 14))
+
         def _paint_more_menu(self) -> None:
             menu = getattr(self, "_more_menu", None)
             if menu is None:
                 return
             is_dark = bool(getattr(self, "_is_dark", True))
             c = _ai_chrome_colors(is_dark)
-            menu.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-            menu.setAutoFillBackground(True)
+            menu.fill, menu.line = c["menu"], c["border"]
             menu.setStyleSheet(_ai_more_menu_style(is_dark))
             pal = menu.palette()
-            bg = QColor(c["panel"])
+            bg = QColor(c["menu"])
             fg = QColor(c["text"])
             muted = QColor(c["muted"])
             for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive,
@@ -6341,35 +6266,11 @@ def create_ai_assistant_panel(
                 pal.setColor(group, QPalette.ColorRole.ButtonText, role_fg)
                 pal.setColor(group, QPalette.ColorRole.Text, role_fg)
             menu.setPalette(pal)
-            item_ss = (
-                f"QPushButton#aiMoreItem {{"
-                f"  color: {c['text']}; background: {c['panel']};"
-                "  border: none; border-radius: 4px;"
-                "  padding: 6px 10px; min-height: 22px; text-align: left;"
-                "}"
-                f"QPushButton#aiMoreItem:hover:!disabled {{ background: {c['hover']}; }}"
-                f"QPushButton#aiMoreItem:disabled {{ color: {c['muted']}; "
-                f"background: {c['panel']}; }}"
-            )
-            heading_ss = (
-                f"QLabel#aiMoreHeading, QLabel#aiMoreHeading:disabled {{"
-                f"  color: {c['muted']}; background: {c['panel']};"
-                f"  font-size: {_ui_px(11)}; font-weight: 600; padding: 6px 10px 2px;"
-                "}"
-            )
             for w in menu.findChildren(QWidget):
                 w.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
                 w.setPalette(pal)
-                if w.objectName() == "aiMoreItem":
-                    w.setAutoFillBackground(True)
-                    w.setStyleSheet(item_ss)
-                elif w.objectName() == "aiMoreHeading":
-                    w.setAutoFillBackground(True)
-                    w.setStyleSheet(heading_ss)
-                elif w.objectName() == "aiMoreCol":
-                    w.setAutoFillBackground(True)
-                else:
-                    w.setAutoFillBackground(False)
+                w.setAutoFillBackground(w.objectName() in (
+                    "aiMoreItem", "aiMoreHeading", "aiMoreCol"))
 
         def _place_composer_icons(self) -> None:
             icons = getattr(self, "_composer_icons", None)
@@ -6377,7 +6278,7 @@ def create_ai_assistant_panel(
             if icons is None or host is None:
                 return
             icons.adjustSize()
-            margin = 6
+            margin = 8
             x = max(margin, host.width() - icons.width() - margin)
             y = max(margin, host.height() - icons.height() - margin)
             icons.move(x, y)
@@ -6609,7 +6510,7 @@ def create_ai_assistant_panel(
             ui = ui_theme_tokens(bool(getattr(self, "_is_dark", True)))
             err = bool(getattr(self, "_status_is_error", False))
             status.setStyleSheet(
-                f"color:{ui['destructive'] if err else ui['fg_dim']};font-size:{_ui_px(11)};")
+                f"color:{ui['destructive'] if err else ui['fg_dim']};font-size:{_ai_small_px()}px;")
 
         def _refresh_usage(self) -> None:
             bar = getattr(self, "_usage", None)
@@ -6985,23 +6886,13 @@ def create_ai_assistant_panel(
                 "collapse_all" if expanded else "expand_all"
             ) or ("Collapse all" if expanded else "Expand all")
             btn.setToolTip(tip)
-            is_dark = bool(getattr(self, "_is_dark", True))
-            if is_dark:
-                btn.setStyleSheet(
-                    "QToolButton#aiEvExpandBtn {"
-                    "  color:#8a96a8; background:#1a2230; border:1px solid #3a4658;"
-                    f"  border-radius:6px; padding:2px 6px; font-size:{_ui_px(13)}; font-weight:700;"
-                    "}"
-                    "QToolButton#aiEvExpandBtn:hover { color:#c5d0dc; border-color:#5b9bd5; }"
-                )
-            else:
-                btn.setStyleSheet(
-                    "QToolButton#aiEvExpandBtn {"
-                    "  color:#5a6a7c; background:#ffffff; border:1px solid #c5ced9;"
-                    f"  border-radius:6px; padding:2px 6px; font-size:{_ui_px(13)}; font-weight:700;"
-                    "}"
-                    "QToolButton#aiEvExpandBtn:hover { color:#2a6fb2; border-color:#2a6fb2; }"
-                )
+            c = _ai_chrome_colors(bool(getattr(self, "_is_dark", True)))
+            btn.setStyleSheet(
+                f"QToolButton {{ color:{c['muted']}; background:transparent; border:none;"
+                f" border-radius:{UI_RADIUS_SM}px; padding:2px 5px;"
+                f" font-size:{_ui_px(14)}; font-weight:700; }}"
+                f"QToolButton:hover {{ color:{c['text']}; background:{c['hover']}; }}"
+            )
             btn.adjustSize()
             label = ai_role_label("evidence", lang)
             found = log.document().find(label)
@@ -7012,7 +6903,7 @@ def create_ai_assistant_panel(
             vh = log.viewport().height()
             bw = max(btn.width(), btn.sizeHint().width())
             bh = max(btn.height(), btn.sizeHint().height())
-            y = int(rect.y()) - 2
+            y = int(rect.center().y() + 1 - bh / 2)
             if y + bh < 0 or y > vh:
                 btn.hide()
                 return
@@ -7057,9 +6948,12 @@ def create_ai_assistant_panel(
                             log.setTextCursor(found)
                             log.ensureCursorVisible()
                             return
+                # Placing the caret scrolls to its line, which can be above.
+                keep = bar.value()
                 pos = log.cursorForPosition(QPoint(4, 4))
                 pos.clearSelection()
                 log.setTextCursor(pos)
+                bar.setValue(keep)
             except RuntimeError:
                 return
 
@@ -7267,18 +7161,19 @@ def create_ai_assistant_panel(
                     w.hide()
                     w.deleteLater()
             dark = bool(getattr(self, "_is_dark", True))
-            c = _ai_chrome_colors(dark)
+            title_ss = (
+                f"color:{_ai_chrome_colors(dark)['muted']};"
+                f"font-size:{_ai_small_px()}px;")
             chip_ss = _ai_intent_chip_style(dark)
             by_id = {tid: (lab, prompt) for tid, lab, prompt in AI_TEMPLATE_QUESTIONS}
             for group_label, ids in AI_TEMPLATE_INTENT_GROUPS:
                 title = QLabel(group_label)
                 title.setObjectName("aiIntentTitle")
-                title.setStyleSheet(
-                    f"QLabel {{ color:{c['muted']}; font-size:{_ui_px(11)}; "
-                    f"padding:0 0 4px; }}")  # web `.ai-intent-group-label`
+                title.setStyleSheet(title_ss)
+                if lay.count():
+                    lay.addSpacing(6)
                 lay.addWidget(title)
-                # Same wrap + 4px gap as mode/template rows (web ``gap: 4px``).
-                row = _FlowChips(spacing=4)
+                row = _FlowChips(spacing=6)
                 row.setObjectName("aiIntentChipRow")
                 row.setStyleSheet(chip_ss)
                 any_btn = False
@@ -7327,10 +7222,9 @@ def create_ai_assistant_panel(
                     if btn.objectName() != "aiIntentChip":
                         continue
                     bw = _intent_chip_pixel_width(btn)
-                    btn.setProperty("aiChipWidth", bw)
                     btn.setSizePolicy(
                         QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-                    btn.setFixedSize(bw, _AI_INTENT_CHIP_HEIGHT)
+                    btn.setFixedSize(bw, _ai_intent_chip_height())
                     btn.show()
                 for row in groups.findChildren(_FlowChips):
                     row.setMinimumHeight(0)
@@ -7402,19 +7296,16 @@ def create_ai_assistant_panel(
             dark = bool(getattr(self, "_is_dark", True))
             c = _ai_chrome_colors(dark)
             prompt = getattr(self, "_intent_prompt", None)
+            note = f"color:{c['muted']};font-size:{_ai_small_px()}px;"
             if prompt is not None:
                 prompt.setStyleSheet(
-                    f"QLabel {{ color:{c['text']}; font-size:{_ui_px(12)}; "
-                    f"font-weight:600; padding:4px 0 8px; }}")
+                    f"color:{c['text']};font-weight:600;"
+                    f"font-size:{round(_ui_font_px() * 1.15)}px;")
             if lab is not None:
-                lab.setStyleSheet(
-                    f"QLabel {{ color:{c['muted']}; font-size:{_ui_px(11)}; "
-                    f"padding:0 0 8px; line-height:1.45; }}")
+                lab.setStyleSheet(note)
             hint = getattr(self, "_intent_hint", None)
             if hint is not None:
-                hint.setStyleSheet(
-                    f"QLabel {{ color:{c['muted']}; font-size:{_ui_px(11)}; "
-                    f"padding:8px 0 0; }}")
+                hint.setStyleSheet(note)
             groups = getattr(self, "_intent_groups", None)
             if groups is not None:
                 chip_ss = _ai_intent_chip_style(dark)
@@ -7423,17 +7314,14 @@ def create_ai_assistant_panel(
                 # built in; the buttons get theirs from the rows. Re-pin the
                 # fixed chip sizes after QSS polish.
                 for title in groups.findChildren(QLabel, "aiIntentTitle"):
-                    title.setStyleSheet(
-                        f"QLabel {{ color:{c['muted']}; font-size:{_ui_px(11)}; "
-                        f"padding:0 0 4px; }}")
+                    title.setStyleSheet(note)
                 for row in groups.findChildren(QWidget, "aiIntentChipRow"):
                     row.setStyleSheet(chip_ss)
                 for btn in groups.findChildren(QPushButton):
                     if btn.objectName() != "aiIntentChip":
                         continue
                     bw = _intent_chip_pixel_width(btn)
-                    btn.setProperty("aiChipWidth", bw)
-                    btn.setFixedSize(bw, _AI_INTENT_CHIP_HEIGHT)
+                    btn.setFixedSize(bw, _ai_intent_chip_height())
             # Do not force AI splitter sizes here — that hid the composer when
             # the right dock was narrowed and intent chips reflowed taller.
             self._sync_intent_scroll_size()
@@ -8017,21 +7905,26 @@ def create_ai_assistant_panel(
             _c = _ai_chrome_colors(self._is_dark)
             dim = _c["muted"]
             text_c = _c["text"]
+            warn = str(ui_theme_tokens(self._is_dark)["warning"])
             _clear_layout(self._nb_collab_chips.layout())
             for text in chips:
                 if text:
-                    self._add_nb_collab_chip(text, dim, dim)
+                    self._add_nb_collab_chip(
+                        text, wash_border(self._is_dark, _c["accent"]), text_c)
             if h.get("stale_warning"):
                 self._add_nb_collab_chip(
-                    f"\u26a0 {h['stale_warning']}", "#c9a227", "#e0a030", bold=True)
+                    f"\u26a0 {h['stale_warning']}",
+                    wash_border(self._is_dark, warn),
+                    readable_on(wash(self._is_dark, _c["accent"]), warn, 4.5),
+                    bold=True)
             self._nb_collab_lbl.setText(
-                f"<div style='font-size:{_ui_px(10)};letter-spacing:.05em;color:{dim};"
+                f"<div style='font-size:{_ui_px(11)};letter-spacing:.05em;color:{dim};"
                 "text-transform:uppercase;'>Collaborating on</div>"
-                f"<div style='font-weight:650;font-size:{_ui_px(12)};margin:1px 0 0;"
+                f"<div style='font-weight:650;font-size:{_ui_px(13)};margin:1px 0 0;"
                 f"color:{text_c};'>{title}</div>")
             self._nb_collab_toggle.setVisible(bool(self._nb_collab_digest))
             self._nb_collab_digest_lbl.setVisible(False)
-            self._nb_collab_toggle.setText("▸ What the AI receives")
+            self._sync_nb_digest_arrow()
             self._nb_collab_banner.show()
 
         def _add_nb_collab_chip(
@@ -8040,9 +7933,11 @@ def create_ai_assistant_panel(
             chip = QLabel()
             chip.setObjectName("aiNbChip")
             chip.setTextFormat(Qt.TextFormat.PlainText)
+            small = _ai_small_px()
+            round_ = (QFontMetrics(_application_ui_font(small)).height() + 6) // 2
             chip.setStyleSheet(
-                f"QLabel#aiNbChip{{border:1px solid {border};border-radius:9px;"
-                f"padding:1px 6px;color:{color};font-size:{_ui_px(11)};"
+                f"QLabel#aiNbChip{{border:1px solid {border};border-radius:{round_}px;"
+                f"padding:2px 8px;color:{color};font-size:{small}px;"
                 f"font-weight:{600 if bold else 400};}}")
             chip.ensurePolished()
             # A long file name must not widen the dock.
@@ -8057,11 +7952,11 @@ def create_ai_assistant_panel(
             show = not self._nb_collab_digest_lbl.isVisible()
             self._nb_collab_digest_lbl.setVisible(show)
             if show:
-                self._nb_collab_digest_lbl.setText(
-                    markdown_to_safe_html(self._nb_collab_digest, as_img=False)
-                    if self._nb_collab_digest else "")
-            self._nb_collab_toggle.setText(
-                ("▾" if show else "▸") + " What the AI receives")
+                self._nb_collab_digest_lbl.setText(_chat_colors(
+                    markdown_to_safe_html(
+                        self._nb_collab_digest, as_img=False, is_dark=self._is_dark),
+                    self._is_dark) if self._nb_collab_digest else "")
+            self._sync_nb_digest_arrow()
 
         def clear_notebook_collab(self) -> None:
             self.set_notebook_collab(None)
@@ -8767,7 +8662,7 @@ def create_ai_assistant_panel(
             )
             now_i = list(GUIDED_STAGES).index(stage) if stage in GUIDED_STAGES else -1
             c = _ai_chrome_colors(bool(getattr(self, "_is_dark", True)))
-            pending, now_c, done_c = c["muted"], c["guide_now"], c["guide_done"]
+            pending, now_c, done_c = c["muted"], c["text"], c["guide_done"]
             sep = c["border"]
             for i, sid in enumerate(GUIDED_STAGES):
                 btn = self._guide_step_btns.get(sid)
@@ -8782,7 +8677,7 @@ def create_ai_assistant_panel(
                     color, weight, tick = pending, "400", sep
                 btn.setText(lab)
                 btn.setStyleSheet(
-                    f"QPushButton {{ color:%s; font-size:{_ui_px(10)}; font-weight:%s;"
+                    f"QPushButton {{ color:%s; font-size:{_ui_px(11)}; font-weight:%s;"
                     " border:none; border-top:3px solid %s;"
                     " padding:4px 2px 0; text-align:center;"
                     " background: transparent; }"

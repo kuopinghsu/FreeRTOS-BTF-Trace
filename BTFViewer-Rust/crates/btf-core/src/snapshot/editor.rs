@@ -47,15 +47,6 @@ pub enum DragMode {
     Handle,
 }
 
-/// Where an armed eyedropper's colour goes (`_eyedrop_cb`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Eyedrop {
-    /// toolbar "Pick from image…" → `_apply_default_color`
-    Default,
-    /// inspector eyedropper → `_set_shape_prop('color', …)`
-    Shape,
-}
-
 /// The canvas cursor (`setCursor` calls, mirrored where Python makes them).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cursor {
@@ -83,8 +74,6 @@ pub struct TextEdit {
     pub center: bool,
     /// The line edit's text.
     pub text: String,
-    /// Geometry from `_position_text_edit` (canvas px): x, y, w, h, font px.
-    pub geom: (i64, i64, i64, i64, i64),
 }
 
 /// Inspector property edits (`_set_shape_prop`).
@@ -95,6 +84,8 @@ pub enum Prop {
     Dashed(bool),
     Strength(i64),
     Opacity(f64),
+    /// How wide a number is.
+    Size(i64),
 }
 
 /// Keys `_handle_key` looks at.
@@ -124,14 +115,6 @@ pub struct KeyOutcome {
     pub toggle_shortcuts: bool,
 }
 
-/// What the floating inspector showed at its last `_update_inspector`
-/// (Python refreshes it only at certain call sites, so it can lag).
-#[derive(Clone, Debug)]
-pub struct InspSnap {
-    pub shape: Shape,
-    pub recent: Vec<String>,
-}
-
 /// Result of a press the UI must act on itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Press {
@@ -158,12 +141,15 @@ pub struct Editor {
     pub color: Rgba,
     pub line_width: i64,
     pub font_size: i64,
+    /// The width of the next number.
+    pub badge_size: i64,
     pub dashed: bool,
     pub recent_colors: Vec<String>,
     pub crop: Option<Crop>,
     pub exporting: bool,
     pub space_down: bool,
-    pub eyedrop: Option<Eyedrop>,
+    /// The next click takes a color from the picture.
+    pub eyedrop: bool,
     pub text_edit: Option<TextEdit>,
     pub cursor: Cursor,
     history: Vec<Snap>,
@@ -179,10 +165,6 @@ pub struct Editor {
     pub disp_h: i64,
     /// Set whenever the canvas needs a repaint (`self._canvas.update()`).
     pub dirty: bool,
-    /// The inspector as last laid out (`None`: hidden).
-    pub insp: Option<InspSnap>,
-    /// Bumped on every `_update_inspector` / hide.
-    pub insp_seq: u64,
     /// Undo / redo button states (`_refresh_undo_redo`).
     pub undo_enabled: bool,
     pub redo_enabled: bool,
@@ -213,12 +195,13 @@ impl Editor {
             color: [0xff, 0x44, 0x44, 255],
             line_width: 3,
             font_size: 20,
+            badge_size: 30,
             dashed: false,
             recent_colors: Vec::new(),
             crop: None,
             exporting: false,
             space_down: false,
-            eyedrop: None,
+            eyedrop: false,
             text_edit: None,
             cursor: Cursor::Arrow,
             history: Vec::new(),
@@ -231,8 +214,6 @@ impl Editor {
             disp_w: 1,
             disp_h: 1,
             dirty: true,
-            insp: None,
-            insp_seq: 0,
             undo_enabled: false,
             redo_enabled: false,
         };
@@ -278,22 +259,15 @@ impl Editor {
     pub fn select(&mut self, idx: i64) {
         self.selected = idx;
         self.update();
-        self.update_inspector();
     }
 
-    /// `_update_inspector`
-    pub fn update_inspector(&mut self) {
-        let show = self.drawing.is_none() && !self.exporting && !self.text_edit_active();
-        self.insp = match (show, self.sel_shape()) {
-            (true, Some(s)) => Some(InspSnap { shape: s.clone(), recent: self.recent_colors.clone() }),
-            _ => None,
-        };
-        self.insp_seq += 1;
-    }
-
-    fn hide_inspector(&mut self) {
-        self.insp = None;
-        self.insp_seq += 1;
+    /// `_shown_shape`: the shape that the settings are about. A text that is
+    /// new belongs to no shape yet.
+    pub fn shown_shape(&self) -> Option<&Shape> {
+        if self.drawing.is_some() || self.text_edit.as_ref().is_some_and(|t| t.shape_idx < 0) {
+            return None;
+        }
+        self.sel_shape()
     }
 
     /// `_refresh_undo_redo`
@@ -307,6 +281,7 @@ impl Editor {
         if self.text_edit_active() {
             self.commit_text_edit();
         }
+        self.eyedrop = false;
         self.tool = tool;
         self.hover_handle = None;
         self.cursor = match tool {
@@ -332,15 +307,15 @@ impl Editor {
         self.dashed = on;
     }
 
-    /// `_pick_preset_color`
-    pub fn pick_preset_color(&mut self, hex: &str) {
-        if let Some(c) = parse_color(hex) {
-            self.color = c;
-        }
-        self.push_recent_color(hex);
+    /// `_set_color`: the colour of the selected shape, if there is one, and of
+    /// the next ones.
+    pub fn set_color(&mut self, c: Rgba) {
+        self.apply_default_color(c);
+        self.set_shape_prop(Prop::Color(c));
+        self.place_text_edit();
     }
 
-    /// `_apply_default_color` (also `_pick_color` after the colour dialog).
+    /// `_apply_default_color`
     pub fn apply_default_color(&mut self, c: Rgba) {
         self.color = c;
         self.push_recent_color(&color_name(c));
@@ -365,13 +340,13 @@ impl Editor {
         }
     }
 
-    /// `_toolbar_eyedrop` / `_inspector_eyedrop`
-    pub fn arm_eyedrop(&mut self, target: Eyedrop) {
-        if target == Eyedrop::Shape && self.sel_shape().is_none() {
-            // the lambda would no-op on apply; arming is still harmless
+    /// `_set_eyedrop`: with this on, the next click takes a colour from the
+    /// picture.
+    pub fn set_eyedrop(&mut self, on: bool) {
+        self.eyedrop = on;
+        if on {
+            self.cursor = Cursor::Cross;
         }
-        self.eyedrop = Some(target);
-        self.cursor = Cursor::Cross;
     }
 
     // ============================================================ inspector
@@ -387,13 +362,13 @@ impl Editor {
             Prop::Dashed(d) => s.dashed = Some(d),
             Prop::Strength(v) => s.strength = Some(v),
             Prop::Opacity(o) => s.opacity = Some(o),
+            Prop::Size(d) => s.r = Some(d as f64 / 2.0),
         }
         if let Prop::Color(c) = p {
             self.push_recent_color(&color_name(c));
         }
         self.update();
         self.schedule_history();
-        self.update_inspector();
     }
 
     /// `_on_inspector_text` (the inspector's Text / Label field, per keystroke).
@@ -431,8 +406,25 @@ impl Editor {
         self.schedule_history();
     }
 
+    /// `_set_badge_size`: how wide the numbers are, the selected one and the
+    /// next ones.
+    pub fn set_badge_size(&mut self, val: i64) {
+        self.badge_size = val;
+        if self.sel_shape().is_some_and(|s| s.kind == Kind::Badge) {
+            self.set_shape_prop(Prop::Size(val));
+        }
+    }
+
+    /// `_set_font_size`: of the selected text or label, and of the next ones.
+    pub fn set_font_size(&mut self, val: i64) {
+        self.font_size = val;
+        self.inspector_font(val);
+        self.place_text_edit();
+    }
+
     /// `_z_selected`: 'back' | 'backward' | 'forward' | 'front'
     pub fn z_selected(&mut self, direction: &str) {
+        self.commit_text_edit();
         let i = self.selected;
         let n = self.shapes.len() as i64;
         if i < 0 || n < 2 {
@@ -447,13 +439,16 @@ impl Editor {
         };
         self.shapes.insert(ni as usize, sh);
         self.selected = ni;
+        if self.drag_idx == i {
+            self.drag_idx = ni;
+        }
         self.push_history();
         self.update();
-        self.update_inspector();
     }
 
     /// `_duplicate_selected`
     pub fn duplicate_selected(&mut self) {
+        self.commit_text_edit();
         if self.selected < 0 {
             return;
         }
@@ -470,44 +465,12 @@ impl Editor {
         if !(0 <= i && (i as usize) < self.shapes.len()) {
             return;
         }
+        self.cancel_text_edit();
         self.shapes.remove(i as usize);
         self.selected = -1;
         self.end_drag();
-        match self.text_edit.as_mut() {
-            Some(te) if te.shape_idx == i => self.hide_text_edit(),
-            Some(te) if te.shape_idx > i => te.shape_idx -= 1,
-            _ => {}
-        }
         self.push_history();
         self.update();
-        self.update_inspector();
-    }
-
-    /// `_position_inspector` for an inspector of size `iw` × `ih`.
-    pub fn position_inspector(&self, s: &Shape, iw: i64, ih: i64) -> (i64, i64) {
-        let (x, y, w, h) = shape_bounds(s);
-        let k = self.scale;
-        let (left, top) = (trunc(x * k), trunc(y * k));
-        let (bw, bh) = (trunc(w * k), trunc(h * k));
-        let (dw, dh) = (self.disp_w, self.disp_h);
-        let mut px = 4.max((left + bw.div_euclid(2) - iw.div_euclid(2)).min(4.max(dw - iw - 4)));
-        let gap = 12;
-        let above = top - ih - gap;
-        let below = top + bh + gap;
-        let py;
-        if above >= 4 {
-            py = above;
-        } else if below + ih <= dh - 4 {
-            py = below;
-        } else {
-            py = 4.max((dh - ih - 4).min(top));
-            if left + bw + gap + iw <= dw - 4 {
-                px = left + bw + gap;
-            } else if left - gap - iw >= 4 {
-                px = left - gap - iw;
-            }
-        }
-        (px, 4.max(py))
     }
 
     // ============================================================ zoom
@@ -519,7 +482,6 @@ impl Editor {
         self.disp_w = 1.max(trunc(iw * self.scale));
         self.disp_h = 1.max(trunc(ih * self.scale));
         self.update();
-        self.update_inspector();
     }
 
     /// `_max_zoom`
@@ -620,7 +582,6 @@ impl Editor {
         }
         self.refresh_undo_redo();
         self.update();
-        self.update_inspector();
     }
 
     pub fn can_undo(&self) -> bool {
@@ -676,7 +637,6 @@ impl Editor {
         self.end_drag();
         self.push_history();
         self.update();
-        self.update_inspector();
     }
 
     // ============================================================ crop
@@ -701,10 +661,12 @@ impl Editor {
         self.update();
     }
 
-    /// The crop chip text (`_update_crop_chip`).
-    pub fn crop_chip_text(&self) -> Option<String> {
-        let c = self.crop.as_ref()?;
-        Some(format!("Cropped {} x {}", super::pymath::round_int(c.w), super::pymath::round_int(c.h)))
+    /// `_show_crop_info`: what comes out.
+    pub fn size_info(&self) -> String {
+        match &self.crop {
+            Some(c) => format!("Cropped to {}", size_text(c.w, c.h)),
+            None => size_text(self.img.w as f64, self.img.h as f64),
+        }
     }
 
     // ============================================================ text edit
@@ -729,20 +691,30 @@ impl Editor {
         te.shape_idx as usize == i && self.shapes.get(i).is_some_and(|s| s.kind != Kind::Text)
     }
 
-    /// `_position_text_edit` geometry: (x, y, w, h, font px).
-    fn text_edit_geom(&self, img_x: f64, img_y: f64, font_size: i64, initial: &str, center: bool) -> (i64, i64, i64, i64, i64) {
-        let fs = font_size as f64;
-        let px = 10.max(trunc(fs * self.scale));
-        let n = py_len(if initial.is_empty() { "M" } else { initial }).max(4) as f64;
-        let est_w = 80.max(trunc(n * fs * 0.65 * self.scale) + 16);
-        let est_h = px + 10;
-        let dx = trunc(img_x * self.scale);
-        let dy = trunc(img_y * self.scale);
-        let x = if center { dx - est_w.div_euclid(2) } else { dx };
-        let y = if center { dy - est_h.div_euclid(2) } else { dy };
-        let x = 0.max(x.min(self.disp_w - est_w));
-        let y = 0.max(y.min(self.disp_h - est_h));
-        (x, y, est_w, est_h, px)
+    /// `_place_text_edit`: the open text field is in the colour and the size of
+    /// its text, where that is.
+    fn place_text_edit(&mut self) {
+        let Some(idx) = self.text_edit.as_ref().map(|t| t.shape_idx) else {
+            return;
+        };
+        let (mut x, mut y, mut fs, mut col) = (None, None, self.font_size, self.color);
+        if let Some(s) = usize::try_from(idx).ok().and_then(|i| self.shapes.get(i)) {
+            col = s.color_or_white();
+            if s.kind == Kind::Text {
+                (x, y, fs) = (Some(s.x), Some(s.y), s.font_size.unwrap_or(fs));
+            } else {
+                let at = shape_label_anchor(s, fs);
+                (x, y, fs) = (Some(at.0), Some(at.1), at.3);
+            }
+        }
+        let te = self.text_edit.as_mut().unwrap();
+        (te.img_x, te.img_y) = (x.unwrap_or(te.img_x), y.unwrap_or(te.img_y));
+        (te.font_size, te.color) = (fs, col);
+    }
+
+    /// How large the letters in the text field are on the canvas.
+    pub fn text_edit_px(&self) -> i64 {
+        self.text_edit.as_ref().map_or(10, |t| 10.max(trunc(t.font_size as f64 * self.scale)))
     }
 
     /// `_begin_text_edit`
@@ -751,7 +723,7 @@ impl Editor {
         self.commit_text_edit();
         let col = color.unwrap_or(self.color);
         let fs = font_size.unwrap_or(self.font_size);
-        let geom = self.text_edit_geom(img_x, img_y, fs, initial, center);
+        self.selected = shape_idx;
         self.text_edit = Some(TextEdit {
             shape_idx,
             img_x,
@@ -761,10 +733,9 @@ impl Editor {
             font_size: fs,
             center,
             text: initial.to_string(),
-            geom,
         });
-        self.hide_inspector();
         self.update();
+        self.refresh_undo_redo();
     }
 
     /// `_begin_edit_shape_text`
@@ -793,8 +764,8 @@ impl Editor {
 
     fn hide_text_edit(&mut self) {
         self.text_edit = None;
+        self.refresh_undo_redo();
         self.update();
-        self.update_inspector();
     }
 
     /// `_cancel_text_edit`
@@ -824,6 +795,7 @@ impl Editor {
                 } else {
                     self.shapes.remove(iu);
                     mutated = true;
+                    self.end_drag();
                     if self.selected == idx {
                         self.selected = -1;
                     } else if self.selected > idx {
@@ -907,6 +879,33 @@ impl Editor {
         -1
     }
 
+    /// The number, or the text, at this point, for the tool that makes such:
+    /// also under another shape, and not as far around it as `hit_test`, so
+    /// that the next one can be placed close by.
+    fn own_hit(&self, x: f64, y: f64) -> Option<usize> {
+        let near = 3.0 / self.scale.max(0.01);
+        self.shapes.iter().rposition(|s| match (self.tool, s.kind) {
+            (Tool::Badge, Kind::Badge) => hypot(x - s.x, y - s.y) <= s.r_or_15() + near,
+            (Tool::Text, Kind::Text) => {
+                let (bx, by, bw, bh) = shape_bounds(s);
+                bx - near <= x && x <= bx + bw + near && by - near <= y && y <= by + bh + near
+            }
+            _ => false,
+        })
+    }
+
+    /// The button is down on a shape: it is selected, and follows the pointer.
+    fn grab(&mut self, idx: i64, x: f64, y: f64) {
+        self.select(idx);
+        self.drag_idx = idx;
+        self.drag_prev = (x, y);
+        self.drag_mode = DragMode::Move;
+        self.drag_handle = None;
+        self.drag_anchor = None;
+        self.gesture_dirty = false;
+        self.cursor = Cursor::SizeAll;
+    }
+
     /// `_move_shape`
     pub fn move_shape(&mut self, idx: usize, dx: f64, dy: f64) {
         let s = &mut self.shapes[idx];
@@ -934,7 +933,7 @@ impl Editor {
         if pts.is_empty() {
             return None;
         }
-        let thr = 8.0f64.max(10.0 / self.scale.max(0.01));
+        let thr = 10.0 / self.scale.max(0.01);
         pts.into_iter().find(|&(_, hx, hy)| hypot(x - hx, y - hy) <= thr).map(|(h, _, _)| h)
     }
 
@@ -1027,14 +1026,21 @@ impl Editor {
         }
         let (x, y) = self.to_img(cx, cy);
 
-        if let Some(target) = self.eyedrop.take() {
-            let col = self.sample_image_color(x, y);
+        // The next click takes a colour.
+        if std::mem::take(&mut self.eyedrop) {
             self.cursor = Cursor::Arrow;
-            if let Some(c) = col {
-                match target {
-                    Eyedrop::Default => self.apply_default_color(c),
-                    Eyedrop::Shape => self.set_shape_prop(Prop::Color(c)),
-                }
+            if let Some(c) = self.sample_image_color(x, y) {
+                self.set_color(c);
+            }
+            return Press::Done;
+        }
+
+        // A number or a text is moved with the tool that makes such, too.
+        if self.own_hit(x, y).is_some() {
+            // This may remove a text, which gives the others new numbers.
+            self.commit_text_edit();
+            if let Some(i) = self.own_hit(x, y) {
+                self.grab(i as i64, x, y);
             }
             return Press::Done;
         }
@@ -1052,7 +1058,7 @@ impl Editor {
 
         if self.tool == Tool::Badge {
             let n = self.next_badge_number();
-            self.shapes.push(Shape::badge(self.color, x, y, n));
+            self.shapes.push(Shape { r: Some(self.badge_size as f64 / 2.0), ..Shape::badge(self.color, x, y, n) });
             self.select(self.shapes.len() as i64 - 1);
             self.push_history();
             return Press::Done;
@@ -1090,14 +1096,7 @@ impl Editor {
                 self.cursor = Cursor::SizeAll;
                 return Press::Done;
             }
-            self.select(hit);
-            self.drag_idx = hit;
-            self.drag_prev = (x, y);
-            self.drag_mode = DragMode::Move;
-            self.drag_handle = None;
-            self.drag_anchor = None;
-            self.gesture_dirty = false;
-            self.cursor = Cursor::SizeAll;
+            self.grab(hit, x, y);
             return Press::Done;
         }
 
@@ -1155,7 +1154,6 @@ impl Editor {
             self.drag_prev = (x, y);
             self.gesture_dirty = true;
             self.update();
-            self.update_inspector();
         } else if let Some(d) = self.drawing.as_mut() {
             Self::finish_box_drag(d, x, y, shift);
             self.update();
@@ -1164,7 +1162,9 @@ impl Editor {
                 self.cursor = Cursor::OpenHand;
                 return;
             }
-            let handle = self.hit_control_point(x, y);
+            // A press with these takes no handle and no other shape.
+            let own = matches!(self.tool, Tool::Badge | Tool::Text | Tool::Crop) && !self.eyedrop;
+            let handle = self.hit_control_point(x, y).filter(|_| !own);
             self.hover_handle = handle;
             if let Some(h) = handle {
                 self.cursor = Self::cursor_for_handle(h);
@@ -1172,9 +1172,11 @@ impl Editor {
             }
             let hit = self.hit_test(x, y);
             self.hover_idx = hit;
-            self.cursor = if self.tool == Tool::Text {
+            self.cursor = if own && self.own_hit(x, y).is_some() {
+                Cursor::SizeAll
+            } else if self.tool == Tool::Text {
                 Cursor::IBeam
-            } else if hit >= 0 {
+            } else if hit >= 0 && !own {
                 Cursor::SizeAll
             } else if self.tool == Tool::Select {
                 Cursor::Arrow
@@ -1209,13 +1211,10 @@ impl Editor {
             }
             self.cursor = if self.selected >= 0 { Cursor::SizeAll } else { Cursor::Arrow };
             self.update();
-            self.update_inspector();
         } else if self.drawing.is_some() {
             let (x, y) = self.to_img(cx, cy);
-            // The preview stays set while the new shape is selected, so the
-            // inspector stays hidden (as in Python).
-            Self::finish_box_drag(self.drawing.as_mut().unwrap(), x, y, shift);
-            let d = self.drawing.clone().unwrap();
+            let mut d = self.drawing.take().unwrap();
+            Self::finish_box_drag(&mut d, x, y, shift);
             let span = (d.x2 - d.x1).abs().max((d.y2 - d.y1).abs()).max(d.w.abs()).max(d.h.abs());
             if d.kind == Kind::Crop {
                 if span > 2.0 {
@@ -1226,18 +1225,17 @@ impl Editor {
                 self.select(self.shapes.len() as i64 - 1);
                 self.push_history();
             }
-            self.drawing = None;
             self.update();
         }
     }
 
-    /// `contextMenuEvent`: right click only selects.
+    /// `contextMenuEvent`: a right click selects the shape whose menu opens.
     pub fn context_click(&mut self, cx: f64, cy: f64) {
+        self.commit_text_edit();
         let (x, y) = self.to_img(cx, cy);
         let idx = self.hit_test(x, y);
-        if idx >= 0 {
+        if idx >= 0 && self.drag_mode == DragMode::None && self.drawing.is_none() {
             self.select(idx);
-            self.update();
         }
     }
 
@@ -1258,11 +1256,7 @@ impl Editor {
             self.update();
             return;
         }
-        self.selected = idx;
-        self.drag_idx = -1;
-        self.drag_mode = DragMode::None;
-        self.drag_handle = None;
-        self.drag_anchor = None;
+        self.end_drag();
         self.begin_edit_shape_text(idx as usize);
         self.update();
     }
@@ -1281,19 +1275,19 @@ impl Editor {
                 self.cancel_text_edit();
                 return done;
             }
-            if self.selected >= 0 {
-                self.select(-1);
-                self.update();
+            if self.eyedrop {
+                self.set_eyedrop(false);
                 return done;
             }
-            if self.crop.is_some() {
-                self.clear_crop();
+            if self.selected >= 0 {
+                self.select(-1);
                 return done;
             }
             if self.tool != Tool::Select {
                 self.select_tool(Tool::Select);
                 return done;
             }
+            // Not the crop: that has its own button.
             return KeyOutcome { close_dialog: true, ..done };
         }
         if typing || self.text_edit_active() {
@@ -1334,7 +1328,6 @@ impl Editor {
                 };
                 self.move_shape(self.selected as usize, dx, dy);
                 self.update();
-                self.update_inspector();
                 self.schedule_history();
                 done
             }
@@ -1407,5 +1400,128 @@ mod tests {
         let ed = after(Value::Array(ops));
         assert_eq!(ed.shapes.len(), 1);
         assert_eq!(ed.text_edit.map(|t| (t.shape_idx, t.text)), Some((0, "two".to_string())));
+    }
+
+    /// Made smaller, the image shows the mean of its pixels, the same in a
+    /// part of it as in the whole.
+    #[test]
+    fn a_smaller_image_is_smooth() {
+        let (w, h) = (90u32, 60u32);
+        let px = (0..w * h).flat_map(|i| if (i % w + i / w) % 2 == 0 { [255, 255, 255, 255] } else { [0, 0, 0, 255] }).collect();
+        let mut ed = Editor::new(Arc::new(Image { w, h, px }), (1600.0, 1000.0));
+        ed.set_fit_scale(0.5);
+        let all = super::super::render::render_canvas(&ed, None, 1.0, (0, 0, 45, 30)).unwrap();
+        assert!(all.data().chunks_exact(4).all(|c| c[3] == 255 && (127..=128).contains(&c[0])), "half of each color: {:?}", &all.data()[..8]);
+        ed.set_fit_scale(0.7);
+        let all = super::super::render::render_canvas(&ed, None, 1.0, (0, 0, 62, 42)).unwrap();
+        let part = super::super::render::render_canvas(&ed, None, 1.0, (10, 7, 20, 9)).unwrap();
+        for y in 0..9 {
+            assert_eq!(part.data()[y * 80..][..80], all.data()[((y + 7) * 62 + 10) * 4..][..80], "row {y}");
+        }
+        ed.set_fit_scale(1.0);
+        let same = super::super::render::render_canvas(&ed, None, 1.0, (0, 0, w, h)).unwrap();
+        assert_eq!(same.data(), &ed.img.px[..], "not scaled, not touched");
+    }
+
+    /// The tools for numbers and texts take hold of one that is there, also
+    /// under another shape; next to it they make a new one.
+    #[test]
+    fn a_number_and_a_text_move_with_their_tools() {
+        let click = |x: i32, y: i32| [json!({"op": "press", "x": x, "y": y}), json!({"op": "release", "x": x, "y": y})];
+        let drag = |a: (i32, i32), b: (i32, i32)| [json!({"op": "press", "x": a.0, "y": a.1}), json!({"op": "move", "x": b.0, "y": b.1}), json!({"op": "release", "x": b.0, "y": b.1})];
+        {
+            let mut ed = Editor::new(Arc::new(Image { w: 400, h: 300, px: vec![255; 400 * 300 * 4] }), (1600.0, 1000.0));
+            ed.set_fit_scale(1.0);
+            let mut run = super::super::ops::Run::default();
+            let mut go = |ed: &mut Editor, ops: &[Value]| ops.iter().for_each(|op| super::super::ops::run_op(ed, &mut run, op));
+            go(&mut ed, &[json!({"op": "tool", "t": "badge"})]);
+            go(&mut ed, &click(100, 100));
+            ed.mouse_move(105.0, 98.0, false);
+            assert_eq!(ed.cursor, Cursor::SizeAll);
+            go(&mut ed, &drag((105, 98), (165, 148)));
+            assert_eq!((ed.shapes.len(), ed.shapes[0].x, ed.shapes[0].y, ed.selected), (1, 160.0, 150.0, 0));
+            ed.undo();
+            assert_eq!((ed.shapes.len(), ed.shapes[0].x), (1, 100.0), "one step");
+            ed.redo();
+            // Only looked at: nothing to undo.
+            let steps = ed.history_len();
+            go(&mut ed, &click(160, 150));
+            assert_eq!((ed.shapes.len(), ed.history_len()), (1, steps));
+
+            // Under a rectangle drawn later; beside it, and on the rectangle, a new one.
+            go(&mut ed, &[json!({"op": "tool", "t": "rect"})]);
+            go(&mut ed, &drag((60, 60), (300, 240)));
+            go(&mut ed, &[json!({"op": "tool", "t": "badge"})]);
+            ed.mouse_move(160.0, 150.0, false);
+            assert_eq!(ed.cursor, Cursor::SizeAll);
+            for at in [(60.0, 60.0), (250.0, 200.0), (160.0 + 15.0 + 5.0, 150.0)] {
+                ed.mouse_move(at.0, at.1, false);
+                assert_eq!(ed.cursor, Cursor::Cross, "a press at {at:?} makes one");
+            }
+            go(&mut ed, &drag((160, 150), (200, 170)));
+            assert_eq!((ed.shapes.len(), ed.shapes[0].x), (2, 200.0));
+            go(&mut ed, &click(250, 200));
+            assert_eq!((ed.shapes.len(), ed.shapes[2].n), (3, Some(2)));
+
+            go(&mut ed, &[json!({"op": "tool", "t": "text"})]);
+            go(&mut ed, &click(20, 250));
+            go(&mut ed, &[json!({"op": "text", "s": "Here"}), json!({"op": "commit"})]);
+            ed.mouse_move(30.0, 260.0, false);
+            assert_eq!(ed.cursor, Cursor::SizeAll);
+            go(&mut ed, &drag((30, 260), (50, 230)));
+            assert_eq!((ed.shapes.len(), ed.shapes[3].x, ed.shapes[3].y, ed.text_edit_active()), (4, 40.0, 220.0, false));
+            // With another text half typed.
+            go(&mut ed, &click(20, 20));
+            go(&mut ed, &[json!({"op": "text", "s": "New"})]);
+            go(&mut ed, &drag((50, 230), (60, 240)));
+            assert_eq!((ed.shapes.len(), ed.shapes[3].x, ed.shapes[4].text.as_deref()), (5, 50.0, Some("New")));
+        }
+    }
+
+    /// Dashes have gaps between them however thick the line is.
+    #[test]
+    fn thick_dashes_have_gaps() {
+        for (tool, a, b) in [("line", (40, 60), (360, 60)), ("arrow", (40, 60), (360, 200)), ("dblarrow", (40, 60), (360, 60)), ("rect", (40, 40), (360, 240)), ("circle", (40, 40), (360, 240))] {
+            for w in 1..=20 {
+                let painted = |dashed: bool| {
+                    let mut ed = after(json!([{"op": "tool", "t": tool}]));
+                                ed.set_fit_scale(1.0);
+                    ed.set_default_width(w);
+                    ed.set_dashed(dashed);
+                    ed.mouse_press(a.0 as f64, a.1 as f64, false);
+                    ed.mouse_release(b.0 as f64, b.1 as f64, false);
+                    assert_eq!(ed.shapes.len(), 1);
+                    let img = super::super::render::render_export(&mut ed, None);
+                    (0..img.w * img.h).filter(|i| img.pixel(i % img.w, i / img.w) != ed.img.pixel(i % img.w, i / img.w)).count() as f64
+                };
+                let part = painted(true) / painted(false);
+                assert!((0.5..0.9).contains(&part), "{tool}, {w} wide: {part:.2} of the line is there");
+            }
+        }
+    }
+
+    /// A selected rectangle keeps its color all along its line,
+    /// and a text is made of letters in its color.
+    #[test]
+    fn a_selection_hides_no_lines() {
+        let mut ed = after(json!([{"op": "tool", "t": "rect"}, {"op": "press", "x": 60, "y": 60}, {"op": "move", "x": 260, "y": 160}, {"op": "release", "x": 260, "y": 160}]));
+        ed.set_fit_scale(1.0);
+        let red = |ed: &Editor| {
+            let all = super::super::render::render_canvas(ed, None, 1.0, (0, 0, 400, 300)).unwrap();
+            // Between the handles at the corner and in the middle.
+            (75..145).filter(|x| all.data()[(60 * 400 + x) * 4..][..3] == [0xff, 0x44, 0x44]).count()
+        };
+        assert_eq!((ed.selected, red(&ed)), (0, 70));
+
+        let Some(g) = super::super::render::Glyphs::system_bold() else { return };
+        let mut ed = after(json!([{"op": "tool", "t": "text"}, {"op": "press", "x": 40, "y": 40}, {"op": "release", "x": 40, "y": 40}, {"op": "text", "s": "HHHH"}, {"op": "commit"}]));
+        let holes = |ed: &mut Editor| {
+            let img = super::super::render::render_export(ed, Some(&g));
+            // Red, then not red, then red again: an H has two stems.
+            let row = |y: u32| (40..140).map(|x| img.pixel(x, y)[1] < 0x90).collect::<Vec<_>>().windows(2).filter(|w| w[0] != w[1]).count();
+            (45..58).map(row).max().unwrap()
+        };
+        ed.shapes[0].font_size = Some(16);
+        assert_eq!(holes(&mut ed), 16);
     }
 }

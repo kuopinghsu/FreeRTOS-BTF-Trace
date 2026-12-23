@@ -42,14 +42,14 @@ SCENE = (BTF_ROOT / "btf_viewer_pkg" / "scene.py").read_text(encoding="utf-8")
 class StiTagLabelPillClearanceTests(unittest.TestCase):
     def test_horizontal_sti_rows_reserve_pill_width_only_while_collapsed(self) -> None:
         # Task View ("Task columns" builder) and Core View ("Horizontal core
-        # view" builder) each compute `_avail = lw - 4 - 4 if is_exp else
-        # lw - 98` before eliding an expandable STI row's label: the 98px
+        # view" builder) each compute `_avail = (lw - 8 if is_exp else
+        # lw - 98) - lbl_x` before eliding an expandable STI row's label: the 98px
         # reservation (leaving the 88px pill + margin clear) only applies
         # while collapsed; expanded, the pill is far below the label so the
         # full row width elides normally. Both call sites must agree.
         matches = re.findall(
-            r"_avail = lw - 4 - 4 if is_exp else lw - (\d+)\n"
-            r"\s*_ltxt = fm\.elidedText\(f\"\{_ind\} \{_tag_alias\(trace, channel\) or channel\}\"",
+            r"_avail = \(lw - 8 if is_exp else lw - (\d+)\) - lbl_x\n"
+            r"\s*_ltxt = fm\.elidedText\(_tag_alias\(trace, channel\) or channel",
             SCENE,
         )
         self.assertEqual(
@@ -68,8 +68,8 @@ class StiTagLabelPillClearanceTests(unittest.TestCase):
 
     def test_vertical_sti_columns_reserve_pill_height_in_both_views(self) -> None:
         # Task View and Core View's vertical STI-column builders both elide
-        # the rotated label to `label_row_h - 38` when expandable (vs. 14 for
-        # non-expandable rows), leaving the pill's 20px-tall corner clear.
+        # the rotated label to `label_row_h - 50` when expandable (vs. 14 for
+        # non-expandable rows), leaving the pill and the arrow clear.
         # label_row_h doesn't change between collapsed/expanded (only the
         # column *width* does), so this reservation applies unconditionally.
         matches = re.findall(
@@ -82,7 +82,7 @@ class StiTagLabelPillClearanceTests(unittest.TestCase):
         )
         for height in matches:
             self.assertEqual(
-                height, "38",
+                height, "50",
                 "a vertical STI column's expandable-label elision no longer "
                 "reserves the format-pill clearance -- a long tag alias "
                 "will run under the pill again",

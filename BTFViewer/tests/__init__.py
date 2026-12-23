@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sys
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 # Offscreen QPA emits harmless font-alias and propagateSizeHints noise.
@@ -9,6 +10,20 @@ os.environ.setdefault(
     "QT_LOGGING_RULES",
     "qt.qpa.fonts.warning=false;qt.qpa.offscreen.warning=false",
 )
+if sys.platform == "win32":
+    from btf_viewer_pkg.platform import _find_windows_fonts
+
+    _find_windows_fonts()
+
+
+def without_app_style(test) -> None:
+    """Take away the stylesheet that a window of an earlier test gave the app,
+    until *test* is over: its text size goes before that of a widget."""
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    test.addCleanup(app.setStyleSheet, app.styleSheet())
+    app.setStyleSheet("")
 
 
 def destroy_qt_widget(widget) -> None:

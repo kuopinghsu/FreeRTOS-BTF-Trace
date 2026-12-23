@@ -16,9 +16,9 @@ HERE="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${AI_REPORT_PARITY_OUT:-$(mktemp -d "${TMPDIR:-/tmp}/btf-ai-report-parity.XXXXXX")}"
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
-PROFILE="${PROFILE:-release}"
-FLAG=(); [ "$PROFILE" = release ] && FLAG=(--release)
-[ -n "${SKIP_BUILD:-}" ] || cargo build "${FLAG[@]}" -q --offline -p btf-core --bin btf-ai-report-dump --manifest-path "$HERE/Cargo.toml" || exit 1
+PROFILE="${PROFILE:-tools}"
+FLAG=(--features parity-tools); [ "$PROFILE" = debug ] || FLAG+=(--profile "$PROFILE")
+[ -n "${SKIP_BUILD:-}" ] || cargo build ${FLAG[@]+"${FLAG[@]}"} -q --offline -p btf-core --bin btf-ai-report-dump --manifest-path "$HERE/Cargo.toml" || exit 1
 RS="$HERE/target/$PROFILE/btf-ai-report-dump"
 py="$OUT/report.py.json"; rs="$OUT/report.rs.json"
 python3 "$HERE/tools/ai_report_dump.py" --scratch "$OUT/scratch" -o "$py" 2>"$py.err" || { echo "PYERR ($(tail -1 "$py.err"))"; exit 1; }

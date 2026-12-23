@@ -10,7 +10,7 @@ use crate::app::{BtfApp, RightTab};
 use crate::compare_dialog::{elide_f, qt_text};
 use crate::doc::{Reveal, RevealHow};
 use crate::marks_panel::fm_h;
-use crate::notebook_dialog::{adv, bld, btn_w, label_h, paint_wrapped, plain_text_in, qbtn_at, qt_fm_row, reg, semi, text_at, wrap_galley};
+use crate::notebook_dialog::{adv, bld, btn_w, label_h, paint_wrapped, plain_text_in, qbtn_at, qprimary_at, qt_fm_row, reg, semi, text_at, wrap_galley};
 use crate::settings::Rc;
 use crate::theme::*;
 use btf_core::names::time_from;
@@ -25,7 +25,7 @@ use btf_core::ai::tools::{self, tool_result_payload};
 use btf_core::ai::ui_model::{self, ToolCard};
 use btf_core::ai::investigation::host;
 use btf_core::ai::{self as aicore, exec_trace};
-use egui::{Align, Color32, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
+use egui::{Align, Color32, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,6 +52,8 @@ pub struct AiPanel {
     /// Open "Tool usage" folds (entry index).
     open_folds: HashSet<usize>,
     stick_bottom: bool,
+    /// Frames left to follow an answer.
+    follow: u8,
     /// The question box: its height once it was changed, and where the
     /// pointer holds the handle.
     split: Option<f32>,
@@ -159,27 +161,7 @@ struct Chrome {
 }
 
 fn chrome(tk: &Tokens) -> Chrome {
-    if tk.dark {
-        Chrome {
-            panel: hex(0x1a2230),
-            btn: hex(0x243044),
-            text: tk.fg,
-            muted: tokens(true).fg_dim,
-            border: hex(0x3a4658),
-            hover: hex(0x243044),
-            accent: hex(0x2a6fb2),
-        }
-    } else {
-        Chrome {
-            panel: hex(0xF5F5F5),
-            btn: hex(0xE8E8E8),
-            text: tk.fg,
-            muted: tk.fg_dim,
-            border: hex(0xDDDDDD),
-            hover: hex(0xE0E8F0),
-            accent: hex(0x0066CC),
-        }
-    }
+    Chrome { panel: tk.win_base, btn: tk.mid, text: tk.fg, muted: tk.fg_dim, border: tk.sep, hover: tk.hover, accent: tk.accent_ui }
 }
 
 fn body_px(ui: &Ui) -> f32 {
@@ -205,8 +187,7 @@ struct Pill {
 impl Pill {
     /// A see-through one with a thin border.
     fn new(c: &Chrome, font: egui::FontId, radius: f32) -> Self {
-        let none = Color32::TRANSPARENT;
-        Pill { font, fg: c.text, fill: none, border: (1.0, c.border), hover: (c.text, none, c.accent), radius }
+        Pill { font, fg: c.text, fill: Color32::TRANSPARENT, border: (1.0, c.border), hover: (c.text, c.hover, c.border), radius }
     }
 
     /// Its width around `s`, with `pad` at both sides.
@@ -220,7 +201,7 @@ impl Pill {
         let resp = ui.interact(r, id, if enabled { Sense::click() } else { Sense::hover() });
         let (width, border) = self.border;
         let (fg, fill, border) = if enabled && resp.hovered() { (self.hover.0, self.hover.1, if width > 1.0 { border } else { self.hover.2 }) } else { (self.fg, self.fill, border) };
-        ui.painter().rect(r.shrink(width / 2.0), self.radius - width / 2.0, fill, Stroke::new(width, border), StrokeKind::Middle);
+        ui.painter().rect(r, self.radius, fill, Stroke::new(width, border), StrokeKind::Inside);
         if let Some((ch, w, rest)) = emoji_start(ui, s, self.font.size) {
             let left = r.center().x - (w + adv(ui, rest, &self.font)) / 2.0;
             let (up, down) = crate::emoji::line_metrics(self.font.size);
@@ -286,12 +267,12 @@ struct Questions {
 
 impl Questions {
     fn pill(&self, ui: &Ui, c: &Chrome, id: &str) -> Pill {
-        let mut p = Pill::new(c, reg(body_px(ui)), 6.0);
-        (p.fill, p.hover.1) = (c.btn, c.btn);
+        let mut p = Pill::new(c, reg(body_px(ui)), 99.0);
+        p.fill = c.btn;
         if !self.live && !id.is_empty() {
-            (p.fg, p.fill) = (c.muted, c.panel);
+            (p.fg, p.fill) = (c.muted, Color32::TRANSPARENT);
         } else if id == self.suggested {
-            p.border = (2.0, c.accent);
+            (p.border.1, p.hover.2) = (c.accent, c.accent);
         }
         p
     }
@@ -304,10 +285,10 @@ impl Questions {
             .map(|(id, text, _)| {
                 let p = self.pill(ui, c, id);
                 let edge = 2.0 * (p.border.0 - 1.0);
-                Vec2::new(p.width(ui, text, 8.0) + edge, (line + 10.0 + edge).max(28.0))
+                Vec2::new(p.width(ui, text, 11.0) + edge, (line + 12.0 + edge).max(28.0))
             })
             .collect();
-        flow(at, width, 4.0, &sizes)
+        flow(at, width, 6.0, &sizes)
     }
 }
 
@@ -941,6 +922,10 @@ fn dispatch_one(app: &mut BtfApp, name: &str, a: &Value, ctx: &mut Option<AiCont
                 d.bookmarks.clear();
                 cleared.push("bookmarks");
             }
+            if matches!(what.as_str(), "measurements" | "everything") {
+                d.measurements.clear();
+                cleared.push("measurements");
+            }
             s(format!("Cleared {}", if cleared.is_empty() { what.clone() } else { cleared.join(", ") }))
         }
         "reset_view" => {
@@ -1183,7 +1168,7 @@ fn page(p: &mut AiPanel, ui: &mut Ui, app: &mut BtfApp) {
     let (line, small_line) = (label_h(ui, px), label_h(ui, small));
     let page = ui.available_rect_before_wrap();
     ui.allocate_rect(page, Sense::hover());
-    let area = page.shrink(7.0);
+    let area = page.shrink2(Vec2::new(12.0, 10.0));
     let (left, w) = (area.left(), area.width());
     let at = |y: f32, h: f32| Rect::from_min_size(Pos2::new(left, y), Vec2::new(w, h));
     let id = ui.scope_id().with("ai");
@@ -1191,37 +1176,36 @@ fn page(p: &mut AiPanel, ui: &mut Ui, app: &mut BtfApp) {
     // -- header ------------------------------------------------------------
     let mut y = area.top();
     {
-        let title = semi(px);
-        let mut pill = Pill::new(&c, reg(small), 9.0);
+        let mut pill = Pill::new(&c, reg(small), 99.0);
         (pill.fg, pill.hover.0) = (c.muted, c.text);
         let chips = [
             (ui_model::auth_chip_text(&active), "Open Settings → AI to sign in or change the API key"),
             (ui_model::privacy_chip(&privacy), privacy.note),
             (prompt::context_mode_label(host.context_mode()).to_string(), "Context mode — change in Settings → AI"),
         ];
-        let mut sizes = vec![Vec2::new(adv(ui, "AI Assistant", &title).ceil(), line)];
+        let mut sizes = vec![];
         for (text, _) in &chips {
             let tall = match emoji_start(ui, text, small) {
                 Some(_) => (small * 1.3125).round().max(small_line),
                 None => small_line,
             };
-            sizes.push(Vec2::new(pill.width(ui, text, 8.0), tall + 4.0));
+            sizes.push(Vec2::new(pill.width(ui, text, 10.0), tall + 6.0));
         }
-        let (rects, h) = flow(area.min, w, 8.0, &sizes);
-        text_at(ui, rects[0], "AI Assistant", title, tk.fg);
+        let (rects, h) = flow(area.min, w, 6.0, &sizes);
         for (i, (text, tip)) in chips.iter().enumerate() {
-            if pill.show(ui, rects[i + 1], text, true, id.with(("chip", i))).on_hover_text(*tip).clicked() {
+            if pill.show(ui, rects[i], text, true, id.with(("chip", i))).on_hover_text(*tip).clicked() {
                 app.open_settings_at("AI");
             }
         }
-        y += h + 6.0;
+        y += h + 8.0;
     }
 
     // -- toolbar -----------------------------------------------------------
     {
-        let pill = Pill::new(&c, reg(px), 6.0);
-        let tall = (line + 6.0).max(24.0);
-        let size = |s: &str| Vec2::new(pill.width(ui, s, 8.0), tall);
+        let mut pill = Pill::new(&c, reg(px), R_MD);
+        (pill.fill, pill.border.1, pill.hover.2) = (c.btn, tk.control_border, tk.control_border);
+        let tall = control_h(px) - 2.0;
+        let size = |s: &str| Vec2::new(pill.width(ui, s, 11.0), tall);
         let value = elide_f(ui, &lang, reg(small), 160.0);
         let sizes = [size("Language…"), Vec2::new(adv(ui, &value, &reg(small)).ceil(), small_line), size("Settings…"), size("Clear")];
         let (rects, h) = flow(Pos2::new(left, y), w, 6.0, &sizes);
@@ -1237,7 +1221,7 @@ fn page(p: &mut AiPanel, ui: &mut Ui, app: &mut BtfApp) {
         if pill.show(ui, rects[3], "Clear", true, id.with("clear")).on_hover_text("Clear replies, usage cost, and current investigation issues").clicked() {
             p.clear_chat();
         }
-        y += h + 6.0;
+        y += h + 10.0;
     }
 
     // -- from the bottom: sign-in row, status row, question box --------------
@@ -1300,35 +1284,32 @@ fn page(p: &mut AiPanel, ui: &mut Ui, app: &mut BtfApp) {
         r
     };
     if guide.start {
-        let mut pill = Pill::new(&c, semi(px), 6.0);
-        (pill.fg, pill.fill, pill.border.1) = if busy { (hex(0xbbbbbb), hex(0x555555), hex(0x555555)) } else { (Color32::WHITE, hex(0x2a6fb2), hex(0x1a5a9a)) };
-        pill.hover = (Color32::WHITE, hex(0x1a5a9a), hex(0x1a5a9a));
-        let bw = pill.width(ui, "Start Investigation", 10.0);
-        let r = next(&mut y, (line + 10.0).max(24.0));
+        let bw = adv(ui, "Start Investigation", &semi(px)).ceil() + 30.0;
+        let r = next(&mut y, control_h(px));
         let tip = "Triage findings, scope the top issue, gather evidence, and verify the cause.";
-        if pill.show(ui, r.with_max_x(left + bw), "Start Investigation", !busy, id.with("start")).on_hover_text(tip).clicked() {
+        if qprimary_at(ui, &tk, px, r.with_max_x(left + bw), "Start Investigation", !busy, id.with("start")).on_hover_text(tip).clicked() {
             let ctx = ai_context(app);
             effect = p.session.as_mut().unwrap().start_investigation(&host, &ctx);
         }
     }
     let note = |ui: &mut Ui, y: &mut f32, next: &mut dyn FnMut(&mut f32, f32) -> Rect, s: &str, px: f32, color: Color32, look: Option<(Color32, Color32, f32)>| {
-        let pad = if look.is_some() { Vec2::new(7.0 + indent(ui, &reg(px)), 5.0) } else { Vec2::ZERO };
-        let g = wrap_galley(ui, s, reg(px), color, w - pad.x - if look.is_some() { 7.0 } else { 0.0 }, 0.0);
+        let pad = if look.is_some() { Vec2::new(12.0, 8.0) } else { Vec2::ZERO };
+        let g = wrap_galley(ui, s, reg(px), color, w - 2.0 * pad.x, 0.0);
         let r = next(y, g.size().y.round() + 2.0 * pad.y);
         if let Some((fill, border, radius)) = look {
-            ui.painter().rect(r.shrink(0.5), radius, fill, Stroke::new(1.0, border), StrokeKind::Middle);
+            ui.painter().rect(r, radius, fill, Stroke::new(1.0, border), StrokeKind::Inside);
         }
         paint_wrapped(ui, r.min + pad, g, px, color);
     };
     if !guide.issue.is_empty() {
-        note(ui, &mut y, &mut next, &guide.issue, ui_px(ui, 12.0), c.text, Some((Color32::TRANSPARENT, c.border, 5.5)));
+        note(ui, &mut y, &mut next, &guide.issue, ui_px(ui, 12.0), c.text, Some((c.panel, c.border, R_MD)));
     }
     if guide.verify {
         note(ui, &mut y, &mut next, ui_model::ui_str("verify_hint"), small, c.muted, None);
     }
     if guide.estimate {
-        let look = (hex(0x2a2418), hex(0xc9a227), 0.0);
-        note(ui, &mut y, &mut next, ui_model::ui_str("estimate_banner"), small, hex(0xe6d48a), Some(look));
+        let look = (tk.wash(tk.sem_warn), tk.wash_border(tk.sem_warn), R_MD);
+        note(ui, &mut y, &mut next, ui_model::ui_str("estimate_banner"), small, readable_on(tk.wash(tk.sem_warn), tk.fg, 4.5), Some(look));
     }
     y += 6.0;
 
@@ -1343,7 +1324,7 @@ fn page(p: &mut AiPanel, ui: &mut Ui, app: &mut BtfApp) {
     let questions_h = questions.place(ui, &c, Pos2::ZERO, w).1;
     let plan_line = p.session.as_ref().map(|s| s.plan_status(&lang)).unwrap_or_default();
     let plan_h = if plan_line.is_empty() { 0.0 } else { small_line + 2.0 + 6.0 };
-    let one_core = (live && !host.multi_core).then(|| wrap_galley(ui, ONE_CORE, reg(small), hex(0xb08900), w - 4.0 - indent(ui, &reg(small)), 0.0));
+    let one_core = (live && !host.multi_core).then(|| wrap_galley(ui, ONE_CORE, reg(small), c.muted, w - 4.0 - indent(ui, &reg(small)), 0.0));
     let one_core_h = one_core.as_ref().map_or(0.0, |g| g.size().y.round() + 6.0);
     // An answer that was stopped has no "Tool usage" card for the link.
     let undo_batch = undo.clone().filter(|batch| {
@@ -1375,23 +1356,23 @@ fn page(p: &mut AiPanel, ui: &mut Ui, app: &mut BtfApp) {
         p.handle_at = Some(handle.center());
     }
     let hot = grip.hovered() || grip.dragged();
-    ui.painter().rect_filled(Rect::from_min_size(handle.min + Vec2::new(0.0, 4.0), Vec2::new(w, 1.0)), 0.0, if hot { hex(0x6688CC) } else { crate::stats_panel::sep_color(tk.dark) });
+    ui.painter().rect_filled(Rect::from_center_size(handle.center(), Vec2::new(32.0, 3.0)), 1.5, if hot { tk.accent_ui } else { tk.control_border });
 
     // -- conversation ------------------------------------------------------
     let frame = at(y, (handle.top() - under - y).max(82.0));
-    ui.painter().rect(frame.shrink(0.5), 8.5, c.panel, Stroke::new(1.0, c.border), StrokeKind::Middle);
+    ui.painter().rect(frame, R_LG, c.panel, Stroke::new(1.0, c.border), StrokeKind::Inside);
     let n_entries = p.session.as_ref().map_or(0, |s| s.entries.len());
     {
-        let mut ui = ui.new_child(egui::UiBuilder::new().id_salt("ai_conversation").max_rect(frame.shrink(1.0)).layout(Layout::top_down(Align::Min)));
+        let mut ui = ui.new_child(egui::UiBuilder::new().id_salt("ai_conversation").max_rect(frame.shrink2(Vec2::new(1.0, 3.0))).layout(Layout::top_down(Align::Min)));
         let ui = &mut ui;
-        ui.set_clip_rect(frame.shrink(1.0).intersect(ui.clip_rect()));
+        ui.set_clip_rect(frame.shrink2(Vec2::new(1.0, 3.0)).intersect(ui.clip_rect()));
         let mut sa = egui::ScrollArea::vertical().id_salt("ai_log").auto_shrink([false, false]);
-        if n_entries != p.last_entry_count || p.stick_bottom {
+        // An answer is followed as it grows, unless the user scrolled up.
+        p.follow = if busy || n_entries != p.last_entry_count || p.stick_bottom { 4 } else { p.follow.saturating_sub(1) };
+        if p.follow > 0 {
             sa = sa.stick_to_bottom(true);
         }
-        // Beside the first page the bar has no color of its own.
-        let bars = Tokens { sb_bg: if n_entries == 0 { c.panel } else { tk.sb_bg }, ..tk };
-        let log = crate::notebook_dialog::qt_scroll_in(ui, &bars, |ui, look| sa.show(ui, |ui| {
+        let log = crate::notebook_dialog::qt_scroll_in(ui, &tk, |ui, look| sa.show(ui, |ui| {
             ui.set_style(look);
             if n_entries == 0 {
                 if let Some(e) = intent_landing(ui, app, &c) {
@@ -1401,10 +1382,13 @@ fn page(p: &mut AiPanel, ui: &mut Ui, app: &mut BtfApp) {
                 return;
             }
             ui.spacing_mut().item_spacing = Vec2::splat(6.0);
-            egui::Frame::new().inner_margin(8).show(ui, |ui| {
+            egui::Frame::new().inner_margin(12).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 link = log_entries(ui, p, &tk, &lang, undo.as_deref());
             });
+            if n_entries > p.last_entry_count {
+                ui.scroll_to_cursor_animation(Some(Align::Max), egui::style::ScrollAnimation::none());
+            }
         }));
         if let Some(question) = crate::ai_log_menu::show(ui, log.inner_rect, p, app, &lang, n_entries > 0) {
             let (host, ctx) = (host_state(app), ai_context(app));
@@ -1439,7 +1423,7 @@ fn page(p: &mut AiPanel, ui: &mut Ui, app: &mut BtfApp) {
         if std::env::var_os("BTF_VIEWER_TEST_AI_MORE").is_some() {
             egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&resp));
         }
-        let look = egui::Frame::new().fill(c.panel).stroke(Stroke::new(1.0, c.border)).corner_radius(6).inner_margin(4);
+        let look = crate::notebook_dialog::menu_frame(ui.ctx(), &tk);
         let place = [egui::RectAlign::TOP_END, egui::RectAlign::BOTTOM_END, egui::RectAlign::TOP, egui::RectAlign::LEFT];
         egui::Popup::menu(&resp).align(egui::RectAlign::BOTTOM_END).align_alternatives(&place).gap(4.0).frame(look).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             let Some(pick) = more_menu(ui, app, &c, busy, &host) else { return };
@@ -1456,7 +1440,7 @@ fn page(p: &mut AiPanel, ui: &mut Ui, app: &mut BtfApp) {
     }
     y += questions_h + 6.0;
     if let Some(g) = one_core {
-        paint_wrapped(ui, Pos2::new(left + 2.0 + indent(ui, &reg(small)), y), g, small, hex(0xb08900));
+        paint_wrapped(ui, Pos2::new(left + 2.0 + indent(ui, &reg(small)), y), g, small, c.muted);
         y += one_core_h;
     }
     if let Some(batch) = undo_batch {
@@ -1474,32 +1458,35 @@ fn page(p: &mut AiPanel, ui: &mut Ui, app: &mut BtfApp) {
         send = true;
     }
     let rect = at(bottom - box_h, box_h);
-    ui.painter().rect(rect.shrink(0.5), 5.5, c.panel, Stroke::new(1.0, c.border), StrokeKind::Middle);
+    let typing = ui.memory(|m| m.has_focus(input_id));
+    ui.painter().rect(rect, R_LG, c.panel, Stroke::new(1.0, if typing { tk.accent_ui } else { tk.control_border }), StrokeKind::Inside);
     {
-        let look = Tokens { input_bg: c.panel, fg: c.text, ..tk };
-        let inner = rect.shrink(1.0);
+        let look = Tokens { input_bg: c.panel, ..tk };
+        let inner = rect.shrink2(Vec2::new(6.0, 4.0));
         let hint = "Ask about this trace… (Enter to send, Shift+Enter for a new line)";
         let s = p.session.as_mut().unwrap();
         plain_text_in(ui, &look, inner.with_max_x(inner.right() - 44.0), &mut s.input, input_id, hint, px);
     }
     // The round button sends, or stops.
-    let br = Rect::from_min_size(rect.max - Vec2::splat(34.0), Vec2::splat(28.0));
+    let br = Rect::from_min_size(rect.max - Vec2::splat(38.0), Vec2::splat(30.0));
     let has_text = p.session.as_ref().map_or(false, |s| !s.input.trim().is_empty());
     let enabled = busy || has_text;
     let resp = ui.interact(br, id.with("send"), if enabled { Sense::click() } else { Sense::hover() });
     let (fill, ink) = match (enabled, resp.hovered()) {
-        (false, _) => (hex(0x555555), hex(0xaaaaaa)),
-        (true, true) => (hex(0x1a5a9a), Color32::WHITE),
-        (true, false) => (hex(0x2a6fb2), Color32::WHITE),
+        (false, _) => (tk.mid, tk.tb_disabled),
+        (true, true) => (tk.accent_hover, tk.on_accent),
+        (true, false) => (tk.accent, tk.on_accent),
     };
     let pa = ui.painter();
-    pa.circle_filled(br.center(), 14.0, fill);
-    let o = br.center() - Vec2::splat(8.0);
+    pa.circle_filled(br.center(), 15.0, fill);
+    let o = br.center();
     if busy {
-        pa.rect_filled(Rect::from_min_max(o + Vec2::new(5.0, 5.0), o + Vec2::new(11.0, 11.0)), 0.0, ink);
+        pa.rect_filled(Rect::from_center_size(o, Vec2::splat(10.0)), 2.0, ink);
     } else {
-        pa.add(egui::Shape::convex_polygon(vec![o + Vec2::new(8.0, 2.5), o + Vec2::new(12.5, 7.5), o + Vec2::new(3.5, 7.5)], ink, Stroke::NONE));
-        pa.rect_filled(Rect::from_min_max(o + Vec2::new(6.75, 7.4), o + Vec2::new(9.25, 14.0)), 0.0, ink);
+        // An arrow up.
+        let pen = Stroke::new(1.8, ink);
+        pa.line_segment([o + Vec2::new(0.0, 6.0), o + Vec2::new(0.0, -5.5)], pen);
+        pa.line(vec![o + Vec2::new(-4.8, -0.8), o + Vec2::new(0.0, -5.6), o + Vec2::new(4.8, -0.8)], pen);
     }
     let resp = resp.on_hover_text(if busy { "Stop the running request" } else { "Send the question (Enter; Shift+Enter for a new line)" });
     if resp.clicked() {
@@ -1556,30 +1543,31 @@ fn intent_landing(ui: &mut Ui, app: &BtfApp, c: &Chrome) -> Option<String> {
         None => ("—".into(), "Full Trace".into(), vec![]),
     };
     let filters = if filters.is_empty() { "None".to_string() } else { filters.join(" · ") };
-    let (small, big) = (ui_px(ui, 11.0), ui_px(ui, 12.0));
+    let (small, big) = (ui_px(ui, 11.0), (body_px(ui) * 1.15).round());
     let line = label_h(ui, small);
-    let origin = ui.cursor().min + Vec2::splat(8.0);
-    let w = ui.available_width() - 16.0;
+    let origin = ui.cursor().min + Vec2::splat(14.0);
+    let w = ui.available_width() - 28.0;
     let id = ui.scope_id().with("landing");
     let mut y = origin.y;
-    let from = indent(ui, &reg(small));
+    let from = 0.0;
     let g = facts(ui, &[("Trace", &file), ("Scope", &scope), ("Filters", &filters)], small, c.muted, w - from);
     let h = g.size().y.round();
     paint_wrapped(ui, Pos2::new(origin.x + from, y), g, small, c.muted);
     y += h + 8.0 + 6.0;
-    let title = indent(ui, &semi(big));
+    let title = 0.0;
     let g = wrap_galley(ui, ui_model::ui_str("empty_no_ai"), semi(big), c.text, w - title, 0.0);
     let h = g.size().y.round();
     paint_wrapped(ui, Pos2::new(origin.x + title, y + 4.0), g, big, c.text);
     y += h + 12.0 + 6.0;
-    let pill = Pill::new(c, reg(small), 4.0);
+    let mut pill = Pill::new(c, reg(small), 99.0);
+    pill.fill = c.btn;
     for (i, (group, ids)) in aicore::template_groups("template_intent_groups").into_iter().enumerate() {
-        y += if i > 0 { 8.0 } else { 0.0 };
+        y += if i > 0 { 12.0 } else { 0.0 };
         text_at(ui, Rect::from_min_size(Pos2::new(origin.x + from, y), Vec2::new(w, line)), group, reg(small), c.muted);
-        y += line + 4.0 + 8.0;
+        y += line + 6.0;
         let items: Vec<_> = ids.iter().filter_map(|t| aicore::template_by_id(t)).collect();
-        let sizes: Vec<Vec2> = items.iter().map(|t| Vec2::new((adv(ui, t.label, &pill.font).round() + 20.0).max(48.0), 24.0)).collect();
-        let (rects, h) = flow(Pos2::new(origin.x, y), w, 4.0, &sizes);
+        let sizes: Vec<Vec2> = items.iter().map(|t| Vec2::new((adv(ui, t.label, &pill.font).round() + 24.0).max(48.0), control_h(small) - 2.0)).collect();
+        let (rects, h) = flow(Pos2::new(origin.x, y), w, 6.0, &sizes);
         for (t, r) in items.iter().zip(rects) {
             if pill.show(ui, r, t.label, true, id.with(t.id)).on_hover_text(t.prompt).clicked() {
                 picked = Some(t.id.to_string());
@@ -1587,7 +1575,7 @@ fn intent_landing(ui: &mut Ui, app: &BtfApp, c: &Chrome) -> Option<String> {
         }
         y += h;
     }
-    y += 6.0;
+    y += 10.0;
     let g = wrap_galley(ui, "Replies use the current Analysis Findings. Set the endpoint in Settings → AI.", reg(small), c.muted, w - from, 0.0);
     let r = Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(w, g.size().y.round() + 8.0));
     paint_wrapped(ui, r.min + Vec2::new(from, 8.0), g, small, c.muted);
@@ -1666,7 +1654,7 @@ fn more_menu(ui: &mut Ui, app: &BtfApp, c: &Chrome, busy: bool, host: &HostState
 
     let (px, small) = (body_px(ui), ui_px(ui, 11.0));
     let head_h = label_h(ui, small) + 8.0;
-    let item_h = label_h(ui, px).max(22.0) + 12.0;
+    let item_h = row_h(px) + 2.0;
     let height = |col: &[Line]| col.iter().map(|l| if l.2.is_some() { item_h } else { head_h }).sum::<f32>();
     let widest = |i: usize| {
         let lines = cols.iter().skip(i).step_by(2).flatten();
@@ -1692,7 +1680,7 @@ fn more_menu(ui: &mut Ui, app: &BtfApp, c: &Chrome, busy: bool, host: &HostState
             y += item_h;
             let resp = ui.interact(r, id.with((i, j)), if on { Sense::click() } else { Sense::hover() });
             if on && resp.hovered() {
-                ui.painter().rect_filled(r, 4.0, c.hover);
+                ui.painter().rect_filled(r, R_SM, c.hover);
             }
             text_at(ui, r.with_min_x(left + 10.0), &text, reg(px), if on { c.text } else { c.muted });
             let resp = if on { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
@@ -1724,40 +1712,18 @@ fn log_entries(ui: &mut Ui, p: &mut AiPanel, tk: &Tokens, lang: &str, undo: Opti
         let small_h = crate::notebook_dialog::label_h(ui, small);
         ui.spacing_mut().item_spacing.y = 0.0;
         if !first {
-            // A line in the middle of an empty one, 8 px from the text.
-            let y = (ui.cursor().top() + 8.0 + crate::notebook_dialog::label_h(ui, body) / 2.0).floor() + 0.5;
-            ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, if dark { hex(0x3a4658) } else { hex(0xDDDDDD) }));
-            ui.add_space(16.0 + crate::notebook_dialog::label_h(ui, body));
+            ui.add_space(20.0);
         }
         first = false;
         let role = if meta.contains_key(&idx) { "assistant" } else { e.role.as_str() };
         let is_user = role == "user";
-        let (bg, fg) = if dark {
-            match role {
-                "user" => (hex(0x1e3348), hex(0xe8eef7)),
-                "evidence" => (hex(0x1f2430), hex(0xc5d0dc)),
-                _ => (hex(0x1a2620), hex(0xd5e4f7)),
-            }
-        } else {
-            match role {
-                "user" => (hex(0xe8f1fa), hex(0x1E1E1E)),
-                "evidence" => (hex(0xeef0f3), hex(0x1E1E1E)),
-                _ => (hex(0xe8f6ee), hex(0x1E1E1E)),
-            }
+        let (bg, ink) = match role {
+            "user" => (tk.wash(tk.accent_ui), tk.accent_ui),
+            "evidence" => (tk.mid, tk.fg_dim),
+            _ => (Color32::TRANSPARENT, tk.sem_ok),
         };
-        let bar = match role {
-            "user" => hex(0x5b9bd5),
-            "evidence" => hex(0x8a96a8),
-            _ => hex(0x3d9a72),
-        };
-        let role_col = match (role, dark) {
-            ("user", true) => hex(0x6ea8e0),
-            ("user", false) => hex(0x0066CC),
-            ("evidence", true) => hex(0x8a96a8),
-            ("evidence", false) => hex(0x5a6a7c),
-            (_, true) => hex(0x6fbf9a),
-            (_, false) => hex(0x2e7d57),
-        };
+        let fg = tk.fg;
+        let role_col = readable_on(tk.win_base, ink, 4.5);
         // role label
         ui.add_space(if idx == 0 { 0.0 } else { 2.0 });
         let lab = RichText::new(ui_model::role_label(role, lang)).family(egui::FontFamily::Name(crate::fonts::SEMIBOLD.into())).size(small).line_height(Some(small_h)).color(role_col);
@@ -1772,23 +1738,18 @@ fn log_entries(ui: &mut Ui, p: &mut AiPanel, tk: &Tokens, lang: &str, undo: Opti
                     let labels = ui_model::evidence_labels(lang);
                     let key = if expanded { "collapse_all" } else { "expand_all" };
                     let tip = labels[key].as_str().filter(|t| !t.is_empty()).unwrap_or(if expanded { "Collapse all" } else { "Expand all" }).to_string();
-                    let (col, border, fill, hover) = if dark {
-                        (hex(0x8a96a8), hex(0x3a4658), hex(0x1a2230), hex(0xc5d0dc))
-                    } else {
-                        (hex(0x555555), hex(0xc5ced9), hex(0xffffff), hex(0x1E1E1E))
-                    };
-                    let id = ui.next_auto_id();
-                    let hovered = ui.ctx().read_response(id).is_some_and(|r| r.hovered());
-                    let b = egui::Button::new(
-                        RichText::new(if expanded { "⊟" } else { "⊞" })
-                            .family(egui::FontFamily::Name(crate::fonts::BOLD.into()))
-                            .size(13.0)
-                            .color(if hovered { hover } else { col }),
-                    )
-                    .fill(fill)
-                    .stroke(Stroke::new(1.0, if hovered { hex(0x5b9bd5) } else { border }))
-                    .corner_radius(6);
-                    if ui.add(b).on_hover_text(tip).clicked() {
+                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                    let p = ui.painter();
+                    if resp.hovered() {
+                        p.rect_filled(r, R_SM, tk.hover);
+                    }
+                    let (o, pen) = (r.center(), Stroke::new(1.2, if resp.hovered() { tk.fg } else { tk.fg_dim }));
+                    p.rect_stroke(Rect::from_center_size(o, Vec2::splat(13.0)), 3.0, pen, StrokeKind::Inside);
+                    p.line_segment([o - Vec2::new(3.0, 0.0), o + Vec2::new(3.0, 0.0)], pen);
+                    if !expanded {
+                        p.line_segment([o - Vec2::new(0.0, 3.0), o + Vec2::new(0.0, 3.0)], pen);
+                    }
+                    if resp.on_hover_text(tip).clicked() {
                         link = Some(Link::Fold { open: !expanded, id: btf_core::ai::evidence::EVIDENCE_SUBFOLDS_ALL.to_string() });
                     }
                 });
@@ -1799,7 +1760,7 @@ fn log_entries(ui: &mut Ui, p: &mut AiPanel, tk: &Tokens, lang: &str, undo: Opti
         ui.add_space(4.0);
         // analysis line + tool usage fold
         if let Some(m) = meta.get(&idx) {
-            let acc = if dark { hex(0x8b98a8) } else { hex(0x5a6a7c) };
+            let acc = tk.fg_dim;
             // `✨ {analysis_line}`: no egui font has U+2728 (Qt draws Apple
             // Color Emoji), so paint the gold sparkle.
             ui.add_space(2.0);
@@ -1814,12 +1775,10 @@ fn log_entries(ui: &mut Ui, p: &mut AiPanel, tk: &Tokens, lang: &str, undo: Opti
             if !usage.groups.is_empty() {
                 let open = p.open_folds.contains(&idx);
                 let summary = ui_model::tool_usage_summary_line(&m.tools, lang);
-                let (fbg, fbar, ffg) = if dark { (hex(0x2a2418), hex(0xc9a227), hex(0xe6d48a)) } else { (hex(0xfff8e8), hex(0xc9a227), hex(0x6b5508)) };
-                let st = if dark { hex(0x8b98a8) } else { hex(0x6b7280) };
+                let (ffg, st) = (tk.fg, tk.fg_dim);
                 let line = crate::notebook_dialog::label_h(ui, body);
-                bar_frame(ui, fbg, fbar, 6, |ui| {
-                    let head = RichText::new(format!("{} {summary}", if open { "▾" } else { "▸" })).family(egui::FontFamily::Name(crate::fonts::SEMIBOLD.into()));
-                    if ai_markdown::fold_title(ui, head.size(body).color(if dark { hex(0xc5d0dc) } else { hex(0x333333) }), body) {
+                card(ui, tk.mid, tk.sep, |ui| {
+                    if ai_markdown::fold_title(ui, &summary, body, tk.fg, open) {
                         toggle = Some(idx);
                     }
                     if open {
@@ -1841,7 +1800,7 @@ fn log_entries(ui: &mut Ui, p: &mut AiPanel, tk: &Tokens, lang: &str, undo: Opti
                     }
                     if let Some(b) = undo.filter(|b| m.batch_ids.iter().any(|x| x == b)) {
                         ui.add_space(4.0);
-                        if text_link(ui, "Undo", body, dark).clicked() {
+                        if text_link(ui, "Undo", body, tk).clicked() {
                             link = Some(Link::Undo(b.to_string()));
                         }
                     }
@@ -1859,8 +1818,8 @@ fn log_entries(ui: &mut Ui, p: &mut AiPanel, tk: &Tokens, lang: &str, undo: Opti
                     ui.allocate_ui_with_layout(Vec2::new(w, 0.0), Layout::top_down(Align::Min), |ui| {
                         egui::Frame::new()
                             .fill(bg)
-                            .stroke(Stroke::new(1.0, bar))
-                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .corner_radius(R_LG)
+                            .inner_margin(egui::Margin::symmetric(12, 9))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 if let Some(l) = ai_markdown::show_plain(ui, text, &st) {
@@ -1882,16 +1841,21 @@ fn log_entries(ui: &mut Ui, p: &mut AiPanel, tk: &Tokens, lang: &str, undo: Opti
                 } else {
                     text.to_string()
                 };
-                bar_frame(ui, bg, bar, 8, |ui| {
+                let mut add = |ui: &mut Ui| {
                     if let Some(l) = ai_markdown::show_folded(ui, &shown, &st, &folds) {
                         link = Some(l);
                     }
-                });
+                };
+                if role == "evidence" {
+                    card(ui, bg, tk.sep, add);
+                } else {
+                    add(ui);
+                }
             }
         }
         if e.request_context.is_some() && role == "assistant" {
             ui.add_space(4.0);
-            if text_link(ui, ui_model::ui_str("request_context_link_label"), body - 1.0, dark).clicked() {
+            if text_link(ui, ui_model::ui_str("request_context_link_label"), body - 1.0, tk).clicked() {
                 link = Some(Link::Context(idx));
             }
         }
@@ -1904,24 +1868,20 @@ fn log_entries(ui: &mut Ui, p: &mut AiPanel, tk: &Tokens, lang: &str, undo: Opti
     link
 }
 
-fn text_link(ui: &mut Ui, text: &str, size: f32, dark: bool) -> egui::Response {
-    let text = RichText::new(text).size(size).color(if dark { hex(0x5b9bd5) } else { hex(0x0066CC) }).underline();
+fn text_link(ui: &mut Ui, text: &str, size: f32, tk: &Tokens) -> egui::Response {
+    let text = RichText::new(text).size(size).color(tk.accent_ui).underline();
     ui.add(egui::Label::new(text).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Bubble with a 3 px left bar (`border-left:3px solid …; padding:8px 10px`).
-fn bar_frame<R>(ui: &mut Ui, bg: Color32, bar: Color32, pad: i8, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let resp = egui::Frame::new()
-        .fill(bg)
-        .corner_radius(CornerRadius::ZERO)
-        .inner_margin(egui::Margin { left: 13, right: 10, top: pad, bottom: pad })
+/// A rounded card as wide as the conversation.
+fn card<R>(ui: &mut Ui, bg: Color32, line: Color32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let frame = egui::Frame::new().fill(bg).stroke(Stroke::new(1.0, line)).corner_radius(R_MD).inner_margin(egui::Margin::symmetric(12, 9));
+    frame
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui)
-        });
-    let r = resp.response.rect;
-    ui.painter().rect_filled(Rect::from_min_max(r.min, Pos2::new(r.left() + 3.0, r.bottom())), 0.0, bar);
-    resp.inner
+        })
+        .inner
 }
 
 fn dialogs(p: &mut AiPanel, ui: &mut Ui, app: &mut BtfApp) {
@@ -1975,20 +1935,14 @@ fn dialogs(p: &mut AiPanel, ui: &mut Ui, app: &mut BtfApp) {
             if !langs.contains(&sel) {
                 langs.push(sel.clone());
             }
-            egui::ComboBox::from_id_salt("ai_lang_combo").width(ui.available_width()).selected_text(&sel).show_ui(ui, |ui| {
-                for l in &langs {
-                    ui.selectable_value(&mut sel, l.clone(), l);
-                }
-            });
-            ui.add_space(8.0);
-            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                if ui.button("Cancel").clicked() {
-                    close = true;
-                }
-                if ui.button("OK").clicked() {
-                    accept = true;
-                }
-            });
+            if let Some(i) = combo_row(ui, "ai_lang_combo", &langs, langs.iter().position(|l| *l == sel)) {
+                sel = langs[i].clone();
+            }
+            match crate::win::buttons(ui, &["Cancel"], "OK") {
+                Some(0) => close = true,
+                Some(_) => accept = true,
+                None => {}
+            }
         });
         if !open {
             close = true;
@@ -2015,11 +1969,7 @@ fn dialogs(p: &mut AiPanel, ui: &mut Ui, app: &mut BtfApp) {
                 ui.label(&body);
                 ui.add_space(4.0);
             });
-            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                if ui.button("OK").clicked() {
-                    close = true;
-                }
-            });
+            close = crate::win::buttons(ui, &[], "OK").is_some();
         });
         if close || !open {
             p.ctx_box = None;
@@ -2125,6 +2075,14 @@ pub fn query_validate_experiment(app: &mut BtfApp, idx_a: usize, idx_b: usize) {
     app.ai = p;
 }
 
+/// A combo box as wide as the dialog it is in; returns a newly picked item.
+fn combo_row(ui: &mut egui::Ui, name: &str, items: &[String], sel: Option<usize>) -> Option<usize> {
+    let tk = crate::theme::tokens(ui.visuals().dark_mode);
+    let px = crate::fonts::px(ui);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), crate::theme::control_h(px)), Sense::hover());
+    crate::form::combo_at(ui, &tk, px, r, name, items, sel).1
+}
+
 /// `_AiComparePickDialog`: choose two open traces for the AI Trace Compare
 /// template (3+ tabs).
 fn compare_pick_dialog(p: &mut AiPanel, app: &mut BtfApp, ctx: &egui::Context) {
@@ -2139,28 +2097,13 @@ fn compare_pick_dialog(p: &mut AiPanel, app: &mut BtfApp, ctx: &egui::Context) {
     let mut result: Option<bool> = None;
     crate::win::dialog(ctx, egui::Id::unique("ai_compare_pick"), "AI Trace Compare", &mut open, 460.0, None, |ui| {
             ui.label("Choose two open traces to compare:");
-            ui.horizontal(|ui| {
-                for (lab, sel, id) in [("Trace A:", &mut a, "ai_cmp_a"), ("Trace B:", &mut b, "ai_cmp_b")] {
-                    ui.label(lab);
-                    egui::ComboBox::from_id_salt(id)
-                        .width(140.0)
-                        .selected_text(names.get(*sel).cloned().unwrap_or_default())
-                        .show_ui(ui, |ui| {
-                            for (i, n) in names.iter().enumerate() {
-                                ui.selectable_value(sel, i, n);
-                            }
-                        });
+            for (lab, sel, id) in [("Trace A", &mut a, "ai_cmp_a"), ("Trace B", &mut b, "ai_cmp_b")] {
+                ui.label(lab);
+                if let Some(i) = combo_row(ui, id, &names, Some(*sel)) {
+                    *sel = i;
                 }
-            });
-            ui.add_space(6.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if ui.button("Cancel").clicked() {
-                    result = Some(false);
-                }
-                if ui.button("Compare").clicked() {
-                    result = Some(true);
-                }
-            });
+            }
+            result = crate::win::buttons(ui, &["Cancel"], "Compare").map(|i| i == 1);
         });
     if !open {
         result = Some(false);
@@ -2270,17 +2213,16 @@ fn nb_collab_banner(p: &mut AiPanel, ui: &mut Ui, c: &Chrome, tk: &Tokens) {
     // text, border, ink, font
     let small = ui_px(ui, 11.0);
     let mut chips: Vec<(String, Color32, Color32, egui::FontId)> =
-        [get("status_label"), get("trace"), format!("Scope: {}", get("scope")), ev].into_iter().filter(|t| !t.is_empty()).map(|t| (t, c.muted, c.muted, reg(small))).collect();
+        [get("status_label"), get("trace"), format!("Scope: {}", get("scope")), ev].into_iter().filter(|t| !t.is_empty()).map(|t| (t, tk.wash_border(tk.accent_ui), c.text, reg(small))).collect();
     let stale = get("stale_warning");
     if !stale.is_empty() {
-        chips.push((format!("⚠ {stale}"), hex(0xc9a227), hex(0xe0a030), semi(small)));
+        chips.push((format!("⚠ {stale}"), tk.wash_border(tk.sem_warn), readable_on(tk.wash(tk.accent_ui), tk.sem_warn, 4.5), semi(small)));
     }
 
     let id = ui.scope_id().with("nb_collab");
     let outer = ui.available_rect_before_wrap();
     let under = ui.painter().add(egui::Shape::Noop);
-    let bar = ui.painter().add(egui::Shape::Noop);
-    let area = Rect::from_min_max(outer.min + Vec2::new(10.0, 8.0), Pos2::new(outer.right() - 10.0, outer.bottom()));
+    let area = Rect::from_min_max(outer.min + Vec2::new(14.0, 11.0), Pos2::new(outer.right() - 10.0, outer.bottom()));
     let px = body_px(ui);
 
     // -- the button that ends it ---------------------------------------------
@@ -2290,9 +2232,10 @@ fn nb_collab_banner(p: &mut AiPanel, ui: &mut Ui, c: &Chrome, tk: &Tokens) {
     let x = Rect::from_min_size(Pos2::new(area.right() - xw, area.top()), Vec2::new(xw, xh));
     let resp = ui.interact(x, id.with("clear"), Sense::click());
     if resp.hovered() {
-        ui.painter().rect_filled(x, 4.0, tk.tb_hover);
+        ui.painter().rect_filled(x, R_SM, tk.hover);
     }
-    qt_text(ui, ui.painter(), x.center().x, x, Align::Center, "✕", x_font, c.text);
+    crate::win::mark(ui.ctx(), "nb_banner/close", x);
+    crate::win::cross(ui.painter(), x.center(), 4.0, c.text);
     let clear = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Stop sending Notebook context with new questions").clicked();
 
     // -- title and labels ----------------------------------------------------
@@ -2307,10 +2250,10 @@ fn nb_collab_banner(p: &mut AiPanel, ui: &mut Ui, c: &Chrome, tk: &Tokens) {
     paint_wrapped(ui, Pos2::new(area.left(), y), g, big, c.text);
     y += title_h + 4.0;
     let shown: Vec<String> = chips.iter().map(|(t, _, _, f)| crate::status_bar::elide_middle(ui, t, f, 240.0)).collect();
-    let sizes: Vec<Vec2> = chips.iter().zip(&shown).map(|((_, _, _, f), t)| Vec2::new(adv(ui, t, f).ceil() + 14.0 + adv(ui, "x", f).round(), fm_h(ui, f) + 5.0)).collect();
+    let sizes: Vec<Vec2> = chips.iter().zip(&shown).map(|((_, _, _, f), t)| Vec2::new(adv(ui, t, f).ceil() + 14.0 + adv(ui, "x", f).round(), fm_h(ui, f) + 7.0)).collect();
     let (rects, h) = flow(Pos2::new(area.left(), y), w, 4.0, &sizes);
     for (i, (r, ((full, border, ink, f), t))) in rects.into_iter().zip(chips.iter().zip(&shown)).enumerate() {
-        ui.painter().rect_stroke(r.shrink(0.5), 8.5, Stroke::new(1.0, *border), StrokeKind::Middle);
+        ui.painter().rect_stroke(r, 99.0, Stroke::new(1.0, *border), StrokeKind::Inside);
         text_at(ui, r.with_min_x(r.left() + 7.0 + indent(ui, f)), t, f.clone(), *ink);
         if t != full {
             ui.interact(r, id.with(("chip", i)), Sense::hover()).on_hover_text(full);
@@ -2323,10 +2266,11 @@ fn nb_collab_banner(p: &mut AiPanel, ui: &mut Ui, c: &Chrome, tk: &Tokens) {
     if !digest.is_empty() {
         y += 6.0;
         let f = semi(small);
-        let label = format!("{} What the AI receives", if p.nb_digest_open { "▾" } else { "▸" });
-        let r = Rect::from_min_size(Pos2::new(area.left(), y), Vec2::new(adv(ui, &label, &f).ceil() + 2.0 * adv(ui, " ", &f).round() + 4.0, (small * 1.5).round()));
+        let label = "What the AI receives";
+        let r = Rect::from_min_size(Pos2::new(area.left(), y), Vec2::new(adv(ui, label, &f).ceil() + 18.0, (small * 1.6).round()));
         toggle = ui.interact(r, id.with("digest"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
-        qt_text(ui, ui.painter(), r.center().x, r, Align::Center, &label, f, c.accent);
+        crate::notebook_dialog::chevron(ui.painter(), Pos2::new(r.left() + 5.0, r.center().y), 8.0, if p.nb_digest_open { 0.0 } else { 0.75 }, c.accent);
+        text_at(ui, r.with_min_x(r.left() + 16.0), label, f, c.accent);
         y = r.bottom();
         if p.nb_digest_open {
             y += 6.0;
@@ -2336,8 +2280,8 @@ fn nb_collab_banner(p: &mut AiPanel, ui: &mut Ui, c: &Chrome, tk: &Tokens) {
             egui::Frame::new()
                 .fill(c.panel)
                 .stroke(Stroke::new(1.0, c.border))
-                .corner_radius(6)
-                .inner_margin(egui::Margin::symmetric(8, 6))
+                .corner_radius(R_MD)
+                .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(&mut b, |ui| {
                     ui.set_width(ui.available_width());
                     let st = MdStyle { label: true, ..MdStyle::new(tk.dark, c.text, small) };
@@ -2353,12 +2297,8 @@ fn nb_collab_banner(p: &mut AiPanel, ui: &mut Ui, c: &Chrome, tk: &Tokens) {
         }
     }
 
-    let r = outer.with_max_y(y + 8.0);
-    ui.painter().set(under, egui::epaint::RectShape::new(r.shrink(0.5), 8.5, c.hover, Stroke::new(1.0, c.border), StrokeKind::Middle));
-    // `border-left:3px solid accent` gets thinner along the round corners.
-    let inside = Rect::from_min_max(r.min + Vec2::new(3.0, 1.0), r.max - Vec2::splat(1.0));
-    let shapes = vec![egui::Shape::rect_filled(r, 9.0, c.accent), egui::Shape::rect_filled(inside, CornerRadius { nw: 6, sw: 6, ne: 8, se: 8 }, c.hover)];
-    ui.painter().with_clip_rect(ui.clip_rect().with_max_x(r.left() + 5.0)).set(bar, egui::Shape::Vec(shapes));
+    let r = outer.with_max_y(y + 11.0);
+    ui.painter().set(under, egui::epaint::RectShape::new(r, R_LG, tk.wash(tk.accent_ui), Stroke::new(1.0, tk.wash_border(tk.accent_ui)), StrokeKind::Inside));
     ui.allocate_rect(r, Sense::hover());
     if toggle {
         p.nb_digest_open = !p.nb_digest_open;

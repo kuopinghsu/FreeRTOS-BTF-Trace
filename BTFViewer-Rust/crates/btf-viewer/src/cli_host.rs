@@ -114,7 +114,7 @@ impl<'a> Page<'a> {
         for i in 1.. {
             let cpu = cpu_load.then(|| {
                 let rows = cpuload::rows(&doc, self.shot.dark, cfg.colorblind);
-                let h = cpuload::preferred_height(&doc, &rows, cfg.cpu_row_h).max(cfg.cpu_row_h + 22.0);
+                let h = cpuload::preferred_height(&doc, &rows, cfg.cpu_row_h).max(cfg.cpu_row_h + cpuload::TITLE_H);
                 Rect::from_min_size(Pos2::new(0.0, outer.y), Vec2::new(size.x, h))
             });
             let page = Vec2::new(outer.x, cpu.map_or(outer.y, |r| r.bottom()));

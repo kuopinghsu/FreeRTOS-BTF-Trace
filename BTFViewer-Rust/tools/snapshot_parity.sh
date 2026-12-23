@@ -9,15 +9,15 @@
 # exported image are compared per pixel. A primitive probe checks the
 # QCosmeticStroker port pixel-exactly. Nothing leaves the machine.
 #
-#   tools/snapshot_parity.sh            # 13 scenarios + 40 fuzz cases
+#   tools/snapshot_parity.sh            # 15 scenarios + 40 fuzz cases
 #   FUZZ=200 tools/snapshot_parity.sh   # more random cases
 set -u
 for v in $(env | sed -n 's/^\([A-Za-z0-9_]*_API_KEY\)=.*/\1/p'); do unset "$v"; done
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${SNAPSHOT_PARITY_OUT:-$(mktemp -d "${TMPDIR:-/tmp}/btf-snapshot-parity.XXXXXX")}"
 mkdir -p "$OUT/prims"
-[ -n "${SKIP_BUILD:-}" ] || cargo build --release -q -p btf-core --bin btf-snapshot-dump --manifest-path "$HERE/Cargo.toml" || exit 1
-RS="$HERE/target/release/btf-snapshot-dump"
+[ -n "${SKIP_BUILD:-}" ] || cargo build --profile tools -q -p btf-core --features parity-tools --bin btf-snapshot-dump --manifest-path "$HERE/Cargo.toml" || exit 1
+RS="$HERE/target/tools/btf-snapshot-dump"
 fail=0
 (cd "$HERE/../BTFViewer" && python3 -W ignore "$HERE/tools/snapshot_dump.py" "$OUT" --fuzz "${FUZZ:-40}") >"$OUT/py.log" 2>&1 \
   || { echo "PYERR $(tail -1 "$OUT/py.log")"; exit 1; }
@@ -35,7 +35,7 @@ for i in range(4):
     diff = ImageChops.difference(a, b)
     # case 1 also fills polygons (gray-raster vs tiny-skia AA): allow edge noise
     tol = 8 if i == 1 else 0
-    n = sum(1 for px in diff.get_flattened_data() if max(px) > tol)
+    n = sum(1 for px in diff.getdata() if max(px) > tol)
     if n > (4 if i == 1 else 0):
         print(f"PRIM {i}: {n} pixels differ"); bad = 1
 print("cosmetic stroker probe:", "exact" if not bad else "MISMATCH")

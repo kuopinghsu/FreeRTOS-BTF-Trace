@@ -19,6 +19,7 @@ from ..config import (
     _DEFAULT_TIME_DECIMALS,
     _HOVER_HIGHLIGHT_ENABLED,
     _TIMESCALE_PER_PX_DEFAULT,
+    _saved_font_px,
     _set_ui_px_font_size,
 )
 from .base import ViewModelBase
@@ -208,6 +209,11 @@ class AppSettingsViewModel(ViewModelBase):
         _set_ui_px_font_size(int(value))
         self._assign("ui_font_size", int(value))
 
+    def set_ui_font_size_only(self, value: int) -> None:
+        """Set it without `settings_changed`, which rebuilds the timelines too."""
+        _set_ui_px_font_size(int(value))
+        self._model.ui_font_size = int(value)
+
     @property
     def max_cursors(self) -> int:
         return self._model.max_cursors
@@ -318,8 +324,9 @@ class AppSettingsViewModel(ViewModelBase):
     def load_view_prefs_from_rc(self, rc: "_RcSettings") -> None:
         """Load persisted view preferences from btf_viewer.rc (not window geometry)."""
         m = self._model
-        m.font_size = rc.get_int("view", "font_size", FONT_SIZE)
-        m.ui_font_size = rc.get_int("view", "ui_font_size", UI_FONT_SIZE)
+        m.font_size = _saved_font_px(rc, "timeline_font_px", "font_size", FONT_SIZE)
+        m.ui_font_size = _saved_font_px(
+            rc, "interface_font_px", "ui_font_size", UI_FONT_SIZE)
         _set_ui_px_font_size(m.ui_font_size)
         m.max_cursors = rc.get_int("view", "max_cursors", _DEFAULT_MAX_CURSORS)
         m.label_width = max(60, min(rc.get_int("view", "label_width", LABEL_WIDTH), 600))

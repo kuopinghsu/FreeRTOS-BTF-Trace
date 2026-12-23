@@ -20,8 +20,8 @@ HERE="$(cd "$(dirname "$0")/.." && pwd)"
 TD="${TRACEDATA:-$HERE/../tracedata}"
 OUT="${NOTEBOOK_PARITY_OUT:-$(mktemp -d "${TMPDIR:-/tmp}/btf-notebook-parity.XXXXXX")}"
 mkdir -p "$OUT"
-[ -n "${SKIP_BUILD:-}" ] || cargo build --release -q -p btf-core --bin btf-notebook-dump --manifest-path "$HERE/Cargo.toml" || exit 1
-RS="$HERE/target/release/btf-notebook-dump"
+[ -n "${SKIP_BUILD:-}" ] || cargo build --profile tools -q -p btf-core --features parity-tools --bin btf-notebook-dump --manifest-path "$HERE/Cargo.toml" || exit 1
+RS="$HERE/target/tools/btf-notebook-dump"
 if [ $# -gt 0 ]; then TRACES=("$@"); else
   TRACES=(); for f in "$TD"/*.btf "$TD"/*.btf.gz "$TD"/*.zip; do [ -f "$f" ] && TRACES+=("$f"); done
 fi

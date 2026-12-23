@@ -77,7 +77,7 @@ class StatsClearOnCloseTabsTest(unittest.TestCase):
         win._stats_panel.rebuild(trace)
         self._app.processEvents()
         self.assertIs(win._stats_panel._trace, trace)
-        self.assertTrue(any("Segments:" in t for t in _stats_texts(win._stats_panel)))
+        self.assertTrue(any("Segments" in t for t in _stats_texts(win._stats_panel)))
 
         win._on_close_all_tabs_action()
         self._app.processEvents()

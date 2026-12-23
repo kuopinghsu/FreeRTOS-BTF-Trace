@@ -608,6 +608,7 @@ function buildHoverCursor(visibleStart, visibleEnd, visibleSpan, load) {
 
 function buildMarkOverlays(visibleStart, visibleEnd, visibleSpan) {
   return (props.marks || []).flatMap(mark => {
+    if (mark.type === 'measurement') return []   // belongs to a timeline row
     const x = timeToPlotX(mark.ns, visibleStart, visibleEnd, visibleSpan)
     if (x == null) return []
     const isAnnotation = mark.type === 'annotation'
@@ -731,7 +732,7 @@ defineExpose({ panelRef })
   flex-shrink: 0;
   box-sizing: border-box;
   display: grid;
-  grid-template-columns: 10px 9px minmax(0, 1fr) 96px;
+  grid-template-columns: 10px 9px minmax(0, 1fr) auto;
   column-gap: var(--sp-1h);
   align-items: center;
   padding: 0 var(--sp-2);

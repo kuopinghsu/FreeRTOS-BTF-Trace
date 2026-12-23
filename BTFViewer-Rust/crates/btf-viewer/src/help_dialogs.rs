@@ -3,13 +3,13 @@
 
 use egui::{Align, Color32, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
-use crate::compare_dialog::{qt_fm, qt_line_h, qt_text};
-use crate::notebook_dialog::{adv, bld, qt_scroll_bars, qt_scroll_style, reg, semi, text_at};
-use crate::theme::{hex, Tokens};
+use crate::compare_dialog::{qt_line_h, qt_text};
+use crate::notebook_dialog::{adv, bld, btn_w, chevron, qprimary_at, qt_scroll_bars, qt_scroll_style, reg, semi, spaced_galley, text_at};
+use crate::theme::{control_h, mix, readable_on, Tokens, R_LG, R_SM};
 
 /// The content of a dialog above its button row: it scrolls when the window
 /// is smaller than `need`.
-fn scrolling(ui: &mut Ui, tk: &Tokens, r: Rect, need: Vec2, add: impl FnOnce(&mut Ui, Rect)) {
+pub(crate) fn scrolling(ui: &mut Ui, tk: &Tokens, r: Rect, need: Vec2, add: impl FnOnce(&mut Ui, Rect)) {
     let mut cu = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::top_down(Align::Min)));
     cu.set_clip_rect(r.intersect(ui.clip_rect()));
     qt_scroll_style(&mut cu, tk);
@@ -33,7 +33,7 @@ pub(crate) const ABOUT: [(&str, Rows); 4] = [
         "Controls",
         &[
             ("Left-click", "place / drag cursor"),
-            ("Ctrl+Wheel", "zoom in / out  ·  Scroll — pan"),
+            ("Ctrl+Wheel", "zoom in / out · Scroll: pan"),
             ("Ctrl+0", "fit to window"),
             ("Ctrl+R", "zoom to cursor range"),
             ("Tab / Shift+Tab", "cycle to next / previous task segment"),
@@ -45,109 +45,77 @@ pub(crate) const ABOUT: [(&str, Rows); 4] = [
             ("Product", "BTFViewer"),
             ("Purpose", "Portable BTF trace analysis and evidence reports"),
             ("AI", "Optional AI-assisted investigation"),
-            ("Runtime", "Rust  *  egui desktop application"),
+            ("Runtime", "Rust · egui desktop application"),
         ],
     ),
     ("License", &[("License", "MIT License")]),
 ];
 
-struct AboutColors {
-    header: Color32,
-    bg: Color32,
-    sep: Color32,
-    title: Color32,
-    sub: Color32,
-    section: Color32,
-    key: Color32,
-    body: Color32,
-    button: Color32,
-    hover: Color32,
-    block: Color32,
-    border: Color32,
-}
-
-fn about_colors(dark: bool) -> AboutColors {
-    let c = if dark {
-        [0x1E1E1E, 0x252526, 0x3A3A3A, 0xFFFFFF, 0x9E9E9E, 0x5B9BD5, 0x7EC8E3, 0xD4D4D4, 0x0E4D80, 0x1565C0, 0x2B2B2C, 0x3A3A3A]
-    } else {
-        [0xF0F0F0, 0xFAFAFA, 0xCCCCCC, 0x1E1E1E, 0x666666, 0x005A9E, 0x005A9E, 0x333333, 0x005A9E, 0x1472B5, 0xFFFFFF, 0xD5D5D5]
-    };
-    let [header, bg, sep, title, sub, section, key, body, button, hover, block, border] = c.map(hex);
-    AboutColors { header, bg, sep, title, sub, section, key, body, button, hover, block, border }
+/// The app's icon.
+pub(crate) fn app_icon(ui: &Ui, r: Rect) {
+    let svg = egui::ImageSource::Bytes { uri: "bytes://app_icon.svg".into(), bytes: crate::icons::APP_ICON_SVG.as_bytes().into() };
+    egui::Image::new(svg).fit_to_exact_size(r.size()).paint_at(ui, r);
 }
 
 /// Draws the About window; false when it was closed.
-pub(crate) fn about(ctx: &egui::Context, tk: &Tokens, ui_pt: f32) -> bool {
-    let c = about_colors(tk.dark);
-    let pt = ui_pt.round().clamp(6.0, 24.0);
-    // `_ui_font_stylesheet_size`: 11 px at 8 pt.
-    let px = |scale: f32| ((pt * scale).round_ties_even().max(6.0) * 11.0 / 8.0).round_ties_even();
-    let (body, title, sect) = (reg(px(1.0)), bld(px(1.75)), bld(px(0.85)));
-    let key = semi(body.size);
+pub(crate) fn about(ctx: &egui::Context, tk: &Tokens, px: f32) -> bool {
+    let (body, title, sect) = (reg(px), bld((px * 1.7).round()), bld((px * 0.82).round()));
+    let key = semi(px);
     let probe = Ui::new(ctx.clone(), Id::unique("about_measure"), egui::UiBuilder::new().invisible());
     let line = |f: &egui::FontId| qt_line_h(&probe, f.size);
-    let (row, title_h, sect_h) = (line(&body), line(&title), line(&sect) + 2.0);
-    let key_w = adv(&probe, "Tab / Shift+Tab", &body).floor() + 8.0;
-    let block_h = |rows: Rows| 22.0 + sect_h + 8.0 + rows.len() as f32 * (row + 4.0) - 4.0;
-    let header_h = 32.0 + 72.0 + 8.0 + title_h + 8.0 + row + 24.0;
+    let (row, title_h, sect_h) = (line(&body), line(&title), line(&sect));
+    let key_w = ABOUT.iter().flat_map(|b| b.1).map(|r| adv(&probe, r.0, &key)).fold(0.0, f32::max).ceil();
+    let block_h = |rows: Rows| 26.0 + sect_h + 8.0 + rows.len() as f32 * (row + 6.0) - 6.0;
+    let header_h = 24.0 + 72.0 + 10.0 + title_h + 4.0 + row + 22.0;
     let blocks_h: f32 = ABOUT.iter().map(|b| block_h(b.1) + 10.0).sum::<f32>() - 10.0;
-    let info_h = header_h + 1.0 + 32.0 + blocks_h + 1.0;
-    let button = Vec2::new((adv(&probe, "Close", &body).floor() + 44.0).max(88.0), (qt_fm(&probe, &body).1 + 14.0).max(24.0));
+    let info_h = header_h + blocks_h + 16.0;
+    let widest = ABOUT.iter().flat_map(|b| b.1).map(|r| adv(&probe, r.1, &body)).fold(0.0, f32::max).ceil();
     drop(probe);
-    // Width to height is 1.28; the button row takes what that adds.
-    let foot_h = 26.0 + button.y + 28.0 * pt / 8.0;
-    let size = Vec2::new(((info_h + foot_h) * 1.28).round(), info_h + foot_h);
+    let foot_h = control_h(px) + 28.0;
+    let need = Vec2::new((40.0 + 32.0 + key_w + 18.0 + widest).max(px * 42.0), info_h);
     let (mut open, mut close) = (true, false);
-    let w = crate::win::Client { id: Id::unique("about_dialog"), title: "About BTFViewer", size, min: Vec2::new(380.0 * pt / 8.0, 240.0), modal: true, fill: c.bg };
+    let w = crate::win::Client { id: Id::unique("about_dialog"), title: "About BTFViewer", size: need + Vec2::new(0.0, foot_h), min: Vec2::new(380.0, 260.0), modal: true, fill: tk.win_bg };
     crate::win::client(ctx, w, &mut open, |ui, r| {
         let (top, foot) = r.split_top_bottom_at_y(r.bottom() - foot_h);
-        // The widest row: its text is on one line.
-        let widest = ABOUT.iter().flat_map(|b| b.1).map(|(_, v)| adv(ui, v, &body)).fold(0.0, f32::max);
-        let need = Vec2::new(24.0 + 13.0 + key_w + 16.0 + widest.ceil() + 13.0 + 24.0, info_h);
         scrolling(ui, tk, top, need, |ui, r| {
-            let head = Rect::from_min_size(r.min, Vec2::new(r.width(), header_h));
-            ui.painter().rect_filled(head, 0.0, c.header);
-            let mid = head.center().x;
-            let icon = Rect::from_min_size(Pos2::new((mid - 36.0).floor(), head.top() + 32.0), Vec2::splat(72.0));
-            let svg = egui::ImageSource::Bytes { uri: "bytes://app_icon.svg".into(), bytes: crate::icons::APP_ICON_SVG.as_bytes().into() };
-            egui::Image::new(svg).fit_to_exact_size(icon.size()).paint_at(ui, icon);
-            let mut y = icon.bottom() + 8.0;
+            let icon = Rect::from_min_size(Pos2::new((r.center().x - 36.0).floor(), r.top() + 24.0), Vec2::splat(72.0));
+            app_icon(ui, icon);
+            let mut y = icon.bottom() + 10.0;
             let mut centred = |s: &str, h: f32, f: egui::FontId, c: Color32| {
-                let r = Rect::from_min_size(Pos2::new(head.left(), y - 0.5), Vec2::new(head.width(), h));
-                qt_text(ui, ui.painter(), mid.floor(), r, Align::Center, s, f, c);
-                y += h + 8.0;
+                let at = Rect::from_min_size(Pos2::new(r.left(), y), Vec2::new(r.width(), h));
+                qt_text(ui, ui.painter(), at.center().x.floor(), at, Align::Center, s, f, c);
+                y += h + 4.0;
             };
-            centred("BTFViewer", title_h, title.clone(), c.title);
-            centred(&format!("Portable BTF trace analysis and evidence reports  *  v{}", crate::app::APP_VERSION), row, body.clone(), c.sub);
-            let sep = |y: f32| ui.painter().rect_filled(Rect::from_min_size(Pos2::new(r.left(), y), Vec2::new(r.width(), 1.0)), 0.0, c.sep);
-            sep(head.bottom());
-            let mut y = head.bottom() + 17.0;
+            centred("BTFViewer", title_h, title.clone(), tk.fg);
+            centred(&format!("Portable BTF trace analysis and evidence reports · v{}", crate::app::APP_VERSION), row, body.clone(), tk.fg_dim);
+            let mut y = r.top() + header_h;
             for (name, rows) in ABOUT {
-                let b = Rect::from_min_size(Pos2::new(r.left() + 24.0, y), Vec2::new(r.width() - 48.0, block_h(rows)));
-                ui.painter().rect(b.shrink(0.5), 8.5, c.block, Stroke::new(1.0, c.border), StrokeKind::Middle);
-                let at = b.min + Vec2::new(13.0, 11.0);
-                // `letter-spacing: 1px`
-                let mut job = egui::text::LayoutJob::default();
-                job.append(&name.to_uppercase(), 0.0, egui::TextFormat { font_id: sect.clone(), color: c.section, extra_letter_spacing: 1.0, ..Default::default() });
-                let g = ui.fonts_mut(|f| f.layout_job(job));
-                ui.painter().galley(at + Vec2::new(2.0, ((sect_h - 2.0 - g.size().y) / 2.0).max(0.0)), g, c.section);
-                let mut line = Rect::from_min_size(at + Vec2::new(0.0, sect_h + 8.0), Vec2::new(b.width() - 26.0, row));
+                let b = Rect::from_min_size(Pos2::new(r.left() + 20.0, y), Vec2::new(r.width() - 40.0, block_h(rows)));
+                ui.painter().rect(b, R_LG, tk.win_base, Stroke::new(1.0, tk.sep), StrokeKind::Inside);
+                let at = b.min + Vec2::new(16.0, 13.0);
+                let g = spaced_galley(ui, &name.to_uppercase(), sect.clone(), tk.fg_dim, 0.06);
+                ui.painter().galley(at, g, tk.fg_dim);
+                let mut line = Rect::from_min_size(at + Vec2::new(0.0, sect_h + 8.0), Vec2::new(b.width() - 32.0, row));
                 for (k, v) in rows {
-                    text_at(ui, line, k, key.clone(), c.key);
-                    text_at(ui, line.with_min_x(line.left() + key_w + 16.0), v, body.clone(), c.body);
-                    line = line.translate(Vec2::new(0.0, row + 4.0));
+                    text_at(ui, line, k, key.clone(), tk.fg);
+                    text_at(ui, line.with_min_x(line.left() + key_w + 18.0), v, body.clone(), tk.fg_dim);
+                    line = line.translate(Vec2::new(0.0, row + 6.0));
                 }
                 y = b.bottom() + 10.0;
             }
-            sep(r.bottom() - 1.0);
         });
-        let b = Rect::from_min_size(Pos2::new(foot.right() - 16.0 - button.x, (foot.top() + 10.0 + (foot_h - 26.0 - button.y) / 2.0).round()), button);
-        let resp = ui.interact(b, ui.scope_id().with("close"), Sense::click());
-        ui.painter().rect_filled(b, 4.0, if resp.hovered() { c.hover } else { c.button });
-        qt_text(ui, ui.painter(), b.center().x, b, Align::Center, "Close", semi(body.size), Color32::WHITE);
-        close = resp.clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter));
+        close = foot_button(ui, tk, px, foot, "Close");
     });
     open && !close
+}
+
+/// The button at the right of `foot`, which Enter clicks too.
+fn foot_button(ui: &mut Ui, tk: &Tokens, px: f32, foot: Rect, s: &str) -> bool {
+    ui.painter().hline(foot.x_range(), foot.top() + 0.5, Stroke::new(1.0, tk.sep));
+    let size = Vec2::new((btn_w(ui, px, s) + 4.0).max(84.0), control_h(px));
+    let b = Rect::from_min_size(Pos2::new(foot.right() - 18.0 - size.x, (foot.center().y - size.y / 2.0).round()), size);
+    let id = ui.scope_id().with(s);
+    qprimary_at(ui, tk, px, b, s, true, id).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter))
 }
 
 // ----------------------------------------------------------------- Shortcuts
@@ -254,7 +222,7 @@ pub(crate) const SHORTCUTS: [(&str, Rows); 8] = [
             ("Two-finger pinch (macOS)", "Zoom in/out"),
             ("Left-drag (on background)", "Pan timeline"),
             ("Middle-click-drag", "Draw time-range selection band → zoom"),
-            ("Ctrl+Left-drag", "Measure time between two points (double-arrow ruler + Δtime)"),
+            ("Ctrl+Left-drag", "Measure time between two points; stays until deleted in the Marks panel (release Ctrl first to discard)"),
             ("Left-click (timeline)", "Place cursor at click position"),
             ("Shift+Left-click", "Snap cursor to nearest segment boundary"),
             ("Right-click (timeline)", "Context menu (Remove nearest cursor)"),
@@ -265,6 +233,7 @@ pub(crate) const SHORTCUTS: [(&str, Rows); 8] = [
             ("Double-click (label edge)", "Auto-fit label column width"),
             ("Left-drag (cursor line)", "Drag cursor to new position"),
             ("Left-drag (mark flag)", "Move bookmark / annotation"),
+            ("Left-drag (measurement)", "Move it, also to another row; an end moves only that end (Shift snaps)"),
         ],
     ),
 ];
@@ -277,76 +246,140 @@ pub(crate) enum Shortcuts {
 }
 
 pub(crate) fn shortcuts(ctx: &egui::Context, tk: &Tokens, base: f32) -> Shortcuts {
-    const BANNER: &str = "Statistics Reference — full documentation for every stat →";
-    let (head_c, key_c, body_c, bg) = if tk.dark { (hex(0xFFD700), hex(0x7EC8E3), hex(0xD4D4D4), hex(0x2D2D2D)) } else { (hex(0xB8860B), hex(0x005A8E), hex(0x333333), hex(0xF5F5F5)) };
+    const BANNER: &str = "Statistics Reference";
+    const ABOUT_IT: &str = "What every number means, and how it is computed";
     let probe = Ui::new(ctx.clone(), Id::unique("shortcuts_measure"), egui::UiBuilder::new().invisible());
     let f = reg(base);
     let line = qt_line_h(&probe, base);
-    let pitch = line + 6.0;
+    let pitch = line + 8.0;
+    let head_h = line + 14.0;
+    const AFTER: f32 = 12.0;
     let sides = [&SHORTCUTS[..4], &SHORTCUTS[4..]];
     // Of each column: its keys, all of it.
     let widths = sides.map(|side| {
-        let widest = |pick: fn(&(&'static str, &'static str)) -> &'static str| side.iter().flat_map(|s| s.1).map(|r| adv(&probe, pick(r), &f)).fold(0.0, f32::max);
-        let keys = (widest(|r| r.0) + 11.0).round();
-        (keys, (3.0 + keys + widest(|r| r.1) + 3.0).ceil())
+        let rows = || side.iter().flat_map(|s| s.1);
+        let keys = (rows().map(|r| keys_w(&probe, base, r.0)).fold(0.0, f32::max) + 14.0).round();
+        (keys, (keys + rows().map(|r| adv(&probe, r.1, &f)).fold(0.0, f32::max)).ceil() + 2.0)
     });
     drop(probe);
-    let rows = |side: &[(&str, Rows)]| side.iter().map(|s| (s.1.len() + 1) as f32 * pitch + 5.0).sum::<f32>();
+    let rows = |side: &[(&str, Rows)]| side.iter().map(|s| s.1.len() as f32 * pitch + head_h + AFTER).sum::<f32>();
     let banner_h = line + 22.0;
     let table = sides.iter().map(|s| rows(s)).fold(0.0, f32::max);
-    let info_h = 12.0 + banner_h + 12.0 + table;
-    let button = Vec2::new(48.0f32.max(base * 48.0 / 11.0), line + 14.0);
-    let foot_h = 21.0 + button.y + 12.0;
-    let size = Vec2::new((16.0 + widths[0].1 + 20.0 + widths[1].1 + 16.0).max(780.0), info_h + foot_h);
+    let info_h = |table: f32| 16.0 + banner_h + 10.0 + table + 6.0;
+    let foot_h = control_h(base) + 28.0;
+    const GAP: f32 = 36.0;
+    let size = Vec2::new((20.0 + widths[0].1 + GAP + widths[1].1 + 24.0).max(780.0), info_h(table) + foot_h);
     let (mut open, mut out) = (true, Shortcuts::Open);
     let w = crate::win::Client { id: Id::unique("shortcuts_dialog"), title: "Keyboard & Mouse Shortcuts", size, min: Vec2::new(420.0, 260.0), modal: true, fill: tk.win_bg };
     crate::win::client(ctx, w, &mut open, |ui, r| {
         let (top, foot) = r.split_top_bottom_at_y(r.bottom() - foot_h);
-        scrolling(ui, tk, top, Vec2::new(size.x, info_h), |ui, r| {
-            let b = Rect::from_min_size(r.min + Vec2::new(16.0, 12.0), Vec2::new(r.width() - 32.0, banner_h));
+        // One below the other, where there is no room for both columns.
+        let stacked = top.width() + 1.0 < size.x;
+        let need = match stacked {
+            false => Vec2::new(size.x, info_h(table)),
+            true => Vec2::new(44.0 + widths[0].1.max(widths[1].1), info_h(sides.iter().map(|s| rows(s)).sum())),
+        };
+        scrolling(ui, tk, top, need, |ui, r| {
+            let b = Rect::from_min_size(r.min + Vec2::new(20.0, 16.0), Vec2::new(r.width() - 40.0, banner_h));
             let resp = ui.interact(b, ui.scope_id().with("reference"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-            ui.painter().rect(b.shrink(0.5), 8.5, if resp.hovered() { tk.tb_hover } else { bg }, Stroke::new(1.0, key_c), StrokeKind::Middle);
-            text_at(ui, b.with_min_x(b.left() + 17.0), BANNER, semi(base), key_c);
+            let fill = tk.wash(tk.accent_ui);
+            ui.painter().rect(b, R_LG, if resp.hovered() { mix(fill, tk.accent_ui, 0.1) } else { fill }, Stroke::new(1.0, tk.wash_border(tk.accent_ui)), StrokeKind::Inside);
+            let ink = readable_on(fill, tk.accent_ui, 4.5);
+            let said = text_at(ui, b.with_min_x(b.left() + 16.0), BANNER, semi(base), ink);
+            text_at(ui, b.with_min_x(said.right() + 12.0), ABOUT_IT, f.clone(), readable_on(fill, tk.fg_dim, 4.5));
+            chevron(ui.painter(), Pos2::new(b.right() - 18.0, b.center().y), 9.0, 0.75, ink);
             if resp.clicked() {
                 out = Shortcuts::Reference;
             }
-            let mut x = r.left() + 19.0;
+            let mut x = r.left() + 20.0;
             // The columns share the room there is to spare.
             let spare = ((r.width() - size.x) / 2.0).max(0.0);
+            let widest = widths[0].0.max(widths[1].0);
+            let mut y = b.bottom() + 10.0;
             for (side, (keys, w)) in sides.iter().zip(widths) {
-                let mut y = b.bottom() + 13.25;
+                let (keys, w) = if stacked { (widest, r.width() - 44.0) } else { (keys, w) };
                 for (name, rows) in side.iter() {
-                    y += 5.0;
-                    let at = |y: f32, x: f32| Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, pitch));
-                    text_at(ui, at(y, x), name, bld(base), head_c);
+                    let head = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, head_h));
+                    text_at(ui, head, name, bld(base), tk.fg);
+                    ui.painter().hline(head.x_range(), head.bottom() - 2.0, Stroke::new(1.0, tk.sep));
+                    y = head.bottom() + 2.0;
                     for (k, v) in rows.iter() {
+                        let at = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, pitch));
+                        if ui.is_rect_visible(at) {
+                            paint_keys(ui, tk, base, at, k);
+                            text_at(ui, at.with_min_x(x + keys), v, f.clone(), tk.fg);
+                        }
                         y += pitch;
-                        text_at(ui, at(y, x), k, f.clone(), tk.fg);
-                        text_at(ui, at(y, x + keys), v, f.clone(), body_c);
                     }
-                    y += pitch;
+                    y += AFTER - 2.0;
                 }
-                x += w + 20.0 + spare;
+                if !stacked {
+                    (x, y) = (x + w + GAP + spare, b.bottom() + 10.0);
+                }
             }
         });
-        let b = Rect::from_min_size(foot.max - Vec2::new(16.0, 12.0) - button, button);
-        let resp = ui.interact(b, ui.scope_id().with("ok"), Sense::click());
-        let fill = if resp.is_pointer_button_down_on() {
-            tk.tb_pressed
-        } else if resp.hovered() {
-            tk.tb_hover
-        } else {
-            tk.mid
-        };
-        // The default button.
-        ui.painter().rect(b.shrink(0.5), 5.5, fill, Stroke::new(1.0, tk.accent_ui), StrokeKind::Middle);
-        qt_text(ui, ui.painter(), b.center().x, b, Align::Center, "OK", f.clone(), tk.fg);
-        if resp.clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        if foot_button(ui, tk, base, foot, "OK") {
             out = Shortcuts::Closed;
         }
     });
     match out {
         Shortcuts::Open if !open => Shortcuts::Closed,
         out => out,
+    }
+}
+
+/// A shortcut in parts: each key of it (true), and what stands between them.
+/// What is no key, like "Scroll wheel", is one part.
+fn key_parts(s: &str) -> Vec<(&str, bool)> {
+    let plain = s.contains("click") || s.contains("Scroll") || s.contains("drag") || s.contains("pinch") || s.contains(" on ") || s.contains(" in ");
+    if plain {
+        return vec![(s, false)];
+    }
+    let mut out = vec![];
+    for (i, one) in s.split(" / ").enumerate() {
+        if i > 0 {
+            out.push(("/", false));
+        }
+        let mut rest = one;
+        // "Ctrl++" is Ctrl and "+".
+        while let Some(at) = rest.find('+').filter(|at| *at > 0 && at + 1 < rest.len()) {
+            out.push((&rest[..at], true));
+            rest = &rest[at + 1..];
+        }
+        out.push((rest, true));
+    }
+    out
+}
+
+fn key_font(px: f32) -> egui::FontId {
+    reg((px * 0.88).round())
+}
+
+fn part_w(ui: &Ui, px: f32, (s, key): (&str, bool)) -> f32 {
+    if key {
+        (adv(ui, s, &key_font(px)).ceil() + 12.0).max((px * 1.6).round())
+    } else {
+        adv(ui, s, &reg(px)).ceil()
+    }
+}
+
+pub(crate) fn keys_w(ui: &Ui, px: f32, s: &str) -> f32 {
+    let parts = key_parts(s);
+    parts.iter().map(|p| part_w(ui, px, *p) + 4.0).sum::<f32>() - 4.0
+}
+
+/// The keys of a shortcut, each on a small cap.
+pub(crate) fn paint_keys(ui: &Ui, tk: &Tokens, px: f32, at: Rect, s: &str) {
+    let mut x = at.left();
+    for part in key_parts(s) {
+        let r = Rect::from_min_size(Pos2::new(x, at.top()), Vec2::new(part_w(ui, px, part), at.height()));
+        if part.1 {
+            let cap = Rect::from_center_size(r.center(), Vec2::new(r.width(), at.height() - 4.0));
+            ui.painter().rect(cap, R_SM, tk.mid, Stroke::new(1.0, tk.control_border), StrokeKind::Inside);
+            qt_text(ui, ui.painter(), cap.center().x, cap, Align::Center, part.0, key_font(px), tk.fg);
+        } else {
+            text_at(ui, r, part.0, reg(px), tk.fg_dim);
+        }
+        x = r.right() + 4.0;
     }
 }

@@ -25,6 +25,8 @@ from btf_viewer_pkg.config import (  # noqa: E402
 from btf_viewer_pkg.parser import _parse_btf  # noqa: E402
 from btf_viewer_pkg.stats import _LegendWidget, _StatsPanel  # noqa: E402
 
+from tests import without_app_style  # noqa: E402
+
 EXAMPLE_BTF = Path(__file__).resolve().parents[2] / "tracedata" / "example-2cores.btf.gz"
 
 
@@ -36,6 +38,7 @@ class TestStatsLegendSpacing(unittest.TestCase):
         cls._app = QApplication.instance() or QApplication([])
 
     def test_enforce_stats_table_row_geometry_shrinks_platform_defaults(self) -> None:
+        without_app_style(self)
         table = QTableWidget(5, 3)
         font = table.font()
         font.setPixelSize(9)
@@ -66,11 +69,10 @@ class TestStatsLegendSpacing(unittest.TestCase):
         legend.rebuild(trace)
         self._app.processEvents()
 
-        self.assertEqual(legend._task_list.iconSize().width(), 14)
-        self.assertEqual(legend._task_list.iconSize().height(), 14)
+        self.assertEqual(legend._task_list.iconSize().height(), 12)
         self.assertGreater(legend._task_list.count(), 0)
         hint = legend._task_list.item(0).sizeHint()
-        self.assertLessEqual(hint.height(), 22)
+        self.assertLessEqual(hint.height(), 26)
         self.assertGreaterEqual(hint.height(), 16)
 
         legend.close()

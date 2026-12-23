@@ -7,31 +7,31 @@ from ._imports import *  # noqa: F403,F401
 from .config import *  # noqa: F403,F401
 from .config import (  # private symbols are not pulled in by import *
     _IC_CHORD,
-    _IC_CLEAR,
-    _IC_COPY,
-    _IC_FIT,
     _IC_HEATMAP,
     _IC_PIN,
     _IC_PIN_FILLED,
     _IC_REFRESH,
-    _IC_SAVE,
     _IC_SECTIONS_COLLAPSE,
     _IC_SECTIONS_EXPAND,
     _IC_SECTIONS_RESET_ORDER,
-    _IC_SNAP_CROP,
-    _IC_SNAP_REDO,
-    _IC_SNAP_TRASH,
-    _IC_SNAP_UNDO,
-    _IC_ZIN,
-    _IC_ZOUT,
+    _SNAP_COLOR_NAMES,
+    _SNAP_COLOR_ORDER,
     _SNAP_PRESET_COLORS,
-    _SNAP_TOOL_ICONS,
+    _snap_icon,
+    TEXT_SIZES,
     _application_ui_font,
+    _clamp_ui_font_px,
+    _ctrl_h,
+    _glyph_icon,
+    _icon_px,
+    _qss_image,
+    _qss_pad,
+    _row_h,
+    _ui_font_px,
     _pixmap_from_embedded_app_icon,
-    _stats_chevron_icon,
     _screen_raster_ratio,
+    _screen_svg_pixmap,
     _svg_icon,
-    _svg_icon_checked,
     _svg_icon_markup,
     _svg_pixmap,
     _ui_font_stylesheet_size,
@@ -42,6 +42,9 @@ from .config import (  # private symbols are not pulled in by import *
     normalize_stats_section_order,
 )
 from .loading_state import format_loading_message
+from .ui_theme import (
+    contrast_ratio, mix_hex, readable_on, skin_tokens, ui_theme_tokens, wash, wash_border,
+)
 from .semantic_colors import format_semantic_delta, SEMANTIC_GLYPHS
 from .config import _RENDER_RUNTIME
 from .config import _ui_px
@@ -498,6 +501,11 @@ class _ParseThread(QThread):
 # Cursor status-bar widget
 # ---------------------------------------------------------------------------
 
+def _cursor_pill_pad(px: int) -> int:
+    """Padding that makes a cursor of the status bar as high as the pills."""
+    return _qss_pad(px, max(22, round(px * 1.25 + 6)))
+
+
 class _CursorButton(QPushButton):
     """Status-bar cursor badge.  Click -> jumps to cursor position."""
 
@@ -514,19 +522,15 @@ class _CursorButton(QPushButton):
     @staticmethod
     def _make_style(c: str, is_dark: bool = True,
                     ui_font_size: int = UI_FONT_SIZE) -> str:
-        if is_dark:
-            bg, hbg, pressed = "#2A2A2A", "#3A3A3A", "#4A4A4A"
-        else:
-            bg, hbg, pressed = "#F0F0F0", "#E0E0E0", "#D0D0D0"
-        ui_fs = _ui_font_stylesheet_size(ui_font_size)
+        bg, line = wash(is_dark, c), wash_border(is_dark, c)
+        px = _clamp_ui_font_px(ui_font_size)
         return (
-            f"QPushButton {{ color: {c}; background: {bg}; "
-            f"border: 1px solid {c}; border-right: none; "
-            f"border-radius: 3px; border-top-right-radius: 0; border-bottom-right-radius: 0; "
-            f"padding: 1px 8px; font-size: {ui_fs}; "
+            f"QPushButton {{ color: {readable_on(bg, c, 4.5)}; background: {bg}; "
+            f"border: 1px solid {line}; border-right: none; "
+            f"border-radius: {UI_RADIUS_SM}px; border-top-right-radius: 0; border-bottom-right-radius: 0; "
+            f"padding: {_cursor_pill_pad(px)}px 8px; font-size: {_ui_font_stylesheet_size(px)}; "
             f"font-family: \"{_get_fixed_font_family()}\"; }}"
-            f"QPushButton:hover   {{ background: {hbg}; }}"
-            f"QPushButton:pressed {{ background: {pressed}; }}"
+            f"QPushButton:hover, QPushButton:pressed {{ background: {line}; color: {readable_on(line, c, 4.5)}; }}"
         )
 
     def set_color(self, color: str) -> None:
@@ -548,12 +552,14 @@ class _CursorDeleteButton(QPushButton):
 
     def __init__(self, color: str, is_dark: bool = True,
                  ui_font_size: int = UI_FONT_SIZE, parent: QWidget = None):
-        super().__init__("x", parent)
+        super().__init__("", parent)
         self._color   = color
         self._is_dark = is_dark
         self._ui_font_size = ui_font_size
+        self.setAccessibleName("Delete cursor")
         self.setStyleSheet(self._make_style(color, is_dark=is_dark,
                                             ui_font_size=ui_font_size))
+        self._show_icon()
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFixedWidth(18)
         self.setToolTip("Delete cursor")
@@ -561,19 +567,22 @@ class _CursorDeleteButton(QPushButton):
     @staticmethod
     def _make_style(c: str, is_dark: bool = True,
                     ui_font_size: int = UI_FONT_SIZE) -> str:
-        if is_dark:
-            bg, hbg, pressed = "#2A2A2A", "#5A1A1A", "#4A4A4A"
-        else:
-            bg, hbg, pressed = "#F0F0F0", "#FAEAEA", "#D0D0D0"
-        ui_fs = _ui_font_stylesheet_size(ui_font_size)
+        bg, line = wash(is_dark, c), wash_border(is_dark, c)
+        err = str(ui_theme_tokens(is_dark)["destructive"])
+        px = _clamp_ui_font_px(ui_font_size)
         return (
-            f"QPushButton {{ color: {c}; background: {bg}; "
-            f"border: 1px solid {c}; "
-            f"border-radius: 3px; border-top-left-radius: 0; border-bottom-left-radius: 0; "
-            f"padding: 1px 2px; font-size: {ui_fs}; }}"
-            f"QPushButton:hover   {{ background: {hbg}; color: #FF4444; border-color: #FF4444; }}"
-            f"QPushButton:pressed {{ background: {pressed}; }}"
+            f"QPushButton {{ color: {readable_on(bg, c, 4.5)}; background: {bg}; "
+            f"border: 1px solid {line}; "
+            f"border-radius: {UI_RADIUS_SM}px; border-top-left-radius: 0; border-bottom-left-radius: 0; "
+            f"padding: {_cursor_pill_pad(px)}px 2px; font-size: {_ui_font_stylesheet_size(px)}; }}"
+            f"QPushButton:hover, QPushButton:pressed {{ background: {wash_border(is_dark, err)}; "
+            f"border-color: {wash_border(is_dark, err)}; }}"
         )
+
+    def _show_icon(self) -> None:
+        bg = wash(self._is_dark, self._color)
+        self.setIcon(_glyph_icon("close", readable_on(bg, self._color, 4.5), 9))
+        self.setIconSize(QSize(9, 9))
 
     def set_color(self, color: str) -> None:
         """The colour goes with the cursor's number, which can move to another pill."""
@@ -588,6 +597,7 @@ class _CursorDeleteButton(QPushButton):
             self._ui_font_size = ui_font_size
         self.setStyleSheet(self._make_style(self._color, is_dark=is_dark,
                                             ui_font_size=self._ui_font_size))
+        self._show_icon()
 
 class _ElidedLabel(QLabel):
     """A status bar text that ends in "…" when it gets less room than it wants."""
@@ -609,7 +619,11 @@ class _ElidedLabel(QLabel):
 
     def minimumSizeHint(self) -> QSize:
         hint = self.sizeHint()
-        return QSize(min(hint.width(), self.LEAST_W), hint.height())
+        return QSize(min(hint.width(), self.least_w()), hint.height())
+
+    def least_w(self) -> int:
+        """*LEAST_W* at the usual text size, more at a larger one."""
+        return round(self.LEAST_W * max(1.0, _ui_font_px() / UI_FONT_SIZE))
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         painter = QPainter(self)
@@ -708,7 +722,7 @@ class _CursorBarWidget(QWidget):
                 w += self._DELTA_GAP + self._text_w(self._deltas) + 1
         if self._cap is not None:
             w = min(w, max(self._cap, 0))
-        return QSize(w, super().sizeHint().height())
+        return QSize(w, max(22, round(self._ui_font_size * 1.25 + 6)))
 
     def times_width(self) -> int:
         """What the pills need to show every time."""
@@ -727,7 +741,8 @@ class _CursorBarWidget(QWidget):
         if not self._pills:
             return
         right = self.width() - 2
-        h, top = 20, max(0, (self.height() - 20) // 2)
+        h = min(self.height(), max(22, round(self._ui_font_size * 1.25 + 6)))
+        top = max(0, (self.height() - h) // 2)
         short = self._pills_w(self._times) > right - 2
         names = [t.split(":", 1)[0] for t in self._times]
         x, hidden = 2, []
@@ -830,80 +845,45 @@ class _CursorBarWidget(QWidget):
 # Legend widget
 # ---------------------------------------------------------------------------
 
-class _LegendTaskRow(QWidget):
-    """A single task row in the legend that emits a click signal."""
+class _ShortTexts(QObject):
+    """Gives the buttons of a row shorter texts while the long ones have no room."""
 
-    clicked   = Signal(str)   # task merge key
+    def __init__(self, host: QWidget, row: QLayout, texts: list) -> None:
+        super().__init__(host)
+        self._host, self._row, self._texts = host, row, list(texts)
+        self._busy = False
+        for button, long, _short in self._texts:
+            button.setAccessibleName(long)
+        host.installEventFilter(self)
 
-    def __init__(self, task_name: str, display_name: str,
-                 color: QColor, tooltip: str = "", is_dark: bool = True,
-                 parent=None):
-        super().__init__(parent)
-        self._task_name = task_name
-        self._locked    = False
-        self._hovered   = False
-        # Theme-variant hover BG and swatch border
-        self._bg_hover = QColor(255, 255, 255, 18) if is_dark else QColor(0, 0, 0, 20)
-        self._bg_locked = QColor(255, 215, 0, 45)
-        swatch_border   = "#555555" if is_dark else "#AAAAAA"
+    def fit(self) -> None:
+        if self._busy:
+            return
+        self._busy = True
+        try:
+            room = self._host.contentsRect().width()
+            for long_ones in (True, False):
+                for button, long, short in self._texts:
+                    text = long if long_ones else short
+                    if button.text() != text:
+                        button.setText(text)
+                # Not the hint of the layout: it is not computed anew at once.
+                items = [self._row.itemAt(i) for i in range(self._row.count())]
+                shown = [i.sizeHint().width() for i in items
+                         if i.spacerItem() is not None or (i.widget() is not None and not i.widget().isHidden())]
+                margins = self._row.contentsMargins()
+                need = sum(shown) + self._row.spacing() * (len(shown) - 1) + margins.left() + margins.right()
+                if need <= room:
+                    break
+        finally:
+            self._busy = False
 
-        hl = QHBoxLayout(self)
-        hl.setContentsMargins(2, 1, 2, 1)
-        hl.setSpacing(6)
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if event.type() in (QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.StyleChange,
+                            QEvent.Type.FontChange):
+            self.fit()
+        return False
 
-        swatch = QLabel()
-        swatch.setFixedSize(14, 14)
-        swatch.setStyleSheet(
-            f"background:{color.name()}; border-radius:3px; border:1px solid {swatch_border};"
-        )
-        hl.addWidget(swatch)
-
-        self._lbl = QLabel(display_name)
-        self._lbl.setToolTip(tooltip or display_name)
-        hl.addWidget(self._lbl)
-        hl.addStretch()
-
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setAutoFillBackground(False)
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
-
-    def matches_filter(self, q: str) -> bool:
-        """Case-insensitive filter match against merge-key or display name."""
-        if not q:
-            return True
-        ql = q.lower()
-        return (ql in self._task_name.lower()) or (ql in self._lbl.text().lower())
-
-    def set_locked(self, locked: bool) -> None:
-        """Update the visual appearance to reflect click-lock state."""
-        self._locked = locked
-        self.update()
-
-    def enterEvent(self, event):
-        self._hovered = True
-        self.update()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event):
-        self._hovered = False
-        self.update()
-        super().leaveEvent(event)
-
-    def paintEvent(self, event):
-        # Paint lightweight hover/locked background without stylesheet churn.
-        bg = self._bg_locked if self._locked else (self._bg_hover if self._hovered else None)
-        if bg is not None:
-            p = QPainter(self)
-            p.setRenderHint(QPainter.Antialiasing, True)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(bg))
-            p.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 3, 3)
-        super().paintEvent(event)
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.clicked.emit(self._task_name)
-        event.accept()   # prevent bubbling up to _LegendWidget.mousePressEvent
 
 class _FlowLayout(QLayout):
     """Wrapping row layout (trimmed Qt "Flow Layout" example).
@@ -980,7 +960,7 @@ class _FlowLayout(QLayout):
         hint = item.sizeHint()
         if not self._is_h_expanding(item):
             return QSize(hint)
-        return QSize(40, hint.height())
+        return QSize(6 * _ui_font_px(), hint.height())
 
     def _do_layout(self, rect, test_only: bool) -> int:
         space = self.spacing()
@@ -1041,13 +1021,13 @@ class _FlowLayout(QLayout):
         for idx, it in enumerate(visible):
             pack = self._pack_size(it)
             if self._is_h_expanding(it):
-                # Stay on this row after Detail: take remaining width minus
-                # trailing fixed chips (e.g. Show all). Prefer same row over
-                # wrapping whenever any width remains after the pills.
+                # Stay on this row after Detail while there is room to type:
+                # take the remaining width minus trailing fixed chips (e.g.
+                # Show all). Else it starts the next row.
                 trail = trailing_fixed_width(idx)
                 avail = right - x - trail
                 min_w = pack.width()
-                if line and avail > 0:
+                if line and avail >= min_w:
                     pack = QSize(max(avail, 1), pack.height())
                 elif avail >= min_w:
                     pack = QSize(avail, pack.height())
@@ -1234,32 +1214,27 @@ class _LegendWidget(QWidget):
     @staticmethod
     def _swatch_icon(color: QColor, is_dark: bool) -> QIcon:
         ratio = _screen_raster_ratio()
-        side = max(1, int(round(14 * ratio)))
-        pix = QPixmap(side, side)
+        pix = QPixmap(max(1, round(17 * ratio)), max(1, round(12 * ratio)))
         pix.setDevicePixelRatio(ratio)
         pix.fill(Qt.GlobalColor.transparent)
         p = QPainter(pix)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setBrush(QBrush(color))
-        border = QColor("#555555") if is_dark else QColor("#AAAAAA")
-        p.setPen(QPen(border))
-        p.drawRoundedRect(1, 1, 12, 12, 2, 2)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawRoundedRect(0, 0, 12, 12, UI_RADIUS_XS, UI_RADIUS_XS)
         p.end()
         return QIcon(pix)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(6, 6, 0, 6)  # no right margin: lets scroll bar sit flush at edge
-        outer.setSpacing(4)
+        outer.setContentsMargins(14, 14, 14, 14)
+        outer.setSpacing(10)
         self.setObjectName("legend_root")
         self.setAutoFillBackground(True)
         self._is_dark: bool = True
         self._trace_ref = None        # cached for update_theme() rebuild
         self._show_sti_flag: bool = True
-        palette = self.palette()
-        palette.setColor(QPalette.ColorRole.Window, QColor("#1E1E1E"))
-        self.setPalette(palette)
         self._task_items: Dict[str, QListWidgetItem] = {}
         self._task_display: Dict[str, str] = {}
         # "No tasks match the current filter." placeholder row (web parity:
@@ -1270,11 +1245,14 @@ class _LegendWidget(QWidget):
         self._heatmap_filter_mks: Optional[set] = None
         self._heatmap_filter_label: Optional[str] = None
         self._locked_task: Optional[str] = None
-        self._locked_bg = QBrush(QColor(255, 215, 0, 45))
+        self._locked_bg = QBrush(QColor(skin_tokens(True)["selected"]))
         self._view_mode: str = "task"
         self._core_filter_keys: Optional[set] = None
         self._search = QLineEdit()
-        self._search.setPlaceholderText("Filter tasks...")
+        self._search.setPlaceholderText("Filter tasks…")
+        self._search.setClearButtonEnabled(True)
+        self._lens = self._search.addAction(
+            QIcon(), QLineEdit.ActionPosition.LeadingPosition)
         self._sync_search_theme()
         self._filter_emit_timer = QTimer(self)
         self._filter_emit_timer.setSingleShot(True)
@@ -1296,7 +1274,7 @@ class _LegendWidget(QWidget):
         hb.setSpacing(6)
         self._heatmap_banner_label = QLabel()
         self._heatmap_banner_label.setWordWrap(True)
-        self._heatmap_banner_label.setStyleSheet(f"color:#5B9BD5; font-size:{_ui_px(11)};")
+        self._heatmap_banner_label.setProperty("tone", "link")
         hb.addWidget(self._heatmap_banner_label, 1)
         self._heatmap_clear_btn = QPushButton("Clear")
         self._heatmap_clear_btn.setToolTip("Show all tasks (clear Migration Filter)")
@@ -1307,12 +1285,11 @@ class _LegendWidget(QWidget):
 
         self._list_host = QWidget()
         self._list_host.setObjectName("legend_list_host")
-        self._list_host.setAutoFillBackground(True)
         list_outer = QVBoxLayout(self._list_host)
         list_outer.setContentsMargins(0, 0, 0, 0)
-        list_outer.setSpacing(2)
-        self._task_header = QLabel()
-        self._task_header.setTextFormat(Qt.TextFormat.RichText)
+        list_outer.setSpacing(6)
+        self._task_header = QLabel("Tasks")
+        self._task_header.setObjectName("legend_header")
         list_outer.addWidget(self._task_header)
         self._task_list = QListWidget()
         self._task_list.setObjectName("legend_task_list")
@@ -1322,40 +1299,24 @@ class _LegendWidget(QWidget):
         self._task_list.setSelectionMode(
             QAbstractItemView.SelectionMode.NoSelection)
         self._task_list.setUniformItemSizes(True)
-        # Compact rows: Windows applies large default item padding once any
-        # QListWidget::item QSS is set app-wide; pin icon size + padding here.
-        self._task_list.setIconSize(QSize(14, 14))
+        self._task_list.setIconSize(QSize(17, 12))
         self._task_list.setSpacing(0)
         self._task_list.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._task_list.setStyleSheet(
-            "QListWidget#legend_task_list{border:none;outline:none;}"
-            "QListWidget#legend_task_list::item{"
-            "padding:1px 2px;margin:0px;min-height:14px;}"
-            "QListWidget#legend_task_list::item:hover{"
-            "background:rgba(128,128,128,0.18);}"
-        )
         self._task_list.itemClicked.connect(self._on_task_item_clicked)
         self._task_list.setMouseTracking(True)
         self._task_list.viewport().setMouseTracking(True)
         self._task_list.itemEntered.connect(self._on_task_item_hovered)
         self._task_list.viewport().installEventFilter(self)
         list_outer.addWidget(self._task_list, 1)
-        self._scroll = QScrollArea()
-        self._scroll.setObjectName("legend_scroll")
-        self._scroll.setWidgetResizable(True)
-        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self._scroll.setWidget(self._list_host)
-        self._scroll.viewport().setObjectName("legend_scroll_viewport")
-        self._scroll.viewport().setAutoFillBackground(True)
-        outer.addWidget(self._scroll, 1)
+        outer.addWidget(self._list_host, 1)
 
         # --- Cores section — shared Core Filter as one-line chips (web:
         #     LegendPanel <CoreFilterChips>).  Shown for any multi-core trace,
         #     not just Core View.
         self._cores_section = QWidget()
         cs_outer = QVBoxLayout(self._cores_section)
-        cs_outer.setContentsMargins(0, 8, 0, 0)
-        cs_outer.setSpacing(2)
+        cs_outer.setContentsMargins(0, 2, 0, 0)
+        cs_outer.setSpacing(6)
         self._core_chips = _CoreFilterChips(label="Cores")
         self._core_chips.core_filter_changed.connect(self._on_core_chips_changed)
         cs_outer.addWidget(self._core_chips)
@@ -1363,40 +1324,20 @@ class _LegendWidget(QWidget):
             "Shared filter — also scopes the timeline & Cursors panel.")
         self._cores_hint.setObjectName("legend_cores_hint")
         self._cores_hint.setWordWrap(True)
-        self._cores_hint.setStyleSheet(f"color:#888; font-size:{_ui_px(10)};")
         cs_outer.addWidget(self._cores_hint)
         self._cores_section.setVisible(False)
         outer.addWidget(self._cores_section)
 
     def _sync_search_theme(self) -> None:
-        """Keep the filter field colours in sync (palette avoids per-widget QSS crashes)."""
-        if self._is_dark:
-            bg, fg, ph = QColor("#2D2D2D"), QColor("#D4D4D4"), QColor("#888888")
-        else:
-            bg, fg, ph = QColor("#FFFFFF"), QColor("#1E1E1E"), QColor("#999999")
-        pal = self._search.palette()
-        pal.setColor(QPalette.Base, bg)
-        pal.setColor(QPalette.Text, fg)
-        pal.setColor(QPalette.PlaceholderText, ph)
-        self._search.setPalette(pal)
-        self._search.setAutoFillBackground(True)
+        """The magnifier of the filter field; the stylesheet does the rest."""
+        self._lens.setIcon(_svg_icon(
+            _IC_FIND, str(ui_theme_tokens(self._is_dark)["fg_dim"]), 15))
 
     def update_theme(self, is_dark: bool, *, defer_rebuild: bool = False) -> None:
-        """Switch the legend palette and search-box styling to match the app theme."""
+        """Follow the app theme: icons, and the colors set per row."""
         self._is_dark = is_dark
-        bg = QColor("#1E1E1E") if is_dark else QColor("#F5F5F5")
-        palette = self.palette()
-        palette.setColor(QPalette.Window, bg)
-        self.setPalette(palette)
-        # Keep child surfaces explicitly in sync; otherwise some platforms keep
-        # stale dark backgrounds on the scroll viewport when switching theme.
-        for w in (self._list_host, self._scroll.viewport(), self._task_list):
-            p = w.palette()
-            p.setColor(QPalette.ColorRole.Window, bg)
-            p.setColor(QPalette.ColorRole.Base, bg)
-            w.setPalette(p)
-            w.setAutoFillBackground(True)
         self._sync_search_theme()
+        self._locked_bg = QBrush(QColor(skin_tokens(is_dark)["selected"]))
         if self._trace_ref is not None and not defer_rebuild:
             self.rebuild(self._trace_ref, show_sti=self._show_sti_flag)
 
@@ -1508,8 +1449,6 @@ class _LegendWidget(QWidget):
         self._rebuild_cores_section(trace)
 
         is_dark = self._is_dark
-        hdr_color = "#AAAAAA" if is_dark else "#555555"
-        self._task_header.setText(f"<b style='color:{hdr_color}'>Tasks</b>")
         self._task_list.setUpdatesEnabled(False)
         try:
             self._task_list.clear()
@@ -1520,8 +1459,7 @@ class _LegendWidget(QWidget):
             if trace is None:
                 return
             app = QApplication.instance()
-            fm = self._task_list.fontMetrics()
-            row_h = max(16, fm.height() + 4)
+            row_h = _row_h() - 1
             for i, _mk in enumerate(trace.tasks):
                 _rep_raw = trace.task_repr.get(_mk, _mk)
                 color = _task_color(_rep_raw)
@@ -1553,7 +1491,8 @@ class _LegendWidget(QWidget):
         """Show / hide task rows in the legend based on the search filter."""
         q = text.strip().lower()
         trace = self._trace_ref
-        filter_accent = QBrush(QColor("#5B9BD5"))
+        tk = ui_theme_tokens(self._is_dark)
+        filter_accent = QBrush(QColor(str(tk["accent_ui"])))
         for mk, item in self._task_items.items():
             visible = self._item_matches_filter(mk, q)
             in_filter = self._heatmap_filter_mks is not None and mk in self._heatmap_filter_mks
@@ -1582,7 +1521,7 @@ class _LegendWidget(QWidget):
             if self._empty_item is None:
                 empty = QListWidgetItem("No tasks match the current filter.")
                 empty.setFlags(Qt.ItemFlag.NoItemFlags)
-                empty.setForeground(QBrush(QColor("#888888")))
+                empty.setForeground(QBrush(QColor(str(tk["fg_dim"]))))
                 self._task_list.addItem(empty)
                 self._empty_item = empty
             self._empty_item.setHidden(False)
@@ -1592,6 +1531,59 @@ class _LegendWidget(QWidget):
 # ===========================================================================
 # Metrics Plot Dialog
 # ===========================================================================
+
+def _plot_font() -> QFont:
+    """The text of a plot: a little smaller than that of the window."""
+    return _application_ui_font(max(UI_TEXT_MIN_PX, round(_ui_font_px() * 0.85)))
+
+
+def _labels_with_room(labels: list, gap: float) -> list:
+    """The (y, text) that have *gap* for themselves: both ends, then those between."""
+    shown: list = []
+    for item in labels[:1] + labels[-1:] + labels:
+        if all(abs(item[0] - other[0]) >= gap for other in shown):
+            shown.append(item)
+    return shown
+
+
+def _plot_ink(rgb: str, is_dark: bool) -> QColor:
+    """The color of a line at a statistic, to be read on the plot."""
+    return QColor(readable_on(str(skin_tokens(is_dark)["win_base"]), rgb, 3.6))
+
+
+def _plot_begin(widget: QWidget, is_dark: bool) -> Tuple[QPainter, QColor, QColor, QColor]:
+    """Draws the card of a plot. The painter; colors of grid, text and axes."""
+    c = skin_tokens(is_dark)
+    p = QPainter(widget)
+    p.fillRect(widget.rect(), QColor(str(c["win_bg"])))
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setPen(QPen(QColor(str(c["sep"])), 1))
+    p.setBrush(QColor(str(c["win_base"])))
+    p.drawRoundedRect(QRectF(widget.rect()).adjusted(0.5, 0.5, -0.5, -0.5), UI_RADIUS_MD, UI_RADIUS_MD)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setFont(_plot_font())
+    return p, QColor(str(c["sep"])), QColor(str(c["fg_dim"])), QColor(str(c["control_border"]))
+
+
+def _plot_tip(p: QPainter, at: QPoint, size: QSize, is_dark: bool, line1: str, line2: str) -> None:
+    """Two lines about what is under the pointer, beside *at*."""
+    c = skin_tokens(is_dark)
+    p.setFont(_application_ui_font(max(UI_TEXT_MIN_PX, round(_ui_font_px() * 0.92))))
+    fm = p.fontMetrics()
+    w = max(fm.horizontalAdvance(line1), fm.horizontalAdvance(line2)) + 20
+    h = fm.height() * 2 + 16
+    x = at.x() + 10
+    if x + w > size.width() - 2:
+        x = at.x() - w - 10
+    y = max(2, min(at.y() - h // 2, size.height() - h - 2))
+    p.setBrush(QColor(str(c["tooltip_bg"])))
+    p.setPen(QPen(QColor(str(c["tooltip_border"])), 1))
+    p.drawRoundedRect(QRectF(x + 0.5, y + 0.5, w, h), UI_RADIUS_MD, UI_RADIUS_MD)
+    p.setPen(QColor(str(c["text"])))
+    p.drawText(x + 10, y + 8 + fm.ascent(), line1)
+    p.setPen(QColor(str(c["fg_dim"])))
+    p.drawText(x + 10, y + 8 + fm.height() + fm.ascent(), line2)
+
 
 class _ScatterWidget(QWidget):
     """Scatter plot: X = trace timestamp, Y = metric value.  Click a point to jump."""
@@ -1666,21 +1658,14 @@ class _ScatterWidget(QWidget):
     @staticmethod
     def _marker_right_margin(fm) -> int:
         labels = ("min", "avg", "p5", "p50", "p95", "max")
-        return max(14, max(fm.horizontalAdvance(lbl) for lbl in labels) + 12)
+        return max(14, max(fm.horizontalAdvance(lbl) for lbl in labels) + 18)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         w, h = self.width(), self.height()
-        ML, MT, MB = (96 if not self._y_as_time else 56), 14, 36   # margins
-
-        dark  = self._is_dark
-        bg    = QColor("#1E1E1E") if dark else QColor("#F8F8F8")
-        grid  = QColor("#2E2E2E") if dark else QColor("#E0E0E0")
-        txt   = QColor("#AAAAAA") if dark else QColor("#555555")
-        axln  = QColor("#555555") if dark else QColor("#AAAAAA")
-
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        p.fillRect(0, 0, w, h, bg)
+        dark = self._is_dark
+        p, grid, txt, axln = _plot_begin(self, dark)
+        sf = p.font()
+        ML, MT, MB, MR, pw, ph = self._plot_margins()
 
         if not self._points:
             p.setPen(txt)
@@ -1699,11 +1684,6 @@ class _ScatterWidget(QWidget):
         def sy(y): return MT + ph - int((self._chart_y(y) - self._chart_y(y0)) / yspan * ph)
 
         # Grid + axes
-        sf = QFont(); sf.setPointSize(7)
-        p.setFont(sf)
-        MR = self._marker_right_margin(p.fontMetrics())
-        pw = w - ML - MR
-        ph = h - MT - MB
         p.setPen(QPen(grid, 1, Qt.PenStyle.DotLine))
         for fi in range(5):
             gy = MT + int(fi / 4 * ph)
@@ -1730,14 +1710,14 @@ class _ScatterWidget(QWidget):
                 lbl = _format_time(_axis_time_value(val), self._time_scale, decimals=1)
             else:
                 lbl = _format_tag_value(val)
-            p.drawText(QRect(0, gy - 8, ML - 4, 16), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, lbl)
+            p.drawText(QRect(0, gy - 12, ML - 8, 24), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, lbl)
 
         # X-axis labels (3 ticks)
         for fi in range(3):
             val = x0 + xspan * fi / 2
             gx  = sx(val)
             lbl = _format_time(int(val), self._time_scale, decimals=1)
-            p.drawText(QRect(gx - 40, MT + ph + 4, 80, 16),
+            p.drawText(QRect(gx - 60, MT + ph + 6, 120, 24),
                        Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, lbl)
 
         if self._show_variability:
@@ -1755,10 +1735,10 @@ class _ScatterWidget(QWidget):
             )
 
         ref_lines = [
-            (avg_val, "avg", QColor("#CE93D8")),
-            (p5_val, "p5", QColor("#29B6F6")),
-            (p50_val, "p50", QColor("#4CAF50")),
-            (p95_val, "p95", QColor("#FF9800")),
+            (avg_val, "avg", _plot_ink("#CE93D8", dark)),
+            (p5_val, "p5", _plot_ink("#29B6F6", dark)),
+            (p50_val, "p50", _plot_ink("#4CAF50", dark)),
+            (p95_val, "p95", _plot_ink("#FF9800", dark)),
         ]
         for val, lbl_text, ref_color in ref_lines:
             gy = sy(val)
@@ -1766,7 +1746,7 @@ class _ScatterWidget(QWidget):
             p.drawLine(ML, gy, ML + pw, gy)
             p.setPen(ref_color)
             p.setFont(sf)
-            p.drawText(ML + pw + 2, gy + 4, lbl_text)
+            p.drawText(ML + pw + 6, gy + 4, lbl_text)
 
         # Crosshair guides to the nearest point under the cursor
         if self._crosshair_idx >= 0 and self._crosshair_idx < len(self._points):
@@ -1776,7 +1756,7 @@ class _ScatterWidget(QWidget):
             self._draw_crosshair_grad(p, cx, cy, ML, MT, pw, ph, dark)
 
         # Points
-        hl_color  = QColor("#FFFFFF")
+        hl_color = QColor(str(skin_tokens(dark)["text"]))
         p.setPen(Qt.PenStyle.NoPen)
         for i, pt in enumerate(self._points):
             cx = sx(pt[0])
@@ -1801,34 +1781,7 @@ class _ScatterWidget(QWidget):
             else:
                 line1 = _format_tag_value(hpt[1])
             line2 = "@ " + _format_time(int(hpt[0]), self._time_scale)
-            tf = QFont(); tf.setPointSize(8)
-            p.setFont(tf)
-            fm = p.fontMetrics()
-            tw = max(fm.horizontalAdvance(line1), fm.horizontalAdvance(line2))
-            th = fm.height() * 2 + 6
-            pad = 6
-            bw_ = tw + pad * 2
-            bh_ = th + pad * 2
-            hx = sx(hpt[0])
-            hy = sy(hpt[1])
-            bx = hx + 10
-            by = hy - bh_ // 2
-            if bx + bw_ > w - 2:
-                bx = hx - bw_ - 10
-            if by < 2:
-                by = 2
-            if by + bh_ > h - 2:
-                by = h - bh_ - 2
-            bg2 = QColor("#2A2A2A") if dark else QColor("#F0F0F0")
-            bg2.setAlpha(230)
-            border_c = QColor("#555555") if dark else QColor("#BBBBBB")
-            p.setBrush(QBrush(bg2))
-            p.setPen(QPen(border_c, 1))
-            p.drawRoundedRect(bx, by, bw_, bh_, 4, 4)
-            p.setPen(QColor("#EEEEEE") if dark else QColor("#222222"))
-            p.drawText(bx + pad, by + pad + fm.ascent(), line1)
-            p.setPen(QColor("#AAAAAA") if dark else QColor("#666666"))
-            p.drawText(bx + pad, by + pad + fm.height() + fm.ascent(), line2)
+            _plot_tip(p, QPoint(sx(hpt[0]), sy(hpt[1])), self.size(), dark, line1, line2)
 
         p.end()
 
@@ -1836,7 +1789,7 @@ class _ScatterWidget(QWidget):
     def _draw_crosshair_grad(p, cx: int, cy: int, ml: int, mt: int, pw: int, ph: int,
                              dark: bool) -> None:
         """Fade crosshair lines through the nearest scatter point."""
-        accent = QColor("#FFA03C" if dark else "#C8460A")
+        accent = QColor(str(skin_tokens(dark)["accent_ui"]))
 
         def _fade(alpha: int) -> QColor:
             c = QColor(accent)
@@ -1859,9 +1812,11 @@ class _ScatterWidget(QWidget):
 
     def _plot_margins(self) -> tuple:
         w, h = self.width(), self.height()
-        ml, mt, mb = (96 if not self._y_as_time else 56), 14, 36
-        sf = QFont(); sf.setPointSize(7)
-        mr = self._marker_right_margin(QFontMetrics(sf))
+        fm = QFontMetrics(_plot_font())
+        ml = (max(60, fm.horizontalAdvance("888.8 µs") + 18) if self._y_as_time
+              else max(96, fm.horizontalAdvance("-8.88888e+88") + 18))
+        mt, mb = 16, fm.height() + 20
+        mr = self._marker_right_margin(fm)
         pw = w - ml - mr
         ph = h - mt - mb
         return ml, mt, mb, mr, pw, ph
@@ -2391,14 +2346,8 @@ class _HistogramWidget(QWidget):
     def paintEvent(self, event) -> None:  # noqa: N802
         w, h = self.width(), self.height()
         dark = self._is_dark
-        bg   = QColor("#1E1E1E") if dark else QColor("#F8F8F8")
-        grid = QColor("#2E2E2E") if dark else QColor("#E0E0E0")
-        txt  = QColor("#AAAAAA") if dark else QColor("#555555")
-        axln = QColor("#555555") if dark else QColor("#AAAAAA")
-
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, False)
-        p.fillRect(0, 0, w, h, bg)
+        p, grid, txt, axln = _plot_begin(self, dark)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
 
         if not self._values:
             p.setPen(txt)
@@ -2413,26 +2362,20 @@ class _HistogramWidget(QWidget):
             p.end()
             return
 
-        ML = model["margin_left"]
-        MR = model["margin_right"]
-        MT = model["margin_top"]
-        MB = model["margin_bottom"]
-        pw = w - ML - MR
-        ph = h - MT - MB
-        scale = pw / max(1, model["plot_w"])
-
-        sf = QFont(); sf.setPointSize(7)
-        p.setFont(sf)
+        sf = p.font()
         fm = p.fontMetrics()
-        marker_labels = ("min", "avg", "p5", "p50", "p95", "max")
-        MR_labels = max(14, max(fm.horizontalAdvance(lbl) for lbl in marker_labels) + 10)
+        ML = max(model["margin_left"], fm.horizontalAdvance("88888") + 18)
+        MT = max(model["margin_top"], fm.height() + 18)
+        MB = max(model["margin_bottom"], fm.height() + 16)
+        marker_labels = ("min", "avg", "p5", "p50", "p95", "100%")
+        MR_labels = max(fm.horizontalAdvance(lbl) for lbl in marker_labels) + 18
         pw = w - ML - MR_labels
         ph = h - MT - MB
         scale = pw / max(1, model["plot_w"])
 
         # Caption
         p.setPen(txt)
-        p.drawText(QRect(ML, 4, pw, 16), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+        p.drawText(QRect(ML, 6, pw, fm.height() + 4), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                    model["caption"])
 
         # Grid + axes
@@ -2448,21 +2391,29 @@ class _HistogramWidget(QWidget):
 
         # Y labels
         p.setPen(txt)
-        for gy, lbl in model["y_ticks"]:
-            y = int(MT + (gy - model["margin_top"]) * ph / max(1, model["plot_h"]))
-            p.drawText(QRect(0, y - 8, ML - 4, 16),
+        def with_room(ticks) -> list:
+            at = [(int(MT + (gy - model["margin_top"]) * ph / max(1, model["plot_h"])), lbl)
+                  for gy, lbl in ticks]
+            return _labels_with_room(at, fm.ascent() + 1)
+
+        for y, lbl in with_room(model["y_ticks"]):
+            p.drawText(QRect(0, y - 12, ML - 8, 24),
                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, lbl)
 
         # CDF axis labels
-        for gy, lbl in model["cdf_ticks"]:
-            y = int(MT + (gy - model["margin_top"]) * ph / max(1, model["plot_h"]))
-            p.drawText(QRect(ML + pw + 4, y - 8, MR_labels - 4, 16),
+        for y, lbl in with_room(model["cdf_ticks"]):
+            p.drawText(QRect(ML + pw + 8, y - 12, MR_labels - 8, 24),
                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, lbl)
 
-        # X labels
+        # X labels: those that would touch the one before are left out.
+        used = -1e9
         for gx, lbl in model["x_ticks"]:
             x = int(ML + (gx - model["margin_left"]) * scale)
-            p.drawText(QRect(x - 40, MT + ph + 4, 80, 16),
+            half = fm.horizontalAdvance(lbl) / 2
+            if x - half < used + 6:
+                continue
+            used = x + half
+            p.drawText(QRect(x - 60, MT + ph + 6, 120, 24),
                        Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, lbl)
 
         # Average ± one population standard deviation, behind the bars.
@@ -2500,7 +2451,7 @@ class _HistogramWidget(QWidget):
         # CDF line
         if len(model["cdf_points"]) > 1:
             p.setRenderHint(QPainter.Antialiasing, True)
-            p.setPen(QPen(QColor("#90CAF9"), 1.5))
+            p.setPen(QPen(QColor(str(skin_tokens(dark)["accent_ui"])), 1.5))
             path_pts = []
             for gx, gy in model["cdf_points"]:
                 path_pts.append(QPoint(int(ML + (gx - model["margin_left"]) * scale),
@@ -2509,46 +2460,35 @@ class _HistogramWidget(QWidget):
                 p.drawLine(path_pts[i - 1], path_pts[i])
 
         p.setRenderHint(QPainter.Antialiasing, True)
+        names: list = []
         for gx, lbl_text, lcolor in model["ref_lines"]:
             x = int(ML + (gx - model["margin_left"]) * scale)
-            p.setPen(QPen(lcolor, 2, Qt.PenStyle.DashLine))
+            lcolor = _plot_ink(lcolor.name(), dark)
+            p.setPen(QPen(lcolor, 1.5, Qt.PenStyle.DashLine))
             p.drawLine(x, MT, x, MT + ph)
-            p.setPen(lcolor)
             p.setFont(sf)
-            p.drawText(x + 3, MT + 12, lbl_text)
+            name = QRectF(x + 2, MT + 2, fm.horizontalAdvance(lbl_text) + 6, fm.height() + 2)
+            # Before its line where there is no room behind it; names that
+            # would touch stand below each other.
+            if name.right() > ML + pw:
+                name.moveRight(x - 2)
+            while any(name.intersects(other) for other in names):
+                name.translate(0, name.height())
+            names.append(name)
+            back = QColor(str(skin_tokens(dark)["win_base"]))
+            back.setAlpha(200)
+            p.setBrush(back)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawRoundedRect(name, UI_RADIUS_XS, UI_RADIUS_XS)
+            p.setPen(lcolor)
+            p.drawText(name, int(Qt.AlignmentFlag.AlignCenter), lbl_text)
 
         if 0 <= self._hover_idx < len(self._hit_slots):
             hx, hw, hy, kind, count, edge_lo, edge_hi = self._hit_slots[self._hover_idx]
             line1, line2 = _hist_bar_tip_lines(
                 kind, count, edge_lo, edge_hi, model["n"], self._time_scale,
                 value_as_time=self._value_as_time)
-            tf = QFont(); tf.setPointSize(8)
-            p.setFont(tf)
-            fm = p.fontMetrics()
-            tw = max(fm.horizontalAdvance(line1), fm.horizontalAdvance(line2))
-            th = fm.height() * 2 + 6
-            pad = 6
-            bw_ = tw + pad * 2
-            bh_ = th + pad * 2
-            cx = hx + hw // 2
-            bx = cx + 10
-            by = hy - bh_ // 2
-            if bx + bw_ > w - 2:
-                bx = cx - bw_ - 10
-            if by < 2:
-                by = 2
-            if by + bh_ > h - 2:
-                by = h - bh_ - 2
-            bg2 = QColor("#2A2A2A") if dark else QColor("#F0F0F0")
-            bg2.setAlpha(230)
-            border_c = QColor("#555555") if dark else QColor("#BBBBBB")
-            p.setBrush(QBrush(bg2))
-            p.setPen(QPen(border_c, 1))
-            p.drawRoundedRect(bx, by, bw_, bh_, 4, 4)
-            p.setPen(QColor("#EEEEEE") if dark else QColor("#222222"))
-            p.drawText(bx + pad, by + pad + fm.ascent(), line1)
-            p.setPen(QColor("#AAAAAA") if dark else QColor("#666666"))
-            p.drawText(bx + pad, by + pad + fm.height() + fm.ascent(), line2)
+            _plot_tip(p, QPoint(hx + hw // 2, hy), self.size(), dark, line1, line2)
 
         p.end()
 
@@ -2624,8 +2564,8 @@ class _MetricsPlotDialog(QDialog):
         self.setMinimumSize(500, 400)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(4)
+        root.setContentsMargins(*_DIALOG_MARGINS)
+        root.setSpacing(10)
 
         if tag_representation is not None and tag_representation_options:
             representation_row = QHBoxLayout()
@@ -2638,29 +2578,21 @@ class _MetricsPlotDialog(QDialog):
         self._tab_buttons: Dict[str, QPushButton] = {}
         self._active_tab = active_tab
         if tabs:
-            tab_row = QHBoxLayout()
-            tab_row.setContentsMargins(0, 0, 0, 0)
-            tab_row.setSpacing(4)
             self._tab_group = QButtonGroup(self)
             self._tab_group.setExclusive(True)
-            tab_ss = self._tab_button_stylesheet(is_dark)
             for kind, label in tabs:
                 btn = QPushButton(label)
                 btn.setObjectName("plot_tab")
-                btn.setCheckable(True)
-                btn.setChecked(kind == active_tab)
-                btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 btn.setToolTip(f"Show the {label} distribution")
-                btn.setStyleSheet(tab_ss)
                 btn.clicked.connect(lambda _checked, k=kind: self._on_tab_clicked(k))
-                self._tab_group.addButton(btn)
-                tab_row.addWidget(btn)
                 self._tab_buttons[kind] = btn
-            tab_row.addStretch(1)
-            root.addLayout(tab_row)
+            row = _segment_row(*self._tab_buttons.values())
+            for kind, btn in self._tab_buttons.items():
+                btn.setChecked(kind == active_tab)
+                self._tab_group.addButton(btn)
+            root.addWidget(row, 0, Qt.AlignmentFlag.AlignLeft)
 
-        self._scope_banner = QLabel()
-        self._scope_banner.setWordWrap(True)
+        self._scope_banner = _ScopeBanner()
         self._scope_banner.setMinimumWidth(0)
         self._scope_scoped = scope_scoped
         self._scope_badge = scope_badge
@@ -2686,7 +2618,7 @@ class _MetricsPlotDialog(QDialog):
         hist_toolbar = QHBoxLayout()
         hist_toolbar.setContentsMargins(0, 0, 0, 0)
         hist_toolbar.setSpacing(8)
-        hist_lbl = QLabel("Histogram scale")
+        hist_lbl = _dialog_label("Histogram scale", "dim", wrap=False)
         self._hist_scale = QComboBox()
         log_label = "Log duration" if y_as_time else "Log scale"
         self._hist_scale.addItems(["Auto", "Linear", "p5–p95", log_label])
@@ -2702,12 +2634,13 @@ class _MetricsPlotDialog(QDialog):
 
         splitter = _ResizeSplitter(Qt.Orientation.Vertical)
         splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(12)
         splitter.addWidget(self._scatter)
         hist_panel = QWidget()
         hist_panel.setMinimumHeight(180)
         hist_layout = QVBoxLayout(hist_panel)
         hist_layout.setContentsMargins(0, 0, 0, 0)
-        hist_layout.setSpacing(2)
+        hist_layout.setSpacing(8)
         hist_layout.addLayout(hist_toolbar)
         hist_layout.addWidget(self._histogram, 1)
         splitter.addWidget(hist_panel)
@@ -2721,7 +2654,8 @@ class _MetricsPlotDialog(QDialog):
 
         # Button bar
         btn_row = QHBoxLayout()
-        btn_row.setContentsMargins(0, 4, 0, 0)
+        btn_row.setContentsMargins(0, 0, 0, 0)
+        btn_row.setSpacing(8)
         btn_png = QPushButton("Export PNG")
         btn_svg = QPushButton("Export SVG")
         btn_cls = QPushButton("Close")
@@ -2748,11 +2682,12 @@ class _MetricsPlotDialog(QDialog):
             self._btn_open_chord = btn_ch
         btn_row.addStretch()
         btn_ai = QPushButton("Query with AI…")
+        btn_ai.setProperty("role", "primary")
         btn_ai.clicked.connect(self._query_with_ai)
-        btn_row.addWidget(btn_ai)
         self._btn_query_ai = btn_ai
         self.set_ai_enabled(ai_enabled)
         btn_row.addWidget(btn_cls)
+        btn_row.addWidget(btn_ai)
         root.addLayout(btn_row)
 
     def set_ai_enabled(self, enabled: bool) -> None:
@@ -2773,29 +2708,6 @@ class _MetricsPlotDialog(QDialog):
         if self._on_query_ai is not None:
             self._on_query_ai()
 
-    @staticmethod
-    def _tab_button_stylesheet(is_dark: bool) -> str:
-        """Segmented tabs: the active metric gets an accent fill + bottom edge.
-
-        Mirrors the web .plot-tab-btn.active accent so the current view type is
-        obvious; a plain checkable QPushButton reads as unselected on macOS.
-        """
-        # Unchecked tabs inherit the palette text colour so they stay legible
-        # under both the light and dark application stylesheets.
-        border, hover = ("#5A5A5A", "#3A3A3A") if is_dark else ("#C0C0C0", "#E8E8E8")
-        return (
-            "QPushButton#plot_tab {"
-            f"  border: 1px solid {border}; border-bottom: 2px solid {border};"
-            "  border-radius: 4px; padding: 4px 12px; font-weight: 600;"
-            "  background: transparent;"
-            "}"
-            f"QPushButton#plot_tab:hover:!checked {{ background: {hover}; }}"
-            "QPushButton#plot_tab:checked {"
-            "  background: #1976D2; border: 1px solid #1976D2;"
-            "  border-bottom: 2px solid #0D47A1; color: #FFFFFF;"
-            "}"
-        )
-
     def _on_tab_clicked(self, kind: str) -> None:
         if self._on_tab_change is not None:
             self._on_tab_change(kind)
@@ -2814,8 +2726,7 @@ class _MetricsPlotDialog(QDialog):
 
     def _set_scope_banner(self, scoped: bool, badge: str, detail: str) -> None:
         """Show a high-contrast banner indicating cursor-range vs full-trace scope."""
-        _apply_scope_banner(
-            self._scope_banner, scoped, badge, detail, self)
+        self._scope_banner.set_scope(scoped, badge, detail)
 
     def update_data(self, title: str, points: list,
                     *, scope_scoped: bool, scope_badge: str,
@@ -2933,7 +2844,7 @@ class _ElidedUtilLabel(QLabel):
 
     def _apply_elide(self) -> None:
         w = max(1, self._column_width - 2)
-        self.setText(self.fontMetrics().elidedText(
+        self.setText(QFontMetrics(_application_ui_font(_ui_font_px())).elidedText(
             self._full_text, Qt.TextElideMode.ElideRight, w))
 
     def sizeHint(self) -> QSize:  # noqa: N802
@@ -2942,13 +2853,184 @@ class _ElidedUtilLabel(QLabel):
     def minimumSizeHint(self) -> QSize:  # noqa: N802
         return QSize(STATS_UTIL_LABEL_MIN_W, STATS_UTIL_ROW_H)
 
+_STATS_TONES = ("dim", "link", "ok", "warn", "err")
+
+_NUMBER_CELL = re.compile(
+    r"(?=\S*\d)[\d.,%/+\-−±~×]+(?: (?:ns|µs|us|ms|s|%|Hz|kHz|MHz))?")
+
+
+def _align_number_columns(table: QTableWidget) -> None:
+    """Numbers stand at the right, but for the first column."""
+    none = ("", "-", "—", "–")
+    right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+    rows, cols = table.rowCount(), table.columnCount()
+    cells = [[table.item(r, c) for r in range(rows)] for c in range(cols)]
+    texts = [[None if x is None else x.text() for x in col] for col in cells]
+    free = [all(x is not None and x.data(Qt.ItemDataRole.TextAlignmentRole) is None for x in col)
+            for col in cells]
+    number = [c > 0 and free[c] and any(t not in none for t in texts[c])
+              and all(t in none or _NUMBER_CELL.fullmatch(t) for t in texts[c])
+              for c in range(cols)]
+    for c in range(1, cols):
+        # A matrix has columns without any value as well.
+        if number[c] or (any(number) and free[c] and rows and all(t in none for t in texts[c])):
+            for item in cells[c]:
+                item.setTextAlignment(right)
+            head = table.horizontalHeaderItem(c)
+            if head is not None:
+                head.setTextAlignment(right)
+
+
+class _UtilBar(QWidget):
+    """The bar of a row in Core Utilization or Top Tasks."""
+
+    def __init__(self, pct: float, color: str, is_dark: bool, parent=None) -> None:
+        super().__init__(parent)
+        self.pct = max(0.0, min(100.0, float(pct)))
+        self._color = QColor(color)
+        self._dark = bool(is_dark)
+        self.setFixedHeight(STATS_UTIL_BAR_H)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def set_dark(self, is_dark: bool) -> None:
+        self._dark = bool(is_dark)
+        self.update()
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(80, STATS_UTIL_BAR_H)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        tk = ui_theme_tokens(self._dark)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+        whole = QRectF(self.rect())
+        rad = whole.height() / 2
+        p.setBrush(QColor(mix_hex(str(tk["workspace"]), str(tk["fg"]), 0.13)))
+        p.drawRoundedRect(whole, rad, rad)
+        done = round(whole.width() * self.pct / 100)
+        if done > 0:
+            p.setBrush(self._color)
+            rad = min(rad, done / 2)
+            p.drawRoundedRect(QRectF(0, 0, done, whole.height()), rad, rad)
+        p.end()
+
+
+def _with_one_unit(a: str, b: str) -> str:
+    """"1.5 / 3.0 µs": one unit is enough when both times have the same."""
+    (n, _, u), (_m, _, v) = a.rpartition(" "), b.rpartition(" ")
+    return f"{n} / {b}" if n and u == v else f"{a} / {b}"
+
+
+class _StatsSummaryCard(QWidget):
+    """Span, tasks, segments and the rest of the numbers above the sections."""
+
+    _GAP = 20
+
+    def __init__(self, items: List[Tuple[str, str, str]], px: int, parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName("stats_summary")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._px = int(px)
+        self._cols = 0
+        self._grid = QGridLayout(self)
+        self._grid.setContentsMargins(12, 9, 12, 9)
+        self._grid.setHorizontalSpacing(0)
+        self._grid.setVerticalSpacing(5)
+        self._cells: List[Tuple[QLabel, "_ElidedLabel"]] = []
+        for name, value, tip in items:
+            label = QLabel(name)
+            label.setProperty("tone", "dim")
+            number = QLabel(value)
+            number.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            label.setStyleSheet(f"background:transparent; font-size:{self._px}px;")
+            number.setStyleSheet(f"background:transparent; font-size:{self._px}px; font-weight:600;")
+            for w in (label, number):
+                w.setToolTip(tip)
+                w.setMinimumWidth(0)
+                w.setSizePolicy(QSizePolicy.Policy.Ignored if w is number else QSizePolicy.Policy.Fixed,
+                                QSizePolicy.Policy.Fixed)
+            self._cells.append((label, number))
+        self._arrange(2)
+
+    def text(self) -> str:
+        """All that the card says, for the clipboard and for screen readers."""
+        return " | ".join(f"{a.text()}: {b.text()}" for a, b in self._cells)
+
+    def _arrange(self, cols: int) -> None:
+        cols = max(1, min(cols, len(self._cells)))
+        if cols == self._cols:
+            return
+        self._cols = cols
+        while self._grid.count():
+            self._grid.takeAt(0)
+        for c in range(self._grid.columnCount()):
+            self._grid.setColumnStretch(c, 0)
+            self._grid.setColumnMinimumWidth(c, 0)
+        for i, (label, number) in enumerate(self._cells):
+            r, c = divmod(i, cols)
+            self._grid.addWidget(label, r, 3 * c)
+            self._grid.addWidget(number, r, 3 * c + 1)
+            self._grid.setColumnStretch(3 * c + 1, 1)
+            if c:
+                self._grid.setColumnMinimumWidth(3 * c - 1, self._GAP)
+        self.updateGeometry()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        cols = max(1, min(int(self.width() / (13.5 * self._px)), len(self._cells)))
+        while cols > 1 and not self._fits(cols):
+            cols -= 1
+        self._arrange(cols)
+
+    def _fits(self, cols: int) -> bool:
+        """Whether every number is shown whole in that many columns."""
+        m = self._grid.contentsMargins()
+        names = sum(max(label.sizeHint().width() for label, _n in self._cells[c::cols]) for c in range(cols))
+        room = self.width() - m.left() - m.right() - self._GAP * (cols - 1) - names
+        return room // cols >= max(number.sizeHint().width() for _l, number in self._cells) + 6
+
+
+class _SectionHeadRow(QWidget):
+    """The head of a statistics section. The category goes before the title is cut."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName("stats_section_header_row")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.title: Optional[QLabel] = None
+        self.badge: Optional[QLabel] = None
+
+    def fit(self) -> None:
+        if self.title is None or self.badge is None:
+            return
+        lay = self.layout()
+        m = lay.contentsMargins()
+        others = [lay.itemAt(i).widget() for i in range(lay.count())]
+        need = m.left() + m.right() + lay.spacing() * (len(others) - 1)
+        need += sum(w.sizeHint().width() for w in others if w is not None)
+        self.badge.setVisible(need <= self.width())
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self.fit()
+
+    def event(self, event) -> bool:
+        done = super().event(event)
+        if event.type() == QEvent.Type.LayoutRequest:   # a text or its font is another
+            self.fit()
+        return done
+
+
 class _StatsHoverRow(QWidget):
     """Progress-bar stat row that highlights on mouse-over."""
 
     def __init__(self, is_dark: bool, on_click=None, parent=None) -> None:
         super().__init__(parent)
         self._on_click = on_click
-        self._hover_bg = QColor("#3A3A50") if is_dark else QColor("#E0E0EC")
+        self._hover_bg = QColor(str(ui_theme_tokens(is_dark)["hover"]))
         self._hovered = False
         self.setMouseTracking(True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -3000,7 +3082,7 @@ class _StatsHoverRow(QWidget):
         self._apply_hover(hovered)
 
     def update_theme(self, is_dark: bool) -> None:
-        self._hover_bg = QColor("#3A3A50") if is_dark else QColor("#E0E0EC")
+        self._hover_bg = QColor(str(ui_theme_tokens(is_dark)["hover"]))
         if self._hovered:
             self.update()
 
@@ -3010,7 +3092,7 @@ class _StatsHoverRow(QWidget):
             p.setRenderHint(QPainter.Antialiasing, True)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QBrush(self._hover_bg))
-            p.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 2, 2)
+            p.drawRoundedRect(self.rect(), UI_RADIUS_SM, UI_RADIUS_SM)
         super().paintEvent(event)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
@@ -3046,7 +3128,7 @@ class _IconTextButton(QWidget):
         lay.addWidget(icon_lbl)
         text_lbl = QLabel(text)
         text_lbl.setStyleSheet(
-            f"color:{fg}; font-size:{ui_fs}; font-weight:600; background:transparent;")
+            f"color:{fg}; font-size:{ui_fs}; background:transparent;")
         text_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         lay.addWidget(text_lbl)
 
@@ -3066,7 +3148,7 @@ class _IconTextButton(QWidget):
         bg = self._hover_bg if self._hovered else self._bg
         p.setPen(QPen(QColor(self._border)))
         p.setBrush(QBrush(QColor(bg)))
-        p.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 4, 4)
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), UI_RADIUS_MD, UI_RADIUS_MD)
         super().paintEvent(event)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
@@ -3127,9 +3209,8 @@ class _StatsPinButton(QLabel):
         # Always paint the icon; hide with opacity (Web ``opacity: 0``) so the
         # fixed narrow bar layout slot never collapses and the badge stays put.
         visible = self._pin_visible()
-        fg = self.palette().color(QPalette.ColorRole.WindowText)
-        if not fg.isValid() or fg.alpha() == 0:
-            fg = QColor("#D0D0D0" if self._dark else "#555555")
+        tk = ui_theme_tokens(self._dark)
+        fg = QColor(str(tk["accent_ui" if self._pinned else "fg_dim"]))
         path = _IC_PIN_FILLED if self._pinned else _IC_PIN
         self.setPixmap(_svg_pixmap(path, fg.name(), STATS_PIN_ICON_PX))
         if self._opacity_fx is None:
@@ -3164,8 +3245,8 @@ class _StatsPinButton(QLabel):
             p = QPainter(self)
             p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(QColor(128, 128, 128, 70)))
-            p.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 3, 3)
+            p.setBrush(QColor(str(ui_theme_tokens(self._dark)["pressed"])))
+            p.drawRoundedRect(self.rect(), UI_RADIUS_SM, UI_RADIUS_SM)
             p.end()
         super().paintEvent(event)
 
@@ -3387,7 +3468,10 @@ class _StatsItemDelegate(QStyledItemDelegate):
         else:
             bg = index.data(Qt.ItemDataRole.BackgroundRole)
             if isinstance(bg, QBrush) and bg.style() != Qt.BrushStyle.NoBrush:
-                painter.fillRect(option.rect, bg)
+                # Every second row that has no color of its own is a bit lighter.
+                plain = bg.color() == option.palette.color(QPalette.ColorRole.Base)
+                painter.fillRect(option.rect, option.palette.color(QPalette.ColorRole.AlternateBase)
+                                 if plain and index.row() % 2 else bg)
             fg = index.data(Qt.ItemDataRole.ForegroundRole)
             pen_color = (fg.color() if isinstance(fg, QBrush) and
                          fg.style() != Qt.BrushStyle.NoBrush else
@@ -3399,7 +3483,7 @@ class _StatsItemDelegate(QStyledItemDelegate):
         align = int(align) if align is not None else int(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         text = index.data(Qt.ItemDataRole.DisplayRole)
-        rect = option.rect.adjusted(3, 0, -3, 0)
+        rect = option.rect.adjusted(8, 0, -8, 0)
         painter.drawText(rect, align, "" if text is None else str(text))
         painter.restore()
 
@@ -3456,7 +3540,7 @@ class _StatsSectionGrip(QWidget):
     height_changed = Signal(int)
 
     _MIN_H = 80
-    _MAX_H = 480
+    _MAX_H = 640
 
     def __init__(self, is_dark: bool, get_height_fn, parent=None,
                  *, min_h: Optional[int] = None) -> None:
@@ -3467,7 +3551,7 @@ class _StatsSectionGrip(QWidget):
         self._dragging = False
         self._start_y = 0
         self._start_h = STATS_TABLE_DEFAULT_H
-        self.setFixedHeight(8)
+        self.setFixedHeight(10)
         self.setCursor(Qt.CursorShape.SizeVerCursor)
         self.setToolTip("Drag to resize table height")
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -3576,13 +3660,11 @@ class _StatsSectionGrip(QWidget):
     def paintEvent(self, event) -> None:  # noqa: N802
         super().paintEvent(event)
         p = QPainter(self)
-        if self.underMouse() or self._dragging:
-            c = QColor("#6688CC")
-        else:
-            c = QColor("#3C3C3C" if self._is_dark else "#DDDDDD")
-        y = self.height() // 2
-        p.setPen(QPen(c, 1))
-        p.drawLine(0, y, self.width(), y)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        tk = ui_theme_tokens(self._is_dark)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(str(tk["accent_ui" if self.underMouse() or self._dragging else "divider"])))
+        p.drawRoundedRect(QRectF((self.width() - 36) / 2, (self.height() - 3) / 2, 36, 3), 1.5, 1.5)
         p.end()
 
 
@@ -3607,115 +3689,101 @@ class _CompareBarChart(QWidget):
             self.setFixedHeight(0)
             self.update()
             return
-        row_h = 32 if self._kind == "util" else 22
-        header = 26 if self._kind == "util" else 44
-        self.setFixedHeight(header + n * row_h + 8)
+        self.setFixedHeight(self._metrics()[-1])
         self.show()
         self.update()
+
+    def _metrics(self) -> Tuple[int, int, int, int, int]:
+        """Height of a line, a row, a bar, the title, and all of it."""
+        line = QFontMetrics(_application_ui_font(_ui_font_px())).height() + 1
+        util = self._kind == "util"
+        row_h, bar = (2 * line + 8, 8) if util else (line + 8, 10)
+        header = 10 + line + (6 if util else line + 8)
+        return line, row_h, bar, header, header + len(self._rows) * row_h + 8
 
     def paintEvent(self, event) -> None:  # noqa: N802
         del event
         rows = self._rows
         if not rows:
             return
+        c = _ci_chrome_colors(self)
+        view = str(c["win_base"])
+        ink, muted = QColor(str(c["text"])), QColor(str(c["fg_dim"]))
+        baseline = QColor(readable_on(view, str(c["accent_ui"]), 4.5))
+        candidate = QColor(readable_on(view, str(c["sem_warn"]), 4.5))
+        font, bold = _application_ui_font(_ui_font_px()), _application_ui_font(_ui_font_px())
+        bold.setWeight(QFont.Weight.DemiBold)
+        fm = QFontMetrics(font)
+        util = self._kind == "util"
+        line, row_h, bar, header_h, _h = self._metrics()
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        pal = self.palette()
-        ink = pal.color(QPalette.ColorRole.WindowText)
-        dark = pal.color(QPalette.ColorRole.Window).lightness() < 128
-        baseline = QColor('#60A5FA' if dark else '#2563EB')
-        candidate = QColor('#FBBF24' if dark else '#B45309')
-        muted = QColor(ink)
-        muted.setAlpha(170)
-        w = self.width()
-        pad = 8
-        label_w = 78 if self._kind == "util" else 96
-        right_w = 52 if self._kind == "util" else 88
+        p.setPen(QPen(QColor(str(c["sep"])), 1))
+        p.setBrush(QColor(view))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), UI_RADIUS_LG, UI_RADIUS_LG)
+        w, pad = self.width(), 14
+        label_w = 11 * _ui_font_px()
+        right_w = (5 if util else 8) * _ui_font_px()
+        if util:
+            right_w = max([right_w] + [
+                fm.horizontalAdvance(f"{float(r.get(k) or 0):.1f}{self._unit}") + 8
+                for r in rows for k in ("a", "b")])
         plot_x = pad + label_w
         plot_w = max(40.0, w - plot_x - right_w - pad)
-        header_h = 22 if self._kind == "util" else 40
-        p.setPen(ink)
-        p.setFont(self.font())
-        if self._kind == "util":
-            title = self._title
-        elif self._kind == "summary":
-            title = "Summary changes"
-        elif self._kind == "heatmap":
-            title = "Migration Δ"
-        else:
-            title = "Response P99 change"
-        p.drawText(pad, 16, title)
-        p.setPen(muted)
-        if self._kind == "util":
-            p.drawText(QRectF(w - pad - 220, 2, 220, 16),
-                       int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-                       "Baseline A · Candidate B")
+        left = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        right = int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        def text(x, y, width, height, align, label, color, face=font) -> None:
+            p.setFont(face)
+            p.setPen(color)
+            p.drawText(QRectF(x, y, width, height), align, label)
+
+        def fill(x, y, width, color) -> None:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(color)
+            p.drawRoundedRect(QRectF(x, y, max(2.0, width), bar), bar / 2, bar / 2)
+
+        def name(row) -> str:
+            return fm.elidedText(str(row.get("label") or ""), Qt.TextElideMode.ElideRight, label_w - 8)
+
+        title = {"util": self._title, "summary": "Summary changes",
+                 "heatmap": "Migration Δ"}.get(self._kind, "Response P99 change")
+        text(pad, 10, w - 2 * pad, line, left, title, ink, bold)
+        end_x = plot_x + plot_w + 8
+        if util:
+            text(pad, 10, w - 2 * pad, line, right, "Baseline A · Candidate B", muted)
             max_v = max((max(float(r.get("a") or 0), float(r.get("b") or 0)) for r in rows), default=1.0)
             max_v = max(max_v, 1.0)
             for i, row in enumerate(rows):
-                y = header_h + 4 + i * 32
-                p.setPen(ink)
-                p.drawText(QRectF(pad, y, label_w - 6, 28),
-                           int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-                           str(row.get("label") or "")[:18])
-                a_v = max(0.0, float(row.get("a") or 0))
-                b_v = max(0.0, float(row.get("b") or 0))
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(baseline)
-                p.drawRoundedRect(QRectF(plot_x, y + 2, max(2.0, plot_w * a_v / max_v), 10), 5, 5)
-                p.setBrush(candidate)
-                p.drawRoundedRect(QRectF(plot_x, y + 14, max(2.0, plot_w * b_v / max_v), 10), 5, 5)
-                p.setPen(baseline)
-                p.drawText(QRectF(plot_x + plot_w + 6, y, right_w, 12),
-                           int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-                           f"{a_v:.1f}{self._unit}")
-                p.setPen(candidate)
-                p.drawText(QRectF(plot_x + plot_w + 6, y + 12, right_w, 12),
-                           int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-                           f"{b_v:.1f}{self._unit}")
+                y = header_h + i * row_h
+                text(pad, y, label_w, row_h - 4, left, name(row), ink)
+                for k, (key, color) in enumerate((("a", baseline), ("b", candidate))):
+                    v = max(0.0, float(row.get(key) or 0))
+                    fill(plot_x, y + k * line + (line - bar) / 2, plot_w * v / max_v, color)
+                    text(end_x, y + k * line, right_w, line, left, f"{v:.1f}{self._unit}", color)
         else:
             subtitle = "Δ = A − B" if self._kind == "heatmap" else "Candidate B − Baseline A"
-            p.drawText(QRectF(w - pad - 220, 2, 220, 16),
-                       int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-                       subtitle)
+            text(pad, 10, w - 2 * pad, line, right, subtitle, muted)
             max_v = max((abs(float(r.get("cand") or r.get("delta") or 0)) for r in rows), default=1.0) or 1.0
-            mid = plot_x + plot_w / 2.0
             half = plot_w / 2.0
-            p.setPen(baseline)
-            p.drawText(QRectF(plot_x, 22, plot_w / 2.0, 14),
-                       int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-                       "Negative Δ")
-            p.setPen(candidate)
-            p.drawText(QRectF(plot_x + plot_w / 2.0, 22, plot_w / 2.0, 14),
-                       int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-                       "Positive Δ")
-            p.setPen(QPen(QColor("#888888"), 1))
+            mid = plot_x + half
+            text(plot_x, 12 + line, half, line, left, "Negative Δ", baseline)
+            text(mid, 12 + line, half, line, right, "Positive Δ", candidate)
+            p.setPen(QPen(QColor(str(c["control_border"])), 1))
             p.drawLine(int(mid), header_h, int(mid), self.height() - 6)
             for i, row in enumerate(rows):
-                y = header_h + 4 + i * 22
-                p.setPen(ink)
-                p.drawText(QRectF(pad, y, label_w - 6, 18),
-                           int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-                           str(row.get("label") or "")[:16])
-                if "cand" in row:
-                    cand = float(row.get("cand") or 0)
-                else:
-                    # Migration chart preserves table Δ = A−B
-                    cand = float(row.get("delta") or 0)
+                y = header_h + i * row_h
+                text(pad, y, label_w, row_h, left, name(row), ink)
+                # Migration chart preserves table Δ = A−B
+                cand = float((row.get("cand") if "cand" in row else row.get("delta")) or 0)
                 bar_w = abs(cand) / max_v * half
                 color = candidate if cand > 0 else baseline
-                x = mid if cand >= 0 else mid - bar_w
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(color)
-                p.drawRoundedRect(QRectF(x, y + 3, max(2.0, bar_w), 10), 5, 5)
-                p.setPen(color)
+                fill(mid if cand >= 0 else mid - bar_w, y + (row_h - bar) / 2, bar_w, color)
                 change = str(row.get("change") or "")
                 if not change and self._kind == "heatmap":
                     d = float(row.get("delta") or 0)
                     change = f"{'+' if d > 0 else '−'}{abs(int(d))}" if d else "0"
-                p.drawText(QRectF(plot_x + plot_w + 6, y, right_w, 18),
-                           int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-                           change)
+                text(end_x, y, right_w, row_h, left, change, color)
         p.end()
 
 
@@ -3750,52 +3818,19 @@ class _CompareNavPages(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._labels: List[str] = []
-        # Match the Analysis Findings dialog's left list: explicit UI font
-        # (macOS ignores CSS font-size on the native item delegate), blue-tint
-        # hover/selection, 2px 6px item padding.
-        ui_pt = max(6, min(int(UI_FONT_SIZE), 24))
-        ui_font = _application_ui_font(ui_pt)
-        ui_fs = _ui_font_stylesheet_size(ui_pt)
-        try:
-            _dark = QApplication.instance().palette().color(
-                QPalette.Window).lightness() < 128
-        except Exception:
-            _dark = True
-        ink = "#c5d0dc" if _dark else "#1E1E1E"
-        muted = "#9a9a9a" if _dark else "#555555"
-        self._hdr_ink = QColor(muted)
-        self._hdr_bg = QColor(255, 255, 255, 20) if _dark else QColor(0, 0, 0, 16)
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(0)
+        row.setSpacing(14)
         self._list = QListWidget()
         self._list.setObjectName("compareRail")
-        self._list.setFixedWidth(178)
-        self._list.setFont(ui_font)
+        fm = QFontMetrics(_application_ui_font(_ui_font_px()))
+        self._list.setFixedWidth(max(132, max(fm.horizontalAdvance(t) for t in self._GROUPS) + 46))
         self._list.setSpacing(0)
         self._list.setWordWrap(False)
         self._list.setTextElideMode(Qt.TextElideMode.ElideRight)
         self._list.setFrameShape(QFrame.Shape.NoFrame)
         self._list.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        _hdr_css = ("rgba(255,255,255,0.08)" if _dark else "rgba(0,0,0,0.06)")
-        self._list.setStyleSheet(
-            f"QListWidget#compareRail {{ padding: 0; outline: none;"
-            f" border: none; background: transparent;"
-            f" font-size: {ui_fs}; color: {ink}; }}"
-            "QListWidget#compareRail::item { padding: 4px 8px; margin: 1px 6px;"
-            " border-radius: 4px; border-left: 2px solid transparent; }"
-            "QListWidget#compareRail::item:hover:!selected:enabled {"
-            " background: rgba(127, 127, 127, 0.14); }"
-            "QListWidget#compareRail::item:selected {"
-            " background: transparent; color: #4a9eff;"
-            " border-left-color: #4a9eff; }"
-            # Section header (NoItemFlags -> disabled): full-width gray band,
-            # same font as the items, bold — matches web .compare-rail-group.
-            f"QListWidget#compareRail::item:disabled {{ margin: 6px 0 2px;"
-            f" padding: 4px 16px; border-radius: 0; border-left: 0;"
-            f" background: {_hdr_css}; color: {muted}; }}"
-        )
         self._stack = QStackedWidget()
         row.addWidget(self._list)
         row.addWidget(self._stack, 1)
@@ -3825,11 +3860,12 @@ class _CompareNavPages(QWidget):
             hdr = QListWidgetItem(group.upper())
             hdr.setFlags(Qt.ItemFlag.NoItemFlags)
             hdr.setData(Qt.ItemDataRole.UserRole + 1, group)
-            f = hdr.font()          # same size as the items; just bold
-            f.setBold(True)
+            f = _application_ui_font(max(UI_TEXT_MIN_PX, round(_ui_font_px() * 0.85)))
+            f.setWeight(QFont.Weight.DemiBold)
+            f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.6)
             hdr.setFont(f)
-            hdr.setForeground(self._hdr_ink)
-            hdr.setBackground(self._hdr_bg)
+            hdr.setSizeHint(QSize(0, QFontMetrics(f).height() + (18 if self._list.count() else 8)))
+            hdr.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom)
             self._list.addItem(hdr)
         item = QListWidgetItem(label)
         item.setData(Qt.ItemDataRole.UserRole, page_idx)
@@ -3860,6 +3896,10 @@ class _CompareNavPages(QWidget):
         return self._labels[idx] if 0 <= idx < len(self._labels) else ""
 
 
+# The look of a card for each figure; "dim" for the others.
+_COMPARE_TONES = {"regressions": "err", "improvements": "ok", "warnings": "warn"}
+
+
 class _TraceCompareDialog(QDialog):
     """Compare summary and Statistics-aligned metrics between two tabs."""
 
@@ -3879,43 +3919,17 @@ class _TraceCompareDialog(QDialog):
         super().__init__(parent_w)
         self.setWindowTitle("Trace Compare")
         self.setModal(True)
-        self.resize(980, 560)
-        # Shared type + palette with the Analysis Findings dialog.
-        _ui_pt = max(6, min(int(UI_FONT_SIZE), 24))
-        _ui_font = _application_ui_font(_ui_pt)
-        _ui_fs = _ui_font_stylesheet_size(_ui_pt)
-        self.setFont(_ui_font)
-        try:
-            _dark = QApplication.instance().palette().color(
-                QPalette.Window).lightness() < 128
-        except Exception:
-            _dark = True
-        _ink = "#c5d0dc" if _dark else "#1E1E1E"
-        _muted = "#9a9a9a" if _dark else "#555555"
-        _brd = "#3a4658" if _dark else "#C0C0C0"
-        # Flat outlined footer buttons — 1:1 with .analysis-btn / -primary.
-        self._compare_btn_css = (
-            f"QPushButton, QToolButton {{ border: 1px solid {_brd};"
-            f" background: transparent; color: {_ink}; border-radius: 6px;"
-            f" padding: 4px 12px; font-size: {_ui_fs}; min-height: 22px; }}"
-            "QPushButton:hover, QToolButton:hover {"
-            " background: rgba(127, 127, 127, 0.12); }"
-            f"QPushButton:disabled, QToolButton:disabled {{ color: {_muted}; }}"
-        )
-        self._compare_btn_primary_css = self._compare_btn_css + (
-            "QPushButton { border-color: #4a9eff; color: #4a9eff;"
-            " font-weight: 600; }"
-        )
+        self.resize(1120, 720)
         lay = QVBoxLayout(self)
+        lay.setContentsMargins(*_DIALOG_MARGINS)
+        lay.setSpacing(10)
         row = QHBoxLayout()
-        lab_a = QLabel("Trace A (Baseline):")
-        lab_a.setStyleSheet("QLabel { color: #4F8BFF; }")
-        row.addWidget(lab_a)
+        row.setSpacing(10)
+        row.addWidget(_dialog_label("Trace A (Baseline)", "link", strong=True, wrap=False))
         self._combo_a = QComboBox()
         row.addWidget(self._combo_a, 1)
-        lab_b = QLabel("Trace B (Candidate):")
-        lab_b.setStyleSheet("QLabel { color: #E0A34E; }")
-        row.addWidget(lab_b)
+        row.addSpacing(10)
+        row.addWidget(_dialog_label("Trace B (Candidate)", "warn", strong=True, wrap=False))
         self._combo_b = QComboBox()
         row.addWidget(self._combo_b, 1)
         lay.addLayout(row)
@@ -3926,75 +3940,56 @@ class _TraceCompareDialog(QDialog):
         self._scope_cb.setChecked(True)
         lay.addWidget(self._scope_cb)
 
-        self._formula = QLabel(COMPARE_DELTA_FORMULA)
-        self._formula.setWordWrap(True)
-        self._formula.setStyleSheet(
-            f"QLabel {{ color: #8a8a8a; padding: 0 8px; font-size: {_ui_px(11)}; }}")
+        self._formula = _small_label(COMPARE_DELTA_FORMULA)
         lay.addWidget(self._formula)
 
-        self._decision = QWidget()
-        self._decision.setObjectName("compareDecision")
+        self._decision = QFrame()
+        self._decision.setObjectName("dialog_card")
         dec = QVBoxLayout(self._decision)
-        dec.setContentsMargins(8, 6, 8, 6)
-        dec.setSpacing(4)
-        self._decision.setStyleSheet(
-            "QWidget#compareDecision {"
-            " background: rgba(52, 152, 219, 0.10); border-radius: 6px; }"
-        )
-        self._dec_comparability = QLabel("")
-        self._dec_comparability.setWordWrap(True)
+        dec.setContentsMargins(13, 13, 13, 11)
+        dec.setSpacing(8)
+        self._dec_comparability = _dialog_label("")
         self._dec_comparability.setTextFormat(Qt.TextFormat.RichText)
-        self._dec_comparability.setStyleSheet(
-            "QLabel { background: rgba(200,122,18,0.18);"
-            " border-left: 3px solid #c87a12; color: #e8c9a0;"
-            f" font-size: {_ui_px(11)}; padding: 4px 8px; border-radius: 3px; }}")
+        _set_look(self._dec_comparability, wash="warn")
         self._dec_comparability.hide()
-        self._dec_identity = QLabel("")
-        self._dec_identity.setWordWrap(True)
-        self._dec_identity.setStyleSheet(f"QLabel {{ color: #9a9a9a; font-size: {_ui_px(11)}; }}")
-        self._dec_verdict = QLabel("")
-        self._dec_verdict.setWordWrap(True)
+        self._dec_identity = _small_label("")
+        self._dec_verdict = _dialog_label("")
         self._dec_verdict.setTextFormat(Qt.TextFormat.RichText)
-        self._dec_verdict.setStyleSheet(f"QLabel {{ font-size: {_ui_px(12)}; }}")
+        _set_look(self._dec_verdict, wash="dim")
         self._dec_counts = QWidget()
         cards_layout = QHBoxLayout(self._dec_counts)
         cards_layout.setContentsMargins(0, 0, 0, 0)
         cards_layout.setSpacing(8)
         self._dec_card_values = {}
-        self._dec_largest = QLabel("")
-        self._dec_largest.setWordWrap(True)
-        self._dec_largest.setStyleSheet(f"QLabel {{ color: #e0e0e0; font-size: {_ui_px(12)}; }}")
+        self._dec_cards = {}
+        self._dec_largest = _dialog_label("", strong=True)
         self._dec_largest_clickable = False
         self._dec_largest.mousePressEvent = (  # type: ignore[method-assign]
             lambda ev: self._on_largest_clicked(ev))
-        for title, key, color in (
-            ('Regressions', 'regressions', '#E11D48'),
-            ('Improvements', 'improvements', '#10B981'),
-            ('Warnings', 'warnings', '#D97706'),
-            ('Biggest mover', 'mover', None),
+        for title, key in (
+            ('Regressions', 'regressions'),
+            ('Improvements', 'improvements'),
+            ('Warnings', 'warnings'),
+            ('Biggest mover', 'mover'),
         ):
             card = QFrame()
-            card.setFrameShape(QFrame.Shape.StyledPanel)
             column = QVBoxLayout(card)
-            heading = QLabel(title)
-            heading.setStyleSheet(f'font-size: {_ui_px(10)};')
-            value = self._dec_largest if key == 'mover' else QLabel('0')
+            column.setContentsMargins(12, 9, 12, 9)
+            column.setSpacing(4)
+            value = self._dec_largest if key == 'mover' else _dialog_label("0", strong=True, wrap=False)
+            if key != 'mover':
+                value.setObjectName("kpi_value")
             value.setTextFormat(Qt.TextFormat.PlainText)
-            value.setStyleSheet(f'font-size: {_ui_px(12)}; font-weight: 600;' + (f'color: {color};' if color else ''))
-            column.addWidget(heading)
-            column.addWidget(value)
+            column.addWidget(_small_label(title, wrap=False))
+            column.addWidget(value, 1)
+            _set_look(card, wash="dim")
             self._dec_card_values[key] = value
+            self._dec_cards[key] = card
             cards_layout.addWidget(card, 2 if key == 'mover' else 1)
-        self._dec_why = QLabel("")
-        self._dec_why.setWordWrap(True)
-        self._dec_why.setStyleSheet(f"QLabel {{ color: #9a9a9a; font-size: {_ui_px(11)}; }}")
-        self._dec_next = QLabel("")
-        self._dec_next.setWordWrap(True)
-        self._dec_next.setStyleSheet(f"QLabel {{ color: #b0bec5; font-size: {_ui_px(11)}; }}")
+        self._dec_why = _small_label("")
+        self._dec_next = _dialog_label("")
         self._dec_next.hide()
-        self._dec_sig_note = QLabel("")
-        self._dec_sig_note.setWordWrap(True)
-        self._dec_sig_note.setStyleSheet(f"QLabel {{ color: #7a8690; font-size: {_ui_px(10)}; }}")
+        self._dec_sig_note = _small_label("")
         self._dec_sig_note.hide()
         for widget in (self._dec_counts, self._dec_verdict,
                        self._dec_next, self._dec_comparability, self._dec_identity,
@@ -4054,12 +4049,17 @@ class _TraceCompareDialog(QDialog):
             table.setHorizontalHeaderLabels(headers)
             search = QLineEdit()
             search.setPlaceholderText('Search ' + title)
+            search.setMaximumWidth(30 * _ui_font_px())
+            search.setObjectName("search_field")
+            search.addAction(
+                _glyph_icon("search", str(_ci_chrome_colors(self)["fg_dim"]), 16),
+                QLineEdit.ActionPosition.LeadingPosition)
             def filter_rows(text, table=table):
                 for row in range(table.rowCount()):
                     table.setRowHidden(row, not any(text.lower() in (table.item(row, col).text() if table.item(row, col) else '').lower() for col in range(table.columnCount())))
             search.textChanged.connect(filter_rows)
             self._evidence_tables[key] = table
-            self._evidence_widgets_by_key[key] = [QLabel(title), search, table]
+            self._evidence_widgets_by_key[key] = [_dialog_label(title, strong=True), search, table]
             self._evidence_widgets[page].extend(self._evidence_widgets_by_key[key])
         self._all_tables = (
             *self._evidence_tables.values(),
@@ -4071,10 +4071,11 @@ class _TraceCompareDialog(QDialog):
         for tbl in self._all_tables:
             tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
             tbl.verticalHeader().setVisible(False)
-            tbl.setStyleSheet(
-                "QHeaderView::section { position: sticky; }"
-            )
+            tbl.setObjectName("card_table")
+            tbl.setShowGrid(False)
+            tbl.verticalHeader().setMinimumSectionSize(26)
             hdr = tbl.horizontalHeader()
+            hdr.setHighlightSections(False)
             hdr.setSectionsClickable(True)
             hdr.setSortIndicatorShown(True)
             _enable_stats_sorting(tbl)
@@ -4106,7 +4107,7 @@ class _TraceCompareDialog(QDialog):
         mig_ctrl_w = QWidget()
         mig_ctrl = QHBoxLayout(mig_ctrl_w)
         mig_ctrl.setContentsMargins(0, 0, 0, 0)
-        mig_ctrl.setSpacing(6)
+        mig_ctrl.setSpacing(8)
         self._mig_view = QComboBox()
         self._mig_view.addItem("Count & rate", "count")
         self._mig_view.addItem("Dwell & ping", "dwell")
@@ -4121,8 +4122,7 @@ class _TraceCompareDialog(QDialog):
         self._mig_sort.addItem("Sort relative", "rel")
         self._mig_family = QComboBox()
         self._mig_family.addItem("All families", "")
-        self._mig_hint = QLabel("")
-        self._mig_hint.setStyleSheet(f"QLabel {{ color: #8a8a8a; font-size: {_ui_px(11)}; }}")
+        self._mig_hint = _small_label("", wrap=False)
         mig_ctrl.addWidget(self._mig_view)
         mig_ctrl.addWidget(self._mig_filter)
         mig_ctrl.addWidget(self._mig_sort)
@@ -4136,13 +4136,6 @@ class _TraceCompareDialog(QDialog):
 
         # Per-tab metric-shorthand notes (each term belongs to just this
         # table, so it lives here rather than in the all-tabs formula banner).
-        def _pagenote(text: str) -> QLabel:
-            lb = QLabel(text)
-            lb.setWordWrap(True)
-            lb.setStyleSheet(
-                f"QLabel {{ color: #8a8a8a; font-size: {_ui_px(11)}; padding: 2px 8px 0; }}")
-            return lb
-
         self._paired_charts = {}
         paired_pages = {}
         for key, title, table, a_idx, b_idx, limit, delta, unit in (
@@ -4164,22 +4157,22 @@ class _TraceCompareDialog(QDialog):
             *self._evidence_widgets_by_key['task_presence'],
             self._summary_chart,
             *self._evidence_widgets_by_key['relative_changes'],
-            self._summary_table, _pagenote(COMPARE_NOTE_SIGMA))
+            self._summary_table, _small_label(COMPARE_NOTE_SIGMA))
         core_page = self._make_compare_scroll_page(
             self._core_util_chart, self._core_util_table)
         resp_page = self._make_compare_scroll_page(
             self._response_chart, self._response_table,
-            _pagenote(COMPARE_NOTE_P99), *self._evidence_widgets["response"])
+            _small_label(COMPARE_NOTE_P99), *self._evidence_widgets["response"])
         mig_page = self._make_compare_scroll_page(
             mig_ctrl_w, self._mig_heatmap, self._mig_table,
-            _pagenote(COMPARE_NOTE_MIGRATION), *self._evidence_widgets["migrations"])
+            _small_label(COMPARE_NOTE_MIGRATION), *self._evidence_widgets["migrations"])
         # Sync keeps its own scrollbars; just append the STI note below it.
         sync_page = QWidget()
         _sync_v = QVBoxLayout(sync_page)
-        _sync_v.setContentsMargins(0, 4, 0, 0)
-        _sync_v.setSpacing(4)
+        _sync_v.setContentsMargins(0, 0, 0, 0)
+        _sync_v.setSpacing(8)
         _sync_v.addWidget(self._sync_table, 1)
-        _sync_v.addWidget(_pagenote(COMPARE_NOTE_STI))
+        _sync_v.addWidget(_small_label(COMPARE_NOTE_STI))
 
         self._pages.addTab(summary_page, "Summary")
         self._pages.addTab(paired_pages["top"], "Top Tasks")
@@ -4196,29 +4189,20 @@ class _TraceCompareDialog(QDialog):
         lay.addWidget(self._pages, 1)
 
         # Footer — single row mirroring the web dialog (compare-dialog-footer):
-        #   [ Export HTML ]  …  [ Save baseline · Score vs baseline · Validate · **Ask AI** ]
-        # One primary action (Ask AI); the rest recede. No redundant Close
-        # (window chrome + Esc already dismiss).
+        #   [ Export HTML ]  …  [ Save baseline · Score vs baseline · Validate · Close · **Ask AI** ]
+        # One primary action (Ask AI), the last one; the rest recede.
         self._ai_enabled = bool(ai_enabled)
         self._on_query_ai = on_query_ai
         self._on_validate_experiment = on_validate_experiment
         self._on_compare = on_compare
 
         foot_row = QHBoxLayout()
-        foot_row.setContentsMargins(8, 6, 8, 8)
+        foot_row.setContentsMargins(0, 2, 0, 0)
         foot_row.setSpacing(8)
-        _ic = "#9E9E9E"
 
         self._btn_export_html = QPushButton("Export HTML")
-        self._btn_export_html.setIcon(_svg_icon_markup(
-            '<rect x="2.5" y="2" width="11" height="12" rx="1" fill="none" '
-            f'stroke="{_ic}" stroke-width="1.2"/>'
-            '<path d="M5.5 6.5 3.5 8.5l2 2M10.5 6.5l2 2-2 2" fill="none" '
-            f'stroke="{_ic}" stroke-width="1.2" stroke-linecap="round"/>',
-        ))
         self._btn_export_html.setToolTip(
             "Export compare report as HTML (tables include Search / Show all / CSV)")
-        self._btn_export_html.setStyleSheet(self._compare_btn_css)
         self._btn_export_html.clicked.connect(self._export_html)
         foot_row.addWidget(self._btn_export_html)
 
@@ -4227,33 +4211,28 @@ class _TraceCompareDialog(QDialog):
         self._btn_save_baseline = QPushButton("Save baseline")
         self._btn_save_baseline.setToolTip(
             "Store Trace A per-task metrics as the regression baseline")
-        self._btn_save_baseline.setStyleSheet(self._compare_btn_css)
         self._btn_save_baseline.clicked.connect(self._save_as_baseline)
         foot_row.addWidget(self._btn_save_baseline)
 
         self._btn_score_baseline = QPushButton("Score vs baseline")
         self._btn_score_baseline.setToolTip(
             "Z-score Trace A metrics against the stored baseline")
-        self._btn_score_baseline.setStyleSheet(self._compare_btn_css)
         self._btn_score_baseline.clicked.connect(self._score_vs_baseline)
         foot_row.addWidget(self._btn_score_baseline)
 
         self._validate_btn = QPushButton("Validate experiment…")
-        self._validate_btn.setStyleSheet(self._compare_btn_css)
         self._validate_btn.clicked.connect(self._validate_with_ai)
         foot_row.addWidget(self._validate_btn)
 
         self._ai_btn = QPushButton("Ask AI about this")
         self._ai_btn.setDefault(True)
-        self._ai_btn.setStyleSheet(self._compare_btn_primary_css)
+        self._ai_btn.setProperty("role", "primary")
         self._ai_btn.clicked.connect(self._query_with_ai)
-        foot_row.addWidget(self._ai_btn)
-
         self._btn_close = QPushButton("Close")
         self._btn_close.setToolTip("Close")
-        self._btn_close.setStyleSheet(self._compare_btn_css)
         self._btn_close.clicked.connect(self.reject)
         foot_row.addWidget(self._btn_close)
+        foot_row.addWidget(self._ai_btn)
 
         lay.addLayout(foot_row)
         self.set_ai_enabled(self._ai_enabled)
@@ -4345,10 +4324,12 @@ class _TraceCompareDialog(QDialog):
         """One scroll viewport for chart + table so the two scroll together."""
         body = QWidget()
         lay = QVBoxLayout(body)
-        lay.setContentsMargins(0, 4, 0, 0)
-        lay.setSpacing(4)
+        lay.setContentsMargins(0, 0, 10, 0)
+        lay.setSpacing(10)
         for w in widgets:
             if w is not None:
+                if isinstance(w, QLabel) and w.property("strong") and lay.count():
+                    lay.addSpacing(8)
                 lay.addWidget(w)
         # Pin content to the top — otherwise a sparse/empty page (e.g. no core
         # migrations) gets vertically centred in the viewport. Matches the web
@@ -4380,7 +4361,7 @@ class _TraceCompareDialog(QDialog):
         hdr_h = hdr.height() if not hdr.isHidden() else 0
         rows_h = sum(table.rowHeight(i) for i in range(table.rowCount()))
         frame = table.frameWidth() * 2
-        table.setFixedHeight(hdr_h + rows_h + frame + 2)
+        table.setFixedHeight(hdr_h + rows_h + frame)
         # Only the Migrations table is content-width + h-scroll; every other
         # compare table uses Stretch-mode columns that already divide the full
         # page width, so it must NOT get a min-width wider than the page.
@@ -4404,6 +4385,12 @@ class _TraceCompareDialog(QDialog):
     ) -> None:
         sorting = table.isSortingEnabled()
         table.setSortingEnabled(False)
+        # A header stands over its column as the cells do.
+        for ci in range(table.columnCount()):
+            head = table.horizontalHeaderItem(ci)
+            if head is not None:
+                head.setTextAlignment(Qt.AlignmentFlag.AlignVCenter | (
+                    Qt.AlignmentFlag.AlignLeft if ci < left_cols else Qt.AlignmentFlag.AlignRight))
         table.setRowCount(len(rows))
         for ri, vals in enumerate(rows):
             for ci, val in enumerate(vals):
@@ -4501,11 +4488,13 @@ class _TraceCompareDialog(QDialog):
             chart.set_rows(_paired_bar_items(tables.get('evidence', {}).get('_charts', {}).get(key, tables.get(key, [])), **options))
         for key, table in self._evidence_tables.items():
             rows = [[format_evidence_cell(key, v, i) for i, v in enumerate(row)] for row in tables.get('evidence', {}).get(key, [])]
-            self._fill_table(table, rows, fit_embedded=True)
+            self._fill_table(table, rows, table.columnCount(), fit_embedded=True)
             table.setSortingEnabled(False)
             for ri, raw in enumerate(tables.get('evidence', {}).get(key, [])):
                 for ci, value in enumerate(raw):
-                    table.setItem(ri, ci, _StatsSortItem(rows[ri][ci], compare_cell_sort_key(value)))
+                    item = _StatsSortItem(rows[ri][ci], compare_cell_sort_key(value))
+                    item.setToolTip(str(rows[ri][ci]))
+                    table.setItem(ri, ci, item)
             _enable_stats_sorting(table)
         self._update_compare_strip(tables)
         if self._on_compare is not None:
@@ -4660,29 +4649,17 @@ class _TraceCompareDialog(QDialog):
         n_reg = int(cards.get("regressions") or len(data.get("regressions") or []))
         n_imp = int(cards.get("improvements") or len(data.get("improvements") or []))
         n_warn = int(cards.get("warnings") or len(data.get("warnings") or []))
-        # Redesigned verdict: a tone-tinted banner (glyph carries meaning without
-        # colour) + a plain-language stat line, replacing the ALL-CAPS counts and
-        # the bullet stack.
-        _tone_hex = {
-            "regressed": "#e74c3c", "improved": "#27ae60",
-            "mixed": "#e67e22", "neutral": "#95a5a6",
-        }
+        # A tinted banner with the verdict in one word, then a plain sentence.
         label = str(notable.get("verdict_label") or "SIMILAR")
-        tone = str(notable.get("verdict_tone") or "neutral")
-        accent = _tone_hex.get(tone, "#95a5a6")
-        glyph = {"regressed": "▲", "improved": "▼", "mixed": "◆"}.get(tone, "●")
+        tone = {"regressed": "err", "improved": "ok", "mixed": "warn"}.get(
+            str(notable.get("verdict_tone") or ""), "dim")
         sentence = re.sub(
             r"^Overall:\s*", "", str(notable.get("verdict") or "")).strip()
-        self._dec_verdict.setStyleSheet(
-            f"QLabel {{ background: rgba(0,0,0,0); border-left: 3px solid {accent};"
-            f" padding: 6px 10px; font-size: {_ui_px(12)};"
-            f" background-color: {accent}1f; border-radius: 4px; }}"
-        )
+        _set_look(self._dec_verdict, wash=tone)
         self._dec_verdict.setText(
-            f'<span style="font-weight:700; letter-spacing:0.6px; color:{accent};">'
-            f'{glyph} {html.escape(label)}</span>'
-            + (f'<div style="margin-top:4px; color:#cfd8dc;">{html.escape(sentence)}'
-               f'</div>' if sentence else "")
+            f'<span style="font-weight:700; letter-spacing:0.6px; color:{_wash_ink(tone, self)};">'
+            f'● {html.escape(label)}</span>'
+            + (f'<div style="margin-top:4px;">{html.escape(sentence)}</div>' if sentence else "")
         )
         regs_now = list(data.get("regressions") or [])
         mover = (regs_now or (list(data.get("improvements") or []) or [None]))[0]
@@ -4690,13 +4667,19 @@ class _TraceCompareDialog(QDialog):
                      if mover else "—")
         for key, value in (('regressions', n_reg), ('improvements', n_imp), ('warnings', n_warn), ('mover', mover_txt)):
             self._dec_card_values[key].setText(str(value))
+            # One with nothing to tell stays grey.
+            tone = _COMPARE_TONES.get(key, "dim") if value else "dim"
+            _set_look(self._dec_cards[key], wash=tone)
+            if key != 'mover':
+                _set_look(self._dec_card_values[key], tone=tone)
         comp = notable.get("comparability") or {}
         comp_warnings = list(comp.get("warnings") or [])
         if comp_warnings:
             self._dec_comparability.setText(
-                '<b>⚠ Traces may not be directly comparable</b>'
+                f'<span style="font-weight:600; color:{_wash_ink("warn", self)};">'
+                '⚠ Traces may not be directly comparable</span>'
                 + "".join(
-                    f'<div style="margin-top:2px;">• {html.escape(str(w))}</div>'
+                    f'<div style="margin-top:3px;">• {html.escape(str(w))}</div>'
                     for w in comp_warnings
                 )
             )
@@ -4847,21 +4830,20 @@ class _ChordDiagramWidget(QWidget):
         btn.setAutoRaise(True)
         btn.setCheckable(True)
         btn.setToolTip(tooltip)
-        btn.setFixedSize(22, 22)
+        btn.setFixedSize(28, 28)
+        btn.setIconSize(QSize(16, 16))
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        chrome = _ci_chrome_colors(self)
-        btn.setIcon(_svg_icon(icon_path, chrome["text"], 14))
-        btn.setStyleSheet(self._view_btn_qss(chrome))
+        self._style_view_btn(btn, icon_path)
         return btn
 
-    def _view_btn_qss(self, chrome: Optional[dict] = None) -> str:
-        c = chrome or _ci_chrome_colors(self)
-        return (
-            "QToolButton { padding: 2px; border: 1px solid %s; border-radius: 6px;"
-            " background: %s; }"
-            "QToolButton:checked { border-color: %s; }"
-            "QToolButton:disabled { color: #888888; }"
-            % (c["border"], c["btn_bg"], c["accent"]))
+    def _style_view_btn(self, btn: QToolButton, icon_path: str) -> None:
+        c = _ci_chrome_colors(self)
+        btn.setIcon(_svg_icon(icon_path, str(c["on_selected" if btn.isChecked() else "icon_tint"]), 16))
+        btn.setStyleSheet(
+            f"QToolButton {{ padding:0; border:1px solid {c['control_border']};"
+            f" border-radius:{UI_RADIUS_MD}px; background:{c['control']}; }}"
+            f"QToolButton:hover {{ background:{c['hover']}; }}"
+            f"QToolButton:checked {{ background:{c['selected']}; border-color:{c['selected']}; }}")
 
     def _matrix_pads(self) -> Tuple[float, float]:
         return self._matrix_pad, getattr(self, "_matrix_pad_t", self._matrix_pad)
@@ -4942,12 +4924,8 @@ class _ChordDiagramWidget(QWidget):
         circle.setEnabled(n <= 16)
         circle.setChecked(not is_matrix)
         matrix.setChecked(is_matrix)
-        chrome = _ci_chrome_colors(self)
-        qss = self._view_btn_qss(chrome)
-        circle.setIcon(_svg_icon(_IC_CHORD, chrome["text"], 14))
-        matrix.setIcon(_svg_icon(_IC_HEATMAP, chrome["text"], 14))
-        circle.setStyleSheet(qss)
-        matrix.setStyleSheet(qss)
+        self._style_view_btn(circle, _IC_CHORD)
+        self._style_view_btn(matrix, _IC_HEATMAP)
 
     def set_hover_index(self, index: Optional[int], *, pinned: bool = False) -> None:
         """Programmatically highlight a core arc (and its chords)."""
@@ -5229,9 +5207,8 @@ class _ChordDiagramWidget(QWidget):
         pad_l, pad_t = self._matrix_pads()
         cell = max(4.0, min((w - pad_l - 8) / n, (h - pad_t - 8) / n))
         max_c = float(self._max_count or 1)
-        label_color = self.palette().color(QPalette.ColorRole.WindowText)
-        label_color.setAlpha(160)
-        p.setFont(self._mono_font(9))
+        label_color = QColor(str(_ci_chrome_colors(self)["fg_dim"]))
+        p.setFont(self._mono_font(11))
         p.setPen(label_color)
         extra = set(self._focus_cores or [])
         if self._hover_index is not None:
@@ -5275,8 +5252,8 @@ class _ChordDiagramWidget(QWidget):
                 is_dim = self._is_dim_pair(i, j)
                 r = QRectF(x, y, max(1.0, cell - 1), max(1.0, cell - 1))
                 if not v:
-                    p.setOpacity(0.15)
-                    p.fillRect(r, QColor("#444444"))
+                    p.setOpacity(0.05)
+                    p.fillRect(r, QColor(str(_ci_chrome_colors(self)["text"])))
                 else:
                     p.setOpacity(
                         (0.08 if is_dim else 0.9)
@@ -5341,12 +5318,12 @@ class _ChordDiagramWidget(QWidget):
                 p.drawPath(path)
         p.setOpacity(1.0)
 
-        label_color = self.palette().color(QPalette.ColorRole.WindowText)
-        label_color.setAlpha(160)
+        label_color = QColor(str(_ci_chrome_colors(self)["fg_dim"]))
+        size = max(11, min(15, round(12 * _ui_font_px() / UI_FONT_SIZE)))
         if self._compact:
-            normal_font, bold_font = self._mono_font(10), self._mono_font(11, True)
+            normal_font, bold_font = self._mono_font(size), self._mono_font(size, True)
         else:
-            normal_font, bold_font = self._mono_font(11), self._mono_font(12, True)
+            normal_font, bold_font = self._mono_font(size), self._mono_font(size + 1, True)
 
         extra_lbl = set(self._focus_cores or [])
         if hovered is not None:
@@ -5626,13 +5603,24 @@ class _CorridorTimelineCanvas(QWidget):
         self._tip.setStyleSheet(
             "QLabel#corridorGridTip {"
             "background: palette(window); color: palette(window-text);"
-            "border: 1px solid palette(mid); border-radius: 4px;"
-            f"padding: 6px 8px; font-family: \"{_get_fixed_font_family()}\"; font-size: {_ui_px(11)};"
+            f"border: 1px solid palette(mid); border-radius: {UI_RADIUS_MD}px;"
+            f"padding: 6px 8px; font-family: \"{_get_fixed_font_family()}\"; font-size: {_ui_px(12)};"
             "}"
         )
         self._tip.hide()
 
+    def fit_text(self) -> None:
+        """Rows and margins as large as the text needs."""
+        fm = QFontMetrics(_monospace_font(_plot_font().pixelSize()))
+        self._ROW_H = max(24, fm.height() + 8)
+        self._HEAD_H = max(28, fm.height() + 12)
+        self._FOOT_H = max(16, fm.height() + 1)
+        names = [str(c.get("label", "")) for c in self._corridors] + ["src→dst"]
+        self._LABEL_W = max(78, min(max(fm.horizontalAdvance(n) for n in names) + 14,
+                                    max(78, self.width() * 2 // 5)))
+
     def _content_h(self) -> int:
+        self.fit_text()
         n = len(self._corridors)
         return self._HEAD_H + n * self._ROW_H + self._FOOT_H
 
@@ -5662,6 +5650,7 @@ class _CorridorTimelineCanvas(QWidget):
     def _paint_corridor_grid(self, p):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setClipRect(self.rect())
+        self.fit_text()
         w = self.width()
         row_h, head_h, label_w, foot_h = (
             self._ROW_H, self._HEAD_H, self._LABEL_W, self._FOOT_H)
@@ -5672,7 +5661,13 @@ class _CorridorTimelineCanvas(QWidget):
         sy = self._scroll_y()
         vp_h = max(1, self.height())
         bg = self.palette().color(QPalette.ColorRole.Window)
-        fg = QColor("#888888")
+        c = _ci_chrome_colors(self)
+        fg = QColor(str(c["fg_dim"]))
+        view, accent, warn = str(c["win_base"]), str(c["accent_ui"]), str(c["sem_warn"])
+        empty = QColor(str(c["text"]))
+        empty.setAlpha(12)
+        chosen, on_chosen, ink = (QColor(str(c[k])) for k in ("selected", "on_selected", "text"))
+        mono = _plot_font().pixelSize()
         p.fillRect(self.rect(), bg)
         plot_top = head_h
         plot_bot = max(plot_top, vp_h - foot_h)
@@ -5681,37 +5676,39 @@ class _CorridorTimelineCanvas(QWidget):
         first = max(0, (sy - head_h) // row_h)
         last = min(len(corridors) - 1, (sy + vp_h - head_h) // row_h + 1)
         for ri in range(first, last + 1):
-            c = corridors[ri]
+            path = corridors[ri]
             y = head_h + ri * row_h - sy
             if y + row_h < plot_top or y > plot_bot:
                 continue
             sel = self._selected
             selected = bool(
                 sel
-                and sel.get("from_core") == c["from_core"]
-                and sel.get("to_core") == c["to_core"])
+                and sel.get("from_core") == path["from_core"]
+                and sel.get("to_core") == path["to_core"])
             if selected:
-                p.fillRect(0, y, w, row_h, QColor(100, 160, 255, 30))
-            p.setPen(fg)
-            font = _monospace_font(8, QFont.Bold if selected else QFont.Normal)
-            p.setFont(font)
-            p.drawText(QRectF(2, y, label_w - 6, row_h),
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(chosen)
+                p.drawRoundedRect(QRectF(0, y, w, row_h), UI_RADIUS_SM, UI_RADIUS_SM)
+            p.setPen(on_chosen if selected else fg)
+            p.setFont(_monospace_font(mono, QFont.Bold if selected else QFont.Normal))
+            p.drawText(QRectF(2, y, label_w - 10, row_h),
                        int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight),
-                       c.get("label", ""))
+                       path.get("label", ""))
             hatch_min = _CORRIDOR_HANDOFF_HATCH_PCT / 100.0
+            round_ = 2.0 if cell_w > 7 else 0.0
             for b in range(bins):
-                v = c["bins"][b] if b < len(c["bins"]) else 0
-                bv = c["bounce_bins"][b] if b < len(c["bounce_bins"]) else 0
+                v = path["bins"][b] if b < len(path["bins"]) else 0
+                bv = path["bounce_bins"][b] if b < len(path["bounce_bins"]) else 0
                 x = label_w + b * cell_w
                 cell = QRectF(x + 0.5, y + 2, cell_w - 1, row_h - 4)
+                p.setPen(Qt.PenStyle.NoPen)
                 if v > 0:
                     intensity = min(1.0, v / self._max_bin)
-                    bounce_ratio = bv / v if v else 0
-                    if bounce_ratio >= hatch_min:
-                        p.fillRect(cell, QColor(
-                            232, 120, 32, int(51 + 140 * intensity)))
+                    if bv / v >= hatch_min:
+                        p.setBrush(QColor(mix_hex(view, warn, 0.25 + 0.6 * intensity)))
+                        p.drawRoundedRect(cell, round_, round_)
                         p.save()
-                        p.setClipRect(cell)
+                        p.setClipRect(cell, Qt.ClipOperation.IntersectClip)
                         p.setPen(QPen(QColor(
                             20, 20, 20, int(89 + 89 * intensity)), 1))
                         ch = row_h - 4
@@ -5721,27 +5718,33 @@ class _CorridorTimelineCanvas(QWidget):
                                 QPointF(x + 0.5 + s + ch, y + 2))
                         p.restore()
                     else:
-                        p.fillRect(cell, QColor(
-                            70, 130, 220, int(38 + 191 * intensity)))
+                        p.setBrush(QColor(mix_hex(view, accent, 0.2 + 0.75 * intensity)))
+                        p.drawRoundedRect(cell, round_, round_)
                 else:
-                    p.fillRect(cell, QColor(127, 127, 127, 15))
+                    p.setBrush(empty)
+                    p.drawRoundedRect(cell, round_, round_)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                outline = QRectF(x + 1, y + 1.5, cell_w - 2, row_h - 3)
                 if selected and self._highlight_bin == b:
-                    p.setPen(QPen(QColor(255, 220, 80, 220), 1))
-                    p.drawRect(QRectF(x + 0.5, y + 1, cell_w - 1, row_h - 2))
+                    p.setPen(QPen(ink, 1.5))
+                    p.drawRoundedRect(outline, round_, round_)
                 elif self._hover_ri == ri and self._hover_bi == b:
-                    p.setPen(QPen(QColor(180, 200, 255, 180), 1))
-                    p.drawRect(QRectF(x + 0.5, y + 1, cell_w - 1, row_h - 2))
+                    p.setPen(QPen(fg, 1))
+                    p.drawRoundedRect(outline, round_, round_)
         p.restore()
         # Sticky time axis (parity with web .ci-grid-canvas).
         p.fillRect(QRectF(0, 0, w, head_h), bg)
         p.setPen(fg)
-        p.setFont(_monospace_font(8))
-        p.drawText(4, 12, "src→dst")
+        p.setFont(_monospace_font(mono))
         fm = QFontMetrics(p.font())
+        ty = 2 + fm.ascent()
+        p.drawText(label_w - 8 - fm.horizontalAdvance("src→dst"), ty, "src→dst")
         sample = _format_time(int(self._t_max), self._time_scale)
-        slot = fm.horizontalAdvance(sample) + 10
+        # The first and the last label begin and end with the axis, the
+        # others are centred: these need half as much again.
+        slot = 1.5 * fm.horizontalAdvance(sample) + 12
         axis_w = max(1.0, plot_w - 8)
-        n_lab = max(2, min(7, int(axis_w / max(slot, 1))))
+        n_lab = max(2, min(7, 1 + int(axis_w / slot)))
         p.save()
         p.setClipRect(QRectF(label_w, 0, plot_w, head_h))
         for t in range(n_lab):
@@ -5749,7 +5752,6 @@ class _CorridorTimelineCanvas(QWidget):
             ns = int(self._t_min + frac * (self._t_max - self._t_min))
             x = label_w + frac * axis_w
             label = _format_time(ns, self._time_scale)
-            ty = 12
             if frac < 0.05:
                 p.drawText(int(x), ty, label)
             elif frac > 0.95:
@@ -5762,7 +5764,7 @@ class _CorridorTimelineCanvas(QWidget):
         if self._hover_bi >= 0:
             hx = label_w + self._hover_bi * cell_w
             p.fillRect(QRectF(hx, foot_y, cell_w, foot_h),
-                       QColor(91, 155, 213, 90))
+                       QColor(mix_hex(bg.name(), accent, 0.35)))
         p.setPen(fg)
         p.drawText(QRectF(label_w, foot_y, plot_w, foot_h),
                    int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter),
@@ -6008,12 +6010,6 @@ class _CorridorTimelineGrid(QScrollArea):
 
 
 # Web .ci-field select / .ci-task-filter: 12px + padding 2px 6px (border-box 22).
-_CI_FIELD_H = 22
-# Qt QSS height is the content box; subtract the 1px border on each side.
-_CI_FIELD_CONTENT_H = _CI_FIELD_H - 2
-# Padding so QScrollArea cannot clip combo chrome.
-_CI_TOOLBAR_PAD = 2
-_CI_TOOLBAR_H = _CI_FIELD_H + 2 * _CI_TOOLBAR_PAD
 _CI_COMBO_POPUP_MAX_H = 280
 _CI_TOOLBAR_GAP = 8
 # Web .ci-sidebar-body height 220px + chrome.
@@ -6028,47 +6024,56 @@ _CI_FOCUS_WINDOW_TIP = (
 )
 
 
-def _hex_mix(fg: str, bg: str, t: float) -> str:
-    """Blend hex *fg* into *bg* by *t* (0=bg, 1=fg)."""
-    def _rgb(h: str) -> Tuple[int, int, int]:
-        h = h.lstrip("#")
-        if len(h) != 6:
-            return 0, 0, 0
-        return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
-    ar, ag, ab = _rgb(fg)
-    br, bgc, bb = _rgb(bg)
-    r = int(br + (ar - br) * t)
-    g = int(bgc + (ag - bgc) * t)
-    b = int(bb + (ab - bb) * t)
-    return f"#{r:02x}{g:02x}{b:02x}"
+class _ScopeBanner(QLabel):
+    """Says which part of the trace a window shows: a badge, then details."""
 
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._badge = ""
+        self._scoped = False
+        self.setWordWrap(True)
 
-def _apply_scope_banner(label: "QLabel", scoped: bool, badge: str, detail: str,
-                        widget: "QWidget" = None) -> None:
-    """Full Trace follows the app theme; Viewport and Cursor C1–Cn use the scoped banner."""
-    c = _ci_chrome_colors(widget)
-    if scoped:
-        if _ci_is_dark(widget):
-            bg, border, badge_bg, badge_fg, detail_fg = (
-                "#4E342E", "#FF9800", "#FF9800", "#1A1200", "#FFE0B2")
-        else:
-            bg, border, badge_bg, badge_fg, detail_fg = (
-                "#FFF3E0", "#F57C00", "#FF9800", "#1A1200", "#5D4037")
-    else:
-        bg = _hex_mix(c["dim"], c["panel"], 0.10)
-        border = c["dim"]
-        badge_bg = c["border"]
-        badge_fg = c["text"]
-        detail_fg = c["dim"]
-    label.setText(
-        f'<span style="background:{badge_bg}; color:{badge_fg}; font-weight:700; '
-        f'padding:2px 8px; border-radius:3px; letter-spacing:0.5px;">'
-        f'&nbsp;{badge.upper()}&nbsp;</span>&nbsp;&nbsp;'
-        f'<span style="color:{detail_fg};">{detail}</span>')
-    margin = " margin-top: 2px;" if label.objectName() == "ciScopeBanner" else ""
-    label.setStyleSheet(
-        f"background:{bg}; border-left:4px solid {border}; "
-        f"padding:8px 12px; border-radius:4px;{margin}")
+    def set_scope(self, scoped: bool, badge: str, detail: str) -> None:
+        self._scoped = bool(scoped)
+        self._badge = badge.upper()
+        self.setText(detail)
+        self.setAccessibleName(f"{badge}: {detail}")
+        self.restyle()
+
+    def _font(self) -> QFont:
+        font = _application_ui_font(max(UI_TEXT_MIN_PX, round(_ui_font_px() * 0.85)))
+        font.setWeight(QFont.Weight.Bold)
+        return font
+
+    def _badge_w(self) -> int:
+        return QFontMetrics(self._font()).horizontalAdvance(self._badge) + 18
+
+    def restyle(self) -> None:
+        dark = _ci_is_dark(self)
+        c = skin_tokens(dark)
+        warn = str(c["sem_warn"])
+        fill, line = ((wash(dark, warn), wash_border(dark, warn)) if self._scoped
+                      else (str(c["win_base"]), str(c["sep"])))
+        self.setStyleSheet(
+            f"QLabel {{ background:{fill}; border:1px solid {line}; border-radius:{UI_RADIUS_MD}px;"
+            f" color:{readable_on(fill, str(c['text' if self._scoped else 'fg_dim']), 4.5)};"
+            f" padding:6px 10px 6px {self._badge_w() + 20}px; }}")
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        c = skin_tokens(_ci_is_dark(self))
+        fill = str(c["sem_warn"] if self._scoped else c["control_border"])
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setFont(self._font())
+        h = p.fontMetrics().height() + 4
+        box = QRectF(10, (self.height() - h) / 2, self._badge_w(), h)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(fill))
+        p.drawRoundedRect(box, UI_RADIUS_SM, UI_RADIUS_SM)
+        p.setPen(QColor(readable_on(fill, str(c["text"]), 4.5)))
+        p.drawText(box, int(Qt.AlignmentFlag.AlignCenter), self._badge)
+        p.end()
 
 
 # Visible span ≥ this fraction of the trace counts as Fit / Full view (web lockstep).
@@ -6101,16 +6106,6 @@ def _inspector_viewport_banner(trace, lo, hi, fit_mode: bool = False
     return True, "Viewport view", detail
 
 
-def _dim_css_color(widget: QWidget) -> str:
-    """Muted text color blended from the current palette (theme-aware)."""
-    fg = widget.palette().color(QPalette.ColorRole.WindowText)
-    bg = widget.palette().color(QPalette.ColorRole.Window)
-    r = int(bg.red() * 0.55 + fg.red() * 0.45)
-    g = int(bg.green() * 0.55 + fg.green() * 0.45)
-    b = int(bg.blue() * 0.55 + fg.blue() * 0.45)
-    return f"#{r:02x}{g:02x}{b:02x}"
-
-
 def _ci_is_dark(widget: QWidget = None) -> bool:
     """Use the application palette so inspector chrome follows Settings theme."""
     app = QApplication.instance()
@@ -6122,144 +6117,8 @@ def _ci_is_dark(widget: QWidget = None) -> bool:
 
 
 def _ci_chrome_colors(widget: QWidget = None) -> dict:
-    """Inspector chrome: main-window combo colors + theme-specific hover."""
-    if _ci_is_dark(widget):
-        return {
-            "btn_bg": "#2D2D2D",
-            "text": "#D4D4D4",
-            "border": "#555555",
-            "hover": "rgba(91, 155, 213, 0.22)",
-            "combo_bg": "#2D2D2D",
-            "combo_view": "#252526",
-            "combo_sel": "#0E4D80",
-            "combo_sel_fg": "#FFFFFF",
-            "accent": "#2a6fb2",
-            "accent_hover": "#1a5a9a",
-            "dim": "#858585",
-            "panel": "#252526",
-        }
-    return {
-        "btn_bg": "#F0F0F0",
-        "text": "#1E1E1E",
-        "border": "#AAAAAA",
-        "hover": "#E0E8F0",
-        "combo_bg": "#FFFFFF",
-        "combo_view": "#FFFFFF",
-        "combo_sel": "#005A9E",
-        "combo_sel_fg": "#FFFFFF",
-        "accent": "#0066CC",
-        "accent_hover": "#1472B5",
-        "dim": "#666666",
-        "panel": "#F5F5F5",
-    }
-
-
-def _ci_button_qss(widget: QWidget, extra: str = "") -> str:
-    """Compact inspector buttons; hover matches AI tpl / more-item highlight."""
-    c = _ci_chrome_colors(widget)
-    return (
-        f"{extra}QPushButton {{"
-        f"  height: {_CI_FIELD_H}px; min-height: {_CI_FIELD_H}px;"
-        f"  max-height: {_CI_FIELD_H}px;"
-        f"  padding: 0px 10px; border-radius: 4px; font-size: {_ui_px(12)};"
-        f"  background: {c['btn_bg']}; color: {c['text']};"
-        f"  border: 1px solid {c['border']};"
-        "}"
-        f"{extra}QPushButton:hover:!disabled {{"
-        f"  border-color: {c['accent']}; background: {c['hover']};"
-        "}"
-        f"{extra}QPushButton:pressed {{ background: {c['accent']}; color: #FFFFFF; }}"
-        f"{extra}QPushButton:disabled {{ color: #888888; }}"
-        f"{extra}QPushButton:checked {{ background: {c['hover']}; font-weight: 600; }}"
-    )
-
-
-def _ci_toolbar_qss(widget: QWidget) -> str:
-    """Toolbar combos: bordered field + popup that is not the dialog fill."""
-    c = _ci_chrome_colors(widget)
-    return (
-        "#ciToolbar QComboBox, #ciToolbar QLineEdit, #ciToolbar QPushButton {"
-        f"  height: {_CI_FIELD_CONTENT_H}px; min-height: {_CI_FIELD_CONTENT_H}px;"
-        f"  padding: 0px 6px; border-radius: 4px; font-size: {_ui_px(12)};"
-        f"  background: {c['combo_bg']}; color: {c['text']};"
-        f"  border: 1px solid {c['border']};"
-        "}"
-        "#ciToolbar QLineEdit, #ciToolbar QPushButton {"
-        f"  max-height: {_CI_FIELD_CONTENT_H}px;"
-        "}"
-        "#ciToolbar QPushButton { padding: 0px 10px; }"
-        "#ciToolbar QComboBox { padding-right: 20px; }"
-        "#ciToolbar QComboBox::drop-down {"
-        "  subcontrol-origin: padding; subcontrol-position: center right;"
-        "  width: 16px; border: none;"
-        f"  border-left: 1px solid {c['border']};"
-        "}"
-        "#ciToolbar QComboBox QAbstractItemView {"
-        f"  outline: none; padding: 2px; font-size: {_ui_px(12)};"
-        f"  background: {c['combo_view']}; color: {c['text']};"
-        f"  border: 1px solid {c['border']};"
-        f"  selection-background-color: {c['combo_sel']};"
-        f"  selection-color: {c['combo_sel_fg']};"
-        f"  max-height: {_CI_COMBO_POPUP_MAX_H}px;"
-        "}"
-        "#ciToolbar QComboBox QAbstractItemView::item {"
-        f"  min-height: {_CI_FIELD_H}px; padding: 2px 6px;"
-        "}"
-        "#ciToolbar QComboBox QAbstractItemView::item:hover {"
-        f"  background: {c['hover']};"
-        "}"
-        "#ciToolbar QPushButton:hover:!disabled {"
-        f"  border-color: {c['accent']}; background: {c['hover']};"
-        "}"
-        "#ciToolbar QPushButton:checked {"
-        "  border-color: #e8a020; color: #e8a020;"
-        "  background: rgba(232, 160, 32, 0.12); font-weight: 600;"
-        "}"
-    )
-
-
-def _ci_combo_widget_qss(widget: QWidget) -> str:
-    """Per-combo sheet so the detached popup uses Settings-style fill + hover."""
-    c = _ci_chrome_colors(widget)
-    return (
-        f"QComboBox {{ height: {_CI_FIELD_CONTENT_H}px; min-height: {_CI_FIELD_CONTENT_H}px;"
-        f" padding: 0px 20px 0px 6px; border-radius: 4px;"
-        f" border: 1px solid {c['border']}; background: {c['combo_bg']};"
-        f" color: {c['text']}; font-size: {_ui_px(12)}; }}"
-        "QComboBox::drop-down {"
-        "  subcontrol-origin: padding; subcontrol-position: center right;"
-        "  width: 16px; border: none;"
-        f"  border-left: 1px solid {c['border']}; }}"
-        "QComboBox QAbstractItemView {"
-        f"  outline: none; padding: 2px; font-size: {_ui_px(12)};"
-        f"  background: {c['combo_view']}; color: {c['text']};"
-        f"  border: 1px solid {c['border']};"
-        f"  selection-background-color: {c['combo_sel']};"
-        f"  selection-color: {c['combo_sel_fg']};"
-        f"  max-height: {_CI_COMBO_POPUP_MAX_H}px; }}"
-        "QComboBox QAbstractItemView::item {"
-        f"  min-height: {_CI_FIELD_H}px; padding: 2px 6px; }}"
-        f"QComboBox QAbstractItemView::item:hover {{ background: {c['hover']}; }}"
-    )
-
-
-def _ci_combo_menu_qss(widget: QWidget) -> str:
-    """Shared QMenu sheet for Inspector and Analysis pull-down lists."""
-    c = _ci_chrome_colors(widget)
-    return (
-        "QMenu {"
-        f"  background: {c['combo_view']}; color: {c['text']};"
-        f"  border: 1px solid {c['border']}; font-size: {_ui_px(12)};"
-        "  padding: 2px;"
-        "}"
-        "QMenu::item {"
-        f"  min-height: {_CI_FIELD_H}px; padding: 2px 6px;"
-        "}"
-        "QMenu::item:selected {"
-        f"  background: {c['combo_sel']}; color: {c['combo_sel_fg']};"
-        "}"
-        "QMenu::item:disabled { color: #888888; }"
-    )
+    """The colors that parts of the inspector paint themselves with."""
+    return skin_tokens(_ci_is_dark(widget))
 
 
 def _ci_make_popup_menu(widget: QWidget) -> QMenu:
@@ -6270,46 +6129,12 @@ def _ci_make_popup_menu(widget: QWidget) -> QMenu:
     """
     win = widget.window() if widget is not None else None
     menu = QMenu(win if win is not None else widget)
-    menu.setStyleSheet(_ci_combo_menu_qss(widget))
     flags = menu.windowFlags() | Qt.WindowType.Popup
     if win is not None and bool(
             win.windowFlags() & Qt.WindowType.WindowStaysOnTopHint):
         flags |= Qt.WindowType.WindowStaysOnTopHint
     menu.setWindowFlags(flags)
     return menu
-
-
-def _ci_style_combo_popup(combo: QComboBox) -> None:
-    """Force popup list colors from the app theme (detached views skip parent QSS)."""
-    c = _ci_chrome_colors(combo)
-    combo.setStyleSheet(_ci_combo_widget_qss(combo))
-    view = combo.view()
-    if view is None:
-        return
-    pal = QPalette(view.palette())
-    pal.setColor(QPalette.ColorRole.Base, QColor(c["combo_view"]))
-    pal.setColor(QPalette.ColorRole.Window, QColor(c["combo_view"]))
-    pal.setColor(QPalette.ColorRole.Text, QColor(c["text"]))
-    pal.setColor(QPalette.ColorRole.WindowText, QColor(c["text"]))
-    pal.setColor(QPalette.ColorRole.Highlight, QColor(c["combo_sel"]))
-    pal.setColor(QPalette.ColorRole.HighlightedText, QColor(c["combo_sel_fg"]))
-    view.setPalette(pal)
-    view.setAutoFillBackground(True)
-    view.setMaximumHeight(_CI_COMBO_POPUP_MAX_H)
-    view.setStyleSheet(
-        "QAbstractItemView {"
-        f"  outline: none; padding: 2px; font-size: {_ui_px(12)};"
-        f"  background: {c['combo_view']}; color: {c['text']};"
-        f"  border: 1px solid {c['border']};"
-        f"  selection-background-color: {c['combo_sel']};"
-        f"  selection-color: {c['combo_sel_fg']};"
-        f"  max-height: {_CI_COMBO_POPUP_MAX_H}px;"
-        "}"
-        "QAbstractItemView::item {"
-        f"  min-height: {_CI_FIELD_H}px; padding: 2px 6px;"
-        "}"
-        f"QAbstractItemView::item:hover {{ background: {c['hover']}; }}"
-    )
 
 
 class _CiComboBox(QComboBox):
@@ -6323,15 +6148,6 @@ class _CiComboBox(QComboBox):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._popup_menu = None
-
-    def paintEvent(self, event):  # noqa: N802
-        """Qt draws no arrow in a ``::drop-down`` that has a style of its own."""
-        super().paintEvent(event)
-        text = QColor(_ci_chrome_colors(self)["text"] if self.isEnabled() else "#888888")
-        p = QPainter(self)
-        # The middle of the 16 px between the line and the border.
-        _paint_chevron(p, QPointF(self.width() - 9, self.height() / 2), "down", text)
-        p.end()
 
     def showPopup(self):  # noqa: N802
         self.hidePopup()
@@ -6387,7 +6203,7 @@ def _paint_chevron(p: QPainter, c: QPointF, way: str, color: QColor) -> None:
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     p.setPen(QPen(color, 1.5, Qt.PenStyle.SolidLine,
                   Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-    pts = ((-3.5, -1.75), (0.0, 1.75), (3.5, -1.75))
+    pts = ((-4.5, -2.25), (0.0, 2.25), (4.5, -2.25))
     if way == "right":
         pts = tuple((y, x) for x, y in pts)
     p.drawPolyline(QPolygonF([QPointF(c.x() + x, c.y() + y) for x, y in pts]))
@@ -6407,7 +6223,7 @@ class _CiTree(QTreeWidget):
             painter,
             QPointF(rect.right() + 1 - self.indentation() / 2, rect.center().y() + 0.5),
             "down" if self.isExpanded(index) else "right",
-            QColor("#FFFFFF" if selected else c["dim"]))
+            QColor(str(c["on_selected" if selected else "fg_dim"])))
 
 
 class _CiElideLabel(QLabel):
@@ -6505,17 +6321,16 @@ class _CorridorInspectorDialog(QDialog):
         self._saved_tree_cols = list(_corridor_tree_col_defaults())
 
         lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
 
-        # One control height for combos + task filter (app QSS makes QComboBox
-        # 1.6em and QLineEdit auto — they look mismatched in this toolbar).
         # Keep this row fixed so an empty-state / long subtitle cannot push it down.
         bar = QWidget()
         bar.setObjectName("ciToolbar")
         self._ci_toolbar = bar
         bar.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
-        bar.setStyleSheet(_ci_toolbar_qss(self))
         toolbar = QHBoxLayout(bar)
-        toolbar.setContentsMargins(0, _CI_TOOLBAR_PAD, 0, _CI_TOOLBAR_PAD)
+        toolbar.setContentsMargins(0, 0, 0, 0)
         toolbar.setSpacing(_CI_TOOLBAR_GAP)
         toolbar.setAlignment(Qt.AlignmentFlag.AlignVCenter)
         scope_lbl = QLabel("Inspector Scope")
@@ -6557,18 +6372,12 @@ class _CorridorInspectorDialog(QDialog):
         self._task_edit = QLineEdit()
         self._task_edit.setPlaceholderText("Filter paths by task name or ID")
         self._task_edit.setClearButtonEnabled(True)
-        self._task_edit.setFixedWidth(140)
         self._task_edit.textChanged.connect(self._on_task_filter_changed)
         toolbar.addWidget(self._task_edit)
         for _w in (self._scope_combo, self._top_combo,
                    self._dir_combo, self._task_edit, self._bounce_btn):
             self._style_inspector_field(_w)
-        self._pin_inspector_combo(self._scope_combo, 128)
-        self._pin_inspector_combo(self._top_combo, 108)
-        self._pin_inspector_combo(self._dir_combo, 108)
-        self._pin_inspector_bounce(self._bounce_btn)
-        for _lbl in (scope_lbl, top_lbl, dir_lbl, task_lbl):
-            self._pin_inspector_label(_lbl)
+        self._toolbar_labels = (scope_lbl, top_lbl, dir_lbl, task_lbl)
         # Match web .ci-toolbar overflow-x: auto so 1000px snapshots cannot
         # compress Analysis Scope onto Show.
         tb_scroll = QScrollArea()
@@ -6579,7 +6388,6 @@ class _CorridorInspectorDialog(QDialog):
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         tb_scroll.setVerticalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        tb_scroll.setFixedHeight(_CI_TOOLBAR_H)
         tb_scroll.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         tb_scroll.setStyleSheet(
@@ -6588,22 +6396,17 @@ class _CorridorInspectorDialog(QDialog):
         tb_scroll.viewport().setStyleSheet("background: transparent;")
         tb_scroll.setWidget(bar)
         self._ci_toolbar_scroll = tb_scroll
-        self._sync_toolbar_width()
+        self._pin_toolbar()
 
         # Web order: overview → toolbar → scope banner → filter status →
         # three-column workspace (path | heatmap | Topology/Path info) → AI.
-        ov_wrap = QWidget()
-        ov_wrap.setObjectName("ciOverview")
-        chrome = _ci_chrome_colors(self)
-        ov_wrap.setStyleSheet(
-            f"#ciOverview {{ border: 1px solid {chrome['border']};"
-            f" border-radius: 6px; padding: 8px 10px; }}"
-        )
+        ov_wrap = QFrame()
+        ov_wrap.setObjectName("dialog_card")
         ov_lay = QVBoxLayout(ov_wrap)
-        ov_lay.setContentsMargins(8, 8, 8, 8)
-        ov_lay.setSpacing(4)
+        ov_lay.setContentsMargins(14, 11, 14, 11)
+        ov_lay.setSpacing(6)
         self._ov_headline = QLabel()
-        self._ov_headline.setStyleSheet(f"font-size:{_ui_px(12)}; font-weight:600;")
+        self._ov_headline.setProperty("strong", True)
         self._ov_headline.setWordWrap(False)
         ov_lay.addWidget(self._ov_headline)
         grid = QGridLayout()
@@ -6612,40 +6415,30 @@ class _CorridorInspectorDialog(QDialog):
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
         grid.setColumnStretch(2, 1)
-        dim = (
-            f"font-size:{_ui_px(12)}; color:{_dim_css_color(self)};"
-            " background: transparent;"
-        )
         self._ov_scope = QLabel()
-        self._ov_scope.setStyleSheet(dim)
         self._ov_scope.setWordWrap(False)
         lb_cell = QWidget()
         lb_row = QHBoxLayout(lb_cell)
         lb_row.setContentsMargins(0, 0, 0, 0)
         lb_row.setSpacing(6)
         self._ov_lb = QLabel()
-        self._ov_lb.setStyleSheet(dim)
         self._ov_lb.setWordWrap(False)
         self._lb_btn = QPushButton("Open load-balance details")
         self._lb_btn.clicked.connect(self._open_load_balance)
         self._lb_btn.setVisible(False)
-        self._lb_btn.setStyleSheet(_ci_button_qss(self))
         lb_row.addWidget(self._ov_lb, 1)
         lb_row.addWidget(self._lb_btn, 0)
         self._ov_mig = QLabel()
-        self._ov_mig.setStyleSheet(dim)
         self._ov_mig.setWordWrap(False)
         self._ov_task = QLabel()
-        self._ov_task.setStyleSheet(dim)
         self._ov_task.setWordWrap(False)
         self._ov_path = QLabel()
-        self._ov_path.setStyleSheet(dim)
         self._ov_path.setWordWrap(False)
         self._ov_concern = QLabel()
-        self._ov_concern.setStyleSheet(dim)
         self._ov_concern.setWordWrap(False)
         for _ov in (self._ov_scope, self._ov_lb, self._ov_mig, self._ov_task,
                     self._ov_path, self._ov_concern):
+            _ov.setProperty("tone", "dim")
             _ov.setTextInteractionFlags(
                 Qt.TextInteractionFlag.TextSelectableByMouse)
             _ov.setSizePolicy(
@@ -6662,16 +6455,15 @@ class _CorridorInspectorDialog(QDialog):
         lay.addWidget(ov_wrap)
         lay.addWidget(tb_scroll)
 
-        self._scope_banner = QLabel()
+        self._scope_banner = _ScopeBanner()
         self._scope_banner.setObjectName("ciScopeBanner")
-        self._scope_banner.setWordWrap(True)
         self._scope_banner.setMinimumWidth(0)
         lay.addWidget(self._scope_banner)
 
         self._filter_bar = QWidget()
         self._filter_bar.setObjectName("ciFilterBar")
         fb = QHBoxLayout(self._filter_bar)
-        fb.setContentsMargins(0, 4, 0, 0)
+        fb.setContentsMargins(0, 0, 0, 0)
         fb.setSpacing(8)
         self._filter_lbl = QLabel("Inspector filters: None")
         self._tl_filter_lbl = QLabel("Timeline filter: None")
@@ -6692,6 +6484,9 @@ class _CorridorInspectorDialog(QDialog):
         fb.addWidget(self._clear_tl_btn)
         fb.addStretch(1)
         lay.addWidget(self._filter_bar)
+        self._filter_texts = _ShortTexts(self._filter_bar, fb, [
+            (self._clear_insp_btn, "Clear Inspector filters", "Clear filters"),
+            (self._clear_tl_btn, "Return timeline to all tasks", "All tasks")])
 
         self._tree = _CiTree()
         self._tree.setObjectName("corridorInspectorTree")
@@ -6700,31 +6495,12 @@ class _CorridorInspectorDialog(QDialog):
         if hdr_item is not None:
             for col, (key, _lab) in enumerate(_CORRIDOR_TREE_COLS):
                 hdr_item.setToolTip(col, _CORRIDOR_TREE_TIPS.get(key, ""))
-        self._tree.setIndentation(12)
+        self._tree.setIndentation(16)
         self._tree.setUniformRowHeights(True)
         self._tree.setAllColumnsShowFocus(True)
         self._tree.setMouseTracking(True)
         self._tree.viewport().setMouseTracking(True)
         self._tree.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
-        self._tree.setStyleSheet(
-            "#corridorInspectorTree { show-decoration-selected: 1; outline: none; }"
-            "#corridorInspectorTree::item { border: none; padding: 2px 0; }"
-            "#corridorInspectorTree::item:hover {"
-            "  background: rgba(127, 127, 127, 0.18);"
-            "}"
-            "#corridorInspectorTree::item:selected {"
-            "  background: rgba(100, 160, 255, 0.28);"
-            "  color: palette(text);"
-            "}"
-            "#corridorInspectorTree::item:selected:hover {"
-            "  background: rgba(100, 160, 255, 0.36);"
-            "}"
-            "#corridorInspectorTree QHeaderView::section {"
-            "  border: none;"
-            "  border-right: 1px solid rgba(127, 127, 127, 0.4);"
-            "  padding: 2px 4px;"
-            "}"
-        )
         self._tree.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         hdr = self._tree.header()
         hdr.setStretchLastSection(False)
@@ -6740,7 +6516,7 @@ class _CorridorInspectorDialog(QDialog):
         hdr.sectionResized.connect(self._on_tree_section_resized)
         self._applying_tree_cols = True
         for col, w in enumerate(_corridor_tree_col_defaults()):
-            self._tree.setColumnWidth(col, w)
+            self._tree.setColumnWidth(col, round(w * (self._text_scale() if col else 1.0)))
         self._applying_tree_cols = False
         self._tree.setMinimumWidth(_CI_SPLIT_PANE_MIN)
         self._tree.itemClicked.connect(self._on_tree_click)
@@ -6759,19 +6535,17 @@ class _CorridorInspectorDialog(QDialog):
         gp = QVBoxLayout(grid_pane)
         gp.setContentsMargins(0, 0, 0, 0)
         gp.setSpacing(1)
-        meta_css = (
-            f"font-size:{_ui_px(10)}; color:{_dim_css_color(self)};"
-            " padding: 0px 8px;")
         self._heatmap_title = _CiElideLabel()
-        self._heatmap_title.setStyleSheet(meta_css)
         self._heatmap_legend = _CiElideLabel(
             "Color: migration count · Hatching: synchronization handoff "
             f"suspects ≥ {_CORRIDOR_HANDOFF_HATCH_PCT}%")
-        self._heatmap_legend.setStyleSheet(meta_css)
         self._bin_summary = _CiElideLabel(
             "Empty bins: no migrations in that interval")
-        self._bin_summary.setStyleSheet(
-            f"font-size:{_ui_px(10)}; padding: 0px 8px 2px;")
+        for w in (self._heatmap_title, self._heatmap_legend, self._bin_summary):
+            w.setObjectName("small_text")
+            w.setContentsMargins(8, 0, 8, 0)
+            if w is not self._bin_summary:
+                w.setProperty("tone", "dim")
         gp.addWidget(self._heatmap_title)
         gp.addWidget(self._heatmap_legend)
         gp.addWidget(self._bin_summary)
@@ -6790,12 +6564,11 @@ class _CorridorInspectorDialog(QDialog):
 
         self._actions_wrap = QWidget()
         self._actions_wrap.setObjectName("ciActions")
-        self._actions_wrap.setStyleSheet(_ci_button_qss(self, "#ciActions "))
         actions_col = QVBoxLayout(self._actions_wrap)
         actions_col.setContentsMargins(8, 8, 8, 0)
         actions_col.setSpacing(6)
         self._actions_label = QLabel()
-        self._actions_label.setStyleSheet(f"font-weight:600; font-size:{_ui_px(12)};")
+        self._actions_label.setProperty("strong", True)
         self._show_events_btn = QPushButton("Focus this window")
         self._show_events_btn.setToolTip(_CI_FOCUS_WINDOW_TIP)
         self._show_events_btn.clicked.connect(self._on_show_events)
@@ -6819,7 +6592,7 @@ class _CorridorInspectorDialog(QDialog):
         self._actions_wrap.setVisible(False)
 
         self._card_title = QLabel()
-        self._card_title.setStyleSheet(f"font-weight:600; font-size:{_ui_px(12)};")
+        self._card_title.setProperty("strong", True)
         self._card_title.setWordWrap(True)
         self._card = QLabel()
         self._card.setWordWrap(True)
@@ -6827,7 +6600,6 @@ class _CorridorInspectorDialog(QDialog):
             Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self._card.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self._card.setStyleSheet(f"font-size:{_ui_px(12)};")
         self._card.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse)
         self._card_assessment = QLabel()
@@ -6837,7 +6609,7 @@ class _CorridorInspectorDialog(QDialog):
         self._card_empty = QLabel(
             "Select a core path to inspect ping-pong, dwell, and handoff suspects.")
         self._card_empty.setWordWrap(True)
-        self._card_empty.setStyleSheet(f"color:{_dim_css_color(self)};")
+        self._card_empty.setProperty("tone", "dim")
         ev_btns = _FlowLayout(spacing=6)
         self._show_tl_btn = QPushButton("Focus this window")
         self._show_tl_btn.setToolTip(_CI_FOCUS_WINDOW_TIP)
@@ -6868,7 +6640,6 @@ class _CorridorInspectorDialog(QDialog):
         self._card_panel = QWidget()
         self._card_panel.setObjectName("ciEvidence")
         self._card_panel.setLayout(card_lay)
-        self._card_panel.setStyleSheet(_ci_button_qss(self, "#ciEvidence "))
         self._card_panel.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
@@ -6889,13 +6660,9 @@ class _CorridorInspectorDialog(QDialog):
 
         self._right_wrap = QWidget()
         self._right_wrap.setObjectName("ciRightPane")
-        self._right_wrap.setStyleSheet(_ci_button_qss(self, "#ciRightPane "))
         rv = QVBoxLayout(self._right_wrap)
         rv.setContentsMargins(0, 0, 0, 0)
-        rv.setSpacing(2)
-        right_tabs = QHBoxLayout()
-        right_tabs.setContentsMargins(4, 4, 4, 0)
-        right_tabs.setSpacing(4)
+        rv.setSpacing(8)
         self._topology_btn = QPushButton("Topology")
         self._info_btn = QPushButton("Path info")
         self._topology_btn.setCheckable(True)
@@ -6905,10 +6672,8 @@ class _CorridorInspectorDialog(QDialog):
         self._info_btn.setChecked(self._right_pane == "info")
         self._topology_btn.clicked.connect(lambda: self._set_right_pane("topology"))
         self._info_btn.clicked.connect(lambda: self._set_right_pane("info"))
-        right_tabs.addWidget(self._topology_btn)
-        right_tabs.addWidget(self._info_btn)
-        right_tabs.addStretch(1)
-        rv.addLayout(right_tabs)
+        self._right_tabs = _segment_row(self._topology_btn, self._info_btn)
+        rv.addWidget(self._right_tabs, 0, Qt.AlignmentFlag.AlignLeft)
         self._right_stack = QStackedWidget()
         self._right_stack.addWidget(self._chord)
         self._right_stack.addWidget(self._info_scroll)
@@ -6918,7 +6683,7 @@ class _CorridorInspectorDialog(QDialog):
         split = _ResizeSplitter(Qt.Orientation.Horizontal)
         self._split = split
         split.setChildrenCollapsible(False)
-        split.setHandleWidth(6)
+        split.setHandleWidth(12)
         split.addWidget(self._tree)
         split.addWidget(grid_pane)
         split.addWidget(self._right_wrap)
@@ -6930,7 +6695,7 @@ class _CorridorInspectorDialog(QDialog):
 
         self._empty = QLabel("No migrations in scope.")
         self._empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._empty.setStyleSheet(f"color:{_dim_css_color(self)};")
+        self._empty.setProperty("tone", "dim")
         self._workspace = QStackedWidget()
         self._workspace.addWidget(self._empty)
         self._workspace.addWidget(self._activity_page)
@@ -6939,28 +6704,21 @@ class _CorridorInspectorDialog(QDialog):
         foot_wrap = QWidget()
         foot_wrap.setObjectName("ciFooter")
         self._ci_footer = foot_wrap
-        foot_wrap.setStyleSheet(_ci_button_qss(self, "#ciFooter "))
         foot = QHBoxLayout(foot_wrap)
-        foot.setContentsMargins(0, 4, 0, 0)
+        foot.setContentsMargins(0, 0, 0, 0)
         self._ai_btn = QPushButton("Investigate with AI")
-        chrome = _ci_chrome_colors(self)
-        self._ai_btn.setStyleSheet(
-            "QPushButton {"
-            f"  background: {chrome['accent']}; color: #FFFFFF; font-weight: 600;"
-            f"  border: 1px solid {chrome['accent']}; border-radius: 6px;"
-            f"  padding: 4px 16px; font-size: {_ui_px(12)};"
-            "}"
-            f"QPushButton:hover {{ background: {chrome['accent_hover']}; }}"
-        )
+        self._ai_btn.setProperty("role", "primary")
         self._ai_btn.clicked.connect(lambda: self._query_with_ai("path"))
         foot.addWidget(self._ai_btn)
-        for action, label in (
-            ("path", "Investigate this path"),
-            ("burst", "Explain this migration burst"),
-            ("pingpong", "Verify possible ping-pong"),
-            ("compare", "Compare with another trace"),
+        texts = []
+        for action, label, short in (
+            ("path", "Investigate this path", "This path"),
+            ("burst", "Explain this migration burst", "This burst"),
+            ("pingpong", "Verify possible ping-pong", "Ping-pong"),
+            ("compare", "Compare with another trace", "Other trace"),
         ):
             btn = QPushButton(label)
+            texts.append((btn, label, short))
             btn.clicked.connect(lambda _=False, a=action: self._query_with_ai(a))
             foot.addWidget(btn)
         foot.addStretch(1)
@@ -6968,6 +6726,7 @@ class _CorridorInspectorDialog(QDialog):
         close_btn.clicked.connect(self.reject)
         foot.addWidget(close_btn)
         lay.addWidget(foot_wrap)
+        self._foot_texts = _ShortTexts(foot_wrap, foot, texts)
         self.set_ai_enabled(ai_enabled)
         self._refresh_scope_banner()
         self._set_card()
@@ -6983,57 +6742,14 @@ class _CorridorInspectorDialog(QDialog):
         super().changeEvent(event)
         et = event.type()
         if et in (QEvent.Type.PaletteChange, QEvent.Type.ApplicationPaletteChange,
-                  QEvent.Type.StyleChange):
+                  QEvent.Type.StyleChange) and hasattr(self, "_ci_footer"):
             self._apply_ci_chrome()
 
     def _apply_ci_chrome(self) -> None:
-        """Restyle inspector combos/footer when the app theme changes."""
-        c = _ci_chrome_colors(self)
-        bar = getattr(self, "_ci_toolbar", None)
-        if bar is not None:
-            bar.setStyleSheet(_ci_toolbar_qss(self))
-        ov = getattr(self, "_ci_overview", None)
-        if ov is not None:
-            ov.setStyleSheet(
-                f"#ciOverview {{ border: 1px solid {c['border']};"
-                f" border-radius: 6px; padding: 8px 10px; }}"
-            )
-        dim = f"font-size:{_ui_px(12)}; color:{c['dim']}; background: transparent;"
-        for name in ("_ov_scope", "_ov_lb", "_ov_mig", "_ov_task",
-                     "_ov_path", "_ov_concern"):
-            w = getattr(self, name, None)
-            if w is not None:
-                w.setStyleSheet(dim)
-        if getattr(self, "_lb_btn", None) is not None:
-            self._lb_btn.setStyleSheet(_ci_button_qss(self))
-        named = (
-            ("_actions_wrap", "#ciActions "),
-            ("_card_panel", "#ciEvidence "),
-            ("_right_wrap", "#ciRightPane "),
-            ("_ci_footer", "#ciFooter "),
-            ("_filter_bar", "#ciFilterBar "),
-        )
-        for name, extra in named:
-            w = getattr(self, name, None)
-            if w is not None:
-                w.setStyleSheet(_ci_button_qss(self, extra))
-        if getattr(self, "_ai_btn", None) is not None:
-            self._ai_btn.setStyleSheet(
-                "QPushButton {"
-                f"  background: {c['accent']}; color: #FFFFFF; font-weight: 600;"
-                f"  border: 1px solid {c['accent']}; border-radius: 6px;"
-                f"  padding: 4px 16px; font-size: {_ui_px(12)};"
-                "}"
-                f"QPushButton:hover {{ background: {c['accent_hover']}; }}"
-            )
-        for combo in (getattr(self, "_scope_combo", None),
-                      getattr(self, "_top_combo", None),
-                      getattr(self, "_dir_combo", None)):
-            if combo is not None:
-                _ci_style_combo_popup(combo)
-        chord = getattr(self, "_chord", None)
-        if chord is not None and hasattr(chord, "_sync_view_toggle"):
-            chord._sync_view_toggle()
+        """After another theme or text size."""
+        self._pin_toolbar()
+        _fit_segments(self._topology_btn, self._info_btn)
+        self._chord._sync_view_toggle()
         self._refresh_scope_banner()
 
     def set_ai_enabled(self, enabled: bool) -> None:
@@ -7264,68 +6980,73 @@ class _CorridorInspectorDialog(QDialog):
 
     @staticmethod
     def _style_inspector_field(widget) -> None:
-        """Match combo / line-edit / button height and styled popup lists."""
+        """Keep a field of a toolbar as wide as it needs to be."""
+        widget.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         if isinstance(widget, QComboBox):
-            # Popup is a QMenu, so a fixed field height no longer clips the list.
-            widget.setFixedHeight(_CI_FIELD_H)
-            widget.setSizePolicy(
-                QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-            if widget.view() is None:
-                widget.setView(QListView())
             widget.setSizeAdjustPolicy(
                 QComboBox.SizeAdjustPolicy.AdjustToContents)
             _CorridorInspectorDialog._pin_inspector_combo(widget, 108)
-            view = widget.view()
-            if view is not None:
-                view.setMinimumWidth(widget.width())
-                view.setUniformItemSizes(True)
-                view.setMaximumHeight(_CI_COMBO_POPUP_MAX_H)
-            # Widget-level sheet so the popup list is not the dialog fill
-            # (parent #ciToolbar rules can miss the detached item view).
-            widget.setStyleSheet(_ci_combo_widget_qss(widget))
-            _ci_style_combo_popup(widget)
-            return
-        widget.setFixedHeight(_CI_FIELD_H)
-        widget.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
     @staticmethod
     def _pin_inspector_combo(combo: QComboBox, min_w: int) -> None:
         """Keep combo chrome from painting over the next toolbar label."""
-        hint_w = max(combo.minimumSizeHint().width(), int(min_w))
-        combo.setFixedWidth(hint_w)
+        combo.ensurePolished()
+        combo.setFixedWidth(max(combo.minimumSizeHint().width(), int(min_w)))
 
     @staticmethod
     def _pin_inspector_bounce(btn: QPushButton) -> None:
         """Keep toggle width for the longer label so Task filter is not cropped."""
         if btn is None:
             return
+        btn.ensurePolished()
         cur = btn.text()
-        w = max(btn.sizeHint().width(), btn.minimumSizeHint().width())
-        for lab in ("All Migrations", "Handoff suspects only"):
+        w = 1
+        for lab in (cur, "All Migrations", "Handoff suspects only"):
             btn.setText(lab)
             w = max(w, btn.sizeHint().width(), btn.minimumSizeHint().width())
         btn.setText(cur)
-        btn.setFixedWidth(max(w, 1))
+        btn.setFixedWidth(w)
 
     @staticmethod
     def _pin_inspector_label(lbl: QLabel) -> None:
         """Keep field captions from shrinking under the next combo."""
         lbl.setWordWrap(False)
         lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        lbl.setStyleSheet(f"font-size:{_ui_px(12)};")
         lbl.ensurePolished()
-        fm = lbl.fontMetrics()
-        lbl.setFixedWidth(max(fm.horizontalAdvance(lbl.text()) + 6,
-                              lbl.sizeHint().width()))
+        lbl.setFixedWidth(lbl.sizeHint().width())
+
+    def _pin_toolbar(self) -> None:
+        """Give each field of the toolbar the width it needs at this text size."""
+        self._pin_inspector_combo(self._scope_combo, 128)
+        self._pin_inspector_combo(self._top_combo, 108)
+        self._pin_inspector_combo(self._dir_combo, 108)
+        self._pin_inspector_bounce(self._bounce_btn)
+        self._task_edit.setFixedWidth(_ui_font_px() * 19)
+        for lbl in self._toolbar_labels:
+            self._pin_inspector_label(lbl)
+        self._sync_toolbar_width()
 
     def _sync_toolbar_width(self) -> None:
         """Lock the toolbar to its unconstrained width (scroll clips the right)."""
         bar = getattr(self, "_ci_toolbar", None)
         if bar is None:
             return
-        bar.adjustSize()
-        w = max(bar.sizeHint().width(), bar.minimumSizeHint().width())
-        bar.setFixedSize(max(w, 1), _CI_TOOLBAR_H)
+        # The first and the last field say themselves what they are for: their
+        # names go when the row has no room for them.
+        own = (self._scope_lbl, self._toolbar_labels[-1])
+        room = self._ci_toolbar_scroll.width() if self.isVisible() else 0
+        row = bar.layout()
+        for named in (True, False):
+            for lbl in own:
+                lbl.setVisible(named)
+            row.invalidate()
+            bar.adjustSize()
+            w = max(bar.sizeHint().width(), bar.minimumSizeHint().width())
+            if not room or w <= room:
+                break
+        h = bar.sizeHint().height()
+        bar.setFixedSize(max(w, 1), h)
+        self._ci_toolbar_scroll.setFixedHeight(h)
 
     def _show_topology(self, vis: bool, apply_layout: bool = True) -> None:
         if vis:
@@ -7384,6 +7105,11 @@ class _CorridorInspectorDialog(QDialog):
                 len(defaults), defaults, lo=_CI_TREE_COL_MIN, hi=800))
         self._apply_tree_col_widths(self._saved_tree_cols)
 
+    @staticmethod
+    def _text_scale() -> float:
+        """Widths are kept as they are at the usual text size, or a smaller one."""
+        return max(1.0, _ui_font_px() / UI_FONT_SIZE)
+
     def _apply_tree_col_widths(self, widths) -> None:
         n = len(_CORRIDOR_TREE_COLS)
         vals = list(widths) if widths is not None else list(_corridor_tree_col_defaults())
@@ -7391,7 +7117,8 @@ class _CorridorInspectorDialog(QDialog):
             vals = list(_corridor_tree_col_defaults())
         self._applying_tree_cols = True
         for col in range(n):
-            self._tree.setColumnWidth(col, max(_CI_TREE_COL_MIN, int(vals[col])))
+            k = self._text_scale() if col else 1.0   # the paths are short
+            self._tree.setColumnWidth(col, max(_CI_TREE_COL_MIN, round(int(vals[col]) * k)))
         self._applying_tree_cols = False
 
     def _on_tree_section_resized(self, _col: int, _old: int, _new: int) -> None:
@@ -7424,7 +7151,8 @@ class _CorridorInspectorDialog(QDialog):
         sizes = self._split.sizes()
         if len(sizes) == 3 and sum(sizes) > 0:
             rc.set("inspector", "split_sizes", _format_int_csv(sizes), flush=False)
-        cols = [self._tree.columnWidth(i) for i in range(len(_CORRIDOR_TREE_COLS))]
+        cols = [round(self._tree.columnWidth(i) / (self._text_scale() if i else 1.0))
+                for i in range(len(_CORRIDOR_TREE_COLS))]
         rc.set("inspector", "tree_cols", _format_int_csv(cols), flush=True)
 
     def _apply_split_layout(self) -> None:
@@ -8038,7 +7766,7 @@ class _CorridorInspectorDialog(QDialog):
         scoped = bool(scope.get("scoped"))
         badge = scope.get("label") or "Full Trace"
         detail = scope.get("detail") or ""
-        _apply_scope_banner(self._scope_banner, scoped, badge, detail, self)
+        self._scope_banner.set_scope(scoped, badge, detail)
         self._refresh_overview(scope)
 
     def _placed_cursors(self) -> list:
@@ -8282,17 +8010,17 @@ def _load_balance_gauge_html(metrics: dict, *, width: int = 300) -> str:
 
 
 class _LoadBalanceGaugeWidget(QWidget):
-    """Side-by-side Load Balance Score + σ gauges for the Statistics panel."""
+    """Load Balance Score and σ side by side in one card."""
 
-    _VW, _VH = 320, 200
     _SIGMA_SCALE = _LB_SIGMA_SCALE
+    _LINE = 9.0
 
-    def __init__(self, metrics: dict, parent: QWidget = None) -> None:
+    def __init__(self, metrics: dict, is_dark: bool = True, parent: QWidget = None) -> None:
         super().__init__(parent)
         self._metrics = dict(metrics)
-        self.setMinimumHeight(170)
-        self.setMaximumHeight(230)
+        self._dark = bool(is_dark)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(STATS_LB_GAUGE_H - 8)
         self.setToolTip(
             "Load Balance Score = 100% × (1 − Gini); σ = population stddev of core util %. "
             "Score red when < 70%. σ amber when > 30%."
@@ -8302,222 +8030,92 @@ class _LoadBalanceGaugeWidget(QWidget):
         self._metrics = dict(metrics)
         self.update()
 
+    @staticmethod
+    def _radius(width: float) -> float:
+        return max(34.0, min(84.0, (width - 40.0) * 0.17))
+
+    def height_for(self, width: float) -> int:
+        """The height of the card at a width."""
+        return round(self._radius(width) + 90)
+
     def sizeHint(self):  # noqa: N802
-        return QSize(self._VW, self._VH)
+        return QSize(320, self.height_for(320))
 
-    def _paint_one_gauge(
-        self,
-        p: QPainter,
-        *,
-        rect: QRectF,
-        value: float,
-        max_v: float,
-        zone: str,
-        title: str,
-        value_label: str,
-        caption: str,
-        card_bg: QColor,
-        fg: QColor,
-        muted: QColor,
-        border: QColor,
-    ) -> None:
-        header = QFont(self.font())
-        header.setPointSizeF(max(8.0, self.font().pointSizeF() - 0.5))
-        header.setBold(True)
-        p.setFont(header)
-        p.setPen(fg)
-        p.drawText(
-            QRectF(rect.left() + 4, rect.top(), rect.width() - 8, 16),
-            int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-            title,
-        )
-        if zone == "red":
-            chip = QRectF(rect.right() - 78, rect.top() + 1, 74, 16)
-            p.setPen(QPen(QColor("#E57373"), 1.0))
-            p.setBrush(QColor("#FDECEA"))
-            p.drawRoundedRect(chip, 8, 8)
-            chip_font = QFont(self.font())
-            chip_font.setPointSizeF(7.5)
-            chip_font.setBold(True)
-            p.setFont(chip_font)
-            p.setPen(QColor("#C62828"))
-            p.drawText(chip, int(Qt.AlignmentFlag.AlignCenter), "Unbalanced")
-        elif zone == "amber":
-            chip = QRectF(rect.right() - 62, rect.top() + 1, 58, 16)
-            p.setPen(QPen(QColor("#E0A020"), 1.0))
-            p.setBrush(QColor("#FFF6E5"))
-            p.drawRoundedRect(chip, 8, 8)
-            chip_font = QFont(self.font())
-            chip_font.setPointSizeF(7.5)
-            chip_font.setBold(True)
-            p.setFont(chip_font)
-            p.setPen(QColor("#C47F00"))
-            p.drawText(chip, int(Qt.AlignmentFlag.AlignCenter), "σ > 30%")
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if self.height() != self.height_for(self.width()):
+            self.setFixedHeight(self.height_for(self.width()))
 
-        cy = rect.bottom() - 22
-        cx = rect.center().x()
-        r = min(rect.width() * 0.38, max(28.0, rect.height() - 48))
-        needle_len = r * 0.68
-        track_c = QColor(border)
-        track_c.setAlpha(max(70, border.alpha()))
-        p.setPen(QPen(track_c, 8.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.PaletteChange:
+            self._dark = self.palette().color(QPalette.ColorRole.Window).lightness() < 128
+            self.update()
+
+    def _paint_one_gauge(self, p: QPainter, r: QRectF, frac: float, color: str,
+                         title: str, value: str, caption: str) -> None:
+        tk = ui_theme_tokens(self._dark)
+        view, px = str(tk["view"]), _ui_font_px()
+        small = round(px * 0.86)
+        big = round(px * 1.55)
+
+        def line(y: float, h: float, text: str, size: int, ink: str, strong: bool = False) -> None:
+            font = _application_ui_font(size)
+            if strong:
+                font.setWeight(QFont.Weight.DemiBold)
+            # Smaller where there is no room for it.
+            while size > UI_TEXT_MIN_PX and QFontMetrics(font).horizontalAdvance(text) > r.width() - 6:
+                size -= 1
+                font.setPixelSize(size)
+            p.setFont(font)
+            p.setPen(QColor(ink))
+            text = QFontMetrics(font).elidedText(text, Qt.TextElideMode.ElideRight, int(r.width()))
+            p.drawText(QRectF(r.left(), y, r.width(), h), int(Qt.AlignmentFlag.AlignCenter), text)
+
+        line(r.top(), 20, title, px, str(tk["fg"]), True)
+        rad = self._radius(self.width())
+        cx, cy = r.center().x(), r.top() + 28 + rad
+        box = QRectF(cx - rad, cy - rad, 2 * rad, 2 * rad)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawArc(QRectF(cx - r, cy - r, 2 * r, 2 * r), 180 * 16, -180 * 16)
-
-        frac = max(0.0, min(1.0, value / max(1e-9, max_v)))
-        grad = QLinearGradient(cx - r, cy, cx + r, cy)
-        if zone == "red":
-            grad.setColorAt(0.0, QColor("#EF5350"))
-            grad.setColorAt(0.55, QColor("#E53935"))
-            grad.setColorAt(1.0, QColor("#C62828"))
-        else:
-            grad.setColorAt(0.0, QColor("#3B82F6"))
-            grad.setColorAt(0.55, QColor("#14B8A6"))
-            grad.setColorAt(1.0, QColor("#E0A020" if zone == "amber" else "#22C55E"))
-        span = -int(frac * 180.0 * 16)
-        p.setPen(QPen(QBrush(grad), 8.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        p.drawArc(QRectF(cx - r, cy - r, 2 * r, 2 * r), 180 * 16, span)
-
-        end_deg = 180.0 - frac * 180.0
-        rad = math.radians(end_deg)
-        nx = cx + math.cos(rad) * needle_len
-        ny = cy - math.sin(rad) * needle_len
-        p.setPen(QPen(fg, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        p.drawLine(QPointF(cx, cy), QPointF(nx, ny))
-        p.setBrush(card_bg)
-        p.setPen(QPen(fg, 1.75))
-        p.drawEllipse(QPointF(cx, cy), 3.5, 3.5)
-
-        score_font = QFont(self.font())
-        score_font.setPointSizeF(11.0)
-        score_font.setBold(True)
-        p.setFont(score_font)
-        if zone == "red":
-            p.setPen(QColor("#C62828"))
-        elif zone == "amber":
-            p.setPen(QColor("#C47F00"))
-        else:
-            p.setPen(QColor("#1a8a2a"))
-        # Sit in the arc hollow just above the hub — avoid overlapping the stroke.
-        p.drawText(
-            QRectF(cx - 40, cy - r * 0.42, 80, 20),
-            int(Qt.AlignmentFlag.AlignCenter),
-            value_label,
-        )
-
-        cap = QFont(self.font())
-        cap.setPointSizeF(7.5)
-        p.setFont(cap)
-        p.setPen(muted)
-        p.drawText(
-            QRectF(rect.left() + 2, rect.bottom() - 14, rect.width() - 4, 12),
-            int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter),
-            caption,
-        )
+        for part, ink in ((1.0, mix_hex(view, str(tk["fg"]), 0.13)), (max(0.0, min(1.0, frac)), color)):
+            p.setPen(QPen(QColor(ink), self._LINE, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawArc(box, 180 * 16, -max(1, int(part * 180 * 16)))
+        line(cy - big, big * 1.2, value, big, readable_on(view, color, 4.5), True)
+        line(cy + 7, 16, caption, small, str(tk["fg_dim"]))
 
     def paintEvent(self, event) -> None:  # noqa: N802
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        tk = ui_theme_tokens(self._dark)
+        view = str(tk["view"])
         score = max(0.0, min(100.0, float(self._metrics.get("score", 0.0))))
         gini = float(self._metrics.get("gini", 0.0))
         stddev = float(self._metrics.get("stddev", 0.0))
-        zone = str(self._metrics.get("zone") or "")
-        if zone not in ("ok", "amber", "red"):
-            if score < 70.0:
-                zone = "red"
-            elif stddev > 30.0:
-                zone = "amber"
-            else:
-                zone = "ok"
-        score_zone = "red" if score < 70.0 else "ok"
-        sigma_zone = _lb_sigma_zone(stddev)
 
-        bg = self.palette().color(QPalette.ColorRole.Window)
-        fg = self.palette().color(QPalette.ColorRole.WindowText)
-        muted = QColor(fg)
-        muted.setAlpha(150)
-        border = self.palette().color(QPalette.ColorRole.Mid)
-        if not border.isValid() or border.alpha() == 0:
-            border = QColor(fg)
-            border.setAlpha(45)
+        def ink(bad: bool, warn: bool) -> str:
+            return str(tk["destructive" if bad else "warning" if warn else "success"])
 
-        card_bg = QColor(bg)
-        if zone == "red":
-            border = QColor("#E57373")
-            card_bg = QColor(
-                min(255, int(bg.red() * 0.94 + 198 * 0.06)),
-                min(255, int(bg.green() * 0.94 + 40 * 0.06)),
-                min(255, int(bg.blue() * 0.94 + 40 * 0.06)),
-            )
-        elif zone == "amber":
-            border = QColor("#E0A020")
-
-        p.setPen(QPen(border, 1.0))
-        p.setBrush(card_bg)
-        p.drawRoundedRect(QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0), 8, 8)
-
-        footer_h = 34 if zone == "red" else 18
-        body = QRectF(6, 6, self.width() - 12, self.height() - footer_h - 10)
-        half_w = (body.width() - 8) / 2.0
-        left = QRectF(body.left(), body.top(), half_w, body.height())
-        right = QRectF(body.left() + half_w + 8, body.top(), half_w, body.height())
-
+        whole = ink(score < 70.0, stddev > 30.0)
+        fine = whole == str(tk["success"])
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(QColor(str(tk["divider"]) if fine else wash_border(self._dark, whole)))
+        p.setBrush(QColor(view))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), UI_RADIUS_LG, UI_RADIUS_LG)
+        half = (self.width() - 24) / 2
+        left = QRectF(12, 6, half, self.height() - 26)
         self._paint_one_gauge(
-            p,
-            rect=left,
-            value=score,
-            max_v=100.0,
-            zone=score_zone,
-            title="Load Balance Score",
-            value_label=f"{score:.0f}%",
-            caption="100 = evenly distributed · 0 = highly uneven",
-            card_bg=card_bg,
-            fg=fg,
-            muted=muted,
-            border=border,
-        )
+            p, left, score / 100, ink(score < 70.0, False),
+            "Load Balance Score", f"{score:.0f}%", "100 = even · 0 = uneven")
         self._paint_one_gauge(
-            p,
-            rect=right,
-            value=min(stddev, self._SIGMA_SCALE),
-            max_v=self._SIGMA_SCALE,
-            zone=sigma_zone,
-            title="Std Deviation (σ)",
-            value_label=f"{stddev:.1f}%",
-            caption=f"0–{self._SIGMA_SCALE:.0f}% · warn > 30%",
-            card_bg=card_bg,
-            fg=fg,
-            muted=muted,
-            border=border,
-        )
-
-        y = self.height() - footer_h
-        if zone == "red":
-            alert = QRectF(8, y, self.width() - 16, 14)
-            p.setPen(QPen(QColor("#E57373"), 1.0))
-            p.setBrush(QColor("#FDECEA"))
-            p.drawRoundedRect(alert, 5, 5)
-            alert_font = QFont(self.font())
-            alert_font.setPointSizeF(7.5)
-            alert_font.setBold(True)
-            p.setFont(alert_font)
-            p.setPen(QColor("#C62828"))
-            p.drawText(
-                alert,
-                int(Qt.AlignmentFlag.AlignCenter),
-                "Red zone: score < 70% — load is unbalanced",
-            )
-            y += 16
-
-        meta_font = QFont(_get_fixed_font_family())
-        meta_font.setPointSizeF(8.0)
-        p.setFont(meta_font)
-        p.setPen(muted)
-        p.drawText(
-            QRectF(8, y, self.width() - 16, 14),
-            int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter),
-            f"G={gini:.3f} · Score = 100 × (1 − Gini)",
-        )
+            p, left.translated(half, 0), stddev / self._SIGMA_SCALE,
+            ink(stddev > 50.0, stddev > 30.0),
+            "Std Deviation (σ)", f"{stddev:.1f}%", f"0–{self._SIGMA_SCALE:.0f}% · warn > 30%")
+        bad = whole == str(tk["destructive"])
+        p.setFont(_application_ui_font(round(_ui_font_px() * 0.86)))
+        p.setPen(QColor(readable_on(view, whole if bad else str(tk["fg_dim"]), 4.5)))
+        p.drawText(QRectF(0, self.height() - 24, self.width(), 20), int(Qt.AlignmentFlag.AlignCenter),
+                   "Load is unbalanced: score below 70%" if bad
+                   else f"Score = 100 × (1 − Gini), G = {gini:.3f}")
+        p.end()
 
 
 # ---------------------------------------------------------------------------
@@ -9029,71 +8627,43 @@ def _render_workflow_analysis_html(
     return html_finding_cards(findings, scope_title)
 
 
-class _SeamSplitterHandle(QSplitterHandle):
-    """Splitter handle painted like the timeline / stats-panel seam.
+class _ListMark(QWidget):
+    """A round badge for a severity ("error", "warning", "ok", "info"), or the
+    arrow of a group ("open", "closed"). Its colors follow the theme."""
 
-    Qt's ``QSplitter::handle:hover`` QSS pseudo-state is unreliable (worse with
-    a custom ``createHandle``), so paint the 2px accent bar ourselves — same as
-    ``_PanelSeamResizer.paintEvent`` (``#4C8BF5`` alpha 150, centred, hover /
-    drag only).
-    """
+    _TONES = {"error": "sem_err", "warning": "sem_warn", "ok": "sem_ok"}
 
-    def __init__(self, orientation, parent):
-        super().__init__(orientation, parent)
-        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
-        self.setMouseTracking(True)
-        self.setCursor(
-            Qt.CursorShape.SizeVerCursor
-            if orientation == Qt.Orientation.Vertical
-            else Qt.CursorShape.SizeHorCursor)
-        self._hover = False
-        self._pressed = False
+    def __init__(self, kind: str, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._kind = kind
+        self.setAccessibleName(kind)
+        self.setFixedSize(16, 18)
 
-    def enterEvent(self, event):  # noqa: N802
-        self._hover = True
-        self.update()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event):  # noqa: N802
-        self._hover = False
-        self.update()
-        super().leaveEvent(event)
-
-    def mousePressEvent(self, event):  # noqa: N802
-        self._pressed = True
-        self.update()
-        super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event):  # noqa: N802
-        self._pressed = False
-        self.update()
-        super().mouseReleaseEvent(event)
-
-    def paintEvent(self, event):  # noqa: N802
-        super().paintEvent(event)
-        if not (self._hover or self._pressed):
-            return
-        accent = QColor("#4C8BF5")
-        accent.setAlpha(150)
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        c = _ci_chrome_colors(self)
         p = QPainter(self)
-        if self.orientation() == Qt.Orientation.Horizontal:
-            x = max(0, self.width() // 2 - 1)
-            p.fillRect(x, 0, 2, self.height(), accent)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        at = QPointF(8, 9)
+        if self._kind in ("open", "closed"):
+            _paint_chevron(p, at, "down" if self._kind == "open" else "right", QColor(str(c["fg_dim"])))
+            p.end()
+            return
+        fill = str(c[self._TONES.get(self._kind, "accent_ui")])
+        ink = QColor(max(("#FFFFFF", "#101114"), key=lambda i: contrast_ratio(i, fill)))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(fill))
+        p.drawEllipse(at, 8, 8)
+        p.setPen(QPen(ink, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        if self._kind == "ok":
+            p.drawPolyline(QPolygonF([at + QPointF(x, y) for x, y in ((-3.4, 0.2), (-1.0, 2.6), (3.6, -2.4))]))
         else:
-            y = max(0, self.height() // 2 - 1)
-            p.fillRect(0, y, self.width(), 2, accent)
+            # "!", or upside down "i".
+            k = -1.0 if self._kind == "info" else 1.0
+            p.drawLine(at + QPointF(0, -4.2 * k), at + QPointF(0, 0.9 * k))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(ink)
+            p.drawEllipse(at + QPointF(0, 3.8 * k), 1.1, 1.1)
         p.end()
-
-
-class _SeamSplitter(_ResizeSplitter):
-    """`_ResizeSplitter` that paints a seam-style hover bar on its handles."""
-
-    def createHandle(self):
-        handle = _SeamSplitterHandle(self.orientation(), self)
-        idx = self.count() - 1
-        if idx >= 1:
-            _install_splitter_handle_cursor(self, idx)
-        return handle
 
 
 class _AnalysisFindingsDialog(QDialog):
@@ -9159,17 +8729,6 @@ class _AnalysisFindingsDialog(QDialog):
         self._quality_warnings = list(quality_warnings or [])
         self._is_dark = bool(is_dark)
         self._ai_enabled = bool(ai_enabled)
-        if self._is_dark:
-            muted, ink, border = "#9a9a9a", "#c5d0dc", "#3a4658"
-            ask, err, warn = "#8a8a8a", "#e74c3c", "#e67e22"
-            ok_ink = "#7dcea0"
-        else:
-            muted, ink, border = "#555555", "#1E1E1E", "#C0C0C0"
-            ask, err, warn = "#555555", "#c0392b", "#9a4d00"
-            ok_ink = "#166534"
-        self._palette = dict(
-            muted=muted, ink=ink, border=border, ask=ask, err=err,
-            warn=warn, ok_ink=ok_ink)
         self._dashboard = analysis_dashboard(
             self._findings, quality_warnings=self._quality_warnings)
         title_cluster = {}
@@ -9196,15 +8755,10 @@ class _AnalysisFindingsDialog(QDialog):
             | Qt.WindowType.WindowCloseButtonHint
             | Qt.WindowType.WindowStaysOnTopHint
         )
-        ui_pt = max(6, min(int(ui_font_size), 24))
-        ui_font = _application_ui_font(ui_pt)
-        ui_fs = _ui_font_stylesheet_size(ui_pt)
-        self._ui_font = ui_font
-        self._ui_fs = ui_fs
-        self._ui_pt = ui_pt
-        self.setFont(ui_font)
-        self.setMinimumSize(900, 480)
-        self.resize(960, 600)
+        self._ui_font = _application_ui_font(_clamp_ui_font_px(ui_font_size))
+        self.setFont(self._ui_font)
+        self.setMinimumSize(720, 440)
+        self.resize(1000, 640)
 
         # Context strip — web `<AnalysisContextStrip>`: trace · scope · filters
         # as small chips with a hairline rule under them, plus a
@@ -9214,17 +8768,8 @@ class _AnalysisFindingsDialog(QDialog):
         self._ctx_stale = False
         self._ctx_strip = QWidget()
         self._ctx_lay = QHBoxLayout(self._ctx_strip)
-        self._ctx_lay.setContentsMargins(0, 0, 0, 6)
+        self._ctx_lay.setContentsMargins(0, 0, 0, 0)
         self._ctx_lay.setSpacing(6)
-        self._ctx_chip_css = (
-            f"color: {muted}; font-size: {ui_fs};"
-            " padding: 2px 6px; border-radius: 4px;"
-            " background: rgba(127, 127, 127, 0.12);")
-        self._ctx_recalc_css = (
-            f"QPushButton {{ color: {warn}; font-size: {ui_fs};"
-            f" padding: 2px 8px; border: 1px solid {warn}; border-radius: 4px;"
-            " background: transparent; }"
-            "QPushButton:hover { background: rgba(200, 122, 18, 0.14); }")
         try:
             from .analysis_context import format_analysis_context_lines
             _ctx_lines = format_analysis_context_lines(analysis_context)
@@ -9235,7 +8780,7 @@ class _AnalysisFindingsDialog(QDialog):
 
         queue_row = QHBoxLayout()
         queue_row.setContentsMargins(0, 0, 0, 0)
-        queue_row.setSpacing(6)
+        queue_row.setSpacing(14)
         self._queue_btns = {}
         for qid, label in (
             (QUEUE_OPEN, "Open"),
@@ -9243,32 +8788,19 @@ class _AnalysisFindingsDialog(QDialog):
             (QUEUE_DISMISSED, "Dismissed"),
         ):
             btn = QPushButton(label)
-            btn.setFont(ui_font)
-            btn.setCheckable(True)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            # Segmented control, no accent fill — the old blue-tinted pills read
-            # as three unrelated toggles (web `.analysis-queue`).
-            btn.setStyleSheet(
-                f"QPushButton {{ padding: 4px 10px; border-radius: 9px;"
-                f" border: 1px solid {border}; color: {muted};"
-                f" background: transparent; font-size: {ui_fs}; }}"
-                "QPushButton:checked {"
-                f"  border: 1px solid {ink}; color: {ink};"
-                "  background: rgba(127, 127, 127, 0.16);"
-                "}"
-                f"QPushButton:hover:!checked {{ color: {ink}; }}"
-            )
             btn.clicked.connect(lambda _=False, q=qid: self._set_queue(q))
             self._queue_btns[qid] = btn
-            queue_row.addWidget(btn)
-        queue_row.addStretch(1)
+        queue_row.addWidget(_segment_row(*self._queue_btns.values()))
         self._queue_btns[QUEUE_OPEN].setChecked(True)
+        if self._has_ctx_strip:
+            queue_row.addWidget(self._ctx_strip, 1)
+        else:
+            self._ctx_strip.setParent(None)
+            queue_row.addStretch(1)
 
-        filt_row = QHBoxLayout()
-        filt_row.setContentsMargins(0, 0, 0, 0)
+        filters = _StatsFlowHost()
+        filt_row = filters.layout()
         filt_row.setSpacing(8)
-        filt_row.setAlignment(Qt.AlignmentFlag.AlignVCenter)
-        # Same 22px combo chrome as Migration Inspector (not Settings UI font).
         # Task/Core filters omitted: findings rarely set those fields, so the
         # menus only offered All and were not useful.
         sev_lbl = QLabel("Severity")
@@ -9302,79 +8834,45 @@ class _AnalysisFindingsDialog(QDialog):
             _CorridorInspectorDialog._style_inspector_field(combo)
         _CorridorInspectorDialog._pin_inspector_combo(self._sort_combo, 118)
         for lbl in (sev_lbl, ev_lbl, cat_lbl, sort_lbl):
-            _CorridorInspectorDialog._pin_inspector_label(lbl)
-            lbl.setStyleSheet(f"font-size:{_ui_px(12)}; color: {muted};")
+            lbl.setProperty("tone", "dim")
         self._group_chk = QCheckBox("Group incidents")
-        self._group_chk.setFont(ui_font)
         self._group_chk.setChecked(True)
-        self._group_chk.setStyleSheet(f"color: {muted}; font-size: {ui_fs};")
         self._group_chk.toggled.connect(self._on_group_toggled)
-        filt_row.addWidget(sev_lbl)
-        filt_row.addWidget(self._sev_combo)
-        filt_row.addWidget(ev_lbl)
-        filt_row.addWidget(self._ev_combo)
-        filt_row.addWidget(cat_lbl)
-        filt_row.addWidget(self._cat_combo)
-        filt_row.addWidget(sort_lbl)
-        filt_row.addWidget(self._sort_combo)
+        for lbl, combo in ((sev_lbl, self._sev_combo), (ev_lbl, self._ev_combo),
+                           (cat_lbl, self._cat_combo), (sort_lbl, self._sort_combo)):
+            pair = QWidget()
+            pair_row = QHBoxLayout(pair)
+            pair_row.setContentsMargins(0, 0, 6, 0)
+            pair_row.setSpacing(8)
+            pair_row.addWidget(lbl)
+            pair_row.addWidget(combo)
+            filt_row.addWidget(pair)
         filt_row.addWidget(self._group_chk)
-        filt_row.addStretch(1)
 
         list_w = QListWidget()
-        list_w.setFont(ui_font)
+        list_w.setObjectName("findings_list")
         list_w.setWordWrap(False)
-        list_w.setSpacing(2)
         list_w.setUniformItemSizes(False)
         list_w.setAlternatingRowColors(False)
         list_w.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         list_w.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         list_w.setTextElideMode(Qt.TextElideMode.ElideRight)
         list_w.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        list_w.setStyleSheet(
-            f"QListWidget {{ padding: 4px; outline: none; border-radius: 6px;"
-            f" font-size: {ui_fs}; color: {ink}; }}"
-            "QListWidget::item { padding: 2px 6px; border-radius: 4px; }"
-            "QListWidget::item:hover:!selected {"
-            "  background: rgba(127, 127, 127, 0.10);"
-            "}"
-            "QListWidget::item:selected {"
-            "  background: rgba(52, 152, 219, 0.16);"
-            "}"
-        )
         self._list_w = list_w
         list_w.currentItemChanged.connect(lambda *_: self._on_selection_changed())
         list_w.itemClicked.connect(self._on_list_item_clicked)
 
-        # Flat outlined button style shared by every bottom-row control, 1:1
-        # with the web dialog's `.analysis-btn` / `.analysis-btn-primary`.
-        _bbtn = (
-            f"QPushButton, QToolButton {{ border: 1px solid {border};"
-            f" background: transparent; color: {ink}; border-radius: 6px;"
-            f" padding: 4px 12px; font-size: {ui_fs}; min-height: 22px; }}"
-            "QPushButton:hover, QToolButton:hover {"
-            " background: rgba(127, 127, 127, 0.12); }"
-            f"QPushButton:disabled, QToolButton:disabled {{ color: {muted}; }}"
-        )
-        _bbtn_primary = _bbtn + (
-            "QPushButton { border-color: #4a9eff; color: #4a9eff;"
-            " font-weight: 600; }"
-        )
-
         def _menu_btn(label: str, tip: str) -> QToolButton:
             btn = QToolButton()
             btn.setText(label)
-            btn.setFont(ui_font)
+            btn.setProperty("role", "menu")
             btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setToolTip(tip)
-            # Suppress Qt's native drop-down arrow — the label already carries a
-            # "▾" (web `Ask AI ▾` / `More ▾`), so the native one is a duplicate.
-            btn.setStyleSheet(
-                _bbtn + "QToolButton::menu-indicator { image: none; width: 0; }")
             return btn
 
         ask_btn = _menu_btn(
-            "Ask AI ▾",
+            "Ask AI",
             "Ask AI about findings" if ai_enabled
             else "Enable AI Assistant in Settings → AI",
         )
@@ -9386,7 +8884,6 @@ class _AnalysisFindingsDialog(QDialog):
         ask_menu.addAction("Verify…").triggered.connect(
             lambda: self._query_with_ai(ai_enabled, "verify"))
         explain_menu = ask_menu.addMenu("Explain")
-        explain_menu.setStyleSheet(_ci_combo_menu_qss(ask_btn))
         for level in EXPLAIN_LEVELS:
             act = explain_menu.addAction(str(level).title())
             act.triggered.connect(
@@ -9397,7 +8894,7 @@ class _AnalysisFindingsDialog(QDialog):
             lambda: self._query_with_ai(ai_enabled, "auto_investigate"))
         ask_btn.setMenu(ask_menu)
 
-        more_btn = _menu_btn("More ▾", "Save or export findings")
+        more_btn = _menu_btn("More", "Save or export findings")
         more_menu = _ci_make_popup_menu(more_btn)
         more_menu.addAction("Save recipe…").triggered.connect(self._save_recipe)
         more_menu.addAction("Story…").triggered.connect(self._save_story)
@@ -9406,19 +8903,7 @@ class _AnalysisFindingsDialog(QDialog):
         self._export_evidence_action.triggered.connect(self._export_evidence_pack)
         more_btn.setMenu(more_menu)
 
-        def _hsep() -> QFrame:
-            # 1px rule = web `.analysis-scope` / `.analysis-footer` border-top.
-            line = QFrame()
-            line.setFrameShape(QFrame.Shape.HLine)
-            line.setFrameShadow(QFrame.Shadow.Plain)
-            line.setStyleSheet(f"color: {border}; background: {border};")
-            line.setFixedHeight(1)
-            return line
-
         close_btn = QPushButton("Close")
-        close_btn.setFont(ui_font)
-        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        close_btn.setStyleSheet(_bbtn)
         close_btn.clicked.connect(self.reject)
 
         # Triage row — web `.analysis-triage`: left-aligned, no rule above.
@@ -9432,9 +8917,6 @@ class _AnalysisFindingsDialog(QDialog):
             "Add this finding as an observation in the Investigation notebook")
         for b in (self._done_btn, self._dismiss_btn,
                   self._investigation_btn):
-            b.setFont(ui_font)
-            b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.setStyleSheet(_bbtn)
             triage_row.addWidget(b)
         triage_row.addStretch(1)
         self._done_btn.clicked.connect(self._toggle_done)
@@ -9449,30 +8931,23 @@ class _AnalysisFindingsDialog(QDialog):
         self._scope_lbl = QLabel(
             self._scope_hint or "Select a finding to recommend a cursor window.")
         self._scope_lbl.setWordWrap(True)
-        self._scope_lbl.setStyleSheet(
-            f"color: {muted}; font-size: {ui_fs};")
+        self._scope_lbl.setProperty("tone", "dim")
         scope_row.addWidget(self._scope_lbl)
 
         scope_btn_row = QHBoxLayout()
         scope_btn_row.setContentsMargins(0, 0, 0, 0)
         scope_btn_row.setSpacing(8)
         apply_scope = QPushButton("Apply cursors")
-        apply_scope.setFont(ui_font)
-        apply_scope.setCursor(Qt.CursorShape.PointingHandCursor)
         apply_scope.setToolTip(
             "Place C1–C2 on the recommended window and zoom the timeline")
-        apply_scope.setStyleSheet(_bbtn)
         apply_scope.clicked.connect(self._apply_recommended_scope)
         apply_scope.setEnabled(self._on_apply_scope is not None)
         scope_btn_row.addWidget(apply_scope)
 
         show_evidence_btn = QPushButton("Show on timeline")
-        show_evidence_btn.setFont(ui_font)
-        show_evidence_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         show_evidence_btn.setToolTip(
             "Jump to Timeline Evidence for the selected finding "
             "(does not change Scope or Filters)")
-        show_evidence_btn.setStyleSheet(_bbtn)
         show_evidence_btn.clicked.connect(self._show_evidence_selected)
         show_evidence_btn.setEnabled(self._on_show_evidence is not None)
         self._show_evidence_btn = show_evidence_btn
@@ -9483,9 +8958,7 @@ class _AnalysisFindingsDialog(QDialog):
         # Scope, Filters, or "Limit to C1–Cn". The recommended cursor window
         # stays a suggestion the user applies explicitly via "Apply cursors".
         self._open_stats_btn = QPushButton("Open Statistics")
-        self._open_stats_btn.setFont(ui_font)
-        self._open_stats_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._open_stats_btn.setStyleSheet(_bbtn_primary)
+        self._open_stats_btn.setProperty("role", "primary")
         self._open_stats_btn.clicked.connect(self._open_statistics)
         scope_btn_row.addWidget(self._open_stats_btn)
 
@@ -9495,43 +8968,36 @@ class _AnalysisFindingsDialog(QDialog):
         self._overview_lbl = None  # overview box removed in the master/detail redesign
 
         # ---- Right-hand detail pane (master/detail split) ------------------
-        def _dlbl(css: str) -> QLabel:
-            q = QLabel("")
-            q.setWordWrap(True)
-            q.setFont(ui_font)
+        def _dlbl(name: str = "", tone: str = "") -> QLabel:
+            q = _dialog_label("", tone)
+            q.setObjectName(name)
             q.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            q.setStyleSheet(css)
             q.setVisible(False)
             return q
 
-        _mono = _get_fixed_font_family()
-        self._detail_title = _dlbl(f"font-weight: 700; font-size: {ui_fs};")
-        self._detail_title.setObjectName("analysisDetailTitle")
-        self._detail_body = _dlbl(f"color: {ink}; font-size: {ui_fs};")
-        self._detail_body.setObjectName("analysisFindingText")
-        self._detail_strength = _dlbl(f"color: {muted}; font-size: {ui_fs};")
-        self._detail_evidence = _dlbl(
-            f"color: {muted}; font-size: {ui_fs}; font-family: '{_mono}';")
-        self._detail_checknext = _dlbl(f"color: {ask}; font-size: {ui_fs};")
-        self._detail_dismissed = _dlbl(
-            f"color: {muted}; font-size: {ui_fs}; font-style: italic;")
-        self._detail_empty = QLabel("Select a finding to see details.")
-        self._detail_empty.setFont(ui_font)
+        self._detail_title = _dlbl("analysisDetailTitle")
+        self._detail_body = _dlbl("analysisFindingText")
+        self._detail_strength = _dlbl(tone="dim")
+        self._detail_evidence = _dlbl(tone="dim")
+        self._detail_evidence.setStyleSheet(f"font-family: '{_get_fixed_font_family()}';")
+        self._detail_checknext = _dlbl(tone="dim")
+        self._detail_dismissed = _dlbl(tone="dim")
+        self._detail_dismissed.setStyleSheet("font-style: italic;")
+        self._detail_empty = _dialog_label("Select a finding to see details.", "dim")
         self._detail_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._detail_empty.setStyleSheet(f"color: {muted}; font-size: {ui_fs};")
 
         self._detail_actions = QWidget()   # hidden together with the text when empty
         _da = QVBoxLayout(self._detail_actions)
         _da.setContentsMargins(0, 0, 0, 0)
-        _da.setSpacing(8)
-        _da.addWidget(_hsep())
+        _da.setSpacing(12)
+        _da.addWidget(_dialog_line())
         _da.addLayout(scope_row)
-        _da.addWidget(_hsep())
+        _da.addWidget(_dialog_line())
         _da.addLayout(triage_row)
 
         detail_host = QWidget()
         _dv = QVBoxLayout(detail_host)
-        _dv.setContentsMargins(2, 0, 2, 0)
+        _dv.setContentsMargins(6, 4, 6, 0)
         _dv.setSpacing(8)
         _dv.addWidget(self._detail_empty)
         for w in (self._detail_title, self._detail_body, self._detail_strength,
@@ -9548,46 +9014,30 @@ class _AnalysisFindingsDialog(QDialog):
         self._detail_scroll.setWidget(detail_host)
 
         # ---- Master/detail splitter --------------------------------------
-        # Match the timeline / statistics-panel seam (_PanelSeamResizer):
-        # an 8px transparent hit target with a thin 2px accent bar that
-        # only appears on hover — not the app-wide solid grey handle.
-        split = _SeamSplitter(Qt.Orientation.Horizontal)
+        split = _ResizeSplitter(Qt.Orientation.Horizontal)
         split.setChildrenCollapsible(False)
         split.setHandleWidth(8)
-        # Transparent chrome; _SeamSplitterHandle.paintEvent draws the 2px
-        # accent bar on hover / drag (Qt's ::handle:hover QSS is unreliable).
-        split.setStyleSheet("QSplitter::handle { background: transparent; }")
         split.addWidget(list_w)
         split.addWidget(self._detail_scroll)
         split.setStretchFactor(0, 2)
         split.setStretchFactor(1, 3)
         self._split = split
         self._split_ratio = self._load_split_ratio()
-        split.setSizes(self._split_ratio or [360, 560])
+        split.setSizes(self._split_ratio or [400, 560])
         split.splitterMoved.connect(self._on_split_moved)
 
-        # ---- Global footer (Ask AI / More / Close only) -----------------
-        footer = QHBoxLayout()
-        footer.setContentsMargins(0, 0, 0, 0)
-        footer.setSpacing(8)
-        footer.addWidget(ask_btn)
-        footer.addWidget(more_btn)
-        footer.addStretch(1)
-        footer.addWidget(close_btn)
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 16, 16, 16)
-        lay.setSpacing(8)
-        if self._has_ctx_strip:
-            lay.addWidget(self._ctx_strip)
-            lay.addWidget(_hsep())
-        else:
-            self._ctx_strip.setParent(None)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        lay = QVBoxLayout()
+        lay.setContentsMargins(18, 14, 18, 12)
+        lay.setSpacing(12)
         lay.addLayout(queue_row)
-        lay.addLayout(filt_row)
+        lay.addWidget(filters)
         lay.addWidget(split, 1)
-        lay.addWidget(_hsep())
-        lay.addLayout(footer)
+        root.addLayout(lay, 1)
+        # Ask AI / More / Close only
+        root.addWidget(_dialog_foot(close_btn, left=(ask_btn, more_btn)))
         self._rebuild_list()
         self._rebuild_detail()
         self._refresh_scope_hint()
@@ -9644,6 +9094,7 @@ class _AnalysisFindingsDialog(QDialog):
             s = sum(ratio)
             left = min(max(160, int(total * ratio[0] / s)), total - 200)
             self._split.setSizes([left, total - left])
+        self._list_w.setFocus()     # the arrow keys go through the findings
 
     def triage_state(self) -> dict:
         return dict(self._triage_state)
@@ -9700,13 +9151,11 @@ class _AnalysisFindingsDialog(QDialog):
             lines = []
         for ln in lines:
             chip = QLabel(ln)
-            chip.setStyleSheet(self._ctx_chip_css)
+            chip.setProperty("role", "chip")
             lay.addWidget(chip, 0)
         if self._ctx_stale and callable(self._on_recalculate):
             btn = QPushButton("Recalculate with current context")
-            btn.setFont(self._ui_font)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setStyleSheet(self._ctx_recalc_css)
+            btn.setProperty("role", "warn")
             btn.clicked.connect(self._recalculate_context)
             lay.addWidget(btn, 0)
         lay.addStretch(1)
@@ -9764,15 +9213,7 @@ class _AnalysisFindingsDialog(QDialog):
         self._refresh_triage_buttons()
 
     def _rebuild_list(self) -> None:
-        muted = self._palette["muted"]
-        ink = self._palette["ink"]
-        ask = self._palette["ask"]
-        err = self._palette["err"]
-        warn = self._palette["warn"]
-        ok_ink = self._palette["ok_ink"]
-        ui_font = self._ui_font
-        ui_fs = self._ui_fs
-        _line_h = QFontMetrics(ui_font).height()
+        line_h = QFontMetrics(_application_ui_font(_ui_font_px())).height()
         base = self._filtered_base()
         counts = self._queue_counts(base, self._triage_state)
         for qid, btn in self._queue_btns.items():
@@ -9781,7 +9222,8 @@ class _AnalysisFindingsDialog(QDialog):
                 self._QUEUE_DONE: "Done",
                 self._QUEUE_DISMISSED: "Dismissed",
             }[qid]
-            btn.setText(f"{label} ({counts.get(qid, 0)})")
+            btn.setText(f"{label}  {counts.get(qid, 0)}")
+        _fit_segments(*self._queue_btns.values())
         items = self._filter_by_queue(
             base, self._triage_state, queue=self._active_queue)
         rows = self._group_findings_by_incident(
@@ -9795,7 +9237,6 @@ class _AnalysisFindingsDialog(QDialog):
         if not rows:
             empty = QListWidgetItem("No findings in this queue")
             empty.setFlags(Qt.ItemFlag.NoItemFlags)
-            empty.setFont(ui_font)
             self._list_w.addItem(empty)
             self._on_selection_changed()
             return
@@ -9805,37 +9246,18 @@ class _AnalysisFindingsDialog(QDialog):
             if row.get("kind") == "header":
                 cid = str(row.get("incident_id") or "")
                 collapsed = cid in self._collapsed_incidents
-                mark = "▸" if collapsed else "▾"
-                # Web `.analysis-incident-header`: neutral sunk row (no accent
-                # tint — the coloured slab outweighed the findings inside it).
-                hdr_w = QFrame()
+                hdr_w = QWidget()
                 hdr_w.setObjectName("analysisIncidentHeader")
-                hdr_w.setStyleSheet(
-                    "QFrame#analysisIncidentHeader {"
-                    " background: rgba(127, 127, 127, 0.10);"
-                    " border: 1px solid rgba(127, 127, 127, 0.28);"
-                    " border-radius: 6px; }"
-                    "QLabel { background: transparent; border: none; }")
                 hl = QHBoxLayout(hdr_w)
-                hl.setContentsMargins(10, 6, 10, 6)
+                hl.setContentsMargins(6, 0, 10, 0)
                 hl.setSpacing(8)
-                tgl = QLabel(mark)
-                tgl.setFont(ui_font)
-                tgl.setStyleSheet(f"color: {ink}; font-weight: 600;")
-                nm = QLabel(str(row.get("label") or ""))
-                nm.setFont(ui_font)
-                nm.setStyleSheet(
-                    f"color: {ink}; font-weight: 600; font-size: {ui_fs};")
-                ct = QLabel(f"{row.get('count')} related")
-                ct.setFont(ui_font)
-                ct.setStyleSheet(f"color: {muted}; font-size: {ui_fs};")
-                hl.addWidget(tgl, 0)
-                hl.addWidget(nm, 0)
+                hl.addWidget(_ListMark("closed" if collapsed else "open"))
+                hl.addWidget(_dialog_label(str(row.get("label") or ""), strong=True, wrap=False))
                 hl.addStretch(1)
-                hl.addWidget(ct, 0)
+                hl.addWidget(_dialog_label(f"{row.get('count')} related", "dim", wrap=False))
                 item = QListWidgetItem()
                 item.setData(Qt.ItemDataRole.UserRole, f"__incident__:{cid}")
-                item.setSizeHint(QSize(180, _line_h + 16))
+                item.setSizeHint(QSize(180, line_h + 14))
                 self._list_w.addItem(item)
                 self._list_w.setItemWidget(item, hdr_w)
                 continue
@@ -9847,51 +9269,28 @@ class _AnalysisFindingsDialog(QDialog):
             fid = str(f.get("id") or "")
             cid = self._id_cluster.get(fid) or self._title_cluster.get(title, "")
             prefix = f"[{cid}] " if cid else ""
-            if sev == "error":
-                badge, stripe = SEMANTIC_GLYPHS["error"], err
-            elif sev == "warning":
-                badge, stripe = SEMANTIC_GLYPHS["warning"], warn
-            elif fid == "load_balance_ok":
-                badge, stripe = SEMANTIC_GLYPHS["improved"], ok_ink
-            else:
-                badge, stripe = "○", "transparent"
-            # Title stays in the normal ink; severity rides a 2px left edge
-            # stripe (web `.analysis-row::before`) instead of colouring the text.
-            # The "all clear" row keeps a calm green as positive reinforcement.
-            title_color = ok_ink if fid == "load_balance_ok" else ink
+            good = fid == "load_balance_ok"
+            badge = _ListMark(sev if sev in ("error", "warning") else "ok" if good else "info")
             # Compact index row: icon + [Ix] title on one elided line, faint
             # single-line meta below. Detail/evidence live in the right pane.
             in_incident = bool(row.get("incident_id"))
-            row_w = QFrame()
+            row_w = QWidget()
             row_w.setObjectName("analysisRow")
-            row_w.setStyleSheet(
-                "QFrame#analysisRow { background: transparent; }"
-                "QLabel { border: none; background: transparent; }")
             # Grouped rows indent under their incident header; no extra bar.
             hrow = QHBoxLayout(row_w)
-            hrow.setContentsMargins(20 if in_incident else 6, 4, 4, 4)
+            hrow.setContentsMargins(24 if in_incident else 8, 4, 8, 4)
             hrow.setSpacing(8)
-            # Leading severity line — a real 2px strip (QSS `border-left` alone is
-            # unreliable on a plain QFrame). Transparent when info, so every
-            # title still aligns. Web `.analysis-row::before`.
-            sev_strip = QFrame()
-            sev_strip.setFixedWidth(2)
-            sev_strip.setSizePolicy(
-                QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
-            sev_strip.setStyleSheet(
-                f"background: {stripe}; border: none; border-radius: 3px;")
-            hrow.addWidget(sev_strip)
-            _col = QWidget()
-            vbox = QVBoxLayout(_col)
-            vbox.setContentsMargins(0, 1, 0, 1)
-            vbox.setSpacing(2)
-            hrow.addWidget(_col, 1)
-            title_l = QLabel(f"{badge}  {prefix}{title}")
+            hrow.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
+            vbox = QVBoxLayout()
+            vbox.setContentsMargins(0, 0, 0, 0)
+            vbox.setSpacing(1)
+            hrow.addLayout(vbox, 1)
+            title_l = _CiElideLabel(f"{prefix}{title}")
             title_l.setObjectName("analysisFindingTitle")
-            title_l.setFont(ui_font)
             title_l.setTextFormat(Qt.TextFormat.PlainText)
-            title_l.setStyleSheet(
-                f"color: {title_color}; font-weight: 600; font-size: {ui_fs};")
+            title_l.setProperty("strong", True)
+            if good:
+                title_l.setProperty("tone", "ok")
             vbox.addWidget(title_l)
             n_lines = 1
             meta_bits = []
@@ -9908,15 +9307,11 @@ class _AnalysisFindingsDialog(QDialog):
             elif fid in (self._triage_state.get("case") or []):
                 meta_bits.append("in case")
             if meta_bits:
-                meta_l = QLabel(" · ".join(meta_bits))
-                meta_l.setFont(ui_font)
-                meta_l.setStyleSheet(f"color: {muted}; font-size: {ui_fs};")
-                vbox.addWidget(meta_l)
+                vbox.addWidget(_dialog_label(" · ".join(meta_bits), "dim", wrap=False))
                 n_lines = 2
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, fid)
-            item.setFont(ui_font)
-            item.setSizeHint(QSize(180, _line_h * n_lines + 14))
+            item.setSizeHint(QSize(180, line_h * n_lines + 12))
             self._list_w.addItem(item)
             self._list_w.setItemWidget(item, row_w)
             row_idx = self._list_w.count() - 1
@@ -9933,9 +9328,6 @@ class _AnalysisFindingsDialog(QDialog):
 
     def _rebuild_detail(self) -> None:
         """Populate the right-hand pane for the selected finding (master/detail)."""
-        muted = self._palette["muted"]
-        ok_ink = self._palette["ok_ink"]
-        ink = self._palette["ink"]
         f = self._selected_finding()
         text_widgets = (
             self._detail_title, self._detail_body, self._detail_strength,
@@ -9950,17 +9342,13 @@ class _AnalysisFindingsDialog(QDialog):
         self._detail_empty.setVisible(False)
         self._detail_actions.setVisible(True)
         fid = str(f.get("id") or "")
-        # Neutral ink for warning / critical (severity is the list-row stripe);
-        # the "all clear" finding keeps a calm green.
-        color = ok_ink if fid == "load_balance_ok" else ink
         title = str(f.get("observation") or f.get("title", "Finding")).strip() or "Finding"
         cid = self._id_cluster.get(fid) or self._title_cluster.get(title, "")
         self._detail_title.setText(f"{('[' + cid + ']  ') if cid else ''}{title}")
-        self._detail_title.setStyleSheet(
-            f"color: {color}; font-weight: 700; font-size: {self._ui_fs};")
         self._detail_title.setVisible(True)
-        self._detail_body.setStyleSheet(
-            f"color: {color}; font-size: {self._ui_fs};")
+        # The "all clear" finding is green.
+        for w in (self._detail_title, self._detail_body):
+            _set_look(w, tone="ok" if fid == "load_balance_ok" else "")
 
         def _set(widget, prefix, value):
             v = str(value or "").strip()
@@ -10466,10 +9854,11 @@ def _performance_overview_html(
     (Core Time Breakdown, Concurrent Core Active Distribution, Top Tasks by
     CPU) with no new stats logic — a visual summary only, not a duplicate
     of the detailed sections below."""
+    no_data = '<p class="empty">No data</p>'
     core_items = "".join(html_util_bar_row(core, pct, "core") for core, pct in core_rows)
     core_panel = (
         '<div class="perf-panel"><h3 class="sub">Core utilization</h3>'
-        f'<div class="util-list">{core_items or "<p class=\"empty\">No data</p>"}</div></div>'
+        f'<div class="util-list">{core_items or no_data}</div></div>'
     )
     cc_items = "".join(
         html_util_bar_row(f"{n} core{'s' if n != 1 else ''}", pct, "core")
@@ -10477,7 +9866,7 @@ def _performance_overview_html(
     )
     parallel_panel = (
         '<div class="perf-panel"><h3 class="sub">Parallel activity</h3>'
-        f'<div class="util-list">{cc_items or "<p class=\"empty\">No data</p>"}</div></div>'
+        f'<div class="util-list">{cc_items or no_data}</div></div>'
     )
     top_tasks = [(name, pct, f"{pct:.1f}%") for _mk, name, pct in task_rows[:5]]
     cpu_panel = (
@@ -10555,7 +9944,8 @@ class _StatsPanel(QWidget):
         self._scroll_tail_pin_active: bool = False
         self._section_headers: Dict[str, QLabel] = {}
         self._section_chevrons: Dict[str, QLabel] = {}
-        self._section_header_rows: Dict[str, QWidget] = {}
+        self._section_header_rows: Dict[str, _SectionHeadRow] = {}
+        self._section_marks: List[Tuple[QLabel, str]] = []
         self._section_seps: Dict[str, QWidget] = {}
         self._section_pin_btns: Dict[str, _StatsPinButton] = {}
         self._section_category_badges: Dict[str, QLabel] = {}
@@ -10581,6 +9971,7 @@ class _StatsPanel(QWidget):
         # scroll_to_section intentionally jumps — see _restore_scroll_y.
         self._preserve_scroll: bool = True
         self._saved_scroll_y: int = 0
+        self._scroll_kept = False
         self._scroll_to_section_requested: bool = False
         self._section_scope_chip: str = ""
         self._section_filter_chip: str = ""
@@ -10594,10 +9985,10 @@ class _StatsPanel(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         scope_block = QVBoxLayout()
-        scope_block.setContentsMargins(8, 6, 8, 0)
-        scope_block.setSpacing(4)
+        scope_block.setContentsMargins(12, 10, 12, 0)
+        scope_block.setSpacing(8)
         scope_top = QHBoxLayout()
-        scope_top.setSpacing(6)
+        scope_top.setSpacing(2)
         self._scope_cb = QCheckBox("Limit to C1–Cn")
         self._scope_cb.setChecked(True)
         self._scope_cb.setEnabled(False)
@@ -10608,12 +9999,16 @@ class _StatsPanel(QWidget):
         _scope_pol.setHorizontalPolicy(QSizePolicy.Policy.Fixed)
         self._scope_cb.setSizePolicy(_scope_pol)
         scope_top.addWidget(self._scope_cb, 0)
-        self._btn_stats_guide = QPushButton("Where should I start?  ▾")
+        scope_top.addSpacing(10)
+        self._btn_stats_guide = QPushButton("Where to start?")
+        # The arrow is behind the text.
+        self._btn_stats_guide.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        self._btn_stats_guide.setIconSize(QSize(16, 16))
+        self._btn_stats_guide.setCheckable(True)
         self._btn_stats_guide.setObjectName("stats_symptom_guide")
         self._btn_stats_guide.setToolTip(
             "Open a symptom shortcut to the first Statistics section")
         self._btn_stats_guide.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_stats_guide.setFlat(True)
         _guide_pol = self._btn_stats_guide.sizePolicy()
         _guide_pol.setHorizontalPolicy(QSizePolicy.Policy.Fixed)
         self._btn_stats_guide.setSizePolicy(_guide_pol)
@@ -10633,13 +10028,19 @@ class _StatsPanel(QWidget):
             self._reset_section_order)
         scope_top.addWidget(self._btn_stats_reset_order, 0)
         self._update_reset_order_button()
-        scope_block.addLayout(scope_top)
+        scope_top.setContentsMargins(0, 0, 0, 0)
+        scope_row = QWidget()
+        scope_row.setLayout(scope_top)
+        scope_row.setMinimumWidth(0)
+        self._scope_row_texts = _ShortTexts(
+            scope_row, scope_top, [(self._btn_stats_guide, "Where to start?", "Start")])
+        scope_block.addWidget(scope_row)
         self._symptom_guide_panel = QWidget()
         self._symptom_guide_panel.setObjectName("stats_symptom_panel")
         self._symptom_guide_panel.setVisible(False)
         _sg_lay = QVBoxLayout(self._symptom_guide_panel)
-        _sg_lay.setContentsMargins(0, 4, 0, 6)
-        _sg_lay.setSpacing(6)
+        _sg_lay.setContentsMargins(0, 0, 0, 4)
+        _sg_lay.setSpacing(0)
         self._symptom_guide_grid_host = QWidget()
         self._symptom_guide_grid = QGridLayout(self._symptom_guide_grid_host)
         self._symptom_guide_grid.setContentsMargins(0, 0, 0, 0)
@@ -10648,12 +10049,12 @@ class _StatsPanel(QWidget):
         _sg_lay.addWidget(self._symptom_guide_grid_host)
         scope_block.addWidget(self._symptom_guide_panel)
         self._scope_label = QLabel("")
-        self._scope_label.setStyleSheet("color:#888888;")
+        self._scope_label.setProperty("tone", "dim")
         self._scope_label.setWordWrap(True)
         self._scope_label.setMinimumWidth(0)
         scope_block.addWidget(self._scope_label)
         self._filter_label = QLabel("")
-        self._filter_label.setStyleSheet("color:#5B9BD5;")
+        self._filter_label.setProperty("tone", "link")
         self._filter_label.setWordWrap(True)
         self._filter_label.setMinimumWidth(0)
         self._filter_label.setVisible(False)
@@ -10671,7 +10072,7 @@ class _StatsPanel(QWidget):
         self._cat_filter_row.setObjectName("stats_cat_filter")
         self._cat_filter_row.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-        _cat_flow = _FlowLayout(self._cat_filter_row, spacing=5)
+        _cat_flow = _FlowLayout(self._cat_filter_row, spacing=6)
         for _cat in STATS_SECTION_CATEGORIES:
             _pill = QToolButton()
             _pill.setObjectName("stats_cat_pill")
@@ -10744,7 +10145,7 @@ class _StatsPanel(QWidget):
         self._inner.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self._ilay = QVBoxLayout(self._inner)
-        self._ilay.setContentsMargins(8, 6, 8, 0)
+        self._ilay.setContentsMargins(12, 10, 12, 0)
         self._ilay.setSpacing(2)
         # Trailing pad for demo/AI "scroll section to top" only (height 0 at rest,
         # matching web). A permanent viewport pad left a large blank under Tag Analysis.
@@ -10763,9 +10164,13 @@ class _StatsPanel(QWidget):
         scroll.viewport().installEventFilter(self._main_viewport_filter)
         self._apply_panel_theme()
 
+        outer.setSpacing(0)
+        foot_line = self._sep()
+        foot_line.setObjectName("stats_foot_line")
+        outer.addWidget(foot_line)
         exp_row = QVBoxLayout()
-        exp_row.setContentsMargins(8, 6, 8, 8)
-        exp_row.setSpacing(4)
+        exp_row.setContentsMargins(12, 10, 12, 12)
+        exp_row.setSpacing(8)
         self._export_anon_cb = QCheckBox("Anonymize")
         self._export_anon_cb.setChecked(self._export_anonymize)
         self._export_anon_cb.setEnabled(False)
@@ -10786,6 +10191,17 @@ class _StatsPanel(QWidget):
         outer.addLayout(exp_row)
         self._sync_stats_panel_chrome_font()
 
+    def _tk(self) -> Dict[str, object]:
+        """The colors of the look in use."""
+        return skin_tokens(self._is_dark)
+
+    def _ink(self, tone: str, dark: Optional[bool] = None) -> str:
+        """The text color for "dim", "link", "ok", "warn" or "err" on this page."""
+        tk = skin_tokens(self._is_dark if dark is None else dark)
+        key = {"dim": "fg_dim", "link": "accent_ui", "ok": "success",
+               "warn": "warning", "err": "destructive"}[tone]
+        return readable_on(str(tk["workspace"]), str(tk[key]), 4.5)
+
     def _ui_fs(self) -> str:
         """CSS font-size token matching app menus/toolbar (_ui_font_stylesheet_size)."""
         return _ui_font_stylesheet_size(self._ui_font_size)
@@ -10793,57 +10209,48 @@ class _StatsPanel(QWidget):
     def _sync_stats_panel_chrome_font(self) -> None:
         """Apply UI / menu font size to stats panel chrome (scope row, export buttons)."""
         ui_fs = self._ui_fs()
+        tk = self._tk()
         font = _application_ui_font(self._ui_font_size)
         self._scope_cb.setFont(font)
         self._export_anon_cb.setFont(font)
-        self._scope_label.setStyleSheet(f"color:#888888; font-size:{ui_fs};")
+        self._scope_label.setStyleSheet(f"font-size:{ui_fs};")
+        self._filter_label.setStyleSheet(f"font-size:{ui_fs};")
         find = getattr(self, "_section_find", None)
         if find is not None:
             find.setFont(font)
-            find.setStyleSheet(f"QLineEdit#stats_section_find {{ font-size:{ui_fs}; }}")
+            pad = _qss_pad(self._ui_font_size, _ctrl_h() - 3, 2)
+            find.setStyleSheet(
+                f"QLineEdit#stats_section_find {{ font-size:{ui_fs}; padding:{pad}px 8px; }}")
         popup = getattr(self, "_section_find_popup", None)
         if popup is not None:
             popup.setFont(font)
-            bg = "#252526" if self._is_dark else "#ffffff"
-            fg = "#dddddd" if self._is_dark else "#222222"
-            border = "#3a4658" if self._is_dark else "#C0C0C0"
-            sel = "#2a4a6a" if self._is_dark else "#d0e4f7"
             popup.setStyleSheet(
                 f"QListWidget#stats_section_find_popup {{"
-                f" background:{bg}; color:{fg}; border:1px solid {border};"
+                f" background:{tk['menu_bg']}; color:{tk['fg']}; border:1px solid {tk['sep']};"
+                f" border-radius:{UI_RADIUS_LG}px; padding:4px;"
                 f" font-size:{ui_fs}; outline:none; }}"
-                f"QListWidget#stats_section_find_popup::item {{ padding:4px 8px; }}"
-                f"QListWidget#stats_section_find_popup::item:selected,"
-                f"QListWidget#stats_section_find_popup::item:hover {{"
-                f" background:{sel}; }}"
+                f"QListWidget#stats_section_find_popup::item {{ padding:5px 8px;"
+                f" border-radius:{UI_RADIUS_SM}px; }}"
+                f"QListWidget#stats_section_find_popup::item:hover {{ background:{tk['hover']}; }}"
+                f"QListWidget#stats_section_find_popup::item:selected {{"
+                f" background:{tk['selected']}; color:{tk['on_selected']}; }}"
             )
-        guide = getattr(self, "_btn_stats_guide", None)
-        if guide is not None:
-            guide.setFont(font)
-            accent = "#5B9BD5" if self._is_dark else "#2a6fb2"
-            border = "#3a4658" if self._is_dark else "#C0C0C0"
-            guide.setStyleSheet(
-                f"QPushButton#stats_symptom_guide {{"
-                f" color:{accent}; border:1px solid {border}; border-radius:4px;"
-                f" padding:2px 8px; font-size:{ui_fs}; text-align:left; }}"
-                f"QPushButton#stats_symptom_guide:hover {{"
-                f" border-color:{accent}; }}"
-            )
+        self._sync_guide_arrow()
+        guide_pad = _qss_pad(self._ui_font_size, _ctrl_h() - 2, 2)
+        self._btn_stats_guide.setStyleSheet(
+            f"QPushButton#stats_symptom_guide {{ padding:{guide_pad}px 8px {guide_pad}px 10px; }}"
+            f"QPushButton#stats_symptom_guide:checked {{ background:{tk['selected']};"
+            f" color:{tk['on_selected']}; }}")
         panel = getattr(self, "_symptom_guide_panel", None)
         if panel is not None:
             panel.setStyleSheet(
-                f"QWidget#stats_symptom_panel {{"
-                f" background:{'#1a1a1a' if self._is_dark else '#f0f0f0'};"
-                f" border-bottom:1px solid {'#3a4658' if self._is_dark else '#C0C0C0'};"
-                f" padding:4px 0; }}"
                 f"QPushButton#stats_symptom_card {{"
-                f" text-align:left; padding:8px; border-radius:6px;"
-                f" border:1px solid {'#3a4658' if self._is_dark else '#C0C0C0'};"
+                f" text-align:left; padding:9px 11px; border-radius:{UI_RADIUS_LG}px;"
+                f" background:{tk['menu_bg']}; border:1px solid {tk['sep']};"
                 f" font-size:{ui_fs}; }}"
                 f"QPushButton#stats_symptom_card:hover:enabled {{"
-                f" border-color:#5B9BD5; }}"
-                f"QPushButton#stats_symptom_card:disabled {{"
-                f" color:#666; }}"
+                f" background:{tk['hover']}; border-color:{tk['control_border']}; }}"
+                f"QPushButton#stats_symptom_card:disabled {{ color:{tk['tb_disabled']}; }}"
             )
         for btn in (
             self._btn_stats_guide,
@@ -10862,6 +10269,16 @@ class _StatsPanel(QWidget):
         if getattr(self, "_section_headers", None):
             self._restyle_section_headers()
 
+    def clear_for_text_size(self) -> None:
+        """Take the page's content away before the app is restyled for another
+        text size: `apply_ui_font_size` makes it anew, and restyling the old one
+        first takes as long as all the rest of the app."""
+        if self._trace is None:
+            return
+        self._keep_scroll_y()
+        self._clear(at_once=True)
+        self._scroll_kept = True
+
     def apply_ui_font_size(self, ui_font_size: int) -> None:
         """Re-layout stats content when UI / menu font size changes."""
         self._ui_font_size = int(ui_font_size)
@@ -10872,18 +10289,18 @@ class _StatsPanel(QWidget):
             self._refresh_stats_table_themes()
 
     def _scope_action_icon_color(self) -> str:
-        return "#9E9E9E" if self._is_dark else "#666666"
+        return str(self._tk()["fg_dim"])
 
     def _make_scope_action_button(self, icon_path: str, tooltip: str,
                                   slot) -> QToolButton:
         btn = QToolButton()
         btn.setObjectName("stats_scope_action")
         btn.setIcon(_svg_icon(icon_path, self._scope_action_icon_color()))
-        btn.setIconSize(QSize(14, 14))
+        btn.setIconSize(QSize(16, 16))
         btn.setToolTip(tooltip)
         btn.setAutoRaise(True)
         btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-        btn.setFixedSize(26, 26)
+        btn.setFixedSize(28, 28)
         pol = btn.sizePolicy()
         pol.setHorizontalPolicy(QSizePolicy.Policy.Fixed)
         pol.setVerticalPolicy(QSizePolicy.Policy.Fixed)
@@ -10894,7 +10311,7 @@ class _StatsPanel(QWidget):
     def _pin_scope_action_buttons(self) -> None:
         for btn in (self._btn_stats_expand, self._btn_stats_collapse,
                     self._btn_stats_reset_order):
-            btn.setFixedSize(26, 26)
+            btn.setFixedSize(28, 28)
             pol = btn.sizePolicy()
             pol.setHorizontalPolicy(QSizePolicy.Policy.Fixed)
             pol.setVerticalPolicy(QSizePolicy.Policy.Fixed)
@@ -10910,8 +10327,7 @@ class _StatsPanel(QWidget):
     def _update_reset_order_button(self) -> None:
         custom = not is_default_stats_section_order(self._section_order)
         self._btn_stats_reset_order.setEnabled(custom)
-        color = self._scope_action_icon_color() if custom else (
-            "#555555" if self._is_dark else "#B0B0B0")
+        color = self._scope_action_icon_color() if custom else str(self._tk()["tb_disabled"])
         self._btn_stats_reset_order.setIcon(
             _svg_icon(_IC_SECTIONS_RESET_ORDER, color))
         self._btn_stats_reset_order.setToolTip(
@@ -10937,7 +10353,17 @@ class _StatsPanel(QWidget):
                 out[str(mk)] = samples
         return out
 
-    def _clear(self) -> None:
+    def _keep_scroll_y(self) -> None:
+        """Remember how far the page is scrolled, for after a rebuild."""
+        kept, self._scroll_kept = self._scroll_kept, False
+        if kept or not self._preserve_scroll or getattr(self, "_scroll", None) is None:
+            return
+        try:
+            self._saved_scroll_y = int(self._scroll.verticalScrollBar().value())
+        except RuntimeError:
+            self._saved_scroll_y = 0
+
+    def _clear(self, at_once: bool = False) -> None:
         self._defer_populate_timer.stop()
         self._deferred_sections.clear()
         self._defer_heavy_sections = False
@@ -10949,6 +10375,7 @@ class _StatsPanel(QWidget):
         self._section_headers.clear()
         self._section_chevrons.clear()
         self._section_header_rows.clear()
+        self._section_marks.clear()
         self._section_seps.clear()
         self._section_pin_btns.clear()
         self._section_category_badges.clear()
@@ -10976,6 +10403,8 @@ class _StatsPanel(QWidget):
                 # until deferred deletion. Hide it before mounting new rows.
                 widget.hide()
                 widget.deleteLater()
+                if at_once:
+                    QApplication.sendPostedEvents(widget, QEvent.Type.DeferredDelete.value)
 
     def _meta_chip_label(self, text: str, *, kind: str, tip: str) -> QLabel:
         """Compact Scope / Filtered chip for section headers (Web parity)."""
@@ -11054,15 +10483,18 @@ class _StatsPanel(QWidget):
         # range temporarily short and clamping *y* low with nothing to
         # re-correct it afterward. Reassert across the same settle marks
         # scroll_to_section uses so the final value reflects the fully-grown
-        # content height.
-        def _apply() -> None:
+        # content height. Each step waits for the one before: a slow rebuild
+        # holds up the event loop, and timers started together would then all
+        # fire at once, before the layout has grown.
+        def _apply(waits: Tuple[int, ...] = (50, 100, 130)) -> None:
             try:
                 self._scroll.verticalScrollBar().setValue(int(y))
             except RuntimeError:
-                pass
+                return
+            if waits:
+                QTimer.singleShot(waits[0], lambda: _apply(waits[1:]))
         _apply()
-        for mark in (50, 150, 280):
-            QTimer.singleShot(mark, _apply)
+
     def apply_section_table_heights(self, heights: Dict[str, int]) -> None:
         """Apply persisted max heights for collapsible stats tables."""
         for key, val in heights.items():
@@ -11123,15 +10555,19 @@ class _StatsPanel(QWidget):
     def _notify_section_collapsed(self) -> None:
         self.section_collapsed_changed.emit(dict(self._section_collapsed))
 
-    def _sync_pin_buttons(self) -> None:
+    def _sync_pin_buttons(self, only: Optional[str] = None) -> None:
+        """Bring the pins and the badges up to date, of all sections or of one."""
         pinned = set(self._section_pins)
         for sid, btn in self._section_pin_btns.items():
-            btn.set_pinned(sid in pinned, dark=self._is_dark)
-        self._sync_category_badges()
+            if only in (None, sid):
+                btn.set_pinned(sid in pinned, dark=self._is_dark)
+        self._sync_category_badges(only)
 
-    def _sync_category_badges(self) -> None:
+    def _sync_category_badges(self, only: Optional[str] = None) -> None:
         """Apply theme-aware low-saturation colours to category badges."""
         for sid, badge in getattr(self, "_section_category_badges", {}).items():
+            if only not in (None, sid):
+                continue
             cat = STATS_SECTION_CATEGORY.get(sid) or badge.text()
             badge.setStyleSheet(
                 stats_category_badge_stylesheet(cat, dark=self._is_dark))
@@ -11215,32 +10651,27 @@ class _StatsPanel(QWidget):
             clear.setStyleSheet(self._category_pill_stylesheet(None, True))
 
     def _category_pill_stylesheet(self, cat: Optional[str], on: bool) -> str:
-        dark = self._is_dark
-        ui_fs = self._ui_fs()
+        tk = self._tk()
+        px = max(UI_TEXT_MIN_PX, round(self._ui_font_size * 0.94))
+        height = _ctrl_h() - 3
+        pad = _qss_pad(px, height, 2)
         if cat is None:  # the borderless "Show all" link
-            accent = "#5B9BD5" if dark else "#2a6fb2"
             return (
                 "QToolButton#stats_cat_clear {"
-                f" color:{accent}; background:transparent; border:none;"
-                f" padding:4px 6px; font-size:{ui_fs}; font-weight:600; }}"
+                f" color:{tk['accent_ui']}; background:transparent; border:none;"
+                f" padding:{pad + 1}px 6px; font-size:{px}px; font-weight:600; }}"
                 "QToolButton#stats_cat_clear:hover { text-decoration:underline; }"
             )
-        muted = "#9AA0A6" if dark else "#5F6368"
-        sep = "#3a4658" if dark else "#C0C0C0"
         if on:
-            bg, fg, border = stats_category_badge_colors(cat, dark=dark)
-            body = (
-                f" color:{fg}; background-color:{bg}; border:1px solid {border};")
+            bg, fg, border = stats_category_badge_colors(cat, dark=self._is_dark)
         else:
-            body = (
-                f" color:{muted}; background:transparent;"
-                f" border:1px solid {sep};")
+            bg, fg, border = "transparent", tk["fg_dim"], tk["sep"]
         return (
             "QToolButton#stats_cat_pill {"
-            f"{body} border-radius:9px; padding:4px 8px;"
-            f" font-size:{ui_fs}; font-weight:600; }}"
+            f" color:{fg}; background:{bg}; border:1px solid {border};"
+            f" border-radius:{height // 2 - 1}px; padding:{pad}px 8px;"
+            f" font-size:{px}px; font-weight:600; }}"
         )
-
 
     def capture_layout_state(self) -> dict:
         """Return statistics panel layout/scope state for the MVVM layer."""
@@ -11275,7 +10706,8 @@ class _StatsPanel(QWidget):
     def _section_height_bounds(section_id: str = "") -> Tuple[int, int]:
         """Return (min_h, max_h) for a stats section viewport."""
         if section_id == "cores":
-            return STATS_CORES_UTIL_MIN_H, _StatsSectionGrip._MAX_H
+            return STATS_CORES_UTIL_MIN_H, max(
+                _StatsSectionGrip._MAX_H, STATS_CORES_UTIL_DEFAULT_H)
         if section_id == "tasks":
             return STATS_UTIL_MIN_H, _StatsSectionGrip._MAX_H
         return _StatsSectionGrip._MIN_H, _StatsSectionGrip._MAX_H
@@ -11375,6 +10807,7 @@ class _StatsPanel(QWidget):
         hdr.setStretchLastSection(False)
         table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         table.setMinimumWidth(0)
+        _align_number_columns(table)
         table.resizeColumnsToContents()
         for c in range(table.columnCount()):
             hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Fixed)
@@ -11385,9 +10818,15 @@ class _StatsPanel(QWidget):
         self._fix_stats_table_column_widths(table)
         default_h = (STATS_TABLE_MIG_DEFAULT_H if section_id == "migrations"
                      else STATS_TABLE_DEFAULT_H)
-        h = self._section_table_heights.get(section_id, default_h)
-        h = self._apply_table_display_height(table, h, section_id=section_id)
-        self._section_table_heights[section_id] = h
+        h = self._section_table_heights.setdefault(section_id, default_h)
+        # No higher than its rows, unless it was made so.
+        rows = (table.horizontalHeader().height() + table.verticalHeader().length()
+                + 2 * table.frameWidth())
+        if h == default_section_table_heights().get(section_id, default_h) and table.rowCount():
+            if table.horizontalHeader().length() > max(1, self._scroll.viewport().width() - 26):
+                rows += STATS_TABLE_HSCROLL_H
+            h = min(h, rows)
+        self._apply_table_display_height(table, h, section_id=section_id)
 
         grip = _StatsSectionGrip(self._is_dark, lambda: table.height())
         self._table_grips.append(grip)
@@ -11398,11 +10837,12 @@ class _StatsPanel(QWidget):
 
         grip.height_changed.connect(_on_height)
         lay.addWidget(table)
+        lay.addSpacing(-lay.spacing())
         lay.addWidget(grip)
 
     def _apply_panel_theme(self) -> None:
         """Keep stats scroll surfaces in sync (Windows native style ignores QSS)."""
-        bg = QColor("#1E1E1E") if self._is_dark else QColor("#F5F5F5")
+        bg = QColor(str(self._tk()["workspace"]))
         scroll = getattr(self, "_scroll", None)
         inner = getattr(self, "_inner", None)
         targets = [self]
@@ -11419,7 +10859,7 @@ class _StatsPanel(QWidget):
             w.setPalette(pal)
             w.setAutoFillBackground(True)
         for sep in self.findChildren(QFrame):
-            if sep.objectName() == "stats_sep":
+            if sep.objectName() in ("stats_sep", "stats_foot_line"):
                 self._style_stats_sep(sep)
 
     def _refresh_stats_table_themes(self) -> None:
@@ -11428,26 +10868,31 @@ class _StatsPanel(QWidget):
         for table in self.findChildren(QTableWidget):
             if table.objectName() == "stats_table":
                 self._apply_stats_table_theme(table, ui_fs)
+                self._retint_table(table)
         for row in self.findChildren(_StatsHoverRow):
             row.update_theme(self._is_dark)
-        # Update utilisation row name labels whose colour was set at creation time.
-        fg = "#D4D4D4" if self._is_dark else "#1E1E1E"
-        lbl_style = f"color:{fg}; background:transparent;"
-        if ui_fs:
-            lbl_style += f" font-size:{ui_fs};"
-        for lbl in self.findChildren(_ElidedUtilLabel):
-            lbl.setStyleSheet(lbl_style)
+        for bar in self.findChildren(_UtilBar):
+            bar.set_dark(self._is_dark)
+
+    def _retint_table(self, table: QTableWidget) -> None:
+        """Links and states in the colors of the theme in use."""
+        new = {QColor(self._ink(tone, not self._is_dark)).rgb(): QBrush(QColor(self._ink(tone)))
+               for tone in _STATS_TONES}
+        for r in range(table.rowCount()):
+            for c in range(table.columnCount()):
+                item = table.item(r, c)
+                brush = new.get(item.foreground().color().rgb()) if item is not None else None
+                if brush is not None and item.foreground().style() != Qt.BrushStyle.NoBrush:
+                    item.setForeground(brush)
 
     def _stats_table_colors(self) -> Tuple[QColor, QColor, str, QColor]:
-        """Theme colours for stats tables (match MainWindow._theme_tokens)."""
-        if self._is_dark:
-            return (
-                QColor("#121212"), QColor("#D4D4D4"), "#9A9A9A", QColor("#2D2D2D"),
-            )
-        return QColor("#FFFFFF"), QColor("#1E1E1E"), "#666666", QColor("#E0E0E0")
+        """Background, text, header text and header background of the tables."""
+        tk = self._tk()
+        view, fg = str(tk["view"]), str(tk["fg"])
+        return QColor(view), QColor(fg), str(tk["fg_dim"]), QColor(mix_hex(view, fg, 0.07))
 
     def _stats_table_hover_bg(self) -> QBrush:
-        return QBrush(QColor("#3A3A50") if self._is_dark else QColor("#E0E0EC"))
+        return QBrush(QColor(str(self._tk()["hover"])))
 
     def _stats_table_qss(self, ui_fs: str, bg: str, fg: str, muted: str,
                          hdr_bg: str) -> str:
@@ -11464,14 +10909,17 @@ class _StatsPanel(QWidget):
         """
         return (
             f"font-size:{ui_fs};"
-            f"QTableWidget#stats_table{{background:{bg}; color:{fg}; border:none;}}"
+            f"QTableWidget#stats_table{{background:{bg}; color:{fg}; border:1px solid {bg};"
+            f" border-radius:{UI_RADIUS_MD}px;}}"
             f"QWidget#stats_table_viewport{{background:{bg};}}"
             f"QTableWidget#stats_table::item{{color:{fg}; "
-            f"border:none; padding:0px 4px;}}"
+            f"border:none; padding:0px 8px;}}"
             # Extra trailing padding so the sort arrow sits beside the label
             # instead of over it (Qt draws the indicator on the section edge).
-            f"QHeaderView#stats_table_header::section{{border:none; "
-            f"background:{hdr_bg}; color:{muted}; padding:0px 10px 0px 4px;}}"
+            f"QHeaderView#stats_table_header{{background:{hdr_bg};"
+            f" border-top-left-radius:{UI_RADIUS_MD - 1}px; border-top-right-radius:{UI_RADIUS_MD - 1}px;}}"
+            f"QHeaderView#stats_table_header::section{{border:none; font-weight:600;"
+            f"background:transparent; color:{muted}; padding:0px 16px 0px 8px;}}"
         )
 
     def _sync_stats_table_item_backgrounds(self, table: QTableWidget,
@@ -11500,6 +10948,7 @@ class _StatsPanel(QWidget):
             pal = w.palette()
             pal.setColor(QPalette.Window, bg)
             pal.setColor(QPalette.Base, bg)
+            pal.setColor(QPalette.AlternateBase, QColor(str(self._tk()["view_alt"])))
             pal.setColor(QPalette.Text, fg)
             w.setPalette(pal)
             w.setAutoFillBackground(True)
@@ -11526,8 +10975,8 @@ class _StatsPanel(QWidget):
         vh = table.verticalHeader()
         header = table.horizontalHeader()
         header.ensurePolished()
-        row_height = max(STATS_TABLE_ROW_H, table.fontMetrics().height() + UI_SP_0H)
-        header_height = max(STATS_TABLE_HEADER_H, header.fontMetrics().height() + UI_SP_0H)
+        row_height = max(STATS_TABLE_ROW_H, table.fontMetrics().height() + 6)
+        header_height = max(STATS_TABLE_HEADER_H, header.fontMetrics().height() + 10)
         # Minimum first: Qt clamps defaultSectionSize to the current minimum
         # (often ~19px from the style), which leaves Windows rows tall if
         # default is set while the style minimum is still in force.
@@ -11542,10 +10991,10 @@ class _StatsPanel(QWidget):
         """Widest util label (capped); shared by core and task rows for bar alignment."""
         if not labels:
             return STATS_UTIL_LABEL_W
-        fm = QFontMetrics(self.font())
+        fm = QFontMetrics(_application_ui_font(self._ui_font_size))
         max_w = STATS_UTIL_LABEL_MIN_W
         for text in labels:
-            max_w = max(max_w, fm.horizontalAdvance(text) + 6)
+            max_w = max(max_w, fm.horizontalAdvance(text) + 12)
         return min(STATS_UTIL_LABEL_W, max_w)
 
     def _pin_main_inner_width(self) -> None:
@@ -11582,7 +11031,7 @@ class _StatsPanel(QWidget):
         budget = self._util_row_budget_width()
         if budget <= 0:
             return min(natural_w, STATS_UTIL_LABEL_W)
-        overhead = STATS_UTIL_PCT_W + 6 * 2
+        overhead = STATS_UTIL_PCT_W + 6 * 2 + 8
         max_label = budget - overhead - STATS_UTIL_BAR_MIN_W
         max_label = max(STATS_UTIL_LABEL_MIN_W, max_label)
         return max(STATS_UTIL_LABEL_MIN_W,
@@ -11616,10 +11065,13 @@ class _StatsPanel(QWidget):
         w.setWordWrap(True)
         w.setMinimumWidth(0)
         parts = ["background:transparent;"]
-        if color:
+        if color in _STATS_TONES:
+            # The app's stylesheet has the color, so that it follows the theme.
+            w.setProperty("tone", color)
+        elif color:
             parts.insert(0, f"color:{color};")
         if bold:
-            parts.append("font-weight:bold;")
+            parts.append("font-weight:600;")
         if ui_fs:
             parts.append(f"font-size:{ui_fs};")
         w.setStyleSheet(" ".join(parts))
@@ -11630,11 +11082,10 @@ class _StatsPanel(QWidget):
         lead = ("Edit thresholds in" if configured
                 else "Configure deadline / CPU budget thresholds in")
         lbl = QLabel(
-            f'<span style="color:#888888;">{lead} </span>'
-            f'<a href="settings:display" style="color:#5B9BD5; text-decoration:none;">'
-            f'Settings \u2192 Display</a>'
-            f'<span style="color:#888888;"> (Analysis thresholds)</span>'
+            f'{lead} <a href="settings:display" style="text-decoration:none;">'
+            f'Settings \u2192 Display</a> (Analysis thresholds)'
         )
+        lbl.setProperty("tone", "dim")
         lbl.setTextFormat(Qt.TextFormat.RichText)
         lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         lbl.setOpenExternalLinks(False)
@@ -11649,23 +11100,20 @@ class _StatsPanel(QWidget):
     @staticmethod
     def _tick_mode_badge_style(is_dark: bool, is_tickless: bool, ui_fs: str) -> str:
         """TICK / TICKLESS badge colours (readable in dark and light themes)."""
-        if is_tickless:
-            fg, border = "#FFB74D", "#FFB74D"
-            bg = "#3A2E15" if is_dark else "#FFF4E5"
-        else:
-            fg, border = "#64B5F6", "#64B5F6"
-            bg = "#162336" if is_dark else "#E8F4FC"
+        tk = skin_tokens(is_dark)
+        ink = str(tk["warning" if is_tickless else "accent_ui"])
+        bg = wash(is_dark, ink)
         return (
-            f"font-weight:bold; font-size:{ui_fs}; color:{fg};"
-            f" border:1px solid {border}; background:{bg};"
-            f" border-radius:3px; padding:0 4px;"
+            f"font-weight:600; font-size:{ui_fs}; color:{readable_on(bg, ink, 4.5)};"
+            f" border:1px solid {wash_border(is_dark, ink)}; background:{bg};"
+            f" border-radius:{UI_RADIUS_MD}px; padding:4px 10px;"
         )
 
     def _tick_dist_btn_colors(self) -> Tuple[str, str, str, str, str]:
         """(fg, icon, border, bg, hover_bg) for Tick Distribution button."""
-        if self._is_dark:
-            return "#FFCC80", "#FFB74D", "#FFB74D", "#3A2E15", "#4A3820"
-        return "#BF360C", "#E65100", "#E65100", "#FFF4E5", "#FFE8CC"
+        tk = self._tk()
+        return (str(tk["fg"]), str(tk["icon_tint"]), str(tk["control_border"]),
+                str(tk["control"]), str(tk["hover"]))
 
     def _make_tick_dist_button(self, ui_fs: str) -> _IconTextButton:
         """Bar-chart button for tick-interval distribution (Trace Health)."""
@@ -11689,57 +11137,39 @@ class _StatsPanel(QWidget):
             toc_groups=STATS_TOC_GROUPS,
         )
 
+    def _util_row_h(self) -> int:
+        fm = QFontMetrics(_application_ui_font(self._ui_font_size))
+        return max(STATS_UTIL_ROW_H, fm.height() + 4)
+
     def _add_utilisation_row(self, blay: QVBoxLayout, ui_fs: str,
                              label: str, pct: float, *,
                              chunk_color: str, pct_color: str,
                              on_click=None, click_tip: str = "") -> None:
         """Add a core/task CPU bar row (progress bar + %), with hover highlight."""
         row = _StatsHoverRow(self._is_dark, on_click=on_click)
-        row.setFixedHeight(STATS_UTIL_ROW_H)
+        row.setFixedHeight(self._util_row_h())
         row.setMinimumWidth(0)
         row.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         hlay = QHBoxLayout(row)
-        hlay.setContentsMargins(0, 0, 0, 0)
+        hlay.setContentsMargins(4, 0, 4, 0)
         hlay.setSpacing(6)
         hlay.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
         name_lbl = _ElidedUtilLabel(label, column_width=self._util_label_col_w)
-        _fg = "#D4D4D4" if self._is_dark else "#1E1E1E"
-        _style = f"color:{_fg}; background:transparent;"
-        if ui_fs:
-            _style += f" font-size:{ui_fs};"
-        name_lbl.setStyleSheet(_style)
+        name_lbl.setStyleSheet(f"background:transparent; font-size:{ui_fs or self._ui_fs()};")
         if click_tip:
             name_lbl.setToolTip(click_tip)
         hlay.addWidget(name_lbl, 0)
 
-        pbar = QProgressBar()
-        pbar.setRange(0, 1000)
-        pbar.setValue(int(round(max(0.0, min(100.0, pct)) * 10.0)))
-        pbar.setTextVisible(False)
-        pbar.setFixedHeight(STATS_UTIL_BAR_H)
-        pbar.setMinimumWidth(0)
-        pbar.setMaximumWidth(16777215)
-        pbar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        pbar.setStyleSheet(f"""
-            QProgressBar {{
-                border: 1px solid #888888;
-                border-radius: 3px;
-                background: palette(alternateBase);
-                max-height: {STATS_UTIL_BAR_H}px;
-                min-height: {STATS_UTIL_BAR_H}px;
-            }}
-            QProgressBar::chunk {{
-                background-color: {chunk_color};
-                border-radius: 3px;
-            }}
-        """)
-        hlay.addWidget(pbar, 1)
-        row.track_widget(pbar)
+        bar = _UtilBar(pct, chunk_color, self._is_dark)
+        hlay.addWidget(bar, 1)
+        row.track_widget(bar)
 
         pct_lbl = self._lbl(f"{pct:.1f}%", color=pct_color, ui_fs=ui_fs)
-        pct_lbl.setFixedWidth(STATS_UTIL_PCT_W)
-        pct_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        pct_lbl.setWordWrap(False)
+        pct_lbl.setFixedWidth(max(STATS_UTIL_PCT_W, QFontMetrics(
+            _application_ui_font(self._ui_font_size)).horizontalAdvance("100.0%") + 2))
+        pct_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         hlay.addWidget(pct_lbl, 0)
         row.track_widget(name_lbl)
         row.track_widget(pct_lbl)
@@ -11767,16 +11197,20 @@ class _StatsPanel(QWidget):
         max_vis = (STATS_CORES_DEFAULT_VISIBLE_ROWS if section_id == "cores"
                    else STATS_MAX_VISIBLE_ROWS)
         vis = min(max(row_count, 1), max_vis)
-        scroll_h = (vis * STATS_UTIL_ROW_H
-                    + max(0, vis - 1) * STATS_UTIL_ROW_GAP + 2)
-        if section_id == "cores" and any(
-                isinstance(ch, _LoadBalanceGaugeWidget)
-                for ch in inner.findChildren(_LoadBalanceGaugeWidget)):
+        def rows_h(n: int) -> int:
+            return n * self._util_row_h() + max(0, n - 1) * STATS_UTIL_ROW_GAP + 2
+        scroll_h = rows_h(vis)
+        gauge = next(iter(inner.findChildren(_LoadBalanceGaugeWidget)), None)
+        if section_id == "cores" and gauge is not None:
             scroll_h += STATS_LB_GAUGE_H
         if section_id:
-            h = self._section_table_heights.get(section_id, scroll_h)
-            self._section_table_heights[section_id] = self._apply_table_display_height(
-                scroll, h, section_id=section_id)
+            h = self._section_table_heights.setdefault(section_id, scroll_h)
+            # No higher than its rows, unless it was made so.
+            if h == default_section_table_heights().get(section_id):
+                every = rows_h(row_count) + (
+                    0 if gauge is None else gauge.height_for(self._util_row_budget_width()) + 8)
+                h = min(h, every)
+            self._apply_table_display_height(scroll, h, section_id=section_id)
         else:
             scroll.setFixedHeight(scroll_h)
             scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -11794,6 +11228,7 @@ class _StatsPanel(QWidget):
                 self._section_table_heights[_sid] = self._apply_table_display_height(
                     _scroll, new_h, section_id=_sid)
             grip.height_changed.connect(_on_util_height)
+            blay.addSpacing(-blay.spacing())
             blay.addWidget(grip)
         QTimer.singleShot(0, filt.pin_inner_width)
         QTimer.singleShot(0, self.sync_util_layout)
@@ -11808,6 +11243,7 @@ class _StatsPanel(QWidget):
         """Update deadline/budget settings; rebuilds the stats panel if a trace is loaded."""
         changed = (self._cpu_budget_pct != cpu_budget_pct
                    or self._task_deadlines_ns != task_deadlines_ns)
+        self._findings_for = None
         self._cpu_budget_pct = float(cpu_budget_pct)
         self._task_deadlines_ns = dict(task_deadlines_ns)
         if changed and self._trace is not None:
@@ -11922,8 +11358,12 @@ class _StatsPanel(QWidget):
             self._rebuild_symptom_guide_panel()
         panel.setVisible(bool(open_))
         if btn is not None:
-            btn.setText(
-                "Where should I start?  ▴" if open_ else "Where should I start?  ▾")
+            btn.setChecked(bool(open_))
+            self._sync_guide_arrow()
+
+    def _sync_guide_arrow(self) -> None:
+        way = "up" if self._symptom_guide_open() else "down"
+        self._btn_stats_guide.setIcon(_glyph_icon(way, str(self._tk()["fg_dim"]), 16))
 
     def _toggle_symptom_guide_panel(self) -> None:
         self._set_symptom_guide_open(not self._symptom_guide_open())
@@ -12216,7 +11656,7 @@ class _StatsPanel(QWidget):
             base = trace.task_base_priority.get(mk, pts[0][2].base_pri)
             peak = max(ep.peak_pri for _, _, ep in pts)
             title = f"{name} — Priority Boost (base {base}→peak {peak}){scope}"
-            color = QColor("#F39C12")
+            color = QColor(self._ink("warn"))
             pts = [
                 (x, y, ep,
                  QColor("#E74C3C" if ep.inversion_suspect else "#F39C12"))
@@ -12431,17 +11871,12 @@ class _StatsPanel(QWidget):
 
     def _stats_tool_button_style(self) -> str:
         """Theme-aware QSS for Statistics panel tool buttons (Web ``stats-tool-btn``)."""
-        if self._is_dark:
-            fg, border, hover = "#D4D4D4", "#3C3C3C", "rgba(255,255,255,0.08)"
-        else:
-            fg, border, hover = "#1E1E1E", "#C8C8C8", "rgba(0,0,0,0.06)"
+        c = skin_tokens(self._is_dark)
         return (
-            "QPushButton {"
-            f" color: {fg}; background: transparent; border: 1px solid {border};"
-            " border-radius: 4px; padding: 4px 8px;"
-            "}"
-            f"QPushButton:hover:!disabled {{ background: {hover}; }}"
-            "QPushButton:disabled { color: #858585; }"
+            f"QPushButton {{ color: {c['text']}; background: {c['control']};"
+            f" border: 1px solid {c['control_border']}; border-radius: {UI_RADIUS_MD}px; padding: 4px 12px; }}"
+            f"QPushButton:hover:!disabled {{ background: {mix_hex(str(c['control']), str(c['text']), 0.08)}; }}"
+            f"QPushButton:disabled {{ color: {c['disabled']}; background: transparent; border-color: {c['sep']}; }}"
         )
 
     def _style_stats_tool_button(self, btn: QPushButton) -> None:
@@ -12723,12 +12158,12 @@ class _StatsPanel(QWidget):
 
     def _stats_sep_color(self) -> str:
         """Match web StatisticsPanel .stats-sep (var(--border))."""
-        return "#3C3C3C" if self._is_dark else "#DDDDDD"
+        return str(self._tk()["sep"])
 
     def _style_stats_sep(self, frame: QFrame) -> None:
         c = self._stats_sep_color()
         frame.setStyleSheet(
-            f"QFrame#stats_sep {{ background-color:{c}; border:none; "
+            f"QFrame {{ background-color:{c}; border:none; "
             f"min-height:1px; max-height:1px; }}"
         )
 
@@ -12742,21 +12177,34 @@ class _StatsPanel(QWidget):
         return f
 
     def _section_header_stylesheet(self) -> str:
-        """Softened section-header title (web StatsSectionHeader.vue restyle:
-        UI-weight 600, not bold; hover tints the label with the accent)."""
-        ui_fs = self._ui_fs()
-        accent = "#5B9BD5" if self._is_dark else "#2a6fb2"
         return (
-            "QLabel {"
-            f" padding:2px 0 2px 2px; border:none;"
-            f" background:transparent; font-weight:600; font-size:{ui_fs}; }}"
-            f"QLabel:hover {{ color:{accent}; }}"
+            "QLabel { padding:0 0 0 2px; border:none; background:transparent;"
+            f" font-weight:600; font-size:{self._ui_fs()}; }}"
         )
+
+    def _section_mark_pixmap(self, mark: str) -> "QPixmap":
+        """The dots that move a section, or the "i" that opens its reference."""
+        tk = self._tk()
+        if mark == "grip":
+            c = tk["tb_disabled"]
+            inner = "".join(f'<circle cx="{x}" cy="{y}" r="1" fill="{c}"/>'
+                            for x in (6.5, 9.5) for y in (5, 8, 11))
+        else:
+            c = tk["fg_dim"]
+            inner = (f'<circle cx="8" cy="8" r="6.5" fill="none" stroke="{c}" stroke-width="1.2"/>'
+                     f'<circle cx="8" cy="5.2" r="0.95" fill="{c}"/>'
+                     f'<path d="M8 7.4V11.2" stroke="{c}" stroke-width="1.4" stroke-linecap="round"/>')
+        return _screen_svg_pixmap(
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">{inner}</svg>', 16)
 
     def _restyle_section_headers(self) -> None:
         sheet = self._section_header_stylesheet()
         for hdr in self._section_headers.values():
             hdr.setStyleSheet(sheet)
+        for label, mark in self._section_marks:
+            label.setPixmap(self._section_mark_pixmap(mark))
+        for row in self._section_header_rows.values():
+            row.fit()
 
     def _section_chevron_pixmap(self, collapsed: bool) -> "QPixmap":
         """Chevron glyph for a section header, rasterised at the screen DPR so
@@ -12765,7 +12213,8 @@ class _StatsPanel(QWidget):
             dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
         except Exception:
             dpr = 1.0
-        return _stats_chevron_icon(collapsed, self._is_dark).pixmap(QSize(10, 10), dpr)
+        return _glyph_icon(
+            "right" if collapsed else "down", str(self._tk()["fg_dim"]), 16).pixmap(QSize(16, 16), dpr)
 
     def _update_section_header_icon(self, section_id: str) -> None:
         chev = self._section_chevrons.get(section_id)
@@ -12785,8 +12234,8 @@ class _StatsPanel(QWidget):
             return
         body = QWidget()
         blay = QVBoxLayout(body)
-        blay.setContentsMargins(0, 0, 0, 0)
-        blay.setSpacing(2)
+        blay.setContentsMargins(0, 0, 0, 6)
+        blay.setSpacing(8)
         help_text = STATS_SECTION_HELP.get(section_id)
         # Step 3: keep long help on the category badge tooltip only (see
         # ``_refresh_section_drag_chrome``), not as always-visible prose.
@@ -13011,21 +12460,19 @@ class _StatsPanel(QWidget):
         self._ilay.addWidget(sep)
         self._section_seps[section_id] = sep
         collapsed = self._section_collapsed.get(section_id, False)
-        row = QWidget()
-        row.setObjectName("stats_section_header_row")
+        row = _SectionHeadRow()
         row.setAcceptDrops(True)
         row_lay = QHBoxLayout(row)
-        row_lay.setContentsMargins(2, 2, 2, 2)
-        row_lay.setSpacing(2)
-        grip = QLabel("⠿")
+        row_lay.setContentsMargins(2, 7, 4, 7)
+        row_lay.setSpacing(3)
+        grip = QLabel()
         grip.setObjectName("stats_section_grip")
         grip.setFixedWidth(14)
         grip.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
         grip.setAlignment(Qt.AlignmentFlag.AlignCenter)
         grip.setToolTip("Drag to reorder this section")
-        grip.setStyleSheet(
-            f"color:#888888; font-size:{ui_fs}; padding:0; border:none;"
-            " background:transparent;")
+        grip.setPixmap(self._section_mark_pixmap("grip"))
+        self._section_marks.append((grip, "grip"))
         grip.setCursor(Qt.CursorShape.OpenHandCursor)
         # Chevron and title are layout-managed QLabels, never a flat QPushButton:
         # a styled push button on the macOS style re-inks its icon/text a few
@@ -13035,11 +12482,11 @@ class _StatsPanel(QWidget):
         # title always starts at the same x (see _relax_widget_tree skip list).
         chev = QLabel()
         chev.setObjectName("stats_section_chevron")
-        chev.setFixedWidth(14)
+        chev.setFixedWidth(16)
         chev.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
         chev.setAlignment(Qt.AlignmentFlag.AlignCenter)
         chev.setPixmap(self._section_chevron_pixmap(collapsed))
-        hdr = QLabel(title)
+        hdr = _ElidedLabel(title)
         hdr.setObjectName("stats_section_title")
         hdr.setCursor(Qt.CursorShape.PointingHandCursor)
         hdr.setAlignment(
@@ -13048,6 +12495,7 @@ class _StatsPanel(QWidget):
         hdr.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         hdr.setStyleSheet(self._section_header_stylesheet())
+        row.title = hdr
         click_filt = _StatsHeaderClickFilter(self, section_id)
         hdr.installEventFilter(click_filt)
         self._section_click_filters.append(click_filt)
@@ -13101,17 +12549,19 @@ class _StatsPanel(QWidget):
                 cat_badge, 0,
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self._section_category_badges[section_id] = cat_badge
+            row.badge = cat_badge
         help_text = (STATS_SECTION_HELP.get(section_id) or "").strip()
         if help_text:
-            help_icon = QLabel("ⓘ")
+            help_icon = QLabel()
+            help_icon.setAccessibleName("Open in Statistics Reference")
+            help_icon.setPixmap(self._section_mark_pixmap("info"))
+            self._section_marks.append((help_icon, "info"))
             help_icon.setObjectName("stats_section_help_icon")
             help_icon.setCursor(Qt.CursorShape.PointingHandCursor)
             help_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
             help_icon.setToolTip(
                 qt_wrap_tooltip(f"Open in Statistics Reference — {help_text}"))
-            help_icon.setStyleSheet(
-                f"color:#888888; font-size:{ui_fs}; padding:0 4px;"
-                " background:transparent;")
+            help_icon.setFixedWidth(20)
             help_filt = _StatsHelpIconClickFilter(self, section_id)
             help_icon.installEventFilter(help_filt)
             self._section_click_filters.append(help_filt)
@@ -13136,7 +12586,7 @@ class _StatsPanel(QWidget):
         for w in (row, grip, chev, hdr, pin, pin_slot):
             w.setAcceptDrops(True)
             w.installEventFilter(filt)
-        self._sync_pin_buttons()
+        self._sync_pin_buttons(section_id)
         if not collapsed:
             if (self._defer_heavy_sections
                     and section_id in STATS_HEAVY_SECTIONS):
@@ -13178,9 +12628,8 @@ class _StatsPanel(QWidget):
         is_src = section_id == self._dragging_sid
         is_dst = (section_id == self._drop_target_sid
                   and section_id != self._dragging_sid)
-        accent = "#7EC8E3" if self._is_dark else "#2A6FB2"
-        fill = ("rgba(126, 200, 227, 40)" if self._is_dark
-                else "rgba(42, 111, 178, 35)")
+        accent = str(self._tk()["accent_ui"])
+        fill = wash(self._is_dark, accent)
         for w in (row, body):
             if w is None:
                 continue
@@ -13195,7 +12644,7 @@ class _StatsPanel(QWidget):
                 row.setStyleSheet(
                     f"QWidget#stats_section_header_row {{"
                     f" border: 1px dashed {accent};"
-                    f" border-radius: 4px;"
+                    f" border-radius: {UI_RADIUS_MD}px;"
                     f" background-color: {fill};"
                     f" }}")
             else:
@@ -13205,7 +12654,7 @@ class _StatsPanel(QWidget):
                 body.setStyleSheet(
                     f"QWidget {{"
                     f" border: 1px dashed {accent};"
-                    f" border-radius: 4px;"
+                    f" border-radius: {UI_RADIUS_MD}px;"
                     f" background-color: {fill};"
                     f" }}")
             else:
@@ -13653,7 +13102,7 @@ class _StatsPanel(QWidget):
         lay.setSpacing(4)
 
         if not rows:
-            lay.addWidget(self._lbl(empty_hint, color="#888888", ui_fs=ui_fs))
+            lay.addWidget(self._lbl(empty_hint, color="dim", ui_fs=ui_fs))
             return host
 
         if migrations:
@@ -13730,7 +13179,7 @@ class _StatsPanel(QWidget):
         _p50_col = (cols - 3) if include_variability else None
         _p95_col = (cols - 2) if include_variability else (cols - 1)
         _p99_col = (cols - 1) if include_variability else None
-        _link_color = QBrush(QColor("#88AAFF"))
+        _link_color = QBrush(QColor(self._ink("link")))
         _hovered_row = [-1]
         _interactive = bool(
             on_row_click or on_min_click or on_max_click
@@ -13958,7 +13407,7 @@ class _StatsPanel(QWidget):
         if not migrations:
             _pct_note = _percentile_sample_note(row[2] for row in rows)
             if _pct_note:
-                lay.addWidget(self._lbl(_pct_note, color="#888888", ui_fs=ui_fs))
+                lay.addWidget(self._lbl(_pct_note, color="dim", ui_fs=ui_fs))
         return host
 
     def _build_ux_event_table(self, rows: List[dict], ui_fs: str,
@@ -13969,13 +13418,13 @@ class _StatsPanel(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(4)
         if not rows:
-            lay.addWidget(self._lbl(empty_hint, color="#888888", ui_fs=ui_fs))
+            lay.addWidget(self._lbl(empty_hint, color="dim", ui_fs=ui_fs))
             return host
         headers = ["Time", "Kind", "Task", "Duration", "Why"]
         table = self._make_plain_stats_table(headers, ui_fs)
         table.setRowCount(len(rows))
         _default_bg = QBrush(self._stats_table_colors()[0])
-        _link_color = QBrush(QColor("#88AAFF"))
+        _link_color = QBrush(QColor(self._ink("link")))
         scale = trace.time_scale
         kind_label = KIND_LABEL
         for r, ev in enumerate(rows):
@@ -14118,12 +13567,12 @@ class _StatsPanel(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(4)
         if not rows:
-            lay.addWidget(self._lbl(empty_hint, color="#888888", ui_fs=ui_fs))
+            lay.addWidget(self._lbl(empty_hint, color="dim", ui_fs=ui_fs))
             return host
         table = self._make_plain_stats_table(headers, ui_fs)
         table.setRowCount(len(rows))
         bg = QBrush(self._stats_table_colors()[0])
-        link = QBrush(QColor("#88AAFF"))
+        link = QBrush(QColor(self._ink("link")))
         tip = row_tip or (
             "Click to view distribution chart"
             if on_row is not None
@@ -14173,7 +13622,7 @@ class _StatsPanel(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(4)
         if not rows:
-            lay.addWidget(self._lbl(empty_hint, color="#888888", ui_fs=ui_fs))
+            lay.addWidget(self._lbl(empty_hint, color="dim", ui_fs=ui_fs))
             return host
         headers = [
             "Task", "N", "Expected", "Min", "Avg", "Max", "p95", "p99",
@@ -14183,7 +13632,7 @@ class _StatsPanel(QWidget):
         table.setRowCount(len(rows))
         scale = trace.time_scale
         bg = QBrush(self._stats_table_colors()[0])
-        link = QBrush(QColor("#88AAFF"))
+        link = QBrush(QColor(self._ink("link")))
         click_cols = {
             0: "p50_ev", 2: "p50_ev", 3: "min_ev", 4: "p50_ev",
             5: "max_ev", 6: "p95_ev", 7: "p99_ev", 10: "miss_ev",
@@ -14257,14 +13706,14 @@ class _StatsPanel(QWidget):
         cores = list(matrix.get("cores") or [])
         rows = list(matrix.get("rows") or [])
         if not rows or not cores:
-            lay.addWidget(self._lbl(empty_hint, color="#888888", ui_fs=ui_fs))
+            lay.addWidget(self._lbl(empty_hint, color="dim", ui_fs=ui_fs))
             return host
 
         action_row = QWidget()
         action_lay = QHBoxLayout(action_row)
         action_lay.setContentsMargins(0, 0, 0, 2)
         action_lay.setSpacing(6)
-        sel_lab = self._lbl("Select a cell for investigation actions", color="#888888", ui_fs=ui_fs)
+        sel_lab = self._lbl("Select a cell for investigation actions", color="dim", ui_fs=ui_fs)
         action_lay.addWidget(sel_lab, 1)
         btn_hl = QPushButton("Highlight Task")
         btn_ft = QPushButton("Filter Timeline")
@@ -14326,7 +13775,7 @@ class _StatsPanel(QWidget):
         table = self._make_plain_stats_table(headers, ui_fs)
         table.setRowCount(len(rows))
         bg = QBrush(self._stats_table_colors()[0])
-        link = QBrush(QColor("#88AAFF"))
+        link = QBrush(QColor(self._ink("link")))
         for r, row in enumerate(rows):
             task_item = self._stats_sort_item(
                 str(row.get("task") or ""), str(row.get("task") or "").lower(), bg)
@@ -14397,13 +13846,13 @@ class _StatsPanel(QWidget):
         tasks = list(matrix.get("tasks") or [])
         cells = matrix.get("cells") or {}
         if not tasks:
-            lay.addWidget(self._lbl(empty_hint, color="#888888", ui_fs=ui_fs))
+            lay.addWidget(self._lbl(empty_hint, color="dim", ui_fs=ui_fs))
             return host
         headers = ["Waiter \\ Owner"] + [t.get("task") or t.get("mk") for t in tasks]
         table = self._make_plain_stats_table(headers, ui_fs)
         table.setRowCount(len(tasks))
         bg = QBrush(self._stats_table_colors()[0])
-        link = QBrush(QColor("#88AAFF"))
+        link = QBrush(QColor(self._ink("link")))
         for r, waiter in enumerate(tasks):
             w_item = self._stats_sort_item(
                 str(waiter.get("task") or waiter.get("mk") or ""),
@@ -14448,14 +13897,14 @@ class _StatsPanel(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(4)
         if not rows:
-            lay.addWidget(self._lbl(empty_hint, color="#888888", ui_fs=ui_fs))
+            lay.addWidget(self._lbl(empty_hint, color="dim", ui_fs=ui_fs))
             return host
         headers = ["Task", "Score", "Exec", "Block", "Period", "Mig", "Deadline", "CPU"]
         band_keys = ["execution", "blocking", "period", "migration", "deadline", "cpu"]
         table = self._make_plain_stats_table(headers, ui_fs)
         table.setRowCount(len(rows))
         bg = QBrush(self._stats_table_colors()[0])
-        colors = {"ok": "#3cb371", "warn": "#e0a020", "fail": "#e07070"}
+        colors = {"ok": self._ink("ok"), "warn": self._ink("warn"), "fail": self._ink("err")}
         for r, row in enumerate(rows):
             score = int(row.get("score") or 0)
             vals = [str(row.get("task") or ""), str(score)]
@@ -14475,7 +13924,7 @@ class _StatsPanel(QWidget):
                     tone = "ok" if score >= 80 else "warn" if score >= 60 else "fail"
                     item.setForeground(QBrush(QColor(colors[tone])))
                 elif c >= 2:
-                    item.setForeground(QBrush(QColor(colors.get(bands.get(band_keys[c - 2], "ok"), "#888"))))
+                    item.setForeground(QBrush(QColor(colors.get(bands.get(band_keys[c - 2], "ok"), self._ink("dim")))))
                     item.setTextAlignment(
                         Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter)
                     item.setToolTip(
@@ -14594,7 +14043,7 @@ class _StatsPanel(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(4)
         if not rows:
-            lay.addWidget(self._lbl(empty_hint, color="#888888", ui_fs=ui_fs))
+            lay.addWidget(self._lbl(empty_hint, color="dim", ui_fs=ui_fs))
             return host
 
         headers = ["Victim", "Preemptor", "Count", "Total", "Avg", "Max"]
@@ -14716,12 +14165,28 @@ class _StatsPanel(QWidget):
             findings, spike_rows, ratio_threshold=_WF_WCET_MAX_AVG_RATIO)
         return enrich_findings_with_ids(findings)
 
+    # The trace, its scope and their findings. Here, as the command line makes
+    # a panel without __init__.
+    _findings_for: Optional[tuple] = None
+
     def build_analysis_findings(self) -> Tuple[List[dict], str]:
-        """Return (findings, scope_title) for the toolbar Analysis dialog."""
+        """Return (findings, scope_title) for the toolbar Analysis dialog.
+
+        Remembered for a scope: the AI page asks many times for the same ones."""
         trace = self._trace
         if trace is None:
             return [], ""
         rng = self._stats_range()
+        key = (rng, self._cpu_budget_pct, tuple(sorted(self._task_deadlines_ns.items())),
+               len(trace.segments), len(trace.sti_events), len(trace.sync_issues))
+        if self._findings_for is None or self._findings_for[0] is not trace \
+                or self._findings_for[1] != key:
+            self._findings_for = (trace, key, self._analysis_findings(trace, rng))
+        findings, scope_title = self._findings_for[2]
+        return deepcopy(findings), scope_title
+
+    def _analysis_findings(self, trace: "BtfTrace",
+                           rng: Optional[Tuple[int, int, int]]) -> Tuple[List[dict], str]:
         lo = hi = None
         if rng is not None:
             lo, hi, _n_cur = rng
@@ -15993,6 +15458,10 @@ class _StatsPanel(QWidget):
         performance_overview_html = _performance_overview_html(
             core_rows, cc_rows_html, task_rows, scope_title,
         )
+        # No backslash inside the braces of an f-string: Python before 3.12.
+        preempt_body = "".join(
+            f"<tr><td>{_esc(r[1])}</td><td>{_esc(r[2])}</td><td>{r[3]}</td><td>{_esc(r[4])}</td><td>{_esc(r[5])}</td><td>{_esc(r[6])}</td></tr>"
+            for r in preempt_rows) or '<tr><td colspan="6" class="empty">No preemption events found</td></tr>'
         body = f"""
         {verdict_html}
         {html_diagnostic_kpi_grid(kpis)}
@@ -16035,9 +15504,7 @@ class _StatsPanel(QWidget):
     {jitter_html}
     <section class=\"report-card\"><h2>Preemption Chain Analysis{_esc(scope_title)}</h2>
     <table><thead><tr><th>Victim</th><th>Preemptor</th><th>Count</th><th>Total</th><th>Avg</th><th>Max</th></tr></thead>
-    <tbody>{"".join(
-        f"<tr><td>{_esc(r[1])}</td><td>{_esc(r[2])}</td><td>{r[3]}</td><td>{_esc(r[4])}</td><td>{_esc(r[5])}</td><td>{_esc(r[6])}</td></tr>"
-        for r in preempt_rows) or "<tr><td colspan=\"6\" class=\"empty\">No preemption events found</td></tr>"}</tbody></table></section>
+    <tbody>{preempt_body}</tbody></table></section>
     {preempt_matrix_html}
     {priority_html}
     {sync_html}
@@ -17222,11 +16689,7 @@ class _StatsPanel(QWidget):
         defer_heavy = trace_needs_deferred_stats_load(trace)
         self._btn_export_html.setEnabled(True)
         self._export_anon_cb.setEnabled(True)
-        if self._preserve_scroll and hasattr(self, "_scroll") and self._scroll is not None:
-            try:
-                self._saved_scroll_y = int(self._scroll.verticalScrollBar().value())
-            except RuntimeError:
-                self._saved_scroll_y = 0
+        self._keep_scroll_y()
         self._clear()
         self._defer_heavy_sections = defer_heavy
         # Do not rewrite collapse flags here. Defaults already start most
@@ -17264,40 +16727,30 @@ class _StatsPanel(QWidget):
         _core_rows = self._core_util_rows(trace, lo, hi) if trace.core_names else []
         _task_rows = self._task_cpu_rows(trace, lo=lo, hi=hi)
         _util_labels = (
-            [f"  {core}:" for core, _ in _core_rows]
-            + [f"  {disp}" for _, disp, _ in _task_rows]
+            [core for core, _ in _core_rows]
+            + [disp for _, disp, _ in _task_rows]
         )
         self._util_label_col_natural = self._compute_util_label_col_width(_util_labels)
 
-        # -- Summary (dense 3 lines; demo target: status, not Core Utilization) ---
-        summary = QWidget()
-        summary.setObjectName("stats_summary")
-        sum_lay = QVBoxLayout(summary)
-        sum_lay.setContentsMargins(0, 0, 0, 0)
-        sum_lay.setSpacing(1)
-
-        def _sum_line(text: str) -> QLabel:
-            # Wraps at larger fonts, or its end is cut off.
-            return self._lbl(text, color="#888888", ui_fs=_fs)
-
-        sum_lay.addWidget(_sum_line(
-            f"Span: {span_str}{scope} | Tasks: {task_count:,}"))
-        sum_lay.addWidget(_sum_line(
-            f"Segments: {seg_count:,} | STI events: {sti_count:,}"))
-
+        # -- Summary (demo target: status, not Core Utilization) --------------
+        items = [
+            ("Span", span_str, ""), ("Tasks", f"{task_count:,}", ""),
+            ("Segments", f"{seg_count:,}", ""), ("STI events", f"{sti_count:,}", ""),
+        ]
         ctx_count, core_gaps = _scheduling_stats(trace, lo, hi)
         if ctx_count > 0:
-            sum_lay.addWidget(self._sep())
-            sched_parts = [f"Context switches: {ctx_count:,}{scope}"]
+            items.append(("Switches", f"{ctx_count:,}", "Context switches"))
             if core_gaps:
                 gap_avg = int(round(sum(core_gaps) / len(core_gaps)))
-                sched_parts.append(
-                    f"Core gap avg: {_format_time(gap_avg, trace.time_scale)}")
-                sched_parts.append(
-                    f"max: {_format_time(max(core_gaps), trace.time_scale)}")
-            sum_lay.addWidget(_sum_line(" | ".join(sched_parts)))
+                items.append((
+                    "Core gap",
+                    _with_one_unit(_format_time(gap_avg, trace.time_scale, decimals=1),
+                                   _format_time(max(core_gaps), trace.time_scale, decimals=1)),
+                    "Gap between two tasks on a core: average / maximum"))
+        summary = _StatsSummaryCard(items, self._ui_font_size)
         self._stats_summary = summary
         self._ilay.addWidget(summary)
+        self._ilay.addSpacing(8)
 
         # -- Core Utilization (excl. IDLE) ---------------------------------
         if trace.core_names:
@@ -17313,11 +16766,12 @@ class _StatsPanel(QWidget):
                     _pcts = [p for _, p in _core_rows]
                     _lb = _load_balance_metrics(_pcts)
                     if _lb is not None:
-                        ilay.addWidget(_LoadBalanceGaugeWidget(_lb))
+                        ilay.addWidget(_LoadBalanceGaugeWidget(_lb, self._is_dark))
+                        ilay.addSpacing(6)
                 for core, pct in _core_rows:
                     self._add_utilisation_row(
-                        ilay, _fs, f"  {core}:", pct,
-                        chunk_color="#5FCF6F", pct_color="#77BB77",
+                        ilay, _fs, core, pct,
+                        chunk_color="#5FCF6F", pct_color="ok",
                     )
                 ilay.addStretch(1)
                 self._wrap_util_rows_scroll(blay, inner, len(_core_rows), "cores")
@@ -17333,7 +16787,7 @@ class _StatsPanel(QWidget):
             def _populate_core_breakdown(blay: QVBoxLayout) -> None:
                 _bd_rows = _core_time_breakdown(trace, lo, hi)
                 if not _bd_rows:
-                    blay.addWidget(self._lbl("No core segments", color="#888888", ui_fs=_fs))
+                    blay.addWidget(self._lbl("No core segments", color="dim", ui_fs=_fs))
                     return
                 headers = ["Core", "Active %", "Idle %", "Tick %", "Gap %"]
                 tbl = QTableWidget(len(_bd_rows), len(headers))
@@ -17368,7 +16822,7 @@ class _StatsPanel(QWidget):
                         item.setBackground(_item_bg)
                         if c == 0:
                             item.setData(Qt.ItemDataRole.UserRole, core)
-                            item.setForeground(QBrush(QColor("#88AAFF")))
+                            item.setForeground(QBrush(QColor(self._ink("link"))))
                             item.setToolTip(f"Click to show \u2018{core}\u2019 in Core View")
                         tbl.setItem(r, c, item)
                 _enable_stats_sorting(tbl)
@@ -17398,7 +16852,7 @@ class _StatsPanel(QWidget):
                 _cc_rows = _concurrent_core_active_rows(trace, lo, hi)
                 if not _cc_rows:
                     blay.addWidget(self._lbl(
-                        "No active core intervals", color="#888888", ui_fs=_fs))
+                        "No active core intervals", color="dim", ui_fs=_fs))
                     return
                 headers = ["Active Cores", "Duration", "% of Span"]
                 tbl = QTableWidget(len(_cc_rows), len(headers))
@@ -17545,7 +16999,7 @@ class _StatsPanel(QWidget):
                 _sw_rows = _switch_overhead_rows(trace, lo, hi)
                 if not _sw_rows:
                     blay.addWidget(self._lbl(
-                        "No context switches", color="#888888", ui_fs=_fs))
+                        "No context switches", color="dim", ui_fs=_fs))
                     return
                 headers = ["Core", "Switches", "Min", "Avg", "Max",
                            "Total Overhead", "% of Core"]
@@ -17615,7 +17069,7 @@ class _StatsPanel(QWidget):
                     "Longest all-cores-idle window: "
                     f"{_format_time(_all_span, scale)} at "
                     f"{_format_time(_all_start, scale)}",
-                    color="#888888", ui_fs=_fs))
+                    color="dim", ui_fs=_fs))
             blay.addWidget(self._build_click_rows_table(
                 _rows,
                 ["Core", "Idle total", "Longest", "Frags", "p95"],
@@ -17648,7 +17102,7 @@ class _StatsPanel(QWidget):
         # -- Top tasks by CPU time (excl. IDLE, top 10) -------------------
         def _populate_tasks(blay: QVBoxLayout) -> None:
             if not _task_rows:
-                blay.addWidget(self._lbl("No user tasks found", color="#888888", ui_fs=_fs))
+                blay.addWidget(self._lbl("No user tasks found", color="dim", ui_fs=_fs))
                 return
             inner = QWidget()
             ilay = QVBoxLayout(inner)
@@ -17657,7 +17111,7 @@ class _StatsPanel(QWidget):
             for mk, disp, pct in _task_rows:
                 self._add_utilisation_row(
                     ilay, _fs, f"  {disp}", pct,
-                    chunk_color="#5B9BD5", pct_color="#6AAADD",
+                    chunk_color="#5B9BD5", pct_color="link",
                     on_click=lambda key=mk: self.task_clicked.emit(key),
                     click_tip=f"Click to highlight \u2018{disp}\u2019 in the timeline",
                 )
@@ -17675,9 +17129,9 @@ class _StatsPanel(QWidget):
         def _populate_health(blay: QVBoxLayout) -> None:
             _tick = _tick_health_report(trace, lo, hi)
             if _tick["tick_count"] == 0:
-                blay.addWidget(self._lbl("No STI TICK events", color="#888888", ui_fs=_fs))
+                blay.addWidget(self._lbl("No STI TICK events", color="dim", ui_fs=_fs))
                 return
-            colors = {"good": "#5FCF6F", "warning": "#E8C84A", "critical": "#E85D5D"}
+            colors = {"good": "ok", "warning": "warn", "critical": "err"}
 
             # --- health summary (full width; wraps in narrow stats dock) ---
             cv_pct = _tick["tick_cv"] * 100.0
@@ -17686,7 +17140,7 @@ class _StatsPanel(QWidget):
                 f"{_tick['health'].upper()}  ·  {_tick['tick_count']:,} ticks  ·  "
                 f"avg {_format_time(_tick['avg_period'], trace.time_scale)}  ·  "
                 f"max gap {_format_time(_tick['max_gap'], trace.time_scale)}",
-                color=colors.get(_tick["health"], "#888888"),
+                color=colors.get(_tick["health"], "dim"),
                 ui_fs=_fs,
             )
             health_lbl.setWordWrap(True)
@@ -17718,7 +17172,7 @@ class _StatsPanel(QWidget):
             if _tick["is_tickless"]:
                 hint_lbl = self._lbl(
                     "Tickless mode: tick intervals vary.",
-                    color="#888888", ui_fs=_fs)
+                    color="dim", ui_fs=_fs)
                 hint_lbl.setWordWrap(True)
                 blay.addWidget(hint_lbl)
 
@@ -17726,7 +17180,7 @@ class _StatsPanel(QWidget):
                 blay.addWidget(self._lbl(
                     f"{len(_tick['large_gaps'])} large gap(s) · "
                     f"~{_tick['missed_estimate']} missed ticks",
-                    color="#888888", ui_fs=_fs))
+                    color="dim", ui_fs=_fs))
                 table = QTableWidget(len(_tick["large_gaps"]), 4)
                 table.setHorizontalHeaderLabels(["Start", "End", "Gap", "Missed"])
                 table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -17808,7 +17262,7 @@ class _StatsPanel(QWidget):
                 hint = str(summary.get("thrash_hint") or "").strip()
                 if hint:
                     bits.append(hint)
-                lab = self._lbl(" · ".join(bits), color="#9a9a9a", ui_fs=_fs)
+                lab = self._lbl(" · ".join(bits), color="dim", ui_fs=_fs)
                 lab.setWordWrap(True)
                 strip_lay.addWidget(lab, 1)
                 if top.get("mk"):
@@ -17839,7 +17293,7 @@ class _StatsPanel(QWidget):
                 on_row_click=_on_mig_row))
             _mig_note = _migration_gap_baseline_note(trace, lo, hi)
             if _mig_note:
-                blay.addWidget(self._lbl(_mig_note, color="#888888", ui_fs=_fs))
+                blay.addWidget(self._lbl(_mig_note, color="dim", ui_fs=_fs))
 
         self._add_collapsible_section(
             "migrations",
@@ -17852,7 +17306,7 @@ class _StatsPanel(QWidget):
         def _populate_core_pairs(blay: QVBoxLayout) -> None:
             _pair_rows = _core_pair_rows(trace, lo, hi)
             if not _pair_rows:
-                blay.addWidget(self._lbl("No migrations in scope", color="#888888", ui_fs=_fs))
+                blay.addWidget(self._lbl("No migrations in scope", color="dim", ui_fs=_fs))
                 return
             ts = trace.time_scale
             detail = QWidget()
@@ -17861,7 +17315,7 @@ class _StatsPanel(QWidget):
             detail_lay.setSpacing(6)
             sel_lab = self._lbl(
                 "Select a core pair for investigation actions",
-                color="#888888", ui_fs=_fs)
+                color="dim", ui_fs=_fs)
             detail_lay.addWidget(sel_lab, 1)
             btn_events = QPushButton("Show Events")
             btn_filter = QPushButton("Filter Timeline")
@@ -18149,7 +17603,7 @@ class _StatsPanel(QWidget):
             _res = _resolution_note(
                 trace, _all_timing_samples(trace, "exec", lo, hi), lo, hi)
             if _res:
-                blay.addWidget(self._lbl(_res, color="#888888", ui_fs=_fs))
+                blay.addWidget(self._lbl(_res, color="dim", ui_fs=_fs))
 
         self._add_collapsible_section(
             "exec",
@@ -18186,7 +17640,7 @@ class _StatsPanel(QWidget):
             _res = _resolution_note(
                 trace, _all_timing_samples(trace, "block", lo, hi), lo, hi)
             if _res:
-                blay.addWidget(self._lbl(_res, color="#888888", ui_fs=_fs))
+                blay.addWidget(self._lbl(_res, color="dim", ui_fs=_fs))
 
         self._add_collapsible_section(
             "block",
@@ -18241,7 +17695,7 @@ class _StatsPanel(QWidget):
             ))
             _disp_note = _dispatch_source_note(trace, _dispatch_latency_by_mk(trace, lo, hi))
             if _disp_note:
-                blay.addWidget(self._lbl(_disp_note, color="#888888", ui_fs=_fs))
+                blay.addWidget(self._lbl(_disp_note, color="dim", ui_fs=_fs))
 
         self._add_collapsible_section(
             "dispatch",
@@ -18264,10 +17718,10 @@ class _StatsPanel(QWidget):
                             "No interrupt_latency STI samples in this trace"
                         ),
                     ),
-                    color="#888888", ui_fs=_fs))
+                    color="dim", ui_fs=_fs))
                 if rejected_note:
                     blay.addWidget(self._lbl(
-                        rejected_note, color="#D97706", ui_fs=_fs))
+                        rejected_note, color="warn", ui_fs=_fs))
                 return
             headers = [
                 "Core", "IRQ", "Count", "Min", "Avg", "p50", "p95", "p99",
@@ -18331,10 +17785,10 @@ class _StatsPanel(QWidget):
                 "Duration is ticks × 1e9 / Hz from the STI note. "
                 "Jitter is Max − Min. Scope uses the trace-write marker time. "
                 "Click a row to open the histogram.",
-                color="#888888", ui_fs=_fs))
+                color="dim", ui_fs=_fs))
             if rejected_note:
                 blay.addWidget(self._lbl(
-                    rejected_note, color="#D97706", ui_fs=_fs))
+                    rejected_note, color="warn", ui_fs=_fs))
 
         self._add_collapsible_section(
             "irq_latency",
@@ -18594,11 +18048,11 @@ class _StatsPanel(QWidget):
                 for lab, mk in names:
                     task_box.addItem(lab, mk)
             summary = self._lbl("Select a task to see n / p50 / p99 / sparkline.",
-                                color="#888888", ui_fs=_fs)
+                                color="dim", ui_fs=_fs)
             summary.setTextInteractionFlags(
                 Qt.TextInteractionFlag.TextSelectableByMouse)
             hist = _HistogramWidget(
-                [], trace.time_scale, QColor("#5B9BD5"), self._is_dark,
+                [], trace.time_scale, QColor(str(self._tk()["accent"])), self._is_dark,
                 value_as_time=True, show_variability=True)
             # Fixed height — Expanding steals space from Metric/Task and the
             # Open histogram / Query with AI… row when the stats dock is short.
@@ -18736,7 +18190,7 @@ class _StatsPanel(QWidget):
             if _preempt_truncated:
                 blay.addWidget(self._lbl(
                     f"Showing top {PREEMPTION_CHAIN_MAX_ROWS:,} pairs by total preemption time.",
-                    color="#888888", ui_fs=_fs))
+                    color="dim", ui_fs=_fs))
             blay.addWidget(self._build_preemption_table(
                 _preempt_rows, _fs, empty_preempt,
                 on_row_click=lambda mk, preemptor: self._open_plot(
@@ -18787,7 +18241,7 @@ class _StatsPanel(QWidget):
                 table = self._make_plain_stats_table(headers, _fs)
                 table.setRowCount(len(tasks))
                 bg = QBrush(self._stats_table_colors()[0])
-                link = QBrush(QColor("#88AAFF"))
+                link = QBrush(QColor(self._ink("link")))
                 for r, victim in enumerate(tasks):
                     item = self._stats_sort_item(
                         str(victim.get("task") or ""),
@@ -18843,7 +18297,7 @@ class _StatsPanel(QWidget):
                 play = QVBoxLayout(host)
                 play.setContentsMargins(0, 0, 0, 0)
                 if not _priority_rows:
-                    play.addWidget(self._lbl(empty_priority, color="#888888", ui_fs=_fs))
+                    play.addWidget(self._lbl(empty_priority, color="dim", ui_fs=_fs))
                 else:
                     headers = ["Task", "Base", "Peak", "Boosts", "Boosted",
                                "Invert (worst)", "Invert (total)", "Pattern"]
@@ -18861,7 +18315,7 @@ class _StatsPanel(QWidget):
                     table.horizontalHeader().setSortIndicatorShown(True)
                     self._apply_stats_table_theme(table, _fs)
                     _item_bg = QBrush(self._stats_table_colors()[0])
-                    _link_color = QBrush(QColor("#88AAFF"))
+                    _link_color = QBrush(QColor(self._ink("link")))
                     _boosts_col = 3
                     _priority_align = [
                         Qt.AlignmentFlag.AlignLeft, Qt.AlignmentFlag.AlignRight,
@@ -18895,7 +18349,7 @@ class _StatsPanel(QWidget):
                                     f"Click to view boost duration "
                                     f"distribution for {label}")
                             if ci == 7 and "L/M/H" in pattern:
-                                item.setForeground(QBrush(QColor("#E74C3C")))
+                                item.setForeground(QBrush(QColor(self._ink("err"))))
                             table.setItem(ri, ci, item)
                     _enable_stats_sorting(table)
 
@@ -18917,7 +18371,7 @@ class _StatsPanel(QWidget):
                     self._wrap_table_with_resizer(play, table, "priority")
                     _pri_note = _priority_holder_note(trace, lo, hi)
                     if _pri_note:
-                        play.addWidget(self._lbl(_pri_note, color="#888888", ui_fs=_fs))
+                        play.addWidget(self._lbl(_pri_note, color="dim", ui_fs=_fs))
                 blay.addWidget(host)
 
             self._add_collapsible_section(
@@ -18942,7 +18396,7 @@ class _StatsPanel(QWidget):
                 play = QVBoxLayout(host)
                 play.setContentsMargins(0, 0, 0, 0)
                 if not _sync_rows:
-                    play.addWidget(self._lbl(empty_sync, color="#888888", ui_fs=_fs))
+                    play.addWidget(self._lbl(empty_sync, color="dim", ui_fs=_fs))
                 else:
                     headers = ["Object", "Kind", "Holds", "Issues", "Bounces",
                                "Bounce %", "Avg hold", "p95 hold", "p99 hold",
@@ -18998,11 +18452,11 @@ class _StatsPanel(QWidget):
                             if ci == 0:
                                 item.setData(Qt.ItemDataRole.UserRole, _key)
                             if ci == 4 and bounces > 0:
-                                item.setForeground(QBrush(QColor("#F39C12")))
+                                item.setForeground(QBrush(QColor(self._ink("warn"))))
                             if ci == 5 and holds and bpct >= _WF_PAIR_BOUNCE_PCT:
-                                item.setForeground(QBrush(QColor("#F39C12")))
+                                item.setForeground(QBrush(QColor(self._ink("warn"))))
                             if ci == 11 and status != "ok":
-                                color = "#E74C3C" if status == "error" else "#F39C12"
+                                color = self._ink("err" if status == "error" else "warn")
                                 item.setForeground(QBrush(QColor(color)))
                             table.setItem(ri, ci, item)
                     _enable_stats_sorting(table)
@@ -19021,12 +18475,12 @@ class _StatsPanel(QWidget):
                         it = table.item(r, 0)
                         if it is not None:
                             it.setToolTip("Click to view hold-duration distribution chart")
-                            it.setForeground(QBrush(QColor("#88AAFF")))
+                            it.setForeground(QBrush(QColor(self._ink("link"))))
                     self._wire_stats_table_row_hover(table)
                     self._wrap_table_with_resizer(play, table, "sync")
                     _sync_note = _sync_exclusion_note(_sync_rows)
                     if _sync_note:
-                        play.addWidget(self._lbl(_sync_note, color="#888888", ui_fs=_fs))
+                        play.addWidget(self._lbl(_sync_note, color="dim", ui_fs=_fs))
                     _issues_display, _issues_cap_note = cap_stats_table_rows(
                         _sync_issues_scoped)
                     if _issues_display:
@@ -19102,9 +18556,9 @@ class _StatsPanel(QWidget):
                                 if ci == 3:
                                     sev = iss.get("severity", "")
                                     if sev == "error":
-                                        item.setForeground(QBrush(QColor("#E74C3C")))
+                                        item.setForeground(QBrush(QColor(self._ink("err"))))
                                     elif sev == "warning":
-                                        item.setForeground(QBrush(QColor("#F39C12")))
+                                        item.setForeground(QBrush(QColor(self._ink("warn"))))
                                 itable.setItem(ri, ci, item)
                         _enable_stats_sorting(itable)
                         self._wrap_table_with_resizer(play, itable, "sync_issues")
@@ -19125,7 +18579,7 @@ class _StatsPanel(QWidget):
             def _populate_queue(blay: QVBoxLayout) -> None:
                 _queue_rows = _sync_object_stats_rows(trace, lo, hi, kind_filter="queue")
                 if not _queue_rows:
-                    blay.addWidget(self._lbl(empty_queue, color="#888888", ui_fs=_fs))
+                    blay.addWidget(self._lbl(empty_queue, color="dim", ui_fs=_fs))
                     return
                 headers = ["Object", "Kind", "Holds", "Issues", "Bounces",
                            "Bounce %", "Avg hold", "p95 hold", "p99 hold",
@@ -19180,14 +18634,14 @@ class _StatsPanel(QWidget):
                         item.setTextAlignment(_queue_align[ci] | Qt.AlignmentFlag.AlignVCenter)
                         if ci == 0:
                             item.setData(Qt.ItemDataRole.UserRole, _key)
-                            item.setForeground(QBrush(QColor("#88AAFF")))
+                            item.setForeground(QBrush(QColor(self._ink("link"))))
                             item.setToolTip("Click to view hold-duration distribution chart")
                         if ci == 4 and bounces > 0:
-                            item.setForeground(QBrush(QColor("#F39C12")))
+                            item.setForeground(QBrush(QColor(self._ink("warn"))))
                         if ci == 5 and holds and bpct >= _WF_PAIR_BOUNCE_PCT:
-                            item.setForeground(QBrush(QColor("#F39C12")))
+                            item.setForeground(QBrush(QColor(self._ink("warn"))))
                         if ci == 11 and status != "ok":
-                            color = "#E74C3C" if status == "error" else "#F39C12"
+                            color = self._ink("err" if status == "error" else "warn")
                             item.setForeground(QBrush(QColor(color)))
                         table.setItem(ri, ci, item)
                 _enable_stats_sorting(table)
@@ -19204,7 +18658,7 @@ class _StatsPanel(QWidget):
                 self._wire_stats_table_click_cursor(table)
                 self._wire_stats_table_row_hover(table)
                 self._wrap_table_with_resizer(blay, table, "queue")
-                blay.addWidget(self._lbl(_QUEUE_PAIRING_NOTE, color="#888888", ui_fs=_fs))
+                blay.addWidget(self._lbl(_QUEUE_PAIRING_NOTE, color="dim", ui_fs=_fs))
 
             self._add_collapsible_section(
                 "queue",
@@ -19327,7 +18781,7 @@ class _StatsPanel(QWidget):
                 blay.addWidget(self._lbl(
                     "Top blocking contributors across mutex waits, preemption "
                     "overlap, and leftover idle gaps.",
-                    color="#888888", ui_fs=_fs))
+                    color="dim", ui_fs=_fs))
                 blay.addWidget(self._build_click_rows_table(
                     blockers,
                     ["Task", "Mutex", "Preempt", "Idle", "Total"],
@@ -19366,7 +18820,7 @@ class _StatsPanel(QWidget):
         def _populate_lifecycle(blay: QVBoxLayout) -> None:
             lc_rows = _task_lifecycle_rows(trace, lo, hi)
             if not lc_rows:
-                blay.addWidget(self._lbl(empty_lifecycle, color="#888888", ui_fs=_fs))
+                blay.addWidget(self._lbl(empty_lifecycle, color="dim", ui_fs=_fs))
                 return
             ts = trace.time_scale
             headers = ["Task", "Created", "Deleted", "Susp/Res", "Alive", "Events", "Runs"]
@@ -19427,7 +18881,7 @@ class _StatsPanel(QWidget):
             self._wrap_table_with_resizer(blay, table, "lifecycle")
             _susp_note = _suspended_duration_note(trace, lo, hi)
             if _susp_note:
-                blay.addWidget(self._lbl(_susp_note, color="#888888", ui_fs=_fs))
+                blay.addWidget(self._lbl(_susp_note, color="dim", ui_fs=_fs))
 
         self._add_collapsible_section(
             "lifecycle",
@@ -19442,7 +18896,7 @@ class _StatsPanel(QWidget):
                 trace, lo, hi, include_merge_key=True)
             if not _aff_rows:
                 blay.addWidget(self._lbl(
-                    "No affinity_set events found", color="#888888", ui_fs=_fs))
+                    "No affinity_set events found", color="dim", ui_fs=_fs))
                 return
             headers = ["Task", "Mask", "Observed Cores", "Violations"]
             tbl = QTableWidget(len(_aff_rows), len(headers))
@@ -19468,7 +18922,7 @@ class _StatsPanel(QWidget):
                         (Qt.AlignmentFlag.AlignRight if c == 3 else Qt.AlignmentFlag.AlignLeft)
                         | Qt.AlignmentFlag.AlignVCenter)
                     if viol_str != "\u2014" and c == 3:
-                        item.setForeground(QColor("#E85D5D"))
+                        item.setForeground(QColor(self._ink("err")))
                     if c == 0:
                         item.setData(Qt.ItemDataRole.UserRole, mk)
                         item.setToolTip(
@@ -19491,7 +18945,7 @@ class _StatsPanel(QWidget):
             self._wrap_table_with_resizer(blay, tbl, "affinity")
             _aff_note = _affinity_change_note(trace, lo, hi)
             if _aff_note:
-                blay.addWidget(self._lbl(_aff_note, color="#888888", ui_fs=_fs))
+                blay.addWidget(self._lbl(_aff_note, color="dim", ui_fs=_fs))
 
         self._add_collapsible_section(
             "affinity",
@@ -19526,13 +18980,13 @@ class _StatsPanel(QWidget):
             scale = trace.time_scale
             if not bins:
                 blay.addWidget(self._lbl(
-                    "No on-CPU slices in this scope", color="#888888", ui_fs=_fs))
+                    "No on-CPU slices in this scope", color="dim", ui_fs=_fs))
                 return
             headers = ["Time"] + cores
             table = self._make_plain_stats_table(headers, _fs)
             table.setRowCount(len(bins))
             bg = QBrush(self._stats_table_colors()[0])
-            link = QBrush(QColor("#88AAFF"))
+            link = QBrush(QColor(self._ink("link")))
             for r, row in enumerate(bins):
                 item = self._stats_sort_item(
                     _format_time(int(row.get("start") or 0), scale),
@@ -19586,7 +19040,7 @@ class _StatsPanel(QWidget):
             sv = viols["slice_violations"]
             cv = viols["cpu_violations"]
             if not sv and not cv:
-                blay.addWidget(self._lbl("No violations in scope", color="#888888", ui_fs=_fs))
+                blay.addWidget(self._lbl("No violations in scope", color="dim", ui_fs=_fs))
             if sv:
                 hdr_lbl = QLabel("Slice over deadline")
                 hdr_lbl.setStyleSheet(f"font-weight:600; font-size:{_fs};")
@@ -19610,7 +19064,7 @@ class _StatsPanel(QWidget):
                             (Qt.AlignmentFlag.AlignLeft if c_i == 0 else Qt.AlignmentFlag.AlignRight)
                             | Qt.AlignmentFlag.AlignVCenter)
                         if c_i == 3:
-                            item.setForeground(QColor("#E85D5D"))
+                            item.setForeground(QColor(self._ink("err")))
                         if c_i == 0:
                             item.setData(Qt.ItemDataRole.UserRole, (mk, start_ns, seg, lim))
                             item.setToolTip(
@@ -19659,7 +19113,7 @@ class _StatsPanel(QWidget):
                             (Qt.AlignmentFlag.AlignLeft if c_i == 0 else Qt.AlignmentFlag.AlignRight)
                             | Qt.AlignmentFlag.AlignVCenter)
                         if c_i == 1:
-                            item.setForeground(QColor("#E85D5D"))
+                            item.setForeground(QColor(self._ink("err")))
                         if c_i == 0:
                             item.setData(Qt.ItemDataRole.UserRole, mk)
                             item.setToolTip(
@@ -19734,10 +19188,10 @@ class _StatsPanel(QWidget):
             ))
             _iv_note = _interval_boundary_note(_interval_boundary_count(trace, lo, hi))
             if _iv_note:
-                blay.addWidget(self._lbl(_iv_note, color="#888888", ui_fs=_fs))
+                blay.addWidget(self._lbl(_iv_note, color="dim", ui_fs=_fs))
             _iv_exec = _interval_exec_note(trace, lo, hi)
             if _iv_exec:
-                blay.addWidget(self._lbl(_iv_exec, color="#888888", ui_fs=_fs))
+                blay.addWidget(self._lbl(_iv_exec, color="dim", ui_fs=_fs))
 
         self._add_collapsible_section(
             "intervals",
@@ -19809,7 +19263,7 @@ class _StatsPanel(QWidget):
     def _add_stats_table_cap_note(self, blay: QVBoxLayout, note: Optional[str],
                                   ui_fs: str) -> None:
         if note:
-            blay.addWidget(self._lbl(note, color="#888888", ui_fs=ui_fs))
+            blay.addWidget(self._lbl(note, color="dim", ui_fs=ui_fs))
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -19828,44 +19282,43 @@ class _JumpToTimeDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Jump to Time")
         self.setModal(True)
-        self.setMinimumWidth(320)
+        self.setMinimumWidth(360)
         self._ns: Optional[int] = None
 
-        lbl = QLabel("Enter a time value (e.g. 1.5&nbsp;µs, 200&nbsp;ns, 0.001&nbsp;ms):")
-        lbl.setWordWrap(True)
-
+        lbl = _dialog_label("Enter a time value (e.g. 1.5\u00a0µs, 200\u00a0ns, 0.001\u00a0ms):")
         self._edit = QLineEdit()
         self._edit.setPlaceholderText("e.g. 1.5 us  or  1500 ns")
-        self._err_lbl = QLabel("")
-        self._err_lbl.setStyleSheet("color: #FF6666;")
-
+        lbl.setBuddy(self._edit)
+        # The range of the trace, until the input cannot be read.
+        said = ""
         if trace is not None:
             lo = _format_time(trace.time_min, trace.time_scale)
             hi = _format_time(trace.time_max, trace.time_scale)
-            range_lbl = QLabel(f"Trace range: {lo} → {hi}")
-            range_lbl.setStyleSheet("color: #888888; font-size: 9pt;")
-        else:
-            range_lbl = None
+            said = f"Trace range: {lo} → {hi}"
+        self._note = _dialog_label(said, "dim")
 
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("Go")
         buttons.accepted.connect(self._accept)
         buttons.rejected.connect(self.reject)
 
         lay = QVBoxLayout(self)
+        lay.setContentsMargins(*_DIALOG_MARGINS)
+        lay.setSpacing(8)
         lay.addWidget(lbl)
         lay.addWidget(self._edit)
-        lay.addWidget(self._err_lbl)
-        if range_lbl is not None:
-            lay.addWidget(range_lbl)
+        lay.addWidget(self._note)
+        lay.addSpacing(6)
         lay.addWidget(buttons)
-
-        self._edit.returnPressed.connect(self._accept)
 
     def _accept(self) -> None:
         text = self._edit.text().strip()
         ns = _parse_time_input(text)
         if ns is None:
-            self._err_lbl.setText("Unrecognised format. Try: 1.5 us, 200 ns, 1500000")
+            self._note.setText("Unrecognised format. Try: 1.5 us, 200 ns, 1500000")
+            self._note.setProperty("tone", "err")
+            self._note.style().unpolish(self._note)
+            self._note.style().polish(self._note)
             return
         self._ns = ns
         self.accept()
@@ -19897,6 +19350,25 @@ def _parse_time_input(text: str) -> Optional[int]:
     prefix = unit[0] if unit else "n"
     mult = multipliers.get(prefix, 1)
     return int(round(val * mult))
+
+class _PlainKeys:
+    """A number field that takes the keys as they are. An input method would
+    keep them for itself: with the one for Chinese in Windows, 2 and 8 are
+    sounds."""
+
+    def inputMethodQuery(self, query):  # noqa: N802
+        if query == Qt.InputMethodQuery.ImEnabled:
+            return False
+        return super().inputMethodQuery(query)
+
+
+class _WholeSpin(_PlainKeys, QSpinBox):
+    pass
+
+
+class _DecimalSpin(_PlainKeys, QDoubleSpinBox):
+    pass
+
 
 class _WheelSpinBox(QSpinBox):
     """SpinBox that responds to scroll wheel without requiring keyboard focus."""
@@ -19949,7 +19421,6 @@ class _RcSettings:
             "dock_layout_version": DEFAULT_DOCK_LAYOUT_VERSION,
         },
         "view": {
-            "font_size":         str(FONT_SIZE),
             "theme":             "dark",
             "horizontal":        "true",
             "view_mode":         "task",
@@ -20207,12 +19678,11 @@ class _RcSettings:
 # ---------------------------------------------------------------------------
 
 class _AboutDialog(QDialog):
-    """Modern About dialog - app icon header, theme-aware, quick-reference table."""
+    """The app's icon, name and version, and a short reference in cards."""
 
-    # Label sizes as multiples of the application UI font, so the dialog tracks
-    # Settings → Appearance → UI / menus instead of hard-coded points.
-    _TITLE_SCALE = 1.75
-    _SECT_SCALE  = 0.85
+    # As multiples of the interface text size, which the window follows.
+    _TITLE_SCALE = 1.7
+    _SECT_SCALE = 0.82
 
     def __init__(self, parent, *, is_dark: bool,
                  ui_font_size: int = UI_FONT_SIZE):
@@ -20220,195 +19690,111 @@ class _AboutDialog(QDialog):
         self.setWindowTitle("About BTFViewer")
         self.setModal(True)
 
-        ui_font_size = max(6, min(int(ui_font_size), 24))
-        self.setFont(_application_ui_font(ui_font_size))
-        fm = QFontMetrics(self.font())
-
-        def _fs(scale: float) -> str:
-            return _ui_font_stylesheet_size(
-                max(6, int(round(ui_font_size * scale))))
-
-        body_fs  = _fs(1.0)
-        title_fs = _fs(self._TITLE_SCALE)
-        sect_fs  = _fs(self._SECT_SCALE)
-        # Font-relative geometry so nothing clips when the UI font grows.
-        font_scale = ui_font_size / UI_FONT_SIZE
-        key_w = fm.horizontalAdvance("Tab / Shift+Tab") + 8
-        self.setMinimumWidth(int(round(380 * font_scale)))
-
-        # Theme palette
-        if is_dark:
-            hdr_bg  = "#1E1E1E"; bg     = "#252526"; sep_c  = "#3A3A3A"
-            title_c = "#FFFFFF";  sub_c  = "#9E9E9E"; sect_c = "#5B9BD5"
-            key_c   = "#7EC8E3"; body_c = "#D4D4D4"
-            btn_bg  = "#0E4D80"; btn_hov = "#1565C0"; btn_txt = "#FFFFFF"
-            blk_bg  = "#2B2B2C"; blk_bd = "#3A3A3A"
-        else:
-            hdr_bg  = "#F0F0F0"; bg     = "#FAFAFA"; sep_c  = "#CCCCCC"
-            title_c = "#1E1E1E"; sub_c  = "#666666"; sect_c = "#005A9E"
-            key_c   = "#005A9E"; body_c = "#333333"
-            btn_bg  = "#005A9E"; btn_hov = "#1472B5"; btn_txt = "#FFFFFF"
-            blk_bg  = "#FFFFFF"; blk_bd = "#D5D5D5"
+        px = _clamp_ui_font_px(ui_font_size)
+        c = skin_tokens(is_dark)
+        self.setFont(_application_ui_font(px))
+        title_px = round(px * self._TITLE_SCALE)
+        sect_px = max(UI_TEXT_MIN_PX, round(px * self._SECT_SCALE))
 
         root = QVBoxLayout(self)
         root.setSpacing(0)
         root.setContentsMargins(0, 0, 0, 0)
 
-        # -- Header: icon + title + tagline -------------------------------
-        hdr = QWidget()
-        hdr.setObjectName("about_hdr")
-        hv = QVBoxLayout(hdr)
-        hv.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        hv.setContentsMargins(24, 32, 24, 24)
-        hv.setSpacing(8)
-
         icon_lbl = QLabel()
-        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         icon_lbl.setPixmap(_pixmap_from_embedded_app_icon(72))
-        hv.addWidget(icon_lbl)
-
         name_lbl = QLabel("BTFViewer")
-        name_lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         name_lbl.setObjectName("about_title")
-        hv.addWidget(name_lbl)
-
-        sub_lbl = QLabel(f"Portable BTF trace analysis and evidence reports  *  v{_APP_VERSION}")
-        sub_lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        sub_lbl = QLabel(f"Portable BTF trace analysis and evidence reports \u00b7 v{_APP_VERSION}")
         sub_lbl.setObjectName("about_sub")
-        hv.addWidget(sub_lbl)
-        root.addWidget(hdr)
+        root.addSpacing(24)
+        for lbl, below in ((icon_lbl, 10), (name_lbl, 4), (sub_lbl, 22)):
+            lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+            root.addWidget(lbl)
+            root.addSpacing(below)
 
-        def _hsep():
-            f = QFrame()
-            f.setFrameShape(QFrame.HLine)
-            f.setFrameShadow(QFrame.Plain)
-            f.setObjectName("about_sep")
-            return f
+        blocks = (
+            ("View Modes", (
+                ("Task View", "one row per task"),
+                ("Core View", "expandable rows per CPU core"),
+            )),
+            ("Controls", (
+                ("Left-click",       "place / drag cursor"),
+                ("Ctrl+Wheel",       "zoom in / out \u00b7 Scroll: pan"),
+                ("Ctrl+0",           "fit to window"),
+                ("Ctrl+R",           "zoom to cursor range"),
+                ("Tab / Shift+Tab",  "cycle to next / previous task segment"),
+            )),
+            ("Application", (
+                ("Product",   "BTFViewer"),
+                ("Purpose",   "Portable BTF trace analysis and evidence reports"),
+                ("AI",        "Optional AI-assisted investigation"),
+                ("Runtime",   f"Python {sys.version_info.major}.{sys.version_info.minor}"
+                              " \u00b7 PySide6 desktop application"),
+            )),
+            ("License", (
+                ("License",   "MIT License"),
+            )),
+        )
+        key_font = _application_ui_font(px)
+        key_font.setWeight(QFont.Weight.DemiBold)
+        fm = QFontMetrics(key_font)
+        key_w = max(fm.horizontalAdvance(k) for _t, rows in blocks for k, _v in rows) + 2
 
-        root.addWidget(_hsep())
+        cards = QVBoxLayout()
+        cards.setContentsMargins(20, 0, 20, 16)
+        cards.setSpacing(10)
+        for title, rows in blocks:
+            card = QFrame()
+            card.setObjectName("dialog_card")
+            grid = QGridLayout(card)
+            grid.setContentsMargins(16, 13, 16, 13)
+            grid.setHorizontalSpacing(18)
+            grid.setVerticalSpacing(6)
+            grid.setColumnMinimumWidth(0, key_w)
+            grid.setColumnStretch(1, 1)
+            head = QLabel(title.upper())
+            head.setObjectName("about_sect")
+            font = head.font()
+            font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, sect_px * 0.06)
+            head.setFont(font)
+            head.setContentsMargins(0, 0, 0, 2)
+            grid.addWidget(head, 0, 0, 1, 2)
+            for r, (k, v) in enumerate(rows, 1):
+                key = QLabel(k)
+                key.setObjectName("about_key")
+                body = QLabel(v)
+                body.setObjectName("about_body")
+                grid.addWidget(key, r, 0)
+                grid.addWidget(body, r, 1)
+            cards.addWidget(card)
+        root.addLayout(cards)
 
-        # -- Info body -----------------------------------------------------
-        info_w = QWidget()
-        iv = QVBoxLayout(info_w)
-        iv.setContentsMargins(24, 16, 24, 16)
-        iv.setSpacing(10)
-
-        def _sect(text: str) -> QLabel:
-            lbl = QLabel(text.upper())
-            lbl.setObjectName("about_sect")
-            return lbl
-
-        def _kv_table(rows) -> QWidget:
-            w = QWidget()
-            g = QGridLayout(w)
-            g.setContentsMargins(0, 0, 0, 0)
-            g.setHorizontalSpacing(16)
-            g.setVerticalSpacing(4)
-            g.setColumnStretch(1, 1)
-            for r, (k, v) in enumerate(rows):
-                kl = QLabel(k); kl.setObjectName("about_key")
-                vl = QLabel(v); vl.setObjectName("about_body")
-                vl.setWordWrap(True)
-                g.addWidget(kl, r, 0, Qt.AlignmentFlag.AlignTop)
-                g.addWidget(vl, r, 1)
-            return w
-
-        def _block(title: str, rows) -> QWidget:
-            box = QFrame()
-            box.setObjectName("about_block")
-            bv = QVBoxLayout(box)
-            bv.setContentsMargins(12, 10, 12, 10)
-            bv.setSpacing(8)
-            bv.addWidget(_sect(title))
-            bv.addWidget(_kv_table(rows))
-            return box
-
-        iv.addWidget(_block("View Modes", [
-            ("Task View", "one row per task"),
-            ("Core View", "expandable rows per CPU core"),
-        ]))
-        iv.addWidget(_block("Controls", [
-            ("Left-click",       "place / drag cursor"),
-            ("Ctrl+Wheel",       "zoom in / out  \u00b7  Scroll \u2014 pan"),
-            ("Ctrl+0",           "fit to window"),
-            ("Ctrl+R",           "zoom to cursor range"),
-            ("Tab / Shift+Tab",  "cycle to next / previous task segment"),
-        ]))
-        iv.addWidget(_block("Application", [
-            ("Product",   "BTFViewer"),
-            ("Purpose",   "Portable BTF trace analysis and evidence reports"),
-            ("AI",        "Optional AI-assisted investigation"),
-            ("Runtime",   f"Python {sys.version_info.major}.{sys.version_info.minor}  *  PySide6 desktop application"),
-        ]))
-        iv.addWidget(_block("License", [
-            ("License",   "MIT License"),
-        ]))
-        root.addWidget(info_w)
-
-        root.addWidget(_hsep())
-
-        # -- Footer --------------------------------------------------------
-        foot = QWidget()
-        fh = QHBoxLayout(foot)
-        fh.setContentsMargins(16, 10, 16, 16)
-        fh.addStretch()
         btn = QPushButton("Close")
         btn.setObjectName("about_btn")
-        btn.setFixedSize(max(88, fm.horizontalAdvance("Close") + 44),
-                         max(24, fm.height() + 14))
+        btn.setProperty("role", "primary")
         btn.setDefault(True)
         btn.clicked.connect(self.accept)
-        fh.addWidget(btn)
-        root.addWidget(foot)
+        root.addWidget(_dialog_foot(btn))
 
-        # -- Scoped stylesheet ---------------------------------------------
+        fs = _ui_font_stylesheet_size
         self.setStyleSheet(f"""
-            QDialog                     {{ background:{bg}; }}
-            QWidget#about_hdr           {{ background:{hdr_bg}; }}
-            QLabel#about_title          {{ color:{title_c}; font-size:{title_fs};
-                                           font-weight:700; }}
-            QLabel#about_sub            {{ color:{sub_c}; font-size:{body_fs}; }}
-            QLabel#about_sect           {{ color:{sect_c}; font-size:{sect_fs};
-                                           font-weight:700; letter-spacing:1px;
-                                           margin-bottom:2px; }}
-            QLabel#about_key            {{ color:{key_c}; font-size:{body_fs};
-                                           font-weight:600; min-width:{key_w}px; }}
-            QLabel#about_body           {{ color:{body_c}; font-size:{body_fs}; }}
-            QFrame#about_block          {{ background:{blk_bg}; border:1px solid {blk_bd};
-                                           border-radius:9px; }}
-            QFrame#about_sep            {{ border:none; background:{sep_c};
-                                           max-height:1px; }}
-            QPushButton#about_btn       {{ background:{btn_bg}; color:{btn_txt};
-                                           border:none; border-radius:4px;
-                                           font-size:{body_fs}; font-weight:600;
-                                           padding:0px 24px; }}
-            QPushButton#about_btn:hover {{ background:{btn_hov}; }}
+            QLabel#about_title {{ color:{c['text']}; font-size:{fs(title_px)}; font-weight:700; }}
+            QLabel#about_sub, QLabel#about_body {{ color:{c['fg_dim']}; font-size:{fs(px)}; }}
+            QLabel#about_sect {{ color:{c['fg_dim']}; font-size:{fs(sect_px)}; font-weight:700; }}
+            QLabel#about_key {{ color:{c['text']}; font-size:{fs(px)}; font-weight:600; }}
         """)
+        self.setMinimumWidth(px * 42)
+        root.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
 
-        self.adjustSize()
-
-        # Match the web app's visual proportion: slightly wider, less tall.
-        # Target ratio is width / height ~= 1.28.
-        _target_ratio = 1.28
-        _w = max(int(round(520 * font_scale)),
-                 min(int(round(640 * font_scale)), self.sizeHint().width()))
-        _h_need = self.sizeHint().height()
-        _h_target = int(round(_w / _target_ratio))
-        if _h_target < _h_need:
-            _h = _h_need
-            _w = int(round(_h * _target_ratio))
-        else:
-            _h = _h_target
-        self.setFixedSize(_w, _h)
 
 # ---------------------------------------------------------------------------
 # Settings Dialog
 # ---------------------------------------------------------------------------
 
 class _SettingsHelpLabel(QLabel):
-    """Word-wrapped muted help (lockstep with web ``settings-help``)."""
+    """Dim text that explains a setting; it wraps."""
 
-    _MIN_W = 280
+    _MIN_W = 180
 
     def __init__(self, text: str = "", parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -20419,15 +19805,20 @@ class _SettingsHelpLabel(QLabel):
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self.setAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        self.setStyleSheet(f"color:#888; font-size:{_ui_px(11)};")
+        self.setProperty("tone", "dim")
+        self.restyle()
         self.setText(text)
+
+    def restyle(self) -> None:
+        """Take the size of the interface text."""
+        self.setStyleSheet(f"font-size:{_ui_px(12)};")
+        self._apply_min_height()
 
     def hasHeightForWidth(self) -> bool:
         return bool(self.wordWrap())
 
     def _wrap_width(self, width: int = 0) -> int:
-        # Never wrap in a sliver (QFormLayout HFW(0)); never wrap tighter
-        # than _MIN_W. Prefer the laid-out width when it is already wide.
+        # Layouts ask for the height at no width before there is one.
         laid = int(self.width())
         return max(
             self._MIN_W,
@@ -20439,18 +19830,16 @@ class _SettingsHelpLabel(QLabel):
         flags = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         if self.wordWrap():
             flags |= int(Qt.TextFlag.TextWordWrap)
-            wrap_any = getattr(Qt.TextFlag, "TextWrapAnywhere", None)
-            if wrap_any is not None:
-                flags |= int(wrap_any)
         return flags
 
     def _wrapped_height(self, width: int = 0) -> int:
         text = str(self.text() or "")
         if not text.strip():
             return 0
+        self.ensurePolished()
         br = self.fontMetrics().boundingRect(
             0, 0, self._wrap_width(width), 10000, self._wrap_flags(), text)
-        return max(self.fontMetrics().lineSpacing(), br.height()) + 6
+        return max(self.fontMetrics().lineSpacing(), br.height()) + 1
 
     def heightForWidth(self, width: int) -> int:
         return self._wrapped_height(width)
@@ -20471,8 +19860,6 @@ class _SettingsHelpLabel(QLabel):
         return sh
 
     def _apply_min_height(self) -> None:
-        # Callers that setWordWrap(False) + setFixedHeight must keep that
-        # floor; clearing minimumHeight lets a later relayout squash the label.
         if not self.wordWrap():
             return
         if not str(self.text() or "").strip():
@@ -20501,26 +19888,204 @@ class _SettingsHelpLabel(QLabel):
         self.updateGeometry()
 
 
-class _ToggleSwitch(QCheckBox):
-    """A QCheckBox painted as an iOS-style sliding switch.
+class _UiSkin:
+    """The colours and the text size that the parts of the Settings window
+    draw themselves with. One per window: it changes while the window shows."""
 
-    Visual parity with the web ``.settings-check`` toggle: a 36x20 rounded
-    track that fills with the accent colour when on, and a white knob that
-    slides across. Still a QCheckBox in every other respect (``isChecked``,
-    ``toggled``, keyboard, click-anywhere-on-the-label).
-    """
+    def __init__(self, is_dark: bool, px: int) -> None:
+        self.set(is_dark, px)
+
+    def set(self, is_dark: bool, px: int) -> None:
+        self.is_dark = bool(is_dark)
+        self.px = int(px)
+        self._c = skin_tokens(self.is_dark)
+
+    def color(self, name: str) -> QColor:
+        return QColor(str(self._c[name]))
+
+    def mix(self, a: str, b: str, t: float) -> QColor:
+        return QColor(mix_hex(str(self._c[a]), str(self._c[b]), t))
+
+    def font(self, strong: bool = False) -> QFont:
+        font = _application_ui_font(self.px)
+        if strong:
+            font.setWeight(QFont.Weight.DemiBold)
+        return font
+
+    def focus_ring(self, p: QPainter, r: QRectF, radius: float) -> None:
+        p.setPen(QPen(self.color("focus"), 2.0))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(r.adjusted(1, 1, -1, -1), radius, radius)
+
+
+_DIALOG_MARGINS = (18, 14, 18, 16)
+
+
+def _dialog_line() -> QFrame:
+    """A line across a dialog, as above its row of buttons."""
+    line = QFrame()
+    line.setObjectName("dialog_line")
+    return line
+
+
+def _dialog_label(text: str, tone: str = "", *, strong: bool = False,
+                  wrap: bool = True) -> QLabel:
+    """Text in a dialog; *tone* names its color (see ``_app_stylesheet``)."""
+    label = QLabel(text)
+    label.setWordWrap(wrap)
+    if tone:
+        label.setProperty("tone", tone)
+    if strong:
+        label.setProperty("strong", True)
+    return label
+
+
+def _small_label(text: str, *, wrap: bool = True) -> QLabel:
+    """A note, dimmed and a little smaller."""
+    label = _dialog_label(text, "dim", wrap=wrap)
+    label.setObjectName("note")
+    return label
+
+
+def _set_look(widget: QWidget, **properties: str) -> None:
+    """Set the properties that the app's stylesheet goes by (``tone``,
+    ``wash``, ``role``) and draw *widget* anew."""
+    for name, value in properties.items():
+        widget.setProperty(name, value)
+    widget.style().unpolish(widget)
+    widget.style().polish(widget)
+    widget.update()
+
+
+def _wash_ink(tone: str, widget: Optional[QWidget] = None) -> str:
+    """The color of a heading on the wash of *tone*."""
+    dark = _ci_is_dark(widget)
+    c = skin_tokens(dark)
+    color = str(c[{"err": "sem_err", "ok": "sem_ok", "warn": "sem_warn"}.get(tone, "fg_dim")])
+    return readable_on(wash(dark, color), color, 4.5)
+
+
+def _dialog_foot(*buttons: QPushButton, left: Sequence[QWidget] = ()) -> QWidget:
+    """The row of buttons at the foot of a dialog, below a line."""
+    foot = QWidget()
+    lay = QVBoxLayout(foot)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(0)
+    lay.addWidget(_dialog_line())
+    row = QHBoxLayout()
+    row.setContentsMargins(18, 13, 18, 14)
+    row.setSpacing(8)
+    for w in left:
+        row.addWidget(w)
+    row.addStretch(1)
+    for b in buttons:
+        b.setMinimumWidth(84)
+        row.addWidget(b)
+    lay.addLayout(row)
+    return foot
+
+
+def _fit_segments(*buttons: QPushButton) -> None:
+    """Make each as wide as it is while chosen: its text is bold then."""
+    font = _application_ui_font(_ui_font_px())
+    font.setWeight(QFont.Weight.DemiBold)
+    fm = QFontMetrics(font)
+    for b in buttons:
+        b.setMinimumWidth(fm.horizontalAdvance(b.text()) + 28)
+
+
+def _segment_row(*buttons: QPushButton) -> QFrame:
+    """Checkable buttons as one choice; the caller sees to one being checked."""
+    track = QFrame()
+    track.setObjectName("segment_track")
+    row = QHBoxLayout(track)
+    row.setContentsMargins(3, 3, 3, 3)
+    row.setSpacing(2)
+    for b in buttons:
+        b.setProperty("role", "segment")
+        b.setCheckable(True)
+        b.setAutoDefault(False)
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        row.addWidget(b)
+    _fit_segments(*buttons)
+    return track
+
+
+class _KeyCaps(QWidget):
+    """The keys of a shortcut, each on a small cap. What is no key, like
+    "Scroll wheel", is plain text."""
+
+    _GAP = 4
+    _PLAIN = ("click", "Scroll", "drag", "pinch", " on ", " in ")
+
+    def __init__(self, text: str, skin: _UiSkin, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._skin = skin
+        self._parts = self.parts(text)
+        self.setAccessibleName(text)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+
+    @classmethod
+    def parts(cls, text: str) -> List[Tuple[str, bool]]:
+        """(text, is it a key) of each part."""
+        if any(word in text for word in cls._PLAIN):
+            return [(text, False)]
+        out: List[Tuple[str, bool]] = []
+        for i, one in enumerate(text.split(" / ")):
+            if i:
+                out.append(("/", False))
+            # "Ctrl++" is Ctrl and "+".
+            at = one.find("+", 1)
+            while 0 < at < len(one) - 1:
+                out.append((one[:at], True))
+                one = one[at + 1:]
+                at = one.find("+", 1)
+            out.append((one, True))
+        return out
+
+    def _font(self, key: bool) -> QFont:
+        px = self._skin.px
+        return _application_ui_font(max(UI_TEXT_MIN_PX, round(px * 0.88)) if key else px)
+
+    def _part_w(self, part: Tuple[str, bool]) -> int:
+        w = QFontMetrics(self._font(part[1])).horizontalAdvance(part[0])
+        return max(w + 12, round(self._skin.px * 1.6)) if part[1] else w
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        w = sum(self._part_w(p) + self._GAP for p in self._parts) - self._GAP
+        return QSize(w, QFontMetrics(self._font(False)).height() + 8)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        x = 0
+        for part in self._parts:
+            w = self._part_w(part)
+            box = QRectF(x, 0, w, self.height())
+            p.setFont(self._font(part[1]))
+            if part[1]:
+                p.setPen(QPen(self._skin.color("control_border"), 1))
+                p.setBrush(self._skin.color("bar"))
+                p.drawRoundedRect(box.adjusted(0.5, 2.5, -0.5, -2.5), UI_RADIUS_SM, UI_RADIUS_SM)
+            p.setPen(self._skin.color("text" if part[1] else "fg_dim"))
+            p.drawText(box, int(Qt.AlignmentFlag.AlignCenter), part[0])
+            x += w + self._GAP
+        p.end()
+
+
+class _ToggleSwitch(QCheckBox):
+    """A check box drawn as a switch: a rounded track in the accent color when
+    on, and a knob that slides. Everything else is as in a check box."""
 
     _TRACK_W = 36
     _TRACK_H = 20
     _KNOB = 14
-    _GAP = 9
+    _GAP = 10
 
     def __init__(self, text: str = "", parent: Optional[QWidget] = None,
-                 *, is_dark: bool = True) -> None:
+                 *, skin: Optional[_UiSkin] = None) -> None:
         super().__init__(text, parent)
-        self._is_dark = bool(is_dark)
-        self._accent = QColor("#0E4D80" if is_dark else "#005A9E")
-        self._off_bg = QColor("#555555" if is_dark else "#B8B8B8")
+        self._skin = skin or _UiSkin(True, _ui_font_px())
         self._pos = 1.0 if self.isChecked() else 0.0
         self._anim = QPropertyAnimation(self, b"knobPos", self)
         self._anim.setDuration(140)
@@ -20528,6 +20093,7 @@ class _ToggleSwitch(QCheckBox):
         self.toggled.connect(self._animate_to_state)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
 
     def _get_knob_pos(self) -> float:
         return self._pos
@@ -20551,60 +20117,627 @@ class _ToggleSwitch(QCheckBox):
         self._pos = 1.0 if self.isChecked() else 0.0
         self.update()
 
+    def _text_w(self) -> int:
+        text = self.text().replace("&", "")
+        return QFontMetrics(self._skin.font()).horizontalAdvance(text) + 1 if text else 0
+
     def sizeHint(self) -> QSize:  # noqa: N802
-        fm = self.fontMetrics()
-        tw = fm.horizontalAdvance(self.text()) if self.text() else 0
-        h = max(self._TRACK_H + 2, fm.height())
-        w = self._TRACK_W + (self._GAP + tw if tw else 0)
-        return QSize(w, h)
+        tw = self._text_w()
+        return QSize(self._TRACK_W + (self._GAP + tw if tw else 0),
+                     max(24, int(round(self._skin.px * 1.25 + 6))))
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        hint = self.sizeHint()
+        return QSize(min(hint.width(), self._TRACK_W + self._GAP + 80), hint.height())
 
     def hitButton(self, pos) -> bool:  # noqa: N802
         return self.rect().contains(pos)
 
     def paintEvent(self, _ev) -> None:  # noqa: N802
+        skin, on = self._skin, max(0.0, min(1.0, self._pos))
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        h = self.height()
-        top = (h - self._TRACK_H) / 2.0
-        track = QRectF(1.0, top, self._TRACK_W, self._TRACK_H)
-        t = max(0.0, min(1.0, self._pos))
-        cur = QColor(
-            round(self._off_bg.red() + (self._accent.red() - self._off_bg.red()) * t),
-            round(self._off_bg.green() + (self._accent.green() - self._off_bg.green()) * t),
-            round(self._off_bg.blue() + (self._accent.blue() - self._off_bg.blue()) * t),
-        )
+        track = QRectF(0.0, (self.height() - self._TRACK_H) / 2.0, self._TRACK_W, self._TRACK_H)
+        hot = self.underMouse() and self.isEnabled()
+        off = skin.mix("win_bg", "fg_dim", 0.75 if hot else 0.6)
+        full = skin.color("accent_hover" if hot else "accent")
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(cur)
+        p.setBrush(QColor(mix_hex(off.name(), full.name(), on)))
         p.drawRoundedRect(track, self._TRACK_H / 2.0, self._TRACK_H / 2.0)
+        p.setBrush(skin.mix("win_bg", "on_accent", on))
         margin = (self._TRACK_H - self._KNOB) / 2.0
         travel = self._TRACK_W - self._KNOB - 2 * margin
-        knob = QRectF(track.left() + margin + t * travel,
-                      track.top() + margin, self._KNOB, self._KNOB)
+        p.drawEllipse(QRectF(track.left() + margin + on * travel, track.top() + margin, self._KNOB, self._KNOB))
         if self.hasFocus():
-            p.setBrush(QColor(self._accent.red(), self._accent.green(),
-                              self._accent.blue(), 70))
-            p.drawRoundedRect(track.adjusted(-3, -3, 3, 3),
-                              self._TRACK_H, self._TRACK_H)
-            p.setBrush(cur)
-            p.drawRoundedRect(track, self._TRACK_H / 2.0, self._TRACK_H / 2.0)
-        p.setBrush(QColor("#FFFFFF"))
-        p.drawEllipse(knob)
-        if self.text():
-            p.setPen(self.palette().color(
-                QPalette.ColorRole.WindowText if self.isEnabled()
-                else QPalette.ColorRole.PlaceholderText))
-            p.drawText(
-                QRectF(self._TRACK_W + self._GAP, 0.0,
-                       self.width() - self._TRACK_W - self._GAP, float(h)),
-                int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
-                self.text())
+            skin.focus_ring(p, track, self._TRACK_H / 2.0 - 1)
+        text = self.text().replace("&", "")
+        if text:
+            font = skin.font()
+            room = QRectF(self._TRACK_W + self._GAP, 0.0, self.width() - self._TRACK_W - self._GAP, float(self.height()))
+            p.setFont(font)
+            p.setPen(skin.color("fg" if self.isEnabled() else "disabled"))
+            p.drawText(room, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                       QFontMetrics(font).elidedText(text, Qt.TextElideMode.ElideRight, int(room.width()) + 1))
         p.end()
 
 
-class _SettingsDialog(QDialog):
-    """Modal settings dialog - sidebar navigation: Appearance | Display | Layout."""
+class _SegmentedChoice(QWidget):
+    """A choice of a few in a row, the current one on a raised card."""
 
-    _INPUT_W = 110   # fixed pixel width for all spin / combo inputs
+    currentIndexChanged = Signal(int)
+
+    def __init__(self, items: Sequence[str], skin: _UiSkin,
+                 parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._items = [str(s) for s in items]
+        self._skin = skin
+        self._index = 0
+        self._hot = -1
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+
+    def currentIndex(self) -> int:  # noqa: N802
+        return self._index
+
+    def setCurrentIndex(self, index: int) -> None:  # noqa: N802
+        """Choose one; -1 for none of them."""
+        index = max(-1, min(len(self._items) - 1, int(index)))
+        if index != self._index:
+            self._index = index
+            self.setAccessibleDescription(self._items[index] if index >= 0 else "")
+            self.update()
+            self.currentIndexChanged.emit(index)
+
+    def _widths(self) -> List[int]:
+        fm = QFontMetrics(self._skin.font(True))
+        return [fm.horizontalAdvance(s) + 26 for s in self._items]
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(sum(self._widths()) + 6, _ctrl_h(self._skin.px))
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        hint = self.sizeHint()
+        return QSize(int(hint.width() * 0.6), hint.height())
+
+    def _cells(self) -> List[QRectF]:
+        """Where the choices are; narrower ones where there is no room."""
+        widths = self._widths()
+        k = min(1.0, (self.width() - 6) / max(1, sum(widths)))
+        x, out = 3.0, []
+        for w in widths:
+            out.append(QRectF(x, 3.0, w * k, self.height() - 6.0))
+            x += w * k
+        return out
+
+    def _at(self, pos) -> int:
+        for i, cell in enumerate(self._cells()):
+            if cell.contains(QPointF(pos)):
+                return i
+        return -1
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        hot = self._at(event.position())
+        if hot != self._hot:
+            self._hot = hot
+            self.update()
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hot = -1
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        i = self._at(event.position())
+        if event.button() == Qt.MouseButton.LeftButton and i >= 0:
+            self.setCurrentIndex(i)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        step = {Qt.Key.Key_Left: -1, Qt.Key.Key_Right: 1}.get(event.key())
+        if step is None:
+            super().keyPressEvent(event)
+        else:
+            self.setCurrentIndex(max(0, self._index + step))
+
+    def focusInEvent(self, event) -> None:  # noqa: N802
+        super().focusInEvent(event)
+        self.update()
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        super().focusOutEvent(event)
+        self.update()
+
+    def paintEvent(self, _ev) -> None:  # noqa: N802
+        skin = self._skin
+        card = skin.color("segment")
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(skin.color("track"))
+        p.drawRoundedRect(QRectF(self.rect()), UI_RADIUS_MD, UI_RADIUS_MD)
+        if self._index < 0 and self.hasFocus():
+            skin.focus_ring(p, QRectF(self.rect()), UI_RADIUS_MD)
+        for i, cell in enumerate(self._cells()):
+            on = i == self._index
+            if on:
+                p.setPen(QPen(skin.color("sep"), 1.0))
+                p.setBrush(card)
+                p.drawRoundedRect(cell.adjusted(0.5, 0.5, -0.5, -0.5), UI_RADIUS_SM, UI_RADIUS_SM)
+                if self.hasFocus():
+                    skin.focus_ring(p, cell, UI_RADIUS_SM)
+            elif i == self._hot:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(skin.color("hover"))
+                p.drawRoundedRect(cell, UI_RADIUS_SM, UI_RADIUS_SM)
+            font = skin.font(on)
+            p.setFont(font)
+            p.setPen(QColor(readable_on(card.name(), skin.color("fg").name(), 4.5)) if on else skin.color("fg_dim"))
+            p.drawText(cell, int(Qt.AlignmentFlag.AlignCenter),
+                       QFontMetrics(font).elidedText(self._items[i], Qt.TextElideMode.ElideRight, int(cell.width()) - 4))
+        p.end()
+
+
+class _StopSlider(QWidget):
+    """A slider that stops only at its named ticks. A size between two of them
+    or past an end is shown there. What is picked counts once the slider is
+    let go: a new text size moves the slider itself."""
+
+    picked = Signal(int)
+
+    def __init__(self, items: Sequence[str], tips: Sequence[str], skin: _UiSkin,
+                 parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._items = [str(s) for s in items]
+        self._tips = [str(s) for s in tips]
+        self._skin = skin
+        self._at = 0.0
+        self._held: Optional[int] = None
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+
+    def set_at(self, at: float) -> None:
+        """Where the handle is, in stops: 1.5 is halfway between two of them."""
+        self._at = float(at)
+        i = int(round(self._at))
+        self.setAccessibleDescription(self._tips[i] if self._at == i else "")
+        self.update()
+
+    def _font(self, strong: bool = False) -> QFont:
+        font = QFont(self._skin.font(strong))
+        font.setPixelSize(max(UI_TEXT_MIN_PX - 2, int(round(self._skin.px * 0.92))))
+        return font
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(int(round(300 * max(1.0, self._skin.px / UI_FONT_SIZE))),
+                     20 + QFontMetrics(self._font(True)).height())
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        hint = self.sizeHint()
+        fm = QFontMetrics(self._font(True))
+        return QSize(sum(fm.horizontalAdvance(s) + 8 for s in self._items), hint.height())
+
+    def _span(self) -> Tuple[float, float]:
+        """The x of the first and of the last stop."""
+        fm = QFontMetrics(self._font(True))
+        inset = max(12.0, max(map(fm.horizontalAdvance, self._items)) / 2.0)
+        return inset, self.width() - inset
+
+    def stop_x(self, stop: float) -> float:
+        x0, x1 = self._span()
+        return x0 + (x1 - x0) * stop / (len(self._items) - 1)
+
+    def _stop_at(self, x: float) -> int:
+        x0, x1 = self._span()
+        last = len(self._items) - 1
+        return max(0, min(last, int(round((x - x0) / max(1.0, x1 - x0) * last))))
+
+    def event(self, ev) -> bool:
+        if ev.type() == QEvent.Type.ToolTip:
+            QToolTip.showText(ev.globalPos(), self._tips[self._stop_at(ev.pos().x())], self)
+            return True
+        return super().event(ev)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._held = self._stop_at(event.position().x())
+            self.update()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._held is not None:
+            self._held = self._stop_at(event.position().x())
+            self.update()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._held is not None:
+            stop, self._held = self._held, None
+            self.update()
+            self.picked.emit(stop)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        last = len(self._items) - 1
+        # The next stop that way, also from between two of them.
+        if event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Down):
+            if self._at > 0:
+                self.picked.emit(min(last, int(math.ceil(self._at)) - 1))
+        elif event.key() in (Qt.Key.Key_Right, Qt.Key.Key_Up):
+            if self._at < last:
+                self.picked.emit(max(0, int(math.floor(self._at)) + 1))
+        else:
+            super().keyPressEvent(event)
+
+    def focusInEvent(self, event) -> None:  # noqa: N802
+        super().focusInEvent(event)
+        self.update()
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        super().focusOutEvent(event)
+        self.update()
+
+    def paintEvent(self, _ev) -> None:  # noqa: N802
+        skin, y = self._skin, 9.0
+        at = self._at if self._held is None else float(self._held)
+        x0, x1 = self._span()
+        hx = max(8.0, min(self.width() - 8.0, self.stop_x(at)))
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(skin.color("control_border"))
+        p.drawRoundedRect(QRectF(x0, y - 2, x1 - x0, 4), 2, 2)
+        p.setBrush(skin.color("accent"))
+        p.drawRoundedRect(QRectF(x0, y - 2, max(0.0, min(hx, x1) - x0), 4), 2, 2)
+        for i, text in enumerate(self._items):
+            x, on = self.stop_x(i), abs(at - i) < 0.001
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(skin.color("accent" if i <= at else "fg_dim"))
+            p.drawEllipse(QPointF(x, y), 3.5, 3.5)
+            p.setFont(self._font(on))
+            p.setPen(skin.color("accent_ui" if on else "fg_dim"))
+            p.drawText(QRectF(x - 60, 20, 120, self.height() - 20), int(Qt.AlignmentFlag.AlignCenter), text)
+        r = 8.0 if self.underMouse() or self._held is not None else 7.0
+        p.setPen(QPen(skin.color("accent"), 2.0))
+        p.setBrush(skin.color("view"))
+        p.drawEllipse(QPointF(hx, y), r - 1, r - 1)
+        if self.hasFocus():
+            ring = QColor(skin.color("focus"))
+            ring.setAlphaF(0.5)
+            p.setPen(QPen(ring, 2.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QPointF(hx, y), 8.0, 8.0)
+        p.end()
+
+
+class _SizeBox(_PlainKeys, QComboBox):
+    """A text size in pixels, typed or picked from the list. What is typed
+    counts as soon as it is a size, like the other numbers of the settings."""
+
+    sized = Signal(int)
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._px = 0
+        self._typing = False
+        self.setEditable(True)
+        self.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.setCompleter(None)
+        self.addItems([str(px) for px in TEXT_SIZES])
+        self.setMaxVisibleItems(len(TEXT_SIZES))
+        self.lineEdit().setMaxLength(2)
+        self.lineEdit().textEdited.connect(self._typed)
+        self.activated.connect(lambda i: self.sized.emit(int(self.itemText(i))))
+
+    def set_px(self, px: int) -> None:
+        """Show another size; the text stays while it is being typed."""
+        self._px = px
+        if not self._typing:
+            self.setCurrentIndex(self.findText(str(px)))
+            self.setEditText(str(px))
+
+    def _typed(self, text: str) -> None:
+        digits = "".join(c for c in text if c in "0123456789")
+        if digits != text:
+            self.lineEdit().setText(digits)
+        if digits and TEXT_SIZES[0] <= int(digits) <= TEXT_SIZES[-1]:
+            self._typing = True
+            self.sized.emit(int(digits))
+            self._typing = False
+
+    def _step(self, by: int) -> None:
+        self.sized.emit(max(TEXT_SIZES[0], min(TEXT_SIZES[-1], self._px + by)))
+        self.lineEdit().selectAll()
+
+    def showPopup(self) -> None:  # noqa: N802
+        self.set_px(self._px)
+        super().showPopup()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        by = {Qt.Key.Key_Up: 1, Qt.Key.Key_Down: -1}.get(event.key())
+        if by is None or event.modifiers() & Qt.KeyboardModifier.AltModifier:
+            super().keyPressEvent(event)
+        else:
+            self._step(by)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        turn = event.angleDelta().y()
+        if turn:
+            self._step(1 if turn > 0 else -1)
+        event.accept()
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        super().focusOutEvent(event)
+        if event.reason() != Qt.FocusReason.PopupFocusReason:
+            self.set_px(self._px)   # not what was no size
+
+
+class _TextSizeField(QWidget):
+    """A text size of the settings: a box to type it or pick it from a list, a
+    button that brings the usual one back, and a slider that stops at 0.9× to
+    1.5× of it."""
+
+    valueChanged = Signal(int)
+
+    def __init__(self, usual: int, value: int, skin: _UiSkin,
+                 parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._usual = usual
+        self._skin = skin
+        self._sizes = [_scaled_px(usual, scale) for scale in TEXT_SCALES]
+        self._value = 0
+        self.box = _SizeBox()
+        self.box.setToolTip(f"The size in pixels, from {TEXT_SIZES[0]} to {TEXT_SIZES[-1]}")
+        self.box.sized.connect(self.setValue)
+        unit = QLabel("px")
+        unit.setProperty("tone", "dim")
+        self.restore = QPushButton()
+        self.restore.setObjectName("settings_square")
+        self.restore.setAutoDefault(False)
+        self.restore.setToolTip(f"Back to the usual size, {usual} px")
+        self.restore.setAccessibleName("Restore the usual size")
+        self.restore.clicked.connect(lambda: self.setValue(usual))
+        names = [f"{scale}×" for scale in TEXT_SCALES]
+        self.slider = _StopSlider(names, [f"{n}: {px} px" for n, px in zip(names, self._sizes)], skin)
+        self.slider.picked.connect(lambda i: self.setValue(self._sizes[i]))
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(8)
+        for part in (self.box, unit, self.restore):
+            top.addWidget(part)
+        top.addStretch(1)
+        col = QVBoxLayout(self)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(8)
+        col.addLayout(top)
+        col.addWidget(self.slider)
+        self.setFocusProxy(self.box)
+        self.setValue(value)
+
+    def setAccessibleName(self, name: str) -> None:  # noqa: N802
+        super().setAccessibleName(name)
+        self.box.setAccessibleName(name)
+        self.slider.setAccessibleName(f"{name}, scale")
+
+    def value(self) -> int:
+        return self._value
+
+    def setValue(self, px: int) -> None:  # noqa: N802
+        px = _clamp_ui_font_px(px)
+        changed, self._value = px != self._value, px
+        self.box.set_px(px)
+        self.slider.set_at(self._stop_of(px))
+        self.restore.setEnabled(px != self._usual)
+        if changed:
+            # What was picked shows at once, before the app is restyled for it.
+            for part in (self.box, self.slider):
+                part.repaint()
+            self.valueChanged.emit(px)
+
+    def _stop_of(self, px: int) -> float:
+        """Where *px* is among the stops; half a stop past an end."""
+        sizes = self._sizes
+        if px in sizes:
+            return float(sizes.index(px))
+        i = sum(size < px for size in sizes)
+        if i in (0, len(sizes)):
+            return i - 0.5
+        return i - 1 + (px - sizes[i - 1]) / (sizes[i] - sizes[i - 1])
+
+    def restyle(self) -> None:
+        k = max(1.0, self._skin.px / UI_FONT_SIZE)
+        self.box.setFixedWidth(int(round(76 * k)))
+        icon = _icon_px(16, self._skin.px)
+        self.restore.setIcon(_glyph_icon(
+            "undo", self._skin.color("fg").name(), icon, skin_tokens(self._skin.is_dark)["tb_disabled"]))
+        self.restore.setIconSize(QSize(icon, icon))
+        self.slider.setMaximumWidth(self.slider.sizeHint().width())
+        self.slider.updateGeometry()
+        self.slider.update()
+
+
+class _SettingsHead(QPushButton):
+    """The heading of a section: an arrow and its name; a click folds it."""
+
+    def __init__(self, page: str, title: str, skin: _UiSkin) -> None:
+        super().__init__(title)
+        self._names = (page, title)
+        self._skin = skin
+        self.with_page = False
+        self.setCheckable(True)
+        self.setChecked(True)
+        self.setAutoDefault(False)
+        self.setFlat(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+
+    def label(self) -> str:
+        return "  ›  ".join(self._names) if self.with_page else self._names[1]
+
+    def set_with_page(self, on: bool) -> None:
+        """In a search the heading also names the page, and does not fold."""
+        self.with_page = bool(on)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus if on else Qt.FocusPolicy.TabFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, bool(on))
+        self.updateGeometry()
+        self.update()
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        fm = QFontMetrics(self._skin.font(True))
+        h = max(fm.height(), int(round(self._skin.px * 1.25)))
+        return QSize(fm.horizontalAdvance(self.label()) + 30, h + (4 if self.with_page else 10))
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(60, self.sizeHint().height())
+
+    def paintEvent(self, _ev) -> None:  # noqa: N802
+        skin, r = self._skin, QRectF(self.rect())
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        left = 6.0 if self.with_page else 20.0
+        if not self.with_page:
+            if self.underMouse():
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(skin.color("hover"))
+                p.drawRoundedRect(r, UI_RADIUS_SM, UI_RADIUS_SM)
+            if self.hasFocus():
+                skin.focus_ring(p, r, UI_RADIUS_SM)
+            p.setPen(QPen(skin.color("fg_dim"), 1.6, Qt.PenStyle.SolidLine,
+                          Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            c = QPointF(7.5, r.center().y())
+            shape = ((-4.5, -2.25), (0.0, 2.25), (4.5, -2.25)) if self.isChecked() else ((-2.25, -4.5), (2.25, 0.0), (-2.25, 4.5))
+            p.drawPolyline(QPolygonF([c + QPointF(x, y) for x, y in shape]))
+        p.setFont(skin.font(True))
+        p.setPen(skin.color("fg_dim" if self.with_page else "fg"))
+        p.drawText(r.adjusted(left, 0, 0, 0), int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), self.label())
+        p.end()
+
+
+class _SettingsRail(QWidget):
+    """The rows of a section, beside a thin line."""
+
+    BELOW = 18
+
+    def __init__(self, skin: _UiSkin) -> None:
+        super().__init__()
+        self._skin = skin
+        self.lined = True
+
+    def paintEvent(self, _ev) -> None:  # noqa: N802
+        if self.lined:
+            p = QPainter(self)
+            p.fillRect(QRect(7, 6, 1, self.height() - 6 - self.BELOW), self._skin.color("sep"))
+            p.end()
+
+
+class _SettingsSection(QWidget):
+    """A part of a page that folds. In a search only the rows with the words
+    show, below a heading that names the page too."""
+
+    def __init__(self, page: str, title: str, skin: _UiSkin) -> None:
+        super().__init__()
+        self._names = f"{page} {title}"
+        self._rows: List[Tuple[QWidget, str]] = []
+        self._searching = False
+        col = QVBoxLayout(self)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(0)
+        self.head = _SettingsHead(page, title, skin)
+        self.head.toggled.connect(lambda _on: self._show_body())
+        self.body = _SettingsRail(skin)
+        self._lay = QVBoxLayout(self.body)
+        self._lay.setContentsMargins(20, 6, 0, _SettingsRail.BELOW)
+        self._lay.setSpacing(10)
+        col.addWidget(self.head, 0, Qt.AlignmentFlag.AlignLeft)
+        col.addWidget(self.body)
+
+    def _show_body(self) -> None:
+        self.body.setVisible(self._searching or self.head.isChecked())
+
+    def add_row(self, row: QWidget, words: str) -> QWidget:
+        """Put *row* below the others; a search finds it by *words*."""
+        row.setProperty("offered", True)
+        self._lay.addWidget(row)
+        self._rows.append((row, f"{self._names} {words}".lower()))
+        return row
+
+    def offer(self, row: QWidget, on: bool) -> None:
+        """Whether *row* applies at all with the settings as they are."""
+        if bool(row.property("offered")) != bool(on):
+            row.setProperty("offered", bool(on))
+            self.search(self._words if self._searching else [])
+
+    def search(self, words: Sequence[str]) -> bool:
+        """Show only the rows that have all of *words*; all without any."""
+        self._words = list(words)
+        self._searching = bool(words)
+        found = False
+        for row, text in self._rows:
+            shown = bool(row.property("offered")) and all(w in text for w in words)
+            row.setVisible(shown)
+            found = found or shown
+        self.head.set_with_page(self._searching)
+        self.body.lined = not self._searching
+        self._show_body()
+        self.setVisible(found)
+        return found
+
+
+class _SettingsNavDelegate(QStyledItemDelegate):
+    """The pages in the list on the left: icon and name, the current one on a
+    rounded field in the accent color."""
+
+    GAP = 3
+
+    def __init__(self, view: QListWidget, skin: _UiSkin) -> None:
+        super().__init__(view)
+        self._view = view
+        self._skin = skin
+        self.current = True
+
+    def sizeHint(self, _option, _index) -> QSize:  # noqa: N802
+        return QSize(80, _ctrl_h(self._skin.px) + 4 + self.GAP)
+
+    def paint(self, p: QPainter, option, index) -> None:
+        skin = self._skin
+        r = QRectF(option.rect).adjusted(0, 0, 0, -self.GAP)
+        sel = self.current and index.row() == self._view.currentRow()
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        if sel or hover:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(skin.color("selected" if sel else "hover"))
+            p.drawRoundedRect(r, UI_RADIUS_MD, UI_RADIUS_MD)
+        if sel and self._view.hasFocus() and self._view.property("byKeys"):
+            skin.focus_ring(p, r, UI_RADIUS_MD)
+        icon = _svg_icon(index.data(Qt.ItemDataRole.UserRole),
+                         skin.color("accent_ui" if sel else "icon_tint").name(), 16)
+        icon.paint(p, QRect(int(r.left()) + 13, int(r.center().y()) - 8, 16, 16))
+        p.setFont(skin.font(sel))
+        p.setPen(skin.color("on_selected" if sel else "fg"))
+        p.drawText(r.adjusted(40, 0, -4, 0), int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                   str(index.data(Qt.ItemDataRole.DisplayRole)))
+        p.restore()
+
+
+class _SettingsDialog(QDialog):
+    """The Settings window: a search field and the pages on the left, the
+    settings of a page in sections that fold. In step with the Rust app
+    (``settings_dialog.rs``), without its color themes."""
+
+    _SIZE = (860, 660)
+    _PAD = 20
+    _INPUT_W = 116   # number fields, at the usual text size
+    _MODES = ("system", "light", "dark")
+    # The names beside a field, for the width of their column.
+    _LABELS = (
+        "Appearance", "Interface text", "Timeline labels", "CPU budget",
+        "Label column", "Row height", "Row gap", "Collapsed height",
+        "Expanded height", "Line style", "1:1 zoom level", "Max cursors",
+        "Decimals of times", "CPU load row height", "Context", "Preset",
+        "Base URL", "Model", "Authentication", "Reply language",
+    )
 
     # Emitted whenever any control value changes so _open_settings can
     # apply a live preview while the dialog is still open.
@@ -20616,179 +20749,260 @@ class _SettingsDialog(QDialog):
         self._preview_timer.start()
 
     @staticmethod
-    def _section(text: str) -> QWidget:
-        """Web-style section header: ``UPPERCASE`` + a trailing hair-line rule.
-
-        Mirrors ``.settings-section`` (letter-spaced small caps, inline rule
-        filling the row) instead of a plain bold label above a full-width
-        divider.
-        """
-        w = QWidget()
-        h = QHBoxLayout(w)
-        h.setContentsMargins(0, 16, 0, 6)
-        h.setSpacing(10)
-        lbl = QLabel(text.upper())
-        lbl.setObjectName("section_header")
-        _f = lbl.font()
-        _f.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 108)
-        _f.setBold(True)
-        lbl.setFont(_f)
-        h.addWidget(lbl)
-        rule = QFrame()
-        rule.setFrameShape(QFrame.HLine)
-        rule.setFrameShadow(QFrame.Plain)
-        rule.setObjectName("sep")
-        h.addWidget(rule, 1)
-        return w
-
-    @staticmethod
-    def _indented(widget: QWidget, left: int = 16) -> QWidget:
-        """Return widget wrapped in a container with a left-indent."""
-        w = QWidget()
-        h = QHBoxLayout(w)
-        h.setContentsMargins(left, 0, 0, 0)
-        h.setSpacing(0)
-        h.addWidget(widget)
-        return w
-
-    @staticmethod
     def _tip(widget: QWidget, text: str, width_px: int = 320) -> None:
         """Hover tooltip with word wrap (native macOS tips stay on one line)."""
         widget.setToolTip(qt_wrap_tooltip(str(text or ""), width_px))
 
-    @staticmethod
-    def _ai_help(text: str) -> _SettingsHelpLabel:
-        return _SettingsHelpLabel(str(text or "").strip())
+    # -- Parts of a page ---------------------------------------------------
+    def _add_page(self, name: str) -> None:
+        """Begin a page; it scrolls when the dialog is too low for it."""
+        page = QWidget()
+        page.setObjectName("settings_page")
+        col = QVBoxLayout(page)
+        col.setContentsMargins(0, 0, 14, 0)
+        col.setSpacing(0)
+        area = QScrollArea()
+        area.setObjectName(f"{name.lower()}SettingsScroll")
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        area.setWidget(page)
+        self._content_stack.addWidget(area)
+        self._pages.append(page)
+        self._page_name = name
+
+    def _section(self, title: str) -> _SettingsSection:
+        """Begin a section of the page; the rows that follow are in it."""
+        section = _SettingsSection(self._page_name, title, self._skin)
+        self._pages[-1].layout().addWidget(section)
+        self._sections.append(section)
+        self._into = section
+        return section
+
+    def _end_page(self) -> None:
+        self._pages[-1].layout().addStretch(1)
+
+    def _hint(self, text: str = "") -> _SettingsHelpLabel:
+        label = _SettingsHelpLabel(str(text or "").strip())
+        self._hints.append(label)
+        return label
+
+    def _row(self, label: str, field: QWidget, hint: Optional[QLabel] = None,
+             *, words: str = "", grow: bool = False) -> QWidget:
+        """A row: its name on the left, *field* from the common edge, and
+        *hint* below the field."""
+        row = QWidget()
+        grid = QGridLayout(row)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(0)
+        grid.setVerticalSpacing(5)
+        name = QLabel(label)
+        name.setTextFormat(Qt.TextFormat.PlainText)
+        name.setMinimumHeight(_ctrl_h(self._skin.px))
+        name.setBuddy(field)
+        self._names.append(name)
+        field.setAccessibleName(label)
+        beside = QHBoxLayout()
+        beside.setContentsMargins(0, 0, 0, 0)
+        beside.setSpacing(0)
+        beside.addWidget(field, 1000 if grow else 0)
+        beside.addStretch(1)
+        grid.addWidget(name, 0, 0, Qt.AlignmentFlag.AlignTop)
+        grid.addLayout(beside, 0, 1)
+        if hint is not None:
+            grid.addWidget(hint, 1, 1)
+        grid.setColumnStretch(1, 1)
+        tip = re.sub(r"<[^>]+>", " ", field.toolTip())
+        shown = hint.text() if hint is not None else ""
+        return self._into.add_row(row, f"{label} {words} {tip} {shown}")
+
+    def _switch(self, text: str, hint: str = "", *, on: bool = False, tip: str = "") -> _ToggleSwitch:
+        """A row with a switch, its name and what it does."""
+        switch = _ToggleSwitch(text, skin=self._skin)
+        switch.setChecked(bool(on))
+        if tip:
+            self._tip(switch, tip)
+        row = QWidget()
+        col = QVBoxLayout(row)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(5)
+        col.addWidget(switch)
+        if hint:
+            label = self._hint(hint)
+            label.setIndent(0)
+            beside = QHBoxLayout()
+            beside.setContentsMargins(_ToggleSwitch._TRACK_W + _ToggleSwitch._GAP, 0, 0, 0)
+            beside.addWidget(label)
+            col.addLayout(beside)
+            switch.setAccessibleDescription(hint)
+        self._into.add_row(row, f"{text} {hint}")
+        return switch
+
+    def _number(self, value, low, high, *, suffix: str = "", step=1, decimals: int = 0) -> QWidget:
+        """A number field."""
+        spin = _DecimalSpin() if decimals else _WholeSpin()
+        if decimals:
+            spin.setDecimals(decimals)
+        spin.setRange(low, high)
+        spin.setSingleStep(step)
+        spin.setSuffix(suffix)
+        spin.setValue(value)
+        self._numbers.append(spin)
+        return spin
+
+    def _choice(self, combo: QComboBox, width: int) -> QComboBox:
+        """A combo box, at most *width* wide at the usual text size; its list
+        is as wide as the longest item."""
+        combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        combo.setMinimumContentsLength(8)
+        combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._choices.append((combo, width))
+        return combo
+
+    def _text_size(self, label: str, value: int, usual: int, hint: str) -> _TextSizeField:
+        """A text size, and what it is for below it."""
+        field = _TextSizeField(usual, value, self._skin)
+        self._row(label, field, self._hint(hint), words="font size scale zoom slider restore px", grow=True)
+        return field
+
+    def _dialog_ss(self) -> str:
+        """What the window adds to the stylesheet of the app."""
+        c, h = skin_tokens(self._skin.is_dark), _ctrl_h(self._skin.px)
+        return f"""
+            QDialog {{ background:{c['win_bg']}; }}
+            QScrollArea, QWidget#settings_page {{ background:transparent; border:none; }}
+            QLabel {{ background:transparent; }}
+            QLineEdit#settings_search {{ padding-left:2px; }}
+            QListWidget {{ background:transparent; border:none; padding:0; outline:0; }}
+            QComboBox {{ background:{c['view']}; }}
+            QComboBox:editable {{ padding-left:8px; }}
+            QComboBox:hover {{ background:{c['view']}; border-color:{c['input_hover']}; }}
+            QComboBox:focus, QComboBox:on {{ border-color:{c['focus']}; }}
+            QFrame#footer_sep {{ border:none; background:{c['sep']}; min-height:1px; max-height:1px; }}
+            QPushButton#settings_flat {{ background:transparent; border:none;
+                border-radius:{UI_RADIUS_MD}px; padding:0; }}
+            QPushButton#settings_flat:hover {{ background:{c['hover']}; }}
+            QPushButton#settings_flat:pressed {{ background:{c['pressed']}; }}
+            QPushButton#settings_flat:focus {{ border:2px solid {c['focus']}; }}
+            QPushButton#settings_square {{ padding:0; min-width:{h - 2}px; max-width:{h - 2}px;
+                min-height:{h - 2}px; max-height:{h - 2}px; }}
+        """
+
+    def restyle(self) -> None:
+        """Take the theme and the text size as they are chosen now."""
+        px = _clamp_ui_font_px(self.ui_font_size)
+        resized = px != self._skin.px
+        skin, h = self._skin, _ctrl_h(px)
+        skin.set(self.is_dark, px)
+        self.setFont(skin.font())
+        self.setStyleSheet(self._dialog_ss())
+        fm = QFontMetrics(skin.font())
+        label_w = max(map(fm.horizontalAdvance, self._LABELS)) + 20
+        for name in self._names:
+            name.setFixedWidth(label_w)
+            name.setMinimumHeight(h)
+        for hint in self._hints:
+            hint.restyle()
+        for field in (self._ui_font_spin, self._font_spin):
+            field.restyle()
+        for spin in self._numbers:
+            spin.setFixedWidth(self._INPUT_W + 5 * max(0, px - UI_FONT_SIZE))
+        for combo, width in self._choices:
+            combo.setMinimumWidth(min(180, width))
+            combo.setMaximumWidth(width * max(px, UI_FONT_SIZE) // UI_FONT_SIZE)
+            self._fit_list(combo)
+        self._task_deadlines_edit.setFixedHeight(int(round(px * 8.5)))
+        self._sync_side_width()
+        ink = skin.color("fg").name()
+        for button in self._undo_buttons:
+            button.setIcon(_glyph_icon("undo", ink, 16))
+            button.setIconSize(QSize(16, 16))
+        self._ai_model_refresh.setIcon(_svg_icon(_IC_REFRESH, ink, 15))
+        self._ai_model_refresh.setIconSize(QSize(15, 15))
+        self._search_icon.setIcon(_glyph_icon("search", skin.color("fg_dim").name(), 16))
+        self._search_clear.setIcon(_glyph_icon("close", skin.color("fg_dim").name(), 16))
+        self._btn_reset.setFixedSize(fm.horizontalAdvance(self._btn_reset.text()) + 48, h + 2)
+        strong = QFontMetrics(skin.font(True))
+        w = max(104, strong.horizontalAdvance("Cancel") + 34)
+        for button in (self._btn_cancel, self._btn_ok):
+            button.setFixedSize(w, h + 2)
+        self._sidebar.doItemsLayout()
+        for part in self.findChildren(QWidget):
+            if isinstance(part, (_ToggleSwitch, _SegmentedChoice, _SettingsHead)):
+                part.updateGeometry()
+                part.update()
+        self._sidebar.viewport().update()
+        if resized and self.isVisible():
+            self._fit_text()
+
+    def _sync_side_width(self) -> None:
+        self._side.setFixedWidth(int(min(round(9 * self._skin.px + 82), self.width() * 0.32)))
 
     @staticmethod
-    def _ai_field(*widgets: QWidget, spacing: int = 2) -> QWidget:
-        """Control + visible help in one form cell (web ``settings-form-field``)."""
-        wrap = QWidget()
-        wrap.setMinimumWidth(_SettingsHelpLabel._MIN_W)
-        lay = QVBoxLayout(wrap)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(spacing)
-        lay.setAlignment(Qt.AlignmentFlag.AlignTop)
-        for w in widgets:
-            lay.addWidget(w)
-        wrap.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        return wrap
+    def _fit_list(combo: QComboBox) -> None:
+        fm = combo.fontMetrics()
+        texts = [combo.itemText(i) for i in range(combo.count())]
+        combo.view().setMinimumWidth(max(map(fm.horizontalAdvance, texts), default=0) + 40)
 
-    @staticmethod
-    def _dialog_ss(is_dark: bool, ui_fs: str) -> str:
-        """Return a scoped stylesheet for the settings dialog."""
-        if is_dark:
-            return f"""
-                QDialog                           {{ background:#252526; }}
-                QListWidget                       {{ background:#1E1E1E; border:none;
-                                                     padding:8px 0; }}
-                QListWidget::item                 {{ color:#AAAAAA; padding:10px 16px;
-                                                     font-size:{ui_fs}; }}
-                QListWidget::item:selected        {{ background:#37373D; color:#FFFFFF;
-                                                     border-left:3px solid #0E4D80;
-                                                     padding-left:12px; }}
-                QListWidget::item:hover:!selected {{ background:#2A2D2E; }}
-                QFrame#vsep                       {{ border:none; background:#3A3A3A;
-                                                     max-width:1px; }}
-                QFrame#sep, QFrame#footer_sep     {{ border:none; background:#3A3A3A;
-                                                     max-height:1px; }}
-                QLabel#section_header             {{ color:#888888; font-weight:600;
-                                                     font-size:{ui_fs}; }}
-                QLabel                            {{ font-size:{ui_fs}; }}
-                QCheckBox                         {{ font-size:{ui_fs}; spacing:8px; }}
-                QSpinBox, QDoubleSpinBox, QComboBox, QLineEdit {{
-                    background:#3C3C3C; color:#D4D4D4;
-                    border:1px solid #555555; border-radius:4px;
-                    padding:4px 8px; min-height:1.3em; font-size:{ui_fs}; }}
-                QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QComboBox:on, QLineEdit:focus
-                                                  {{ border:2px solid #4A9EFF; padding:2px 8px; }}
-                QComboBox QAbstractItemView       {{ background:#3C3C3C; color:#D4D4D4;
-                                                     border:1px solid #555555; border-radius:4px;
-                                                     padding:4px; outline:0;
-                                                     selection-background-color:#0E4D80;
-                                                     font-size:{ui_fs}; }}
-                QComboBox QAbstractItemView::item {{ padding:6px 8px; min-height:1.5em; }}
-                QCheckBox::indicator              {{ width:15px; height:15px;
-                                                     border-radius:4px;
-                                                     border:1.5px solid #555555;
-                                                     background:#2D2D2D; }}
-                QCheckBox::indicator:checked      {{ background:#0E4D80;
-                                                     border-color:#0E4D80; }}
-                QPushButton#btn_ok                {{ background:#0E4D80; color:#FFFFFF;
-                                                     border:none; border-radius:9px;
-                                                     padding:0px 24px;
-                                                     font-weight:600;
-                                                     font-size:{ui_fs}; }}
-                QPushButton#btn_ok:hover          {{ background:#1565C0; }}
-                QPushButton#btn_ok:focus          {{ background:#1565C0; }}
-                QPushButton#btn_cancel            {{ background:transparent;
-                                                     color:#AAAAAA;
-                                                     border:1px solid #555555;
-                                                     border-radius:9px;
-                                                     padding:0px 24px;
-                                                     font-size:{ui_fs}; }}
-                QPushButton#btn_cancel:hover      {{ background:#2A2D2E;
-                                                     border-color:#888888;
-                                                     color:#CCCCCC; }}
-                QPushButton#btn_cancel:focus      {{ border:2px solid #4A9EFF; }}
-            """
-        else:
-            return f"""
-                QDialog                           {{ background:#FAFAFA; }}
-                QListWidget                       {{ background:#F0F0F0; border:none;
-                                                     padding:8px 0; }}
-                QListWidget::item                 {{ color:#555555; padding:10px 16px;
-                                                     font-size:{ui_fs}; }}
-                QListWidget::item:selected        {{ background:#E8ECF0; color:#1E1E1E;
-                                                     border-left:3px solid #005A9E;
-                                                     padding-left:12px; }}
-                QListWidget::item:hover:!selected {{ background:#EBEBEB; }}
-                QFrame#vsep                       {{ border:none; background:#CCCCCC;
-                                                     max-width:1px; }}
-                QFrame#sep, QFrame#footer_sep     {{ border:none; background:#CCCCCC;
-                                                     max-height:1px; }}
-                QLabel#section_header             {{ color:#888888; font-weight:600;
-                                                     font-size:{ui_fs}; }}
-                QLabel                            {{ font-size:{ui_fs}; }}
-                QCheckBox                         {{ font-size:{ui_fs}; spacing:8px; }}
-                QSpinBox, QDoubleSpinBox, QComboBox, QLineEdit {{
-                    background:#FFFFFF; color:#1E1E1E;
-                    border:1px solid #AAAAAA; border-radius:4px;
-                    padding:4px 8px; min-height:1.3em; font-size:{ui_fs}; }}
-                QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QComboBox:on, QLineEdit:focus
-                                                  {{ border:2px solid #005A9E; padding:2px 8px; }}
-                QComboBox QAbstractItemView       {{ background:#FFFFFF; color:#1E1E1E;
-                                                     border:1px solid #CCCCCC; border-radius:4px;
-                                                     padding:4px; outline:0;
-                                                     selection-background-color:#005A9E;
-                                                     selection-color:#FFFFFF;
-                                                     font-size:{ui_fs}; }}
-                QComboBox QAbstractItemView::item {{ padding:6px 8px; min-height:1.5em; }}
-                QCheckBox::indicator              {{ width:15px; height:15px;
-                                                     border-radius:4px;
-                                                     border:1.5px solid #AAAAAA;
-                                                     background:#FFFFFF; }}
-                QCheckBox::indicator:checked      {{ background:#005A9E;
-                                                     border-color:#005A9E; }}
-                QPushButton#btn_ok                {{ background:#005A9E; color:#FFFFFF;
-                                                     border:none; border-radius:9px;
-                                                     padding:0px 24px;
-                                                     font-weight:600;
-                                                     font-size:{ui_fs}; }}
-                QPushButton#btn_ok:hover          {{ background:#1472B5; }}
-                QPushButton#btn_ok:focus          {{ background:#1472B5; }}
-                QPushButton#btn_cancel            {{ background:transparent;
-                                                     color:#555555;
-                                                     border:1px solid #AAAAAA;
-                                                     border-radius:9px;
-                                                     padding:0px 24px;
-                                                     font-size:{ui_fs}; }}
-                QPushButton#btn_cancel:hover      {{ background:#E5E5E5;
-                                                     border-color:#888888;
-                                                     color:#1E1E1E; }}
-                QPushButton#btn_cancel:focus      {{ border:2px solid #005A9E; }}
-            """
+    # -- Pages and search --------------------------------------------------
+    def _open_page(self, index: int) -> None:
+        """Show page *index*, and leave the search."""
+        if index < 0:
+            return
+        self._search.clear()
+        self._content_stack.setCurrentIndex(index)
+
+    def _run_search(self, *_args) -> None:
+        """Show the settings that the words in the search field name, from all
+        pages; the page as it was when there are none."""
+        words = self._search.text().lower().split()
+        searching = bool(words)
+        self._search_clear.setVisible(searching)
+        if searching != self._searching:
+            self._searching = searching
+            for i, page in enumerate(self._pages):
+                area = self._content_stack.widget(i)
+                if searching:
+                    area.takeWidget()
+                    self._results.layout().insertWidget(i, page)
+                else:
+                    area.setWidget(page)
+                page.show()
+            self._content_stack.setCurrentIndex(
+                len(self._pages) if searching else max(0, self._sidebar.currentRow()))
+            self._nav.current = not searching
+            self._sidebar.viewport().update()
+        found = [section.search(words) for section in self._sections]
+        self._no_match.setVisible(searching and not any(found))
+        if searching:
+            self._content_stack.currentWidget().verticalScrollBar().setValue(0)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        kind = event.type()
+        if kind == QEvent.Type.Wheel and not obj.hasFocus():
+            # The page scrolls below the pointer; the field keeps its value.
+            event.ignore()
+            return True
+        if kind == QEvent.Type.KeyPress and obj is self._search:
+            key = event.key()
+            if key == Qt.Key.Key_Escape and self._search.text():
+                self._search.clear()
+                return True
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                return True
+            if key in (Qt.Key.Key_Down, Qt.Key.Key_Up) and not self._searching:
+                self._sidebar.setFocus()
+                return bool(QApplication.sendEvent(self._sidebar, event)) or True
+        if obj is self._sidebar and kind in (QEvent.Type.KeyPress, QEvent.Type.FocusIn, QEvent.Type.MouseButtonPress):
+            by_keys = kind == QEvent.Type.KeyPress or (
+                kind == QEvent.Type.FocusIn and event.reason() in (
+                    Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason))
+            self._sidebar.setProperty("byKeys", by_keys)
+        return super().eventFilter(obj, event)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._sync_side_width()
 
     def __init__(self, parent, *,
                  font_size: int, ui_font_size: int,
@@ -20804,6 +21018,7 @@ class _SettingsDialog(QDialog):
                  sti_row_h: int, sti_waveform_h: int, sti_line_style: str,
                  timescale_per_px_default: float,
                  is_dark: bool,
+                 follow_system: bool = False,
                  cpu_load_row_h: int = CPU_LOAD_ROW_H,
                  cpu_load: bool = True,
                  colorblind_safe: bool = False,
@@ -20833,384 +21048,192 @@ class _SettingsDialog(QDialog):
         self._preview_timer.setInterval(0)
         self._preview_timer.timeout.connect(self.live_preview.emit)
 
-        _ui_fs = _ui_font_stylesheet_size(ui_font_size)
-
-        # Set an explicit font on the dialog so every child widget (including
-        # QListWidget which uses native rendering on macOS and ignores CSS
-        # font-size) inherits the correct point size consistently regardless
-        # of which app-level theme was applied most recently.
-        _dlg_font = _application_ui_font(ui_font_size)
-        self.setFont(_dlg_font)
+        self._skin = _UiSkin(is_dark, _clamp_ui_font_px(ui_font_size))
+        self._was_dark = bool(is_dark)
+        self._pages: List[QWidget] = []
+        self._sections: List[_SettingsSection] = []
+        self._names: List[QLabel] = []
+        self._hints: List[_SettingsHelpLabel] = []
+        self._numbers: List[QWidget] = []
+        self._choices: List[Tuple[QComboBox, int]] = []
+        self._undo_buttons: List[QPushButton] = []
+        self._searching = False
 
         root = QVBoxLayout(self)
         root.setSpacing(0)
         root.setContentsMargins(0, 0, 0, 0)
+        body = QHBoxLayout()
+        body.setSpacing(24)
+        body.setContentsMargins(self._PAD, 16, 8, 0)
+        root.addLayout(body, 1)
 
-        # -- Body: sidebar + vertical separator + content stack ---------------
-        body_w = QWidget()
-        body = QHBoxLayout(body_w)
-        body.setSpacing(0)
-        body.setContentsMargins(0, 0, 0, 0)
-        root.addWidget(body_w, 1)
-
-        # Sidebar
+        # -- Search field and list of pages -----------------------------------
+        self._side = QWidget()
+        side = QVBoxLayout(self._side)
+        side.setContentsMargins(0, 0, 0, 0)
+        side.setSpacing(12)
+        self._search = QLineEdit()
+        self._search.setObjectName("settings_search")
+        self._search.setPlaceholderText("Search settings")
+        self._search.setAccessibleName("Search settings")
+        self._search_icon = self._search.addAction(QIcon(), QLineEdit.ActionPosition.LeadingPosition)
+        self._search_clear = self._search.addAction(QIcon(), QLineEdit.ActionPosition.TrailingPosition)
+        self._search_clear.setToolTip("Clear")
+        self._search_clear.setVisible(False)
+        self._search_clear.triggered.connect(self._search.clear)
+        self._search.textChanged.connect(self._run_search)
+        side.addWidget(self._search)
         self._sidebar = QListWidget()
-        _nav_names = ("Appearance", "Display", "Layout", "AI")
-        # Padding, icon and text margins: 140 px unless the UI font is large.
-        _nav_fm = QFontMetrics(_dlg_font)
-        _nav_w = max(140, 64 + max(map(_nav_fm.horizontalAdvance, _nav_names)))
-        self._sidebar.setFixedWidth(_nav_w)
-        self._sidebar.setFont(_dlg_font)   # explicit - CSS font-size is ignored by macOS native item delegate
+        self._sidebar.setAccessibleName("Pages")
         self._sidebar.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._sidebar.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        _item_h = max(36, int(ui_font_size * 2.6))   # scale row height with font
-        self._sidebar.setIconSize(QSize(16, 16))
-        _nav_ic_col = "#9E9E9E" if is_dark else "#6B6B6B"
-        _nav_icons = {
-            "Appearance": _IC_SET_APPEARANCE,
-            "Display": _IC_SET_DISPLAY,
-            "Layout": _IC_SET_LAYOUT,
-            "AI": _IC_SET_AI,
-        }
-        for _name in _nav_names:
+        self._sidebar.setMouseTracking(True)
+        self._nav = _SettingsNavDelegate(self._sidebar, self._skin)
+        self._sidebar.setItemDelegate(self._nav)
+        _nav_names = ("Appearance", "Display", "Layout", "AI")
+        _nav_icons = (_IC_SET_APPEARANCE, _IC_SET_DISPLAY, _IC_SET_LAYOUT, _IC_SET_AI)
+        for _name, _icon in zip(_nav_names, _nav_icons):
             _item = QListWidgetItem(_name)
-            _item.setIcon(_svg_icon(_nav_icons[_name], _nav_ic_col, 16))
-            _item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-            _item.setSizeHint(QSize(_nav_w, _item_h))
+            _item.setData(Qt.ItemDataRole.UserRole, _icon)
             self._sidebar.addItem(_item)
-        self._sidebar.setCurrentRow(0)
-        body.addWidget(self._sidebar)
-
-        # Vertical separator
-        _vsep = QFrame()
-        _vsep.setFrameShape(QFrame.VLine)
-        _vsep.setFrameShadow(QFrame.Plain)
-        _vsep.setObjectName("vsep")
-        _vsep.setFixedWidth(1)
-        body.addWidget(_vsep)
-
-        # Content stack (pages added below)
+        side.addWidget(self._sidebar, 1)
+        body.addWidget(self._side)
         self._content_stack = QStackedWidget()
         body.addWidget(self._content_stack, 1)
 
-        def _add_page(page: QWidget) -> None:
-            """Add *page*; it scrolls when the dialog is too low for it."""
-            scroll = QScrollArea()
-            scroll.setWidgetResizable(True)
-            scroll.setFrameShape(QFrame.NoFrame)
-            scroll.setWidget(page)
-            self._content_stack.addWidget(scroll)
-
-        def _inp(widget: QWidget) -> QWidget:
-            widget.setFixedWidth(self._INPUT_W)
-            return widget
-
-        def _wide_combo(combo: QComboBox, labels, *, min_w: int = 240) -> QComboBox:
-            """Combo wide enough for long AI labels (not _INPUT_W=110)."""
-            combo.setSizeAdjustPolicy(
-                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-            fm = combo.fontMetrics()
-            texts = [str(s) for s in labels if s]
-            w = max((fm.horizontalAdvance(s) for s in texts), default=120) + 56
-            w = max(w, min_w)
-            combo.setMinimumContentsLength(max(8, len(max(texts, key=len, default="x"))))
-            combo.setMinimumWidth(w)
-            combo.setMaximumWidth(16777215)
-            combo.setSizePolicy(
-                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            try:
-                combo.view().setMinimumWidth(w)
-            except Exception:
-                pass
-            return combo
-
-        def _wide_edit(edit: QLineEdit, *, min_w: int = 240) -> QLineEdit:
-            """Line edit matching AI combo width (web ``settings-input--grow``)."""
-            edit.setMinimumWidth(min_w)
-            edit.setSizePolicy(
-                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            return edit
-
-        def _form(page: QWidget) -> QFormLayout:
-            f = QFormLayout(page)
-            f.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            f.setContentsMargins(20, 16, 20, 12)
-            f.setHorizontalSpacing(16)
-            f.setVerticalSpacing(10)
-            f.setFieldGrowthPolicy(QFormLayout.FieldsStayAtSizeHint)
-            return f
-
-        def _switch(text: str) -> _ToggleSwitch:
-            """Checkbox drawn as the web's sliding toggle (see _ToggleSwitch)."""
-            return _ToggleSwitch(text, is_dark=is_dark)
-
         # -- Page 1: Appearance -----------------------------------------------
-        p1 = QWidget()
-        f1 = _form(p1)
-
-        self._theme_combo = QComboBox()
-        self._theme_combo.addItem("Dark")
-        self._theme_combo.addItem("Light")
-        self._theme_combo.setCurrentIndex(0 if is_dark else 1)
-        self._tip(self._theme_combo, "Application colour theme")
-        f1.addRow("Theme:", _inp(self._theme_combo))
-
-        self._colorblind_cb = _switch("Colorblind-safe palette (Okabe-Ito)")
-        self._colorblind_cb.setChecked(colorblind_safe)
-        self._tip(
-            self._colorblind_cb,
-            "Use the Okabe-Ito palette for task and core colors.\n"
-            "Important status information also uses text, symbols, or labels "
-            "so meaning does not depend on color alone.")
-        f1.addRow("", self._colorblind_cb)
-
-        f1.addRow(self._section("Font sizes"))
-
-        self._font_spin = QSpinBox()
-        self._font_spin.setRange(6, 24)
-        self._font_spin.setSuffix(" pt")
-        self._font_spin.setValue(font_size)
-        self._tip(
-            self._font_spin,
-            "Font size for task / core labels drawn on the timeline "
-            "(Qt points, HiDPI-scaled). The web viewer uses CSS pixels; "
-            "defaults look similar, numbers are not interchangeable.")
-        f1.addRow("Timeline labels:", _inp(self._font_spin))
-
-        self._ui_font_spin = QSpinBox()
-        self._ui_font_spin.setRange(8, 18)
-        self._ui_font_spin.setSuffix(" pt")
-        self._ui_font_spin.setValue(ui_font_size)
-        self._tip(
-            self._ui_font_spin,
-            "Font size for menus, toolbar and status bar (Qt points). "
-            "The web viewer uses CSS pixels.")
-        f1.addRow("UI / menus:", _inp(self._ui_font_spin))
-
-        _add_page(p1)
+        self._add_page("Appearance")
+        self._section("Theme")
+        self._theme_choice = _SegmentedChoice(("System", "Light", "Dark"), self._skin)
+        self._theme_choice.setCurrentIndex(
+            0 if follow_system else self._MODES.index("dark" if is_dark else "light"))
+        self._tip(self._theme_choice, "Light or dark, or as the desktop is")
+        self._row("Appearance", self._theme_choice, words="color mode")
+        self._colorblind_cb = self._switch(
+            "Colorblind-safe palette (Okabe-Ito)",
+            "For task and core colors. Status always shows as text or symbols as well.",
+            on=colorblind_safe)
+        self._section("Text size")
+        self._ui_font_spin = self._text_size(
+            "Interface text", ui_font_size, UI_FONT_SIZE, "Menus, panels, dialogs and lists")
+        self._font_spin = self._text_size(
+            "Timeline labels", font_size, FONT_SIZE, "Names of tasks and cores on the timeline")
+        self._end_page()
 
         # -- Page 2: Display --------------------------------------------------
-        p2 = QWidget()
-        v2 = QVBoxLayout(p2)
-        v2.setContentsMargins(20, 16, 20, 12)
-        v2.setSpacing(8)
-
-        v2.addWidget(self._section("Panels"))
-        self._legend_cb = _switch("Legend panel")
-        self._legend_cb.setChecked(show_legend)
-        self._stats_cb = _switch("Statistics panel")
-        self._stats_cb.setChecked(show_stats)
-        self._marks_cb = _switch("Marks panel")
-        self._marks_cb.setChecked(show_marks)
-        self._find_cb = _switch("Find panel")
-        self._find_cb.setChecked(show_find)
-        self._ai_cb = _switch("AI Assistant panel")
-        self._ai_cb.setChecked(show_ai)
-        v2.addWidget(self._indented(self._legend_cb))
-        v2.addWidget(self._indented(self._stats_cb))
-        v2.addWidget(self._indented(self._marks_cb))
-        v2.addWidget(self._indented(self._find_cb))
-        v2.addWidget(self._indented(self._ai_cb))
-        self._cpu_load_cb = _switch("CPU load graph")
-        self._cpu_load_cb.setChecked(cpu_load)
-        v2.addWidget(self._indented(self._cpu_load_cb))
-        self._incident_overlay_cb = _switch(
-            "Timeline incident markers (findings + anomalies)")
-        self._incident_overlay_cb.setChecked(show_incident_overlay)
-        v2.addWidget(self._indented(self._incident_overlay_cb))
-        self._link_compare_cb = _switch(
-            "Link A/B timeline zoom when switching compare tabs")
-        self._link_compare_cb.setChecked(link_compare_viewports)
-        v2.addWidget(self._indented(self._link_compare_cb))
-
-        v2.addWidget(self._section("Timeline overlays"))
-        self._sti_cb = _switch("STI events")
-        self._sti_cb.setChecked(show_sti)
-        self._grid_cb = _switch("Grid lines")
-        self._grid_cb.setChecked(show_grid)
-        self._hover_hl_cb = _switch("Highlight segments on label hover")
-        self._hover_hl_cb.setChecked(show_hover_highlight)
-        self._tip(
-            self._hover_hl_cb,
-            "Dim all other segments when hovering a task label.\n"
-            "Disable for better performance with large traces.")
-        v2.addWidget(self._indented(self._sti_cb))
-        v2.addWidget(self._indented(self._grid_cb))
-        v2.addWidget(self._indented(self._hover_hl_cb))
-
-        v2.addWidget(self._section("Analysis thresholds"))
-
-        _budget_row = QWidget()
-        _budget_h = QHBoxLayout(_budget_row)
-        _budget_h.setContentsMargins(0, 0, 0, 0)
-        _budget_h.setSpacing(8)
-        _budget_h.addWidget(QLabel("CPU budget (0 = off):"))
-        self._cpu_budget_spin = QDoubleSpinBox()
-        self._cpu_budget_spin.setRange(0, 100)
-        self._cpu_budget_spin.setSingleStep(0.1)
-        self._cpu_budget_spin.setDecimals(1)
-        self._cpu_budget_spin.setSuffix("%")
-        self._cpu_budget_spin.setValue(cpu_budget_pct)
-        self._cpu_budget_spin.setFixedWidth(self._INPUT_W)
+        self._add_page("Display")
+        self._section("Panels")
+        self._legend_cb = self._switch("Legend panel", on=show_legend)
+        self._stats_cb = self._switch("Statistics panel", on=show_stats)
+        self._marks_cb = self._switch("Marks panel", on=show_marks)
+        self._find_cb = self._switch("Find panel", on=show_find)
+        self._ai_cb = self._switch("AI Assistant panel", on=show_ai)
+        self._cpu_load_cb = self._switch("CPU load graph", on=cpu_load)
+        self._section("Timeline")
+        self._sti_cb = self._switch("STI events", on=show_sti)
+        self._grid_cb = self._switch("Grid lines", on=show_grid)
+        self._incident_overlay_cb = self._switch(
+            "Incident markers", "Findings and anomalies, marked where they happen.",
+            on=show_incident_overlay)
+        self._hover_hl_cb = self._switch(
+            "Highlight a task while the pointer is on its label",
+            "Leave it off for large traces: the timeline draws faster.",
+            on=show_hover_highlight)
+        self._link_compare_cb = self._switch(
+            "Link A/B timeline zoom when switching compare tabs", on=link_compare_viewports)
+        self._section("Analysis thresholds")
+        self._cpu_budget_spin = self._number(cpu_budget_pct, 0, 100, suffix=" %", step=0.1, decimals=1)
         self._tip(
             self._cpu_budget_spin,
-            "Global CPU budget threshold: tasks consuming more than this\n"
-            "percentage of CPU time in the current scope will be flagged.\n"
-            "Set to 0 to disable.")
-        _budget_h.addWidget(self._cpu_budget_spin)
-        _budget_h.addStretch()
-        v2.addWidget(self._indented(_budget_row))
-
-        v2.addWidget(self._indented(QLabel("Task deadlines (ns):")))
+            "Tasks that take more of the CPU than this in the current scope are flagged.")
+        self._row("CPU budget", self._cpu_budget_spin,
+                  self._hint("Tasks that take more than this are flagged. 0 turns it off."))
         self._task_deadlines_edit = QPlainTextEdit()
-        self._task_deadlines_edit.setPlaceholderText(
-            "One entry per line:\n  TaskName=nanoseconds\n\nExample:\n  Runner1=1000000\n  Worker=500000")
-        self._task_deadlines_edit.setFixedHeight(100)
+        self._task_deadlines_edit.setPlaceholderText("Runner1=1000000\nWorker=500000")
         self._task_deadlines_edit.setPlainText(task_deadlines_text)
+        self._task_deadlines_edit.setTabChangesFocus(True)
         self._tip(
             self._task_deadlines_edit,
             "Per-task execution deadline in nanoseconds.\n"
             "Any execution slice longer than the limit will be flagged.\n"
             "Use the task display name (e.g. 'Runner1') or 'TaskName[id]' form.")
-        v2.addWidget(self._indented(self._task_deadlines_edit))
-
-        v2.addStretch()
-
-        _add_page(p2)
+        _deadlines = QWidget()
+        _deadlines_col = QVBoxLayout(_deadlines)
+        _deadlines_col.setContentsMargins(0, 0, 0, 0)
+        _deadlines_col.setSpacing(6)
+        _deadlines_name = QLabel("Task deadlines (ns)")
+        _deadlines_name.setBuddy(self._task_deadlines_edit)
+        self._task_deadlines_edit.setAccessibleName("Task deadlines (ns)")
+        _deadlines_col.addWidget(_deadlines_name)
+        _deadlines_col.addWidget(self._task_deadlines_edit)
+        _deadlines_col.addWidget(self._hint(
+            "One task per line: its name, “=”, and the longest slice allowed in nanoseconds."))
+        self._into.add_row(_deadlines, "Task deadlines (ns) execution slice")
+        self._end_page()
 
         # -- Page 3: Layout ---------------------------------------------------
-        p3 = QWidget()
-        f3 = _form(p3)
-
-        self._label_width_spin = QSpinBox()
-        self._label_width_spin.setRange(60, 600)
-        self._label_width_spin.setSuffix(" px")
-        self._label_width_spin.setSingleStep(10)
-        self._label_width_spin.setValue(label_width)
+        self._add_page("Layout")
+        self._section("Timeline rows")
+        self._label_width_spin = self._number(label_width, 60, 600, suffix=" px", step=10)
         self._tip(self._label_width_spin, "Width of the task / core label column (60\u2013600 px)")
-        f3.addRow("Label column:", _inp(self._label_width_spin))
-
-        self._row_height_spin = QSpinBox()
-        self._row_height_spin.setRange(12, 60)
-        self._row_height_spin.setSuffix(" px")
-        self._row_height_spin.setValue(row_height)
+        self._row("Label column", self._label_width_spin)
+        self._row_height_spin = self._number(row_height, 12, 60, suffix=" px")
         self._tip(self._row_height_spin, "Height of each task / core row (12\u201360 px)")
-        f3.addRow("Row height:", _inp(self._row_height_spin))
-
-        self._row_gap_spin = QSpinBox()
-        self._row_gap_spin.setRange(0, 20)
-        self._row_gap_spin.setSuffix(" px")
-        self._row_gap_spin.setValue(row_gap)
+        self._row("Row height", self._row_height_spin)
+        self._row_gap_spin = self._number(row_gap, 0, 20, suffix=" px")
         self._tip(self._row_gap_spin, "Vertical gap between rows (0\u201320 px)")
-        f3.addRow("Row gap:", _inp(self._row_gap_spin))
-
-        f3.addRow(self._section("STI rows"))
-
-        self._sti_row_h_spin = QSpinBox()
-        self._sti_row_h_spin.setRange(12, 60)
-        self._sti_row_h_spin.setSuffix(" px")
-        self._sti_row_h_spin.setValue(sti_row_h)
+        self._row("Row gap", self._row_gap_spin)
+        self._section("STI rows")
+        self._sti_row_h_spin = self._number(sti_row_h, 12, 60, suffix=" px")
         self._tip(self._sti_row_h_spin, "Height of collapsed STI channel rows (12\u201360 px)")
-        f3.addRow("STI collapsed height:", _inp(self._sti_row_h_spin))
-
-        self._sti_waveform_h_spin = QSpinBox()
-        self._sti_waveform_h_spin.setRange(40, 300)
-        self._sti_waveform_h_spin.setSuffix(" px")
-        self._sti_waveform_h_spin.setValue(sti_waveform_h)
+        self._row("Collapsed height", self._sti_row_h_spin)
+        self._sti_waveform_h_spin = self._number(sti_waveform_h, 40, 300, suffix=" px")
         self._tip(self._sti_waveform_h_spin, "Height of expanded STI waveform rows (40\u2013300 px)")
-        f3.addRow("STI expanded height:", _inp(self._sti_waveform_h_spin))
-
+        self._row("Expanded height", self._sti_waveform_h_spin)
         self._sti_line_style_combo = QComboBox()
         self._sti_line_style_combo.addItem("Step (hold value)", "step")
         self._sti_line_style_combo.addItem("Linear (point to point)", "linear")
-        _style_idx = 1 if sti_line_style == "linear" else 0
-        self._sti_line_style_combo.setCurrentIndex(_style_idx)
+        self._sti_line_style_combo.setCurrentIndex(1 if sti_line_style == "linear" else 0)
         self._tip(
             self._sti_line_style_combo,
             "How the waveform line is drawn between events:\n"
             "\u2022 Step: hold the previous value until the next event (staircase)\n"
             "\u2022 Linear: connect events with a straight diagonal line")
-        f3.addRow("STI line style:", _inp(self._sti_line_style_combo))
-
-        f3.addRow(self._section("Zoom & cursors"))
-
-        self._timescale_per_px_spin = QDoubleSpinBox()
-        self._timescale_per_px_spin.setRange(0.5, 200.0)
-        self._timescale_per_px_spin.setSingleStep(0.5)
-        self._timescale_per_px_spin.setDecimals(1)
-        self._timescale_per_px_spin.setSuffix(" ns/px")
-        self._timescale_per_px_spin.setValue(timescale_per_px_default)
+        self._row("Line style", self._choice(self._sti_line_style_combo, 222), grow=True)
+        self._section("CPU load graph")
+        self._cpu_row_h_spin = self._number(cpu_load_row_h, 16, 120, suffix=" px")
+        self._tip(
+            self._cpu_row_h_spin,
+            "Height of each CPU load row (16\u2013120 px) \u2014 independent of timeline row height")
+        self._row("CPU load row height", self._cpu_row_h_spin)
+        self._section("Zoom and cursors")
+        self._timescale_per_px_spin = self._number(
+            timescale_per_px_default, 0.5, 200.0, suffix=" ns/px", step=0.5, decimals=1)
         self._tip(
             self._timescale_per_px_spin,
             "Maximum zoom-in level (0.5\u2013200 ns/px).\n"
             "Also sets the target level of the 1:1 zoom button.")
-        f3.addRow("1:1 zoom level:", _inp(self._timescale_per_px_spin))
-
-        self._cursor_spin = QSpinBox()
-        self._cursor_spin.setRange(4, _MAX_CURSORS)
-        self._cursor_spin.setValue(max_cursors)
+        self._row("1:1 zoom level", self._timescale_per_px_spin)
+        self._cursor_spin = self._number(max_cursors, 4, _MAX_CURSORS)
         self._tip(
             self._cursor_spin,
             f"Maximum number of simultaneous cursors (4\u2013{_MAX_CURSORS})")
-        f3.addRow("Max cursors:", _inp(self._cursor_spin))
-
-        self._time_decimals_spin = QSpinBox()
-        self._time_decimals_spin.setRange(0, 9)
-        self._time_decimals_spin.setValue(time_decimals)
+        self._row("Max cursors", self._cursor_spin)
+        self._time_decimals_spin = self._number(time_decimals, 0, 9)
         self._tip(
             self._time_decimals_spin,
             "Decimal-digit precision for times shown throughout the UI "
             "(tooltips, cursors, bookmarks, status bar, etc.) (0\u20139)")
-        f3.addRow("Time display precision:", _inp(self._time_decimals_spin))
-
-        f3.addRow(self._section("CPU Load Graph"))
-
-        self._cpu_row_h_spin = QSpinBox()
-        self._cpu_row_h_spin.setRange(16, 120)
-        self._cpu_row_h_spin.setSuffix(" px")
-        self._cpu_row_h_spin.setValue(cpu_load_row_h)
-        self._tip(
-            self._cpu_row_h_spin,
-            "Height of each CPU load row (16\u2013120 px) \u2014 independent of timeline row height")
-        f3.addRow("Row height:", _inp(self._cpu_row_h_spin))
-
-        _add_page(p3)
+        self._row("Decimals of times", self._time_decimals_spin, words="precision")
+        self._end_page()
 
         # -- Page 4: AI --------------------------------------------------------
-        p4 = QWidget()
-        p4_body = QVBoxLayout(p4)
-        p4_body.setContentsMargins(0, 0, 0, 0)
-        p4_body.setSpacing(0)
-        p4_body.setAlignment(Qt.AlignmentFlag.AlignTop)
-        p4.setSizePolicy(
-            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
-        p4_form = QWidget()
-        p4_form.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-        f4 = _form(p4_form)
-        # URLs / long combo labels need room; fixed-width spins on other pages
-        # stay narrow via _inp().
-        f4.setFieldGrowthPolicy(
-            QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
-        f4.setFormAlignment(
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        f4.setVerticalSpacing(8)
-        self._ai_enabled_cb = _switch("Enable AI Assistant")
-        self._ai_enabled_cb.setChecked(ai_enabled)
-        self._tip(
-            self._ai_enabled_cb,
-            "When off, hides the AI tab. When on, the AI panel can send "
-            "Analysis Findings to the configured endpoint.")
-        self._ai_enabled_help = self._ai_help("When off, the AI tab is hidden.")
-        self._ai_enabled_help.setObjectName("aiEnabledHelp")
-        self._ai_enabled_help.setWordWrap(False)
-        self._ai_enabled_help.setFixedHeight(
-            self._ai_enabled_help.fontMetrics().lineSpacing() + 2)
-        f4.addRow("", self._ai_field(
-            self._ai_enabled_cb,
-            self._ai_enabled_help,
-            spacing=4,
-        ))
+        self._add_page("AI")
+        self._section("Assistant")
+        self._ai_enabled_cb = self._switch(
+            "Enable AI Assistant",
+            "It sends Analysis Findings to the endpoint below when you ask it. "
+            "When off, the AI tab is hidden.",
+            on=ai_enabled)
         self._ai_context_combo = QComboBox()
         for _mid in AI_CONTEXT_MODES:
             self._ai_context_combo.addItem(AI_CONTEXT_MODE_LABELS[_mid], _mid)
@@ -21218,38 +21241,22 @@ class _SettingsDialog(QDialog):
             max(0, self._ai_context_combo.findData(
                 normalize_ai_context_mode(ai_context_mode))))
         self._tip(self._ai_context_combo, AI_CONTEXT_MODE_SETTINGS_TOOLTIP)
-        _wide_combo(
-            self._ai_context_combo,
-            list(AI_CONTEXT_MODE_LABELS.values()),
-            min_w=180)
-        self._ai_context_help = self._ai_help(ai_context_mode_settings_overview())
-        self._ai_context_help.setWordWrap(False)
-        _ctx_fm = self._ai_context_help.fontMetrics()
-        self._ai_context_help.setFixedHeight(_ctx_fm.lineSpacing() * 3 + 2)
-        f4.addRow("Context:", self._ai_field(
-            self._ai_context_combo,
-            self._ai_context_help,
-        ))
-        self._ai_redact_cb = _switch("Anonymize task names for cloud")
-        self._ai_redact_cb.setChecked(bool(ai_redact_task_names))
+        self._ai_context_help = self._hint(ai_context_mode_settings_overview())
+        self._row("Context", self._choice(self._ai_context_combo, 420), self._ai_context_help, grow=True)
+        self._response_lang_combo = QComboBox()
+        self._response_lang_combo.addItems(list(AI_RESPONSE_LANGUAGES))
+        _lang = (response_language or DEFAULT_AI_RESPONSE_LANGUAGE).strip()
+        _idx = self._response_lang_combo.findText(_lang)
+        if _idx < 0:
+            self._response_lang_combo.addItem(_lang)
+            _idx = self._response_lang_combo.findText(_lang)
+        self._response_lang_combo.setCurrentIndex(max(0, _idx))
         self._tip(
-            self._ai_redact_cb,
-            "When the endpoint is not local, replace task names with Task-N "
-            "aliases before Findings leave the machine.")
-        f4.addRow("", self._ai_redact_cb)
-        self._ai_sensitive_cb = _switch("Treat this trace as sensitive")
-        self._ai_sensitive_cb.setChecked(bool(ai_trace_sensitive))
-        self._tip(
-            self._ai_sensitive_cb,
-            "Disables cloud AI for this machine. Local endpoints still work.")
-        f4.addRow("", self._ai_sensitive_cb)
-        self._ai_mcp_log_cb = _switch("Log MCP messages to file")
-        self._ai_mcp_log_cb.setChecked(bool(ai_mcp_log))
-        self._tip(
-            self._ai_mcp_log_cb,
-            f"Debugging only. Appends to ./{AI_MCP_LOG_FILENAME} (can grow large).")
-        f4.addRow("", self._ai_mcp_log_cb)
+            self._response_lang_combo,
+            "Language for AI Assistant replies (also available via Language… in the AI panel).")
+        self._row("Reply language", self._choice(self._response_lang_combo, 240), grow=True)
 
+        self._section("Connection")
         # Field values per preset; switching presets stashes the current inputs
         # so credentials survive a round trip.
         self._ai_preset_catalog = merge_ai_preset_catalog(
@@ -21282,20 +21289,15 @@ class _SettingsDialog(QDialog):
             "any other OpenAI-compatible endpoint. Importing a JSON file whose "
             "preset name is not in this list adds it. Each preset keeps its own "
             "base URL, model, and API key.")
-        _wide_combo(
-            self._ai_preset_combo,
-            [lab for _pid, lab, _u, _m in self._ai_preset_catalog],
-            min_w=240,
-        )
-        f4.addRow("Preset:", self._ai_preset_combo)
+        self._ai_hint = self._hint()
+        self._row("Preset", self._choice(self._ai_preset_combo, 420), self._ai_hint, grow=True)
 
         self._ai_url_edit = QLineEdit()
         self._ai_url_edit.setPlaceholderText(DEFAULT_AI_BASE_URL)
         self._tip(
             self._ai_url_edit,
             "OpenAI-compatible API root, e.g. http://localhost:11434/v1 for Ollama.")
-        _wide_edit(self._ai_url_edit)
-        f4.addRow("Base URL:", self._ai_url_edit)
+        self._row("Base URL", self._ai_url_edit, words="endpoint address", grow=True)
 
         self._ai_model_lists: Dict[str, List[str]] = {
             _pid: [] for _pid, _lab, _u, _m in self._ai_preset_catalog
@@ -21308,22 +21310,20 @@ class _SettingsDialog(QDialog):
             "Model id served by that endpoint (e.g. `ollama list` name, "
             "gpt-4o-mini, or gemini-flash-lite-latest). Refresh to list "
             "models from GET /models.")
-        _wide_combo(self._ai_model_combo, [DEFAULT_AI_MODEL], min_w=240)
-        _ic = "#AAAAAA" if is_dark else "#555555"
-        self._ai_model_refresh = QToolButton()
-        self._ai_model_refresh.setAutoRaise(True)
-        self._ai_model_refresh.setIcon(_svg_icon(_IC_REFRESH, _ic, 14))
-        self._ai_model_refresh.setIconSize(QSize(14, 14))
-        self._ai_model_refresh.setFixedSize(26, 26)
+        self._ai_model_refresh = QPushButton()
+        self._ai_model_refresh.setObjectName("settings_square")
+        self._ai_model_refresh.setAutoDefault(False)
+        self._ai_model_refresh.setAccessibleName("Refresh model list")
         self._tip(self._ai_model_refresh, "Refresh model list from this endpoint")
         self._ai_model_refresh.clicked.connect(self._refresh_ai_models)
         _model_row = QWidget()
         _model_h = QHBoxLayout(_model_row)
         _model_h.setContentsMargins(0, 0, 0, 0)
         _model_h.setSpacing(6)
-        _model_h.addWidget(self._ai_model_combo, 1)
+        _model_h.addWidget(self._choice(self._ai_model_combo, 16777), 1)
         _model_h.addWidget(self._ai_model_refresh, 0)
-        f4.addRow("Model:", _model_row)
+        _model_row.setFocusProxy(self._ai_model_combo)
+        self._row("Model", _model_row, words="refresh", grow=True)
 
         self._ai_auth_combo = QComboBox()
         for _mode, _mlabel in AI_AUTH_MODE_LABELS:
@@ -21333,34 +21333,25 @@ class _SettingsDialog(QDialog):
             "How this preset authenticates. None for a local server; API key "
             "to paste a provider key; Sign in opens the vendor page so you can "
             "log in and paste the key or token.")
-        _wide_combo(
-            self._ai_auth_combo,
-            [lab for _m, lab in AI_AUTH_MODE_LABELS],
-            min_w=200,
-        )
-        f4.addRow("Authentication:", self._ai_auth_combo)
+        self._row("Authentication", self._choice(self._ai_auth_combo, 240), grow=True)
 
         self._ai_cred_wrap = QWidget()
-        self._ai_cred_wrap.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         _cred = QVBoxLayout(self._ai_cred_wrap)
         _cred.setContentsMargins(0, 0, 0, 0)
-        _cred.setSpacing(6)
-        _cred.setAlignment(Qt.AlignmentFlag.AlignTop)
-        self._ai_auth_status = _SettingsHelpLabel("")
-        _cred.addWidget(self._ai_auth_status)
+        _cred.setSpacing(5)
         self._ai_api_key_edit = QLineEdit()
         self._ai_api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        _wide_edit(self._ai_api_key_edit)
         self._tip(
             self._ai_api_key_edit,
             "API key or access token for this preset, or this preset's own "
-            "environment variable (see the status line above). Local Ollama "
+            "environment variable (see the status line below). Local Ollama "
             "needs none. Stored per preset in btf_viewer.rc.")
         _cred.addWidget(self._ai_api_key_edit)
-        _auth_btns = QWidget()
-        _auth_h = QHBoxLayout(_auth_btns)
-        _auth_h.setContentsMargins(0, 0, 0, 0)
+        self._ai_auth_status = self._hint()
+        _cred.addWidget(self._ai_auth_status)
+        self._ai_auth_btns = QWidget()
+        _auth_h = QHBoxLayout(self._ai_auth_btns)
+        _auth_h.setContentsMargins(0, 5, 0, 0)
         _auth_h.setSpacing(8)
         self._ai_signin_btn = QPushButton("Sign in…")
         self._tip(
@@ -21381,41 +21372,26 @@ class _SettingsDialog(QDialog):
         _auth_h.addWidget(self._ai_logout_btn)
         _auth_h.addWidget(self._ai_env_btn)
         _auth_h.addStretch()
-        _cred.addWidget(_auth_btns)
-        self._ai_cred_label = QLabel("API key:")
-        f4.addRow(self._ai_cred_label, self._ai_cred_wrap)
+        _cred.addWidget(self._ai_auth_btns)
+        self._ai_cred_wrap.setFocusProxy(self._ai_api_key_edit)
+        self._ai_cred_row = self._row(
+            "API key", self._ai_cred_wrap, words="api key token credential", grow=True)
+        self._ai_cred_label = self._names[-1]
+        self._ai_cred_section = self._into
         self._ai_auth_combo.currentIndexChanged.connect(self._on_ai_auth_mode_changed)
 
-        self._ai_insecure_tls_cb = _switch("Allow self-signed TLS")
-        self._tip(
-            self._ai_insecure_tls_cb,
-            "Skip HTTPS certificate checks for this preset (self-signed or "
-            "private CA). Use only on networks you trust. Browsers cannot "
-            "skip this check — trust the cert in the OS, use http:// on a "
-            "private LAN, or use this Desktop app.")
-        f4.addRow("", self._ai_insecure_tls_cb)
-
-        self._response_lang_combo = QComboBox()
-        self._response_lang_combo.addItems(list(AI_RESPONSE_LANGUAGES))
-        _lang = (response_language or DEFAULT_AI_RESPONSE_LANGUAGE).strip()
-        _idx = self._response_lang_combo.findText(_lang)
-        if _idx < 0:
-            self._response_lang_combo.addItem(_lang)
-            _idx = self._response_lang_combo.findText(_lang)
-        self._response_lang_combo.setCurrentIndex(max(0, _idx))
-        self._tip(
-            self._response_lang_combo,
-            "Language for AI Assistant replies (also available via Language… in the AI panel).")
-        _wide_combo(
-            self._response_lang_combo,
-            list(AI_RESPONSE_LANGUAGES) + ([_lang] if _lang else []),
-            min_w=280,
-        )
-        f4.addRow("Reply language:", self._response_lang_combo)
+        self._ai_insecure_tls_cb = self._switch(
+            "Allow self-signed TLS",
+            "Skips the certificate check for this preset. Use it only on networks you trust.",
+            tip="Skip HTTPS certificate checks for this preset (self-signed or "
+            "private CA). Browsers cannot skip this check — trust the cert in "
+            "the OS, use http:// on a private LAN, or use this Desktop app.")
 
         _test_row = QWidget()
-        _test_h = QHBoxLayout(_test_row)
-        _test_h.setContentsMargins(0, 0, 0, 0)
+        _test_col = QVBoxLayout(_test_row)
+        _test_col.setContentsMargins(0, 0, 0, 0)
+        _test_col.setSpacing(8)
+        _test_h = QHBoxLayout()
         _test_h.setSpacing(8)
         self._ollama_test_btn = QPushButton("Test connection")
         self._tip(
@@ -21442,25 +21418,29 @@ class _SettingsDialog(QDialog):
         self._ai_export_btn.clicked.connect(self._export_ai_settings)
         _test_h.addWidget(self._ai_export_btn)
         _test_h.addStretch()
-        f4.addRow("", _test_row)
-        self._ai_form = f4
-        p4_body.addWidget(p4_form)
-        p4_body.addStretch(1)
-
-        p4_tail = QWidget()
-        t4 = QVBoxLayout(p4_tail)
-        t4.setContentsMargins(20, 0, 20, 12)
-        t4.setSpacing(8)
-        self._ollama_test_status = _SettingsHelpLabel(
+        _test_col.addLayout(_test_h)
+        self._ollama_test_status = self._hint(
             "Click Test connection to verify the endpoint and model.")
         self._ollama_test_status.setObjectName("aiTestStatus")
         self._ollama_test_status.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse)
-        self._ollama_test_status.setStyleSheet(
-            f"color:#888; font-size:{_ui_px(11)}; padding:2px 0;")
-        t4.addWidget(self._ollama_test_status)
-        self._ai_hint = _SettingsHelpLabel("")
-        t4.addWidget(self._ai_hint)
+        _test_col.addWidget(self._ollama_test_status)
+        self._into.add_row(_test_row, "Test connection import export")
+
+        self._section("Privacy")
+        self._ai_redact_cb = self._switch(
+            "Anonymize task names for cloud",
+            "Endpoints that are not local get Task-1, Task-2, … instead of the names.",
+            on=ai_redact_task_names)
+        self._ai_sensitive_cb = self._switch(
+            "Treat this trace as sensitive",
+            "Turns cloud AI off on this computer. Local endpoints still work.",
+            on=ai_trace_sensitive)
+        self._ai_mcp_log_cb = self._switch(
+            "Log MCP messages to file",
+            f"For debugging. Adds to ./{AI_MCP_LOG_FILENAME}, which can grow large.",
+            on=ai_mcp_log)
+        self._end_page()
 
         self._ai_active_preset = normalize_ai_preset(ai_preset)
         self._load_ai_preset_fields(self._ai_active_preset)
@@ -21469,91 +21449,85 @@ class _SettingsDialog(QDialog):
         self._ollama_test_worker = None
         self._ai_list_worker = None
 
-        p4_scroll = QScrollArea()
-        p4_scroll.setObjectName("aiSettingsScroll")
-        p4_scroll.setWidgetResizable(True)
-        p4_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        p4_scroll.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        p4_scroll.setWidget(p4)
-        p4_page = QWidget()
-        p4_page_lay = QVBoxLayout(p4_page)
-        p4_page_lay.setContentsMargins(0, 0, 0, 0)
-        p4_page_lay.setSpacing(0)
-        p4_page_lay.addWidget(p4_scroll, 1)
-        p4_page_lay.addWidget(p4_tail, 0)
-        self._content_stack.addWidget(p4_page)
+        # -- What a search finds ----------------------------------------------
+        self._results = QWidget()
+        self._results.setObjectName("settings_page")
+        _results_col = QVBoxLayout(self._results)
+        _results_col.setContentsMargins(0, 0, 0, 0)
+        _results_col.setSpacing(0)
+        self._no_match = QLabel("No setting has this name.")
+        self._no_match.setProperty("tone", "dim")
+        self._no_match.setIndent(6)
+        self._no_match.hide()
+        _results_col.addWidget(self._no_match)
+        _results_col.addStretch(1)
+        _found = QScrollArea()
+        _found.setWidgetResizable(True)
+        _found.setFrameShape(QFrame.Shape.NoFrame)
+        _found.setWidget(self._results)
+        self._content_stack.addWidget(_found)
 
-        # -- Sidebar <-> stack sync ---------------------------------------------
-        self._sidebar.currentRowChanged.connect(self._content_stack.setCurrentIndex)
-        _page_idx = {"Appearance": 0, "Display": 1, "Layout": 2, "AI": 3}.get(initial_page, 0)
+        _page_idx = _nav_names.index(initial_page) if initial_page in _nav_names else 0
         self._sidebar.setCurrentRow(_page_idx)
         self._content_stack.setCurrentIndex(_page_idx)
+        self._sidebar.currentRowChanged.connect(self._open_page)
+        self._sidebar.itemPressed.connect(lambda _item: self._open_page(self._sidebar.currentRow()))
 
-        # -- Footer separator -------------------------------------------------
+        # -- Footer -----------------------------------------------------------
         footer_sep = QFrame()
-        footer_sep.setFrameShape(QFrame.HLine)
-        footer_sep.setFrameShadow(QFrame.Plain)
         footer_sep.setObjectName("footer_sep")
-        footer_sep.setFixedHeight(1)
         root.addWidget(footer_sep)
-
-        # -- Footer buttons ---------------------------------------------------
-        footer_w = QWidget()
-        footer = QHBoxLayout(footer_w)
-        footer.setContentsMargins(16, 8, 16, 12)
-        footer.setSpacing(16)
-
-        _btn_w, _btn_h = 88, 30   # minimum size for both buttons
-
-        btn_reset = QPushButton("Reset to Defaults")
-        btn_reset.setObjectName("btn_cancel")
-        btn_reset.setMinimumWidth(_btn_w)
-        btn_reset.setFixedHeight(_btn_h)
+        footer = QHBoxLayout()
+        footer.setContentsMargins(self._PAD, 14, self._PAD, 14)
+        footer.setSpacing(10)
+        # The spaces keep the arrow and the text apart.
+        self._btn_reset = QPushButton("  Reset to defaults")
+        self._btn_reset.setAccessibleName("Reset to defaults")
+        self._btn_reset.setObjectName("settings_flat")
+        self._btn_reset.setAutoDefault(False)
+        self._undo_buttons.append(self._btn_reset)
         self._tip(
-            btn_reset,
+            self._btn_reset,
             "Restore built-in defaults, including Statistics pins, order, "
             "and expand/collapse. Also removes any AI presets added by "
             "Import… and clears saved API keys, the AI chat, and what the AI "
             "saved (knowledge, templates, baseline, experiments, memory). "
             "The Statistics panel updates immediately; OK writes them to "
             "btf_viewer.rc.")
-        btn_reset.clicked.connect(self._reset_to_defaults)
-        footer.addWidget(btn_reset)
-
+        self._btn_reset.clicked.connect(self._reset_to_defaults)
+        footer.addWidget(self._btn_reset)
         footer.addStretch()
+        self._btn_cancel = QPushButton("Cancel")
+        self._btn_cancel.setObjectName("btn_cancel")
+        self._btn_cancel.clicked.connect(self.reject)
+        self._btn_ok = QPushButton("OK")
+        self._btn_ok.setObjectName("btn_ok")
+        self._btn_ok.setProperty("role", "primary")
+        self._btn_ok.setDefault(True)
+        self._btn_ok.clicked.connect(self.accept)
+        footer.addWidget(self._btn_cancel)
+        footer.addWidget(self._btn_ok)
+        root.addLayout(footer)
 
-        btn_cancel = QPushButton("Cancel")
-        btn_cancel.setObjectName("btn_cancel")
-        btn_cancel.setMinimumWidth(_btn_w)
-        btn_cancel.setFixedHeight(_btn_h)
-        btn_cancel.clicked.connect(self.reject)
+        for _field in (*self._numbers, *(c for c, _w in self._choices),
+                       self._ui_font_spin.box, self._font_spin.box, *self.findChildren(QSlider)):
+            _field.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            _field.installEventFilter(self)
+        self._search.installEventFilter(self)
+        self._sidebar.installEventFilter(self)
+        QShortcut(QKeySequence(QKeySequence.StandardKey.Find), self,
+                  activated=lambda: (self._search.setFocus(), self._search.selectAll()))
 
-        btn_ok = QPushButton("OK")
-        btn_ok.setObjectName("btn_ok")
-        btn_ok.setMinimumWidth(_btn_w)
-        btn_ok.setFixedHeight(_btn_h)
-        btn_ok.setDefault(True)
-        btn_ok.clicked.connect(self.accept)
-
-        footer.addWidget(btn_cancel)
-        footer.addSpacing(8)
-        footer.addWidget(btn_ok)
-        root.addWidget(footer_w)
-
-        # -- Scoped stylesheet ------------------------------------------------
-        self.setStyleSheet(self._dialog_ss(is_dark, _ui_fs))
-        fusion = QStyleFactory.create("Fusion")
-        if fusion is not None:
-            for cb in self.findChildren(QCheckBox):
-                cb.setStyle(fusion)
+        self._run_search()
+        self.restyle()
+        self._sidebar.setFocus()
 
         # -- Live-preview wiring -----------------------------------------------
         # Each signal sends a typed argument (int/float).  Route them through
         # a single-shot timer so expensive preview work runs after the current
         # UI event completes (keeps combo selection close responsive).
         for _sig in (
-            self._theme_combo.currentIndexChanged,
+            self._theme_choice.currentIndexChanged,
             self._colorblind_cb.stateChanged,
             self._font_spin.valueChanged,
             self._ui_font_spin.valueChanged,
@@ -21566,6 +21540,8 @@ class _SettingsDialog(QDialog):
             self._find_cb.stateChanged,
             self._ai_cb.stateChanged,
             self._cpu_load_cb.stateChanged,
+            self._incident_overlay_cb.stateChanged,
+            self._link_compare_cb.stateChanged,
             self._hover_hl_cb.stateChanged,
             self._label_width_spin.valueChanged,
             self._row_height_spin.valueChanged,
@@ -21579,7 +21555,27 @@ class _SettingsDialog(QDialog):
         ):
             _sig.connect(self._schedule_live_preview)
 
-        self.adjustSize()
+        self._own_size = QSize()
+        self._fit_text()
+
+    def _fit_text(self) -> None:
+        """Make the window as large as its text needs, or as small again; not
+        one that was sized by hand."""
+        if self._own_size.isValid() and self.size() != self._own_size:
+            return
+        k = max(1.0, self._skin.px / UI_FONT_SIZE)
+        w, h = (round(side * k) for side in self._SIZE)
+        screen = self.screen()
+        if screen is not None:
+            room = screen.availableGeometry()
+            w, h = min(w, room.width() - 40), min(h, room.height() - 60)
+        self.resize(max(640, w), max(400, h))
+        self._own_size = self.size()
+        if screen is not None and self.isVisible():
+            # A larger one stays on the screen.
+            at = self.frameGeometry()
+            self.move(max(room.left(), min(at.left(), room.right() - at.width())),
+                      max(room.top(), min(at.top(), room.bottom() - at.height())))
 
     # -- Reset all controls to built-in defaults ---------------------------
     def _stash_ai_preset_fields(self) -> None:
@@ -21669,21 +21665,17 @@ class _SettingsDialog(QDialog):
             api_key_env=stored_env)
         show_cred = mode != AI_AUTH_NONE
         self._ai_cred_wrap.setVisible(show_cred)
-        self._ai_cred_label.setVisible(show_cred)
-        _form_lay = getattr(self, "_ai_form", None)
-        if _form_lay is not None and hasattr(_form_lay, "setRowVisible"):
-            try:
-                _form_lay.setRowVisible(self._ai_cred_wrap, show_cred)
-            except (TypeError, RuntimeError):
-                pass
+        self._ai_cred_section.offer(self._ai_cred_row, show_cred)
         self._ai_cred_label.setText(
-            "Token:" if mode == AI_AUTH_BROWSER else "API key:")
+            "Token" if mode == AI_AUTH_BROWSER else "API key")
         self._ai_signin_btn.setVisible(mode == AI_AUTH_BROWSER)
         self._ai_signin_btn.setText(ai_preset_signin_label(_pid))
         self._ai_logout_btn.setVisible(mode == AI_AUTH_BROWSER and bool(key))
         self._ai_env_btn.setVisible(
             mode == AI_AUTH_API_KEY and status["source"] == "saved"
             and status["env_available"])
+        self._ai_auth_btns.setVisible(not all(
+            b.isHidden() for b in (self._ai_signin_btn, self._ai_logout_btn, self._ai_env_btn)))
         if mode == AI_AUTH_NONE:
             self._ai_auth_status.setText("Local endpoint — no key needed.")
             self._ai_api_key_edit.setPlaceholderText(
@@ -21777,33 +21769,24 @@ class _SettingsDialog(QDialog):
         self._load_ai_preset_fields(self._ai_active_preset)
 
     def _set_ai_status(self, message: str, kind: str = "info") -> None:
-        color = {"ok": "#1e8449", "error": "#c0392b"}.get(kind, "#888")
-        self._ollama_test_status.setStyleSheet(
-            f"color:{color}; font-size:{_ui_px(11)}; padding:2px 0;")
-        self._ollama_test_status.setText(message)
+        tone = {"ok": "ok", "error": "err"}.get(kind, "dim")
+        label = self._ollama_test_status
+        if label.property("tone") != tone:
+            label.setProperty("tone", tone)
+            label.style().unpolish(label)
+            label.style().polish(label)
+        label.setText(message)
+        # A longer text wraps, and each level around it hears of that only with
+        # the next events. Until the page is higher, the rows above were squeezed
+        # and jumped up and down again.
+        for _ in range(8):
+            QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest.value)
 
     def _ai_combo_preset_ids(self) -> List[str]:
         return [
             str(self._ai_preset_combo.itemData(i) or "")
             for i in range(self._ai_preset_combo.count())
         ]
-
-    def _refresh_ai_preset_combo_width(self) -> None:
-        labels = [
-            self._ai_preset_combo.itemText(i)
-            for i in range(self._ai_preset_combo.count())
-        ]
-        fm = self._ai_preset_combo.fontMetrics()
-        w = max((fm.horizontalAdvance(s) for s in labels if s), default=120) + 56
-        w = max(w, 240)
-        self._ai_preset_combo.setMinimumWidth(w)
-        self._ai_preset_combo.setMaximumWidth(16777215)
-        self._ai_preset_combo.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        try:
-            self._ai_preset_combo.view().setMinimumWidth(w)
-        except Exception:
-            pass
 
     def _ensure_ai_preset(self, preset_id: str, label: str = "") -> str:
         """Add *preset_id* to the combo when Import names a new vendor."""
@@ -21829,7 +21812,7 @@ class _SettingsDialog(QDialog):
                 "tls_verify": "true",
             }
         self._ai_model_lists.setdefault(pid, [])
-        self._refresh_ai_preset_combo_width()
+        self._fit_list(self._ai_preset_combo)
         return pid
 
     def apply_ai_settings_patch(self, patch: Dict[str, str]) -> str:
@@ -22093,7 +22076,7 @@ class _SettingsDialog(QDialog):
     def _reset_to_defaults(self) -> None:
         """Restore every control to its module-level default value."""
         self.reset_requested = True
-        self._theme_combo.setCurrentIndex(0)           # Dark
+        self._theme_choice.setCurrentIndex(self._MODES.index("dark"))
         self._colorblind_cb.setChecked(False)
         self._font_spin.setValue(FONT_SIZE)
         self._ui_font_spin.setValue(UI_FONT_SIZE)
@@ -22143,7 +22126,7 @@ class _SettingsDialog(QDialog):
                 "tls_verify": "true",
             }
             self._ai_model_lists[_pid] = []
-        self._refresh_ai_preset_combo_width()
+        self._fit_list(self._ai_preset_combo)
         self._ai_active_preset = DEFAULT_AI_PRESET
         self._ai_preset_combo.setCurrentIndex(
             max(0, self._ai_preset_combo.findData(DEFAULT_AI_PRESET)))
@@ -22197,7 +22180,14 @@ class _SettingsDialog(QDialog):
     @property
     def cpu_load_row_h(self) -> int:      return self._cpu_row_h_spin.value()
     @property
-    def is_dark(self) -> bool:            return self._theme_combo.currentIndex() == 0
+    def follow_system(self) -> bool:
+        return self._MODES[self._theme_choice.currentIndex()] == "system"
+    @property
+    def is_dark(self) -> bool:
+        if self.follow_system:
+            dark = _system_is_dark()
+            return self._was_dark if dark is None else dark
+        return self._MODES[self._theme_choice.currentIndex()] == "dark"
     @property
     def show_marks(self) -> bool:         return self._marks_cb.isChecked()
     @property
@@ -22250,6 +22240,8 @@ class _SettingsDialog(QDialog):
             self._response_lang_combo.currentText().strip()
             or DEFAULT_AI_RESPONSE_LANGUAGE
         )
+
+
 # ---------------------------------------------------------------------------
 # Snapshot Annotation Editor
 # ---------------------------------------------------------------------------
@@ -22304,6 +22296,138 @@ def _constrain_box(x1: float, y1: float, x2: float, y2: float):
         'h': size,
     }
 
+def _size_text(w: float, h: float) -> str:
+    return f"{int(round(w)):,} × {int(round(h)):,} px"
+
+
+def _snap_px(ref_px: float) -> int:
+    """A size that follows the size of the texts (Settings → UI font size)."""
+    return int(_ui_px(ref_px)[:-2])
+
+
+class _RailButton(QPushButton):
+    """A tool. Lower where the window is."""
+
+    def __init__(self, side: int) -> None:
+        super().__init__()
+        self._side = side
+        self.setCheckable(True)
+        self.setAutoDefault(False)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.setFixedWidth(side)
+        self.setMinimumHeight(20)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Maximum)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(self._side, self._side)
+
+
+class _ColorSwatch(QPushButton):
+    """One colour of the settings."""
+
+    def __init__(self, parent: QWidget, accent: QColor, ink: QColor) -> None:
+        super().__init__(parent)
+        self.code = ""
+        self.current = False
+        self._accent = accent
+        self._ink = ink
+        self.setAutoDefault(False)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.hide()
+
+    def show_color(self, code: str, name: str, current: bool) -> None:
+        if (code, current) != (self.code, self.current):
+            self.code, self.current = code, current
+            self.setToolTip(f"{name}  {code}")
+            self.setAccessibleName(name)
+            self.setVisible(bool(code))
+            self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        box, fill = QRectF(self.rect()), QColor(self.code)
+        if self.current or self.hasFocus():
+            painter.setPen(QPen(self._accent, 2.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(box.adjusted(1, 1, -1, -1), UI_RADIUS_MD, UI_RADIUS_MD)
+            box.adjust(3.5, 3.5, -3.5, -3.5)
+        edge = QColor(self._ink)
+        edge.setAlpha(150 if self.underMouse() else 70)
+        painter.setPen(QPen(edge, 1.0))
+        painter.setBrush(fill)
+        painter.drawRoundedRect(box.adjusted(0.5, 0.5, -0.5, -0.5), UI_RADIUS_SM, UI_RADIUS_SM)
+        if self.current:
+            light = 0.299 * fill.red() + 0.587 * fill.green() + 0.114 * fill.blue() > 150
+            k, m = box.width() / 20.0, box.center()
+            painter.setPen(QPen(QColor("#1e1e1e" if light else "#ffffff"), 2.0 * k, Qt.PenStyle.SolidLine,
+                                Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPolyline(QPolygonF([m + QPointF(x, y) * k for x, y in ((-4.5, 0.3), (-1.4, 3.4), (4.6, -3.4))]))
+        painter.end()
+
+
+class _SwatchGrid(QWidget):
+    """The colours to choose from, eight in a row, the current one ticked."""
+
+    picked = Signal(str)
+    COLS, ROWS, GAP = 8, 3, 6
+
+    def __init__(self, width: int, accent: QColor, ink: QColor) -> None:
+        super().__init__()
+        self._side = (width - (self.COLS - 1) * self.GAP) // self.COLS
+        self.setFixedSize(width, self.ROWS * self._side + (self.ROWS - 1) * self.GAP)
+        step = (width - self._side) / (self.COLS - 1)
+        self._cells = []
+        for i in range(self.COLS * self.ROWS):
+            cell = _ColorSwatch(self, accent, ink)
+            cell.setGeometry(round(i % self.COLS * step), i // self.COLS * (self._side + self.GAP),
+                             self._side, self._side)
+            cell.clicked.connect(lambda _c=False, b=cell: self.picked.emit(b.code))
+            self._cells.append(cell)
+
+    def show_colors(self, colors: list, current: str) -> None:
+        for i, cell in enumerate(self._cells):
+            code, name = colors[i] if i < len(colors) else ("", "")
+            cell.show_color(code, name, bool(code) and code == current)
+
+
+class _SnapSlider(QSlider):
+    """A slider of the settings: a click on its line takes the handle there,
+    and the wheel is left to the panel."""
+
+    HANDLE = 16
+
+    def __init__(self) -> None:
+        super().__init__(Qt.Orientation.Horizontal)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            room, x = self.width() - self.HANDLE, event.position().x() - self.HANDLE / 2
+            at = QStyle.sliderPositionFromValue(self.minimum(), self.maximum(), self.value(), room)
+            if abs(x - at) > self.HANDLE / 2:
+                self.setValue(QStyle.sliderValueFromPosition(self.minimum(), self.maximum(), round(x), room))
+        super().mousePressEvent(event)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        event.ignore()
+
+
+class _PictureMat(QWidget):
+    """The space around the picture. Opaque: scrolling moves what is painted."""
+
+    def __init__(self, color: QColor) -> None:
+        super().__init__()
+        self._color = color
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.fillRect(event.rect(), self._color)
+        painter.end()
+
+
 class _AnnotationCanvas(QWidget):
     """Canvas widget that renders the background image and all annotation shapes."""
 
@@ -22314,19 +22438,63 @@ class _AnnotationCanvas(QWidget):
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setCursor(Qt.CursorShape.ArrowCursor)
+        # The picture covers all of it.
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         self._pan_origin = None  # (mouse_global, hbar, vbar) while space-panning
+        self._small = None       # the picture made smaller, ((w, h), pixmap)
+        self._shown: list = []   # what `refresh` saw last
+
+    def refresh(self) -> None:
+        """Repaint where something has changed since the last call."""
+        now = self._editor._visible_parts()
+        old, self._shown = self._shown, now
+        k = self._editor._scale
+        for i in range(max(len(old), len(now))):
+            a = old[i] if i < len(old) else None
+            b = now[i] if i < len(now) else None
+            if a != b:
+                for part in (a, b):
+                    if part is not None and part[0] is not None:
+                        x, y, w, h = part[0]
+                        self.update(QRectF(x * k, y * k, w * k, h * k).toAlignedRect().adjusted(-3, -3, 3, 3))
+
+    def _paint_picture(self, painter: QPainter) -> None:
+        ed = self._editor
+        src = ed._orig_pixmap
+        dpr = self.devicePixelRatioF()
+        size = (max(1, round(ed._disp_w * dpr)), max(1, round(ed._disp_h * dpr)))
+        if src.hasAlphaChannel():
+            painter.fillRect(self.rect(), ed._mat_color)
+        if size[0] >= src.width():
+            self._small = None
+            painter.drawPixmap(0, 0, ed._disp_w, ed._disp_h, src)
+            return
+        # Smaller: smooth, so that thin lines and small letters stay, and kept.
+        if self._small is None or self._small[0] != size:
+            pm = QPixmap.fromImage(ed._orig_image.scaled(
+                size[0], size[1], Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation))
+            pm.setDevicePixelRatio(dpr)
+            self._small = (size, pm)
+        painter.drawPixmap(0, 0, self._small[1])
 
     # -- painting --------------------------------------------------------
     def paintEvent(self, event) -> None:  # noqa: N802
         ed = self._editor
         painter = QPainter(self)
         try:
-            painter.setRenderHint(QPainter.Antialiasing)
-            painter.drawPixmap(0, 0, ed._disp_w, ed._disp_h, ed._orig_pixmap)
+            self._paint_picture(painter)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.scale(ed._scale, ed._scale)
+            region, k = event.region(), ed._scale
+
+            def there(s: dict) -> bool:
+                x, y, w, h = ed._painted_rect(s)
+                return region.intersects(QRectF(x * k, y * k, w * k, h * k).toAlignedRect().adjusted(-2, -2, 2, 2))
+
             visible = [
                 s for i, s in enumerate(ed._shapes)
-                if not ed._should_skip_text_shape_paint(i, s)
+                if not ed._should_skip_text_shape_paint(i, s) and there(s)
             ]
             outline = [s for s in visible if s['type'] not in ed._NO_OUTLINE]
             ed._paint_shapes(painter, outline, QColor('#ffffff'), 2)
@@ -22363,13 +22531,22 @@ class _AnnotationCanvas(QWidget):
             ed._commit_text_edit()
         x, y = ed._to_img(event.position().x(), event.position().y())
 
-        # Eyedropper armed from the inspector.
-        if ed._eyedrop_cb is not None:
+        # The next click takes a colour.
+        if ed._eyedrop:
             col = ed._sample_image_color(x, y)
-            cb, ed._eyedrop_cb = ed._eyedrop_cb, None
+            ed._set_eyedrop(False)
             self.setCursor(Qt.CursorShape.ArrowCursor)
             if col is not None:
-                cb(col)
+                ed._set_color(col)
+            return
+
+        # A number or a text is moved with the tool that makes such, too.
+        if ed._own_hit(x, y) >= 0:
+            # This may remove a text, which gives the others new numbers.
+            ed._commit_text_edit()
+            own = ed._own_hit(x, y)
+            if own >= 0:
+                self._grab(own, x, y)
             return
 
         if ed._tool == 'text':
@@ -22384,7 +22561,7 @@ class _AnnotationCanvas(QWidget):
         if ed._tool == 'badge':
             ed._shapes.append({
                 'type': 'badge', 'color': QColor(ed._color),
-                'x': x, 'y': y, 'n': ed._next_badge_number(), 'r': 15.0,
+                'x': x, 'y': y, 'n': ed._next_badge_number(), 'r': ed._badge_size / 2.0,
             })
             ed._select(len(ed._shapes) - 1)
             ed._push_history()
@@ -22394,7 +22571,8 @@ class _AnnotationCanvas(QWidget):
             ed._selected_idx = -1
             ed._drawing = {'type': 'crop', 'x1': x, 'y1': y, 'x2': x, 'y2': y,
                            'x': x, 'y': y, 'w': 0.0, 'h': 0.0}
-            self.update()
+            self.refresh()
+            ed._update_inspector()
             return
 
         handle = ed._hit_control_point(x, y)
@@ -22409,31 +22587,14 @@ class _AnnotationCanvas(QWidget):
 
         hit = ed._hit_test(x, y)
         if hit >= 0:
-            if bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier):
-                new_idx = ed._duplicate_shape(hit)
-                ed._select(new_idx)
-                ed._drag_idx = new_idx
-                ed._drag_prev = (x, y)
-                ed._drag_mode = 'move'
-                ed._drag_handle = ''
-                ed._drag_anchor = None
-                ed._gesture_dirty = True
-                self.setCursor(Qt.CursorShape.SizeAllCursor)
-                return
-            ed._select(hit)
-            ed._drag_idx = hit
-            ed._drag_prev = (x, y)
-            ed._drag_mode = 'move'
-            ed._drag_handle = ''
-            ed._drag_anchor = None
-            ed._gesture_dirty = False
-            self.setCursor(Qt.CursorShape.SizeAllCursor)
+            copy = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            self._grab(ed._duplicate_shape(hit) if copy else hit, x, y)
+            ed._gesture_dirty = copy
             return
 
         # Empty space.
         ed._select(-1)
         if ed._tool == 'select':
-            self.update()
             return
         ed._drawing = {
             'type': ed._tool,
@@ -22445,6 +22606,18 @@ class _AnnotationCanvas(QWidget):
         }
         if ed._tool == 'blur':
             self._drawing_strength()
+
+    def _grab(self, idx: int, x: float, y: float) -> None:
+        """The button is down on a shape: it is selected, and follows the pointer."""
+        ed = self._editor
+        ed._select(idx)
+        ed._drag_idx = idx
+        ed._drag_prev = (x, y)
+        ed._drag_mode = 'move'
+        ed._drag_handle = ''
+        ed._drag_anchor = None
+        ed._gesture_dirty = False
+        self.setCursor(Qt.CursorShape.SizeAllCursor)
 
     def _drawing_strength(self) -> None:
         self._editor._drawing['strength'] = 4
@@ -22475,30 +22648,37 @@ class _AnnotationCanvas(QWidget):
         if ed._drag_mode == 'handle' and ed._drag_idx >= 0 and ed._drag_handle:
             ed._resize_shape_by_handle(ed._drag_idx, ed._drag_handle, x, y, shift)
             ed._gesture_dirty = True
-            self.update()
+            self.refresh()
+            ed._show_dims()
         elif ed._drag_mode == 'move' and ed._drag_idx >= 0:
             ed._move_shape(ed._drag_idx, x - ed._drag_prev[0], y - ed._drag_prev[1])
             ed._drag_prev = (x, y)
             ed._gesture_dirty = True
-            self.update()
-            ed._update_inspector()
+            self.refresh()
         elif ed._drawing is not None:
             self._finish_box_drag(ed._drawing, x, y, shift)
-            self.update()
+            self.refresh()
+            ed._show_dims()
         else:
+            if ed._eyedrop:
+                ed._move_loupe(event.position(), x, y)
             if ed._space_down:
                 self.setCursor(Qt.CursorShape.OpenHandCursor)
                 return
-            handle = ed._hit_control_point(x, y)
+            # A press with these tools takes no handle and no other shape.
+            own = ed._tool in ('badge', 'text', 'crop') and not ed._eyedrop
+            handle = None if own else ed._hit_control_point(x, y)
             ed._hover_handle = handle or ''
             if handle:
                 self.setCursor(ed._cursor_for_handle(handle))
                 return
             hit = ed._hit_test(x, y)
             ed._hover_idx = hit
-            if ed._tool == 'text':
+            if own and ed._own_hit(x, y) >= 0:
+                self.setCursor(Qt.CursorShape.SizeAllCursor)
+            elif ed._tool == 'text':
                 self.setCursor(Qt.CursorShape.IBeamCursor)
-            elif hit >= 0:
+            elif hit >= 0 and not own:
                 self.setCursor(Qt.CursorShape.SizeAllCursor)
             elif ed._tool == 'select':
                 self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -22515,16 +22695,13 @@ class _AnnotationCanvas(QWidget):
                            else Qt.CursorShape.ArrowCursor)
             return
         if ed._drag_mode in ('move', 'handle') and ed._drag_idx >= 0:
-            ed._drag_idx = -1
-            ed._drag_mode = 'none'
-            ed._drag_handle = ''
-            ed._drag_anchor = None
-            if ed._gesture_dirty:
-                ed._gesture_dirty = False
+            changed = ed._gesture_dirty
+            ed._end_drag()
+            if changed:
                 ed._push_history()
             self.setCursor(Qt.CursorShape.SizeAllCursor if ed._selected_idx >= 0
                            else Qt.CursorShape.ArrowCursor)
-            self.update()
+            self.refresh()
             ed._update_inspector()
         elif ed._drawing is not None:
             x, y = ed._to_img(event.position().x(), event.position().y())
@@ -22533,6 +22710,7 @@ class _AnnotationCanvas(QWidget):
             self._finish_box_drag(d, x, y, shift)
             span = max(abs(d['x2'] - d['x1']), abs(d['y2'] - d['y1']),
                        abs(d['w']), abs(d['h']))
+            ed._drawing = None
             if d['type'] == 'crop':
                 if span > 2:
                     ed._set_crop(d['x'], d['y'], d['w'], d['h'])
@@ -22540,18 +22718,22 @@ class _AnnotationCanvas(QWidget):
                 ed._shapes.append(d)
                 ed._select(len(ed._shapes) - 1)
                 ed._push_history()
-            ed._drawing = None
-            self.update()
+            self.refresh()
+            ed._update_inspector()
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._editor._loupe.hide()
+        super().leaveEvent(event)
 
     def contextMenuEvent(self, event) -> None:  # noqa: N802
-        # Right-click just selects the shape under the cursor — the floating
-        # inspector is the only property surface (web parity).
+        """Right-click: the menu of the shape under the pointer."""
         ed = self._editor
+        ed._commit_text_edit()
         x, y = ed._to_img(event.pos().x(), event.pos().y())
         idx = ed._hit_test(x, y)
-        if idx >= 0:
+        if idx >= 0 and ed._drag_mode == 'none' and ed._drawing is None:
             ed._select(idx)
-            self.update()
+            ed._show_shape_menu(event.globalPos())
         event.accept()
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
@@ -22560,19 +22742,17 @@ class _AnnotationCanvas(QWidget):
         ed = self._editor
         x, y = ed._to_img(event.position().x(), event.position().y())
         idx = ed._hit_test(x, y)
+        if idx >= 0 and ed._text_edit_active():
+            # This may remove a text, which gives the others new numbers.
+            ed._commit_text_edit()
+            idx = ed._hit_test(x, y)
         if idx < 0:
             return
         if ed._shapes[idx]['type'] in ('badge', 'blur', 'highlight'):
             ed._select(idx)
-            self.update()
             return
-        ed._selected_idx = idx
-        ed._drag_idx = -1
-        ed._drag_mode = 'none'
-        ed._drag_handle = ''
-        ed._drag_anchor = None
+        ed._end_drag()
         ed._begin_edit_shape_text(idx)
-        self.update()
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
         # Forward to the dialog so all shortcuts live in one place.
@@ -22598,29 +22778,37 @@ def _widget_available_geometry(widget: QWidget) -> QRect:
 
 
 class _ShortcutsDialog(QDialog):
-    """Keyboard-shortcuts reference — the desktop twin of the web "?" overlay."""
+    """Keyboard and mouse reference — the desktop twin of the web "?" overlay."""
 
     def __init__(self, parent: 'SnapshotEditorDialog') -> None:
         super().__init__(parent)
-        self.setWindowTitle("Keyboard Shortcuts")
+        self.setWindowTitle("Snapshot Editor Shortcuts")
         self.setModal(True)
         self.setStyleSheet(parent.styleSheet())
-        v = QVBoxLayout(self)
-        v.setContentsMargins(20, 16, 20, 16)
-        v.setSpacing(10)
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(20)
-        grid.setVerticalSpacing(6)
-        for i, (keys, desc) in enumerate(SnapshotEditorDialog._SHORTCUTS):
-            kb = QLabel(keys)
-            kb.setStyleSheet("font-family:monospace; font-weight:700;")
-            grid.addWidget(kb, i % 10, (i // 10) * 2)
-            grid.addWidget(QLabel(desc), i % 10, (i // 10) * 2 + 1)
-        v.addLayout(grid)
-        clr = QPushButton("Clear all annotations")
-        clr.setObjectName("btn_secondary")
-        clr.clicked.connect(lambda: (parent._clear_all(), self.close()))
-        v.addWidget(clr)
+        columns = QHBoxLayout(self)
+        columns.setContentsMargins(24, 20, 24, 24)
+        columns.setSpacing(40)
+        groups = SnapshotEditorDialog._SHORTCUTS
+        for side in (groups[:2], groups[2:]):
+            grid = QGridLayout()
+            grid.setHorizontalSpacing(20)
+            grid.setVerticalSpacing(8)
+            grid.setColumnStretch(1, 1)
+            row = 0
+            for name, rows in side:
+                head = QLabel(name)
+                head.setObjectName("se_keys_head")
+                if row:
+                    grid.setRowMinimumHeight(row, 14)
+                    row += 1
+                grid.addWidget(head, row, 0, 1, 2)
+                row += 1
+                for keys, what in rows:
+                    grid.addWidget(_KeyCaps(keys, _UiSkin(parent._dark, _ui_font_px())), row, 0)
+                    grid.addWidget(QLabel(what), row, 1)
+                    row += 1
+            grid.setRowStretch(row, 1)
+            columns.addLayout(grid)
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
         if event.key() in (Qt.Key.Key_Escape, Qt.Key.Key_Question):
@@ -22633,39 +22821,58 @@ class _ShortcutsDialog(QDialog):
 class SnapshotEditorDialog(QDialog):
     """Annotation editor dialog opened when the user captures a viewport snapshot.
 
-    Tools: select, arrow, double-arrow, line, rectangle, ellipse, text,
-    highlighter, numbered badge, blur/redact and crop.  Per-shape styling is
-    done through the floating inspector; the toolbar Style group sets the
-    defaults for the next shape.  Mirrors ``web/src/components/SnapshotEditor.vue``.
+    The tools are at the left, the picture in the middle, and at the right the
+    settings of the selected shape, else of the tool. What is set there also
+    goes for the shapes drawn next.  Mirrors
+    ``web/src/components/SnapshotEditor.vue`` and btf-viewer's snapshot editor.
     """
 
     _TOOLS = ('select', 'arrow', 'dblarrow', 'line', 'rect', 'circle', 'text',
               'highlight', 'badge', 'blur', 'crop')
-    _RAIL_SEPS = (1,)
+    _RAIL_SEPS = (1, 6, 9)
     _LINE_TOOLS = ('arrow', 'dblarrow', 'line', 'dash', 'highlight')
     _BOX_TOOLS = ('rect', 'circle', 'blur')
     _STROKE_TYPES = ('rect', 'circle', 'line', 'arrow', 'dblarrow', 'dash', 'highlight')
     _DASHABLE = ('rect', 'circle', 'line', 'arrow', 'dblarrow', 'dash')
     _NO_OUTLINE = ('highlight', 'badge', 'blur', 'crop')
     _HISTORY_LIMIT = 100
+    _MAT = 24        # space around the picture
+    _PANEL_PAD = 16
+    _TOOL_NAMES = {
+        'select': 'Select', 'arrow': 'Arrow', 'dblarrow': 'Double arrow', 'line': 'Line',
+        'rect': 'Rectangle', 'circle': 'Ellipse', 'text': 'Text', 'highlight': 'Highlighter',
+        'badge': 'Number', 'blur': 'Blur', 'crop': 'Crop',
+    }
+    _TOOL_HINTS = {
+        'select':    'Click a shape to change it, or pick a tool to add one.',
+        'arrow':     'Drag from the tail to the tip. Shift snaps the angle.',
+        'dblarrow':  'Drag from end to end. Shift snaps the angle.',
+        'line':      'Drag from end to end. Shift snaps the angle.',
+        'rect':      'Drag to draw one. Shift makes it a square.',
+        'circle':    'Drag to draw one. Shift makes it a circle.',
+        'text':      'Click where the text is to be, type, then press Enter.',
+        'highlight': 'Drag along what is to stand out.',
+        'badge':     'Click to place number {n}.',
+        'blur':      'Drag over what nobody is to read.',
+        'crop':      'Drag over the part to keep.',
+    }
+    _SHAPE_HINTS = {
+        'text':      'Drag to move it, double-click to edit it.',
+        'badge':     'Drag to move it.',
+        'blur':      'Drag its handles to change the size.',
+        'highlight': 'Drag its ends to change it.',
+        'arrow':     'Drag its ends to change it, double-click to label it.',
+        'dblarrow':  'Drag its ends to change it, double-click to label it.',
+        'line':      'Drag its ends to change it, double-click to label it.',
+        'dash':      'Drag its ends to change it, double-click to label it.',
+        'rect':      'Drag its handles to change the size, double-click to label it.',
+        'circle':    'Drag its handles to change the size, double-click to label it.',
+    }
     # Absolute cap on the size the editor opens at, regardless of what the
     # window system reports as available (guards against oversized / off-screen
     # windows on multi-monitor and WSLg setups). The user can still resize.
     _MAX_OPEN_W = 1600
     _MAX_OPEN_H = 1000
-    _TOOL_LABELS = {
-        'select':   'Select / move  (V)',
-        'arrow':    'Arrow  (A)',
-        'dblarrow': 'Double Arrow  (D)',
-        'line':     'Line  (L)',
-        'rect':     'Rectangle — Shift: square  (R)',
-        'circle':   'Circle / Ellipse — Shift: circle  (O)',
-        'text':     'Add Text — click to place  (T)',
-        'highlight': 'Highlighter  (H)',
-        'badge':     'Numbered step badge — click to place  (S)',
-        'blur':      'Blur / redact — drag a region  (B)',
-        'crop':      'Crop — drag to trim the export  (C)',
-    }
     _TOOL_KEYS = {
         Qt.Key.Key_V: 'select', Qt.Key.Key_A: 'arrow', Qt.Key.Key_D: 'dblarrow',
         Qt.Key.Key_L: 'line', Qt.Key.Key_R: 'rect', Qt.Key.Key_O: 'circle',
@@ -22677,28 +22884,44 @@ class SnapshotEditorDialog(QDialog):
         'rect': 'Rectangle', 'circle': 'Ellipse', 'text': 'Text',
         'highlight': 'Highlighter', 'badge': 'Number', 'blur': 'Blur',
     }
-    _SHORTCUTS = [
-        ("V", "Select / move"),
-        ("A / D", "Arrow / double arrow"),
-        ("L", "Line"),
-        ("R / O", "Rectangle / ellipse"),
-        ("T", "Text"),
-        ("H", "Highlighter"),
-        ("S", "Numbered badge"),
-        ("B", "Blur / redact"),
-        ("C", "Crop"),
-        ("1 - 9, 0", "Set stroke width"),
-        ("Ctrl+Z", "Undo"),
-        ("Ctrl+Shift+Z", "Redo"),
-        ("Ctrl+D", "Duplicate selection"),
-        ("Delete", "Delete selection / crop"),
-        ("Arrows", "Nudge selection (Shift = x10)"),
-        ("[ / ]", "Send back / bring forward"),
-        ("Ctrl+wheel / pinch", "Zoom to cursor"),
-        ("Space + drag", "Pan"),
-        ("Esc", "Deselect, back to Select"),
-        ("?", "This panel"),
-    ]
+    _SHORTCUTS = (
+        ("Tools", (
+            ("V", "Select"),
+            ("A / D", "Arrow, double arrow"),
+            ("L", "Line"),
+            ("R / O", "Rectangle, ellipse"),
+            ("T", "Text"),
+            ("H", "Highlighter"),
+            ("S", "Number"),
+            ("B", "Blur"),
+            ("C", "Crop"),
+            ("0 … 9", "Thickness, 0 is 10"),
+            ("Esc", "Deselect, then back to Select"),
+        )),
+        ("View", (
+            ("Ctrl++ / Ctrl+-", "Zoom in, out"),
+            ("Ctrl+0", "Show all of the picture"),
+            ("Ctrl+wheel or pinch", "Zoom at the pointer"),
+            ("Space + drag", "Move the picture"),
+        )),
+        ("Edit", (
+            ("Ctrl+C", "Copy the picture"),
+            ("Ctrl+S", "Save the picture"),
+            ("Ctrl+Z", "Undo"),
+            ("Ctrl+Shift+Z", "Redo"),
+            ("Ctrl+D", "Duplicate the shape"),
+            ("Delete", "Delete the shape, or the crop"),
+            ("← / → / ↑ / ↓", "Move the shape by 1 pixel"),
+            ("Shift+arrow key", "Move it by 10 pixels"),
+            ("[ / ]", "Send backward, bring forward"),
+        )),
+        ("Mouse", (
+            ("Shift + drag", "Square, circle, line at 45°"),
+            ("Ctrl + drag", "Drag a copy of the shape"),
+            ("Double-click", "Edit a text, or label a shape"),
+            ("Right-click", "Menu of the shape"),
+        )),
+    )
 
     def __init__(self, pixmap: QPixmap, parent: Optional[QWidget] = None,
                  capture_dpr: float = 1.0) -> None:
@@ -22718,27 +22941,35 @@ class SnapshotEditorDialog(QDialog):
         self._hover_idx: int = -1
         self._hover_handle: str = ''
         self._tool: str = 'select'
+        # What the next shapes get.
         self._color: QColor = QColor('#ff4444')
         self._line_width: int = 3
         self._font_size: int = 20
+        self._badge_size: int = 30
         self._dashed: bool = False
         self._recent_colors: list = []
         self._crop: Optional[dict] = None
         self._exporting: bool = False
         self._space_down: bool = False
-        self._eyedrop_cb = None
+        self._eyedrop: bool = False       # the next click takes a colour
         self._shortcuts_dlg: Optional[_ShortcutsDialog] = None
+        self._shape_menu: Optional[QMenu] = None
+        self._panel_kind: Optional[tuple] = None
+        self._blur_tiles: dict = {}
+        self._kept: tuple = ([], None)    # shapes and crop as last saved or copied
         self._nudge_timer = QTimer(self)
         self._nudge_timer.setSingleShot(True)
         self._nudge_timer.timeout.connect(self._push_history)
         self._text_edit_shape_idx: int = -1
         self._text_edit_img_x: float = 0.0
         self._text_edit_img_y: float = 0.0
+        self._text_edit_center: bool = False
 
         # History: full snapshots (shapes + crop) so undo covers cropping too.
         self._history: list = []
         self._hist_idx: int = -1
 
+        # Until the window is shown: as large as the screen has room for.
         screen = _widget_available_geometry(parent or self)
         max_w = screen.width() - 120
         max_h = screen.height() - 220
@@ -22753,13 +22984,29 @@ class SnapshotEditorDialog(QDialog):
         self.setWindowTitle("Snapshot Editor")
         self.setModal(True)
         for seq, fn in (("Ctrl+Z", self._undo), ("Ctrl+Shift+Z", self._redo),
-                        ("Ctrl+Y", self._redo), ("Ctrl+D", self._duplicate_selected)):
-            QShortcut(QKeySequence(seq), self, fn)
+                        ("Ctrl+Y", self._redo), ("Ctrl+D", self._duplicate_selected),
+                        ("Ctrl+C", self._on_copy), ("Ctrl+S", self._on_save),
+                        ("Ctrl+0", self._zoom_fit),
+                        ("Ctrl++", lambda: self._zoom_by(1.25)), ("Ctrl+=", lambda: self._zoom_by(1.25)),
+                        ("Ctrl+-", lambda: self._zoom_by(1 / 1.25))):
+            sc = QShortcut(QKeySequence(seq), self, fn)
+            # The key that opened this window may still be down.
+            sc.setAutoRepeat(seq not in ("Ctrl+C", "Ctrl+S"))
         self._push_history()          # empty baseline
-        self._refresh_undo_redo()
-        # Sync the zoom readout / button states to the real fit scale (the label
-        # is built showing "100%" but the canvas opens fitted, e.g. 40%).
         self._apply_zoom()
+        self._show_crop_info()
+
+    @staticmethod
+    def _editor_colors(dark: bool) -> dict:
+        """The colors of the app, by what the editor uses them for."""
+        c = {k: str(v) for k, v in skin_tokens(dark).items()}
+        return dict(surf=c["win_bg"], field=c["view"], border=c["sep"],
+                    ctl=c["control_border"], btn=c["control"], btn_hover=mix_hex(c["control"], c["text"], 0.08),
+                    fg=c["text"], dim=c["fg_dim"], icon=c["text"], off=c["disabled"],
+                    acc=c["accent"], acc_hi=c["accent_hover"], on_acc=c["on_accent"], ring=c["focus"],
+                    chosen=c["selected"], on_chosen=c["on_selected"], hover=c["hover"],
+                    track=c["track"], segment=c["segment"], mat=mix_hex(c["view"], c["text"], 0.05),
+                    pop=c["menu_bg"], bar=c["sb_handle"], bar_hover=c["sb_handle_hov"])
 
     # ==================================================================
     # UI construction
@@ -22767,182 +23014,149 @@ class SnapshotEditorDialog(QDialog):
 
     @staticmethod
     def _editor_ss(dark: bool) -> str:
-        if dark:
-            surf, surf2, border = "#252526", "#1E1E1E", "#3A3A3A"
-            fg, fgdim = "#D4D4D4", "#8A8A9E"
-            acc, acc_hi = "#0E4D80", "#1565C0"
-            hover, mat = "rgba(255,255,255,0.08)", "#161619"
-        else:
-            surf, surf2, border = "#FAFAFA", "#F0F0F0", "#CCCCCC"
-            fg, fgdim = "#1E1E1E", "#6A6A78"
-            acc, acc_hi = "#005A9E", "#1472B5"
-            hover, mat = "rgba(0,0,0,0.06)", "#E8E8EC"
+        c = SnapshotEditorDialog._editor_colors(dark)
+        base, small, title = _ui_px(13), _ui_px(12), _ui_px(14)
+        half = _SnapSlider.HANDLE // 2
+        sm, md, lg = UI_RADIUS_SM, UI_RADIUS_MD, UI_RADIUS_LG
         return f"""
-        QDialog {{ background:{surf}; }}
-        QFrame#se_toolbar {{ background:{surf}; border:none;
-                             border-bottom:1px solid {border}; }}
-        QFrame#se_botbar  {{ background:{surf}; border:none;
-                             border-top:1px solid {border}; }}
-        QFrame#se_rail {{ background:{surf2}; border:none;
-                          border-right:1px solid {border}; }}
-        QFrame#se_group {{ background:{surf2};
-            border:1px solid {border}; border-radius:9px; }}
-        QFrame#se_rail QPushButton, QFrame#se_group QPushButton {{
-            border:1px solid transparent; border-radius:6px; background:transparent; }}
-        QFrame#se_rail QPushButton:hover:!checked,
-        QFrame#se_group QPushButton:hover:!checked {{ background:{hover}; }}
-        QFrame#se_rail QPushButton:checked,
-        QFrame#se_group QPushButton:checked {{ background:{acc}; border-color:{acc};
-            color:#FFFFFF; }}
-        QPushButton#se_icon {{ border:1px solid {border}; border-radius:6px;
-            background:{surf2}; }}
-        QPushButton#se_icon:hover {{ background:{hover}; }}
-        QPushButton#se_icon:disabled {{ color:{fgdim}; }}
-        QLabel#se_micro {{ color:{fgdim}; font-size:{_ui_px(9)}; font-weight:700; }}
-        QLabel#se_hint {{ color:{fgdim}; border:1px solid {border};
-            border-radius:14px; padding:4px 12px; font-size:{_ui_px(10)}; }}
-        QLabel#se_hint:hover {{ color:{fg}; }}
-        QSlider {{ background:transparent; }}
-        QSlider::groove:horizontal {{ height:4px; border-radius:3px;
-            background:{border}; }}
-        QSlider::sub-page:horizontal {{ background:{acc}; border-radius:3px; }}
-        QSlider::handle:horizontal {{ width:13px; margin:-6px 0;
-            border-radius:6px; background:#FFFFFF; border:1px solid {acc}; }}
-        QScrollArea#se_scroll {{ border:none; background:{mat}; }}
-        QWidget#se_mat {{ background:{mat}; }}
-        QFrame#se_inspector {{ background:{surf};
-            border:1px solid {border}; border-radius:9px; }}
-        QFrame#se_inspector QLabel {{ color:{fg}; font-size:{_ui_px(10)}; }}
-        QFrame#se_inspector QLabel#lbl {{ color:{fgdim}; font-size:{_ui_px(9)};
-            font-weight:700; }}
-        QFrame#se_inspector QPushButton {{ border:1px solid {border};
-            border-radius:4px; background:{surf2}; color:{fgdim};
-            padding:2px 6px; font-size:{_ui_px(10)}; }}
-        QFrame#se_inspector QPushButton:hover {{ color:{fg}; }}
-        QFrame#se_inspector QPushButton:checked {{ background:{acc};
-            color:#FFFFFF; border-color:{acc}; }}
-        QFrame#se_inspector QLineEdit {{ background:{surf2};
-            border:1px solid {border}; border-radius:4px; color:{fg};
-            padding:4px 6px; font-size:{_ui_px(11)}; }}
-        QFrame#se_cropchip {{ background:{surf};
-            border:1px solid {border}; border-radius:14px; }}
-        QFrame#se_cropchip QLabel {{ color:{fgdim}; font-size:{_ui_px(10)}; }}
-        QFrame#se_cropchip QPushButton {{ border:none; background:transparent;
-            color:{fgdim}; font-size:{_ui_px(13)}; font-weight:700; }}
-        QPushButton#btn_primary {{ background:{acc}; color:#FFFFFF; border:none;
-            border-radius:9px; padding:8px 20px; font-weight:600; }}
-        QPushButton#btn_primary:hover {{ background:{acc_hi}; }}
-        QPushButton#btn_secondary {{ background:transparent; color:{fgdim};
-            border:1px solid {border}; border-radius:9px; padding:8px 16px; }}
-        QPushButton#btn_secondary:hover {{ background:{hover}; color:{fg}; }}
-        QLabel#se_toast {{ background:{surf}; color:{fg};
-            border:1px solid {acc}; border-radius:14px;
-            padding:8px 20px; font-size:{_ui_px(12)}; font-weight:600; }}
+        QDialog {{ background:{c['surf']}; }}
+        QLabel {{ color:{c['fg']}; font-size:{base}; background:transparent; }}
+        QFrame#se_toolbar {{ background:{c['surf']}; border:none; border-bottom:1px solid {c['border']}; }}
+        QFrame#se_botbar {{ background:{c['surf']}; border:none; border-top:1px solid {c['border']}; }}
+        QFrame#se_rail {{ background:{c['surf']}; border:none; border-right:1px solid {c['border']}; }}
+        QFrame#se_panel {{ background:{c['surf']}; border:none; border-left:1px solid {c['border']}; }}
+        QFrame#se_actions {{ background:{c['surf']}; border:none; border-top:1px solid {c['border']}; }}
+        QScrollArea#se_settings, QWidget#se_settings_body {{ background:{c['surf']}; border:none; }}
+        QScrollArea#se_scroll {{ background:{c['mat']}; border:none; }}
+        QFrame#se_line {{ background:{c['border']}; border:none; }}
+        QLabel#se_title {{ font-size:{title}; font-weight:600; }}
+        QLabel#se_head {{ font-weight:600; }}
+        QLabel#se_dim {{ color:{c['dim']}; font-size:{small}; }}
+        QLabel#se_code {{ color:{c['dim']}; font-size:{small}; font-family:Menlo,Consolas,"DejaVu Sans Mono",monospace; }}
+        QPushButton {{ color:{c['fg']}; font-size:{base}; border:1px solid {c['ctl']}; border-radius:{md}px;
+            background:{c['btn']}; padding:0 14px; }}
+        QPushButton:hover {{ background:{c['btn_hover']}; }}
+        QPushButton:focus {{ border-color:{c['ring']}; }}
+        QPushButton:disabled {{ color:{c['off']}; border-color:{c['border']}; background:transparent; }}
+        QPushButton:checked {{ background:{c['chosen']}; border-color:{c['acc']}; color:{c['on_chosen']}; }}
+        QPushButton#se_flat {{ background:transparent; border-color:transparent; padding:0 10px; }}
+        QPushButton#se_flat:hover {{ background:{c['hover']}; }}
+        QPushButton#se_flat:checked {{ background:{c['chosen']}; }}
+        QPushButton#se_flat:focus {{ border-color:{c['ring']}; }}
+        QPushButton#se_only_icon {{ padding:0; }}
+        QPushButton#btn_primary {{ background:{c['acc']}; border-color:{c['acc']}; color:{c['on_acc']}; font-weight:600; }}
+        QPushButton#btn_primary:hover {{ background:{c['acc_hi']}; border-color:{c['acc_hi']}; }}
+        QPushButton#btn_primary:focus {{ border-color:{c['fg']}; }}
+        QFrame#se_seg {{ background:{c['track']}; border:none; border-radius:{md}px; }}
+        QFrame#se_seg QPushButton {{ background:transparent; border:1px solid transparent; border-radius:{sm}px;
+            padding:0 6px; color:{c['dim']}; }}
+        QFrame#se_seg QPushButton:hover:!checked {{ background:{c['hover']}; }}
+        QFrame#se_seg QPushButton:checked {{ background:{c['segment']}; border-color:{c['border']};
+            color:{c['fg']}; font-weight:600; }}
+        QFrame#se_seg QPushButton:focus {{ border-color:{c['ring']}; }}
+        QLineEdit {{ color:{c['fg']}; font-size:{base}; background:{c['field']};
+            border:1px solid {c['ctl']}; border-radius:{md}px; padding:0 8px; }}
+        QLineEdit:focus {{ border-color:{c['ring']}; }}
+        QSlider {{ background:transparent; min-height:22px; }}
+        QSlider::groove:horizontal {{ height:4px; border-radius:2px; background:{c['ctl']}; }}
+        QSlider::sub-page:horizontal {{ background:{c['acc']}; border-radius:2px; }}
+        QSlider::handle:horizontal {{ width:{2 * half - 4}px; height:{2 * half - 4}px; margin:-{half - 2}px 0;
+            border-radius:{half}px; background:{c['field']}; border:2px solid {c['acc']}; }}
+        QSlider::handle:horizontal:hover, QSlider::handle:horizontal:focus {{ background:{c['chosen']}; }}
+        QLabel#se_pill {{ background:{c['pop']}; color:{c['fg']}; border:1px solid {c['ctl']};
+            border-radius:{lg}px; padding:8px 16px; font-size:{base}; }}
+        QFrame#se_loupe {{ background:{c['pop']}; border:1px solid {c['ctl']}; border-radius:{lg}px; }}
+        QScrollBar:vertical {{ background:transparent; width:10px; margin:2px; }}
+        QScrollBar:horizontal {{ background:transparent; height:10px; margin:2px; }}
+        QScrollBar::handle {{ background:{c['bar']}; border-radius:3px; min-width:28px; min-height:28px; }}
+        QScrollBar::handle:hover {{ background:{c['bar_hover']}; }}
+        QScrollBar::add-line, QScrollBar::sub-line {{ width:0; height:0; }}
+        QScrollBar::add-page, QScrollBar::sub-page {{ background:transparent; }}
+        QLabel#se_keys_head {{ font-weight:600; border:none; border-bottom:1px solid {c['border']}; padding:0 0 4px 0; }}
         """
 
-    def _group(self, *widgets: QWidget) -> QFrame:
-        f = QFrame()
-        f.setObjectName("se_group")
-        h = QHBoxLayout(f)
-        h.setContentsMargins(6, 4, 6, 4)
-        h.setSpacing(4)
-        for w in widgets:
-            if isinstance(w, QLayout):
-                h.addLayout(w)
-            else:
-                h.addWidget(w)
-        return f
+    def _button(self, label: str = "", icon: str = "", tip: str = "", slot=None, *,
+                kind: str = "", side: int = 0, on_icon: str = "") -> QPushButton:
+        """A button of the window. Clicking it leaves the keyboard to the picture,
+        and Enter in a text field never presses it."""
+        b = QPushButton(label)
+        b.setAutoDefault(False)
+        b.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        b.setObjectName(kind or ("" if label else "se_only_icon"))
+        if icon:
+            px = _snap_px(16)
+            gap = 4 if label else 0
+            b.setIcon(_snap_icon(icon, self._colors['on_acc' if kind == "btn_primary" else 'icon'], px, on_icon, gap))
+            b.setIconSize(QSize(px + gap, px))
+        if side:
+            b.setFixedSize(side, side)
+        else:
+            b.setFixedHeight(_ctrl_h(_ui_font_px()))
+        if tip:
+            b.setToolTip(tip)
+        if not label:
+            b.setAccessibleName(tip.split("  (")[0])
+        if slot is not None:
+            b.clicked.connect(lambda _c=False: slot())
+        return b
 
     @staticmethod
-    def _micro(text: str) -> QLabel:
-        lbl = QLabel(text)
-        lbl.setObjectName("se_micro")
-        return lbl
-
-    def _icon_button(self, path: str, tip: str, slot, *, size: int = 28) -> QPushButton:
-        b = QPushButton()
-        b.setObjectName("se_icon")
-        b.setIcon(_svg_icon(path, '#b0b0cc'))
-        b.setIconSize(QSize(15, 15))
-        b.setFixedSize(size, size)
-        b.setToolTip(tip)
-        b.clicked.connect(slot)
-        return b
+    def _line(vertical: bool = False) -> QFrame:
+        f = QFrame()
+        f.setObjectName("se_line")
+        if vertical:
+            f.setFixedSize(1, 18)
+        else:
+            f.setFixedHeight(1)
+        return f
 
     def _build_ui(self) -> None:
         self._dark = self.palette().color(
             QPalette.ColorRole.Window).lightness() < 128
+        self._colors = self._editor_colors(self._dark)
+        self._mat_color = QColor(self._colors['mat'])
         self.setStyleSheet(self._editor_ss(self._dark))
 
         main = QVBoxLayout(self)
         main.setContentsMargins(0, 0, 0, 0)
         main.setSpacing(0)
+        side = _snap_px(12) + 22
 
-        # ---- Toolbar: style defaults | undo/redo | zoom | ? ----
+        # ---- Toolbar: undo, redo | clear ... zoom | ? ----
         bar = QFrame()
         bar.setObjectName("se_toolbar")
         tb = QHBoxLayout(bar)
-        tb.setContentsMargins(10, 8, 10, 8)
-        tb.setSpacing(6)
-
-        # Style group
-        self._color_btn = QPushButton()
-        self._color_btn.setFixedSize(22, 22)
-        self._color_btn.setToolTip("Default colour")
-        self._color_menu = self._build_color_menu()
-        self._color_btn.clicked.connect(self._show_color_menu)
-        self._refresh_color_btn()
-        self._width_val = QLabel(str(self._line_width))
-        self._width_val.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._width_val.setMinimumWidth(16)
-        w_minus = QPushButton("−"); w_minus.setFixedHeight(24); w_minus.setMinimumWidth(24)
-        w_plus = QPushButton("+"); w_plus.setFixedHeight(24); w_plus.setMinimumWidth(24)
-        w_minus.setToolTip("Thinner stroke"); w_plus.setToolTip("Thicker stroke")
-        w_minus.clicked.connect(lambda: self._set_default_width(self._line_width - 1))
-        w_plus.clicked.connect(lambda: self._set_default_width(self._line_width + 1))
-        self._dash_btn = QPushButton("Dash")
-        self._dash_btn.setCheckable(True)
-        self._dash_btn.setChecked(self._dashed)
-        self._dash_btn.setFixedHeight(24)
-        self._dash_btn.setMinimumWidth(46)
-        self._dash_btn.setToolTip("Dashed by default")
-        self._dash_btn.toggled.connect(self._on_dash_toggled)
-        tb.addWidget(self._group(self._micro("Color"), self._color_btn,
-                                 w_minus, self._width_val, w_plus, self._dash_btn))
-
-        # Undo / redo
-        self._undo_btn = self._icon_button(_IC_SNAP_UNDO, "Undo (Ctrl+Z)", self._undo)
-        self._redo_btn = self._icon_button(_IC_SNAP_REDO, "Redo (Ctrl+Shift+Z)", self._redo)
-        tb.addWidget(self._group(self._undo_btn, self._redo_btn))
-
-        # Zoom group
-        self._zoom_out_btn = self._icon_button(_IC_ZOUT, "Zoom out", lambda: self._zoom_by(1 / 1.25))
-        self._zoom_val = QPushButton("100%")
-        self._zoom_val.setObjectName("se_icon")
-        self._zoom_val.setFixedHeight(28)
-        self._zoom_val.setMinimumWidth(52)
-        self._zoom_val.setStyleSheet("QPushButton#se_icon { padding: 0 8px; }")
-        self._zoom_val.setToolTip("Reset to 100%")
-        self._zoom_val.clicked.connect(self._zoom_actual)
-        self._zoom_in_btn = self._icon_button(_IC_ZIN, "Zoom in", lambda: self._zoom_by(1.25))
-        self._fit_btn = QPushButton("Fit")
-        self._fit_btn.setObjectName("se_icon")
-        self._fit_btn.setFixedHeight(28)
-        self._fit_btn.setMinimumWidth(40)
-        self._fit_btn.setStyleSheet("QPushButton#se_icon { padding: 0 8px; }")
-        self._fit_btn.clicked.connect(self._zoom_fit)
-        tb.addWidget(self._group(self._zoom_out_btn, self._zoom_val,
-                                 self._zoom_in_btn, self._fit_btn))
-
-        tb.addStretch()
-        hint = QLabel("Press ?  for shortcuts")
-        hint.setObjectName("se_hint")
-        hint.setCursor(Qt.CursorShape.PointingHandCursor)
-        hint.mousePressEvent = lambda _e: self._toggle_shortcuts()
-        tb.addWidget(hint)
+        tb.setContentsMargins(8, 8, 10, 8)
+        tb.setSpacing(2)
+        self._undo_btn = self._button(icon='undo', tip="Undo  (Ctrl+Z)", slot=self._undo, kind="se_flat", side=side)
+        self._redo_btn = self._button(icon='redo', tip="Redo  (Ctrl+Shift+Z)", slot=self._redo, kind="se_flat", side=side)
+        self._clear_btn = self._button("Clear All", 'trash',
+                                       "Remove all annotations and the crop. Undo brings them back.",
+                                       self._clear_all, kind="se_flat")
+        self._zoom_out_btn = self._button(icon='zoomout', tip="Zoom out  (Ctrl+-)",
+                                          slot=lambda: self._zoom_by(1 / 1.25), kind="se_flat", side=side)
+        self._zoom_val = self._button("100%", tip="Show it at 100%", slot=self._zoom_actual, kind="se_flat")
+        self._zoom_val.setFixedWidth(_snap_px(12) * 3 + 24)
+        self._zoom_in_btn = self._button(icon='zoomin', tip="Zoom in  (Ctrl++)",
+                                         slot=lambda: self._zoom_by(1.25), kind="se_flat", side=side)
+        self._fit_btn = self._button("Fit", tip="Show all of the picture  (Ctrl+0)",
+                                     slot=self._zoom_fit, kind="se_flat")
+        self._help_btn = self._button(icon='help', tip="Keyboard and mouse shortcuts  (?)",
+                                      slot=self._toggle_shortcuts, kind="se_flat", side=side)
+        for b in (self._undo_btn, self._redo_btn, self._zoom_out_btn, self._zoom_in_btn, self._help_btn):
+            b.setStyleSheet("QPushButton { padding: 0; }")
+        for w in (self._undo_btn, self._redo_btn, 6, self._line(True), 6, self._clear_btn, None,
+                  self._zoom_out_btn, self._zoom_val, self._zoom_in_btn, self._fit_btn,
+                  6, self._line(True), 6, self._help_btn):
+            if w is None:
+                tb.addStretch(1)
+            elif isinstance(w, int):
+                tb.addSpacing(w)
+            else:
+                tb.addWidget(w, 0, Qt.AlignmentFlag.AlignVCenter)
         main.addWidget(bar)
 
-        # ---- Rail + canvas ----
+        # ---- Tools | picture | settings ----
         mid = QHBoxLayout()
         mid.setContentsMargins(0, 0, 0, 0)
         mid.setSpacing(0)
@@ -22950,93 +23164,103 @@ class SnapshotEditorDialog(QDialog):
         rail = QFrame()
         rail.setObjectName("se_rail")
         rl = QVBoxLayout(rail)
-        rl.setContentsMargins(6, 8, 6, 8)
+        rl.setContentsMargins(8, 8, 8, 6)
         rl.setSpacing(4)
         self._tool_btns: dict = {}
+        px = _snap_px(17)
         for i, tid in enumerate(self._TOOLS):
             if i in self._RAIL_SEPS:
-                sep = QFrame()
-                sep.setFrameShape(QFrame.Shape.HLine)
-                sep.setFixedHeight(1)
-                rl.addWidget(sep)
-            btn = QPushButton()
-            btn.setIcon(_svg_icon_checked(_SNAP_TOOL_ICONS[tid]))
-            btn.setIconSize(QSize(16, 16))
-            btn.setCheckable(True)
+                rl.addSpacing(2)
+                rl.addWidget(self._line())
+                rl.addSpacing(2)
+            btn = _RailButton(side + 2)
+            btn.setObjectName("se_flat")
+            btn.setStyleSheet("QPushButton { padding: 0; }")
+            btn.setIcon(_snap_icon(tid, self._colors['icon'], px, self._colors['on_chosen']))
+            btn.setIconSize(QSize(px, px))
             btn.setChecked(tid == self._tool)
-            btn.setFixedSize(34, 32)
-            btn.setToolTip(self._TOOL_LABELS[tid])
+            btn.setAccessibleName(self._TOOL_NAMES[tid])
             btn.clicked.connect(lambda _c, t=tid: self._select_tool(t))
             rl.addWidget(btn)
             self._tool_btns[tid] = btn
-        rl.addStretch()
+        rl.addStretch(1)
         mid.addWidget(rail)
 
         self._canvas = _AnnotationCanvas(self, self._disp_w, self._disp_h)
-        mat = QWidget()
-        mat.setObjectName("se_mat")
+        mat = _PictureMat(self._mat_color)
         self._mat_layout = QVBoxLayout(mat)
-        self._mat_layout.setContentsMargins(24, 24, 24, 24)
+        self._mat_layout.setContentsMargins(self._MAT, self._MAT, self._MAT, self._MAT)
         self._mat_layout.addWidget(self._canvas, 0, Qt.AlignmentFlag.AlignCenter)
         self._scroll = QScrollArea()
         self._scroll.setObjectName("se_scroll")
         self._scroll.setWidget(mat)
         self._scroll.setWidgetResizable(True)
-        self._scroll.setFrameShape(QFrame.NoFrame)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._scroll.setMinimumSize(160, 120)
         mid.addWidget(self._scroll, stretch=1)
-        main.addLayout(mid, stretch=1)
 
         self._text_input = QLineEdit(self._canvas)
         self._text_input.hide()
         self._text_input.returnPressed.connect(self._commit_text_edit)
+        self._text_input.textEdited.connect(lambda _t: self._place_text_edit())
         self._text_input.installEventFilter(self)
         # Zoom gestures, on the picture and on the space around it.
         self._canvas.installEventFilter(self)
         self._scroll.viewport().installEventFilter(self)
 
-        # Floating inspector + crop chip (children of the canvas).
-        self._inspector = self._build_inspector()
-        self._inspector.hide()
-        self._crop_chip = self._build_crop_chip()
-        self._crop_chip.hide()
+        # Over the picture while a colour is taken from it.
+        self._pick_tip = QLabel("Click a color in the picture, or press Esc", self._scroll)
+        self._loupe = QFrame(self._scroll)
+        self._loupe_color = QFrame()
+        self._loupe_color.setFixedSize(_snap_px(16), _snap_px(16))
+        self._loupe_code = QLabel()
+        h = QHBoxLayout(self._loupe)
+        h.setContentsMargins(8, 6, 10, 6)
+        h.setSpacing(8)
+        h.addWidget(self._loupe_color)
+        h.addWidget(self._loupe_code)
+        self._pick_tip.setObjectName("se_pill")
+        self._loupe.setObjectName("se_loupe")
+        for lbl in (self._pick_tip, self._loupe):
+            lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            lbl.hide()
 
-        # ---- Bottom bar ----
+        self._inspector = self._build_inspector()
+        mid.addWidget(self._inspector)
+        main.addLayout(mid, stretch=1)
+
+        # ---- Bottom bar: what comes out, and where to ----
         botbar = QFrame()
         botbar.setObjectName("se_botbar")
         bot = QHBoxLayout(botbar)
-        bot.setContentsMargins(12, 10, 12, 12)
+        bot.setContentsMargins(16, 12, 16, 12)
         bot.setSpacing(8)
-        copy_btn = QPushButton("Copy to Clipboard")
-        copy_btn.setObjectName("btn_primary")
-        copy_btn.setIcon(_svg_icon(_IC_COPY, '#ffffff'))
-        copy_btn.clicked.connect(self._on_copy)
-        save_btn = QPushButton("Save PNG…")
-        save_btn.setObjectName("btn_secondary")
-        save_btn.setIcon(_svg_icon(_IC_SAVE, '#b0b0cc'))
-        save_btn.clicked.connect(self._on_save)
-        close_btn = QPushButton("Close")
-        close_btn.setObjectName("btn_secondary")
-        close_btn.clicked.connect(self.close)
-        bot.addWidget(copy_btn)
-        bot.addWidget(save_btn)
-        bot.addStretch()
-        bot.addWidget(close_btn)
+        self._size_lbl = QLabel()
+        self._size_lbl.setObjectName("se_dim")
+        self._size_lbl.setMinimumWidth(1)
+        bot.addWidget(self._size_lbl, stretch=1)
+        bot.addWidget(self._button("Close", slot=self.close))
+        bot.addWidget(self._button("Save PNG…", 'save', "Save the picture with its annotations  (Ctrl+S)", self._on_save))
+        bot.addWidget(self._button("Copy to Clipboard", 'copy', "Copy the picture with its annotations  (Ctrl+C)",
+                                   self._on_copy, kind="btn_primary"))
         main.addWidget(botbar)
 
         self._status_lbl = QLabel("", self)
-        self._status_lbl.setObjectName("se_toast")
+        self._status_lbl.setObjectName("se_pill")
         self._status_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._toast_fx = QGraphicsOpacityEffect(self._status_lbl)
         self._status_lbl.setGraphicsEffect(self._toast_fx)
         self._status_lbl.hide()
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(self._hide_status)
 
         # Open at the golden aspect ratio (W:H = 1.618:1) — grow the shorter side
-        # of the natural content box up to golden, then clamp to the screen while
-        # keeping the ratio.
+        # of what the picture needs up to golden, then clamp to the screen.
         _PHI = 1.618
-        w0 = self._disp_w + 96
-        h0 = self._disp_h + 150
+        w0 = self._disp_w + 2 * self._MAT + rail.sizeHint().width() + self._inspector.width()
+        h0 = self._disp_h + 2 * self._MAT + bar.sizeHint().height() + botbar.sizeHint().height()
         if w0 >= h0 * _PHI:
             gw, gh = w0, w0 / _PHI
         else:
@@ -23050,194 +23274,217 @@ class SnapshotEditorDialog(QDialog):
         max_w = min(scr.width() - 40, self._MAX_OPEN_W)
         max_h = min(scr.height() - 80, self._MAX_OPEN_H)
         if gw > max_w:
-            gw = max_w
-            gh = gw / _PHI
+            gw, gh = max_w, max(h0, max_w / _PHI)
         if gh > max_h:
-            gh = max_h
-            gw = gh * _PHI
-        self.resize(int(round(gw)), int(round(gh)))
+            gw, gh = min(max_w, max(w0, max_h * _PHI)), max_h
+        # Room for the settings of a shape also around a small picture.
+        self.resize(int(round(max(gw, min(760, max_w)))), int(round(max(gh, min(560, max_h)))))
         self._recenter_on_screen()
         QTimer.singleShot(0, self._canvas.setFocus)
 
     # ---- inspector -----------------------------------------------------
     def _build_inspector(self) -> QFrame:
-        f = QFrame(self._canvas)
-        f.setObjectName("se_inspector")
-        v = QVBoxLayout(f)
-        v.setContentsMargins(10, 8, 10, 8)
-        v.setSpacing(6)
+        """The settings at the right: those of the selected shape, else those of
+        the tool. What is set here also goes for the shapes drawn next."""
+        f = QFrame()
+        f.setObjectName("se_panel")
+        inner = _snap_px(12) * 12 + 96
+        f.setFixedWidth(inner + 2 * self._PANEL_PAD + 1)
+        outer = QVBoxLayout(f)
+        outer.setContentsMargins(1, 0, 0, 0)
+        outer.setSpacing(0)
+        body = QWidget()
+        body.setObjectName("se_settings_body")
+        v = QVBoxLayout(body)
+        v.setContentsMargins(self._PANEL_PAD, 12, 0, 12)
+        v.setSpacing(4)
 
-        head = QHBoxLayout()
-        self._insp_title = QLabel("Shape")
-        self._insp_title.setStyleSheet("font-weight:700;")
-        self._insp_dims = QLabel("")
-        self._insp_dims.setObjectName("lbl")
-        del_btn = QPushButton()
-        del_btn.setFixedSize(20, 20)
-        del_btn.setIcon(_svg_icon(_IC_SNAP_TRASH, '#8A8A9E' if self._dark else '#6A6A78', 12))
-        del_btn.setIconSize(QSize(12, 12))
-        del_btn.setToolTip("Delete shape (Del)")
-        del_btn.clicked.connect(self._delete_selected)
-        head.addWidget(self._insp_title)
-        head.addStretch()
-        head.addWidget(self._insp_dims)
-        head.addWidget(del_btn)
-        v.addLayout(head)
+        head, h = self._panel_row()
+        self._insp_title = QLabel()
+        self._insp_title.setObjectName("se_title")
+        self._insp_dims = QLabel()
+        self._insp_dims.setObjectName("se_dim")
+        h.addWidget(self._insp_title)
+        h.addStretch(1)
+        h.addWidget(self._insp_dims)
+        v.addWidget(head)
+        # Two lines in any case: what follows stays where it is.
+        self._insp_hint = QLabel()
+        self._insp_hint.setObjectName("se_dim")
+        self._insp_hint.setWordWrap(True)
+        self._insp_hint.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self._insp_hint.setFixedWidth(inner)
+        self._insp_hint.ensurePolished()
+        self._insp_hint.setMinimumHeight(2 * self._insp_hint.fontMetrics().lineSpacing() + 2)
+        v.addWidget(self._insp_hint)
 
-        # colour row
+        # colour
         self._insp_color_row = QWidget()
-        cr = QHBoxLayout(self._insp_color_row)
-        cr.setContentsMargins(0, 0, 0, 0)
-        cr.setSpacing(4)
-        cr.addWidget(self._micro("Color"))
-        self._insp_swatches = QWidget()
-        sw_l = QHBoxLayout(self._insp_swatches)
-        sw_l.setContentsMargins(0, 0, 0, 0)
-        sw_l.setSpacing(4)
-        for hexs in _SNAP_PRESET_COLORS[:10]:
-            b = QPushButton()
-            b.setFixedSize(15, 15)
-            b.setStyleSheet(f"QPushButton{{background:{hexs};border:1px solid #888;"
-                            f"border-radius:6px;}}")
-            b.clicked.connect(lambda _c, h=hexs: self._set_shape_prop('color', QColor(h)))
-            sw_l.addWidget(b)
-        custom = QPushButton("…")
-        custom.setFixedSize(18, 15)
-        custom.clicked.connect(self._inspector_pick_custom)
-        sw_l.addWidget(custom)
-        eyed = QPushButton()
-        eyed.setFixedSize(18, 15)
-        eyed.setToolTip("Pick a colour from the image")
-        eyed.setIcon(_svg_icon_markup(
-            '<path d="M10.5 2.5a2 2 0 0 1 3 3L7 12l-3 1 1-3z" fill="none" '
-            'stroke="#b0b0cc" stroke-width="1.6" stroke-linecap="round" '
-            'stroke-linejoin="round"/>', 13))
-        eyed.clicked.connect(self._inspector_eyedrop)
-        sw_l.addWidget(eyed)
-        cr.addWidget(self._insp_swatches)
-        cr.addStretch()
+        cv = QVBoxLayout(self._insp_color_row)
+        cv.setContentsMargins(0, 6, 0, 8)
+        cv.setSpacing(6)
+        name, h = self._panel_row()
+        self._insp_color_code = QLabel()
+        self._insp_color_code.setObjectName("se_code")
+        h.addWidget(QLabel("Color"))
+        h.addStretch(1)
+        h.addWidget(self._insp_color_code)
+        cv.addWidget(name)
+        self._insp_swatches = _SwatchGrid(inner, QColor(self._colors['ring']), QColor(self._colors['fg']))
+        self._insp_swatches.picked.connect(lambda code: self._set_color(QColor(code)))
+        cv.addWidget(self._insp_swatches)
+        cv.addSpacing(4)
+        more, h = self._panel_row()
+        custom = self._button("Custom…", tip="Mix a color, or type its code", slot=self._pick_color)
+        self._pick_btn = self._button("Pick", 'pipette', "Take a color from the picture",
+                                      lambda: self._set_eyedrop(not self._eyedrop), on_icon=self._colors['on_chosen'])
+        self._pick_btn.setCheckable(True)
+        h.addWidget(custom, 1)
+        h.addWidget(self._pick_btn, 1)
+        cv.addWidget(more)
         v.addWidget(self._insp_color_row)
 
-        self._insp_recent_row = QWidget()
-        rr = QHBoxLayout(self._insp_recent_row)
-        rr.setContentsMargins(0, 0, 0, 0)
-        rr.setSpacing(4)
-        self._insp_recent_layout = rr
-        v.addWidget(self._insp_recent_row)
-
-        # stroke
+        # the rest, one below the other
+        self._row_labels: list = []
         self._insp_stroke_row, self._insp_stroke = self._slider_row(
-            "Stroke", 1, 20, self._line_width,
-            lambda val: self._set_shape_prop('width', int(val)))
-        v.addWidget(self._insp_stroke_row)
-
-        # dash segment
-        self._insp_dash_row = QWidget()
-        dr = QHBoxLayout(self._insp_dash_row)
-        dr.setContentsMargins(0, 0, 0, 0)
-        dr.setSpacing(4)
-        dr.addWidget(self._micro("Dash"))
-        self._insp_dash_solid = QPushButton("Solid")
-        self._insp_dash_dashed = QPushButton("Dashed")
+            "Thickness", 1, 20, self._line_width, self._set_default_width)
+        self._insp_dash_row, h = self._panel_row("Line")
+        seg = QFrame()
+        seg.setObjectName("se_seg")
+        seg.setFixedHeight(_ctrl_h(_ui_font_px()))
+        sl = QHBoxLayout(seg)
+        sl.setContentsMargins(3, 3, 3, 3)
+        sl.setSpacing(2)
+        self._insp_dash_solid = self._button("Solid", slot=lambda: self._set_dashed(False))
+        self._insp_dash_dashed = self._button("Dashed", slot=lambda: self._set_dashed(True))
         for b in (self._insp_dash_solid, self._insp_dash_dashed):
             b.setCheckable(True)
-            b.setFixedHeight(20)
-        self._insp_dash_solid.clicked.connect(lambda: self._set_shape_prop('dashed', False))
-        self._insp_dash_dashed.clicked.connect(lambda: self._set_shape_prop('dashed', True))
-        dr.addWidget(self._insp_dash_solid)
-        dr.addWidget(self._insp_dash_dashed)
-        v.addWidget(self._insp_dash_row)
-
-        # blur strength
+            b.setFixedHeight(_ctrl_h(_ui_font_px()) - 6)
+            sl.addWidget(b, 1)
+        h.addWidget(seg, 1)
+        self._insp_size_row, self._insp_size = self._slider_row(
+            "Size", 16, 100, self._badge_size, self._set_badge_size)
         self._insp_strength_row, self._insp_strength = self._slider_row(
-            "Strength", 1, 10, 4,
-            lambda val: self._set_shape_prop('strength', int(val)))
-        v.addWidget(self._insp_strength_row)
-
-        # opacity
+            "Strength", 1, 10, 4, lambda val: self._set_shape_prop('strength', int(val)))
         self._insp_opacity_row, self._insp_opacity = self._slider_row(
-            "Opacity", 10, 100, 100,
-            lambda val: self._set_shape_prop('opacity', int(val) / 100.0), suffix="%")
-        v.addWidget(self._insp_opacity_row)
-
-        # label / text edit
-        self._insp_text_row = QWidget()
-        tr = QHBoxLayout(self._insp_text_row)
-        tr.setContentsMargins(0, 0, 0, 0)
-        tr.setSpacing(4)
-        self._insp_text_lbl = self._micro("Label")
+            "Opacity", 10, 100, 100, lambda val: self._set_shape_prop('opacity', int(val) / 100.0), suffix="%")
+        self._insp_text_row, h = self._panel_row("Label")
+        self._insp_text_lbl = self._row_labels[-1]
         self._insp_text_edit = QLineEdit()
+        self._insp_text_edit.setFixedHeight(_ctrl_h(_ui_font_px()))
         self._insp_text_edit.textEdited.connect(self._on_inspector_text)
-        tr.addWidget(self._insp_text_lbl)
-        tr.addWidget(self._insp_text_edit)
-        v.addWidget(self._insp_text_row)
-
-        # font
+        self._insp_text_edit.returnPressed.connect(self._canvas.setFocus)
+        h.addWidget(self._insp_text_edit, 1)
         self._insp_font_row, self._insp_font = self._slider_row(
-            "Font", 10, 72, self._font_size, self._on_inspector_font)
-        v.addWidget(self._insp_font_row)
+            "Text size", 10, 72, self._font_size, self._set_font_size)
+        for row in (self._insp_stroke_row, self._insp_dash_row, self._insp_size_row, self._insp_strength_row,
+                    self._insp_opacity_row, self._insp_text_row, self._insp_font_row):
+            v.addWidget(row)
+        for lbl in self._row_labels:
+            lbl.ensurePolished()
+        col = max(lbl.fontMetrics().horizontalAdvance(t)
+                  for lbl in self._row_labels for t in (lbl.text(), "Text")) + 12
+        for lbl in self._row_labels:
+            lbl.setFixedWidth(col)
 
-        # arrange
-        ar = QHBoxLayout()
-        ar.setSpacing(4)
-        ar.addWidget(self._micro("Arrange"))
-        for label, tip, arg in (("⤓", "Send to back", 'back'),
-                                ("‹", "Send backward", 'backward'),
-                                ("›", "Bring forward", 'forward'),
-                                ("⤒", "Bring to front", 'front')):
-            b = QPushButton(label)
-            b.setFixedHeight(20)
-            b.setToolTip(tip)
-            b.clicked.connect(lambda _c, a=arg: self._z_selected(a))
-            ar.addWidget(b)
-        dup = QPushButton("Dup")
-        dup.setFixedHeight(20)
-        dup.setToolTip("Duplicate (Ctrl+D)")
-        dup.clicked.connect(self._duplicate_selected)
-        ar.addWidget(dup)
-        v.addLayout(ar)
+        # crop
+        self._crop_row = QWidget()
+        cv = QVBoxLayout(self._crop_row)
+        cv.setContentsMargins(0, 4, 0, 0)
+        cv.setSpacing(6)
+        self._crop_head = QWidget()
+        hv = QVBoxLayout(self._crop_head)
+        hv.setContentsMargins(0, 0, 0, 0)
+        hv.setSpacing(8)
+        line = self._line()
+        line.setFixedWidth(inner)
+        hv.addWidget(line)
+        name, h = self._panel_row()
+        said = QLabel("Crop")
+        said.setObjectName("se_head")
+        self._crop_dims = QLabel()
+        self._crop_dims.setObjectName("se_dim")
+        h.addWidget(said)
+        h.addStretch(1)
+        h.addWidget(self._crop_dims)
+        hv.addWidget(name)
+        cv.addWidget(self._crop_head)
+        last, h = self._panel_row()
+        h.addWidget(self._button("Remove Crop", tip="Show and save all of the picture again", slot=self._clear_crop), 1)
+        cv.addWidget(last)
+        v.addWidget(self._crop_row)
+        v.addStretch(1)
 
-        f.setFixedWidth(250)
+        self._settings = QScrollArea()
+        self._settings.setObjectName("se_settings")
+        self._settings.setWidget(body)
+        self._settings.setWidgetResizable(True)
+        self._settings.setFrameShape(QFrame.Shape.NoFrame)
+        self._settings.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._settings.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        outer.addWidget(self._settings, 1)
+
+        # What can be done with the shape stays in sight.
+        self._actions = QFrame()
+        self._actions.setObjectName("se_actions")
+        av = QVBoxLayout(self._actions)
+        av.setContentsMargins(self._PANEL_PAD, 12, self._PANEL_PAD, 12)
+        av.setSpacing(8)
+        self._order_row, h = self._panel_row(spacing=6)
+        self._order_btns: dict = {}
+        for to, tip in (('back', "Send to the back"), ('backward', "Send backward  ([)"),
+                        ('forward', "Bring forward  (])"), ('front', "Bring to the front")):
+            b = self._button(icon=to, tip=tip, slot=lambda a=to: self._z_selected(a))
+            self._order_btns[to] = b
+            h.addWidget(b, 1)
+        av.addWidget(self._order_row)
+        row, h = self._panel_row()
+        h.addWidget(self._button("Duplicate", 'duplicate', "Duplicate  (Ctrl+D)", self._duplicate_selected), 1)
+        h.addWidget(self._button("Delete", 'trash', "Delete  (Del)", self._delete_selected), 1)
+        av.addWidget(row)
+        outer.addWidget(self._actions)
         return f
 
-    def _slider_row(self, label: str, lo: int, hi: int, val: int, cb,
-                    suffix: str = "") -> tuple:
+    def _panel_row(self, label: str = "", spacing: int = 8) -> tuple:
+        """A line of the settings, and its layout; with *label* at the left."""
         w = QWidget()
         h = QHBoxLayout(w)
         h.setContentsMargins(0, 0, 0, 0)
-        h.setSpacing(6)
-        h.addWidget(self._micro(label))
-        sl = QSlider(Qt.Orientation.Horizontal)
+        h.setSpacing(spacing)
+        # Not wider where there is no scroll bar.
+        w.setFixedWidth(_snap_px(12) * 12 + 96)
+        if label:
+            w.setFixedHeight(_snap_px(12) + 22)
+            h.setSpacing(0)
+            lbl = QLabel(label)
+            self._row_labels.append(lbl)
+            h.addWidget(lbl)
+        return w, h
+
+    def _slider_row(self, label: str, lo: int, hi: int, val: int, cb,
+                    suffix: str = "") -> tuple:
+        w, h = self._panel_row(label)
+        sl = _SnapSlider()
         sl.setRange(lo, hi)
         sl.setValue(val)
-        vlbl = QLabel(f"{val}{suffix}")
-        vlbl.setObjectName("lbl")
-        vlbl.setFixedWidth(30)
-        vlbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        sl.valueChanged.connect(lambda v: (vlbl.setText(f"{v}{suffix}"), cb(v)))
-        h.addWidget(sl)
-        h.addWidget(vlbl)
+        sl.setAccessibleName(label)
+        said = QLabel(f"{val}{suffix}")
+        said.setFixedWidth(_snap_px(12) * 3)
+        said.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        sl.said, sl.suffix = said, suffix
+        sl.valueChanged.connect(lambda v: (said.setText(f"{v}{suffix}"), cb(v)))
+        h.addWidget(sl, 1)
+        h.addSpacing(6)
+        h.addWidget(said)
         return w, sl
 
-    def _build_crop_chip(self) -> QFrame:
-        f = QFrame(self._canvas)
-        f.setObjectName("se_cropchip")
-        h = QHBoxLayout(f)
-        h.setContentsMargins(10, 4, 6, 4)
-        h.setSpacing(6)
-        ic = QLabel()
-        ic.setPixmap(_svg_pixmap(_IC_SNAP_CROP, '#8A8A9E' if self._dark else '#6A6A78', 12))
-        h.addWidget(ic)
-        self._crop_chip_lbl = QLabel("Cropped")
-        h.addWidget(self._crop_chip_lbl)
-        x = QPushButton()
-        x.setFixedSize(18, 18)
-        x.setIcon(_svg_icon(_IC_CLEAR, '#8A8A9E' if self._dark else '#6A6A78', 12))
-        x.setIconSize(QSize(10, 10))
-        x.setToolTip("Remove crop (restore full image)")
-        x.clicked.connect(self._clear_crop)
-        h.addWidget(x)
-        return f
+    @staticmethod
+    def _show_value(sl: '_SnapSlider', val: int) -> None:
+        """Show *val*, without setting it anywhere."""
+        sl.blockSignals(True)
+        sl.setValue(int(val))
+        sl.blockSignals(False)
+        sl.said.setText(f"{int(val)}{sl.suffix}")
 
     # ==================================================================
     # Tool / style helpers
@@ -23246,6 +23493,7 @@ class SnapshotEditorDialog(QDialog):
     def _select_tool(self, tool: str) -> None:
         if self._text_edit_active():
             self._commit_text_edit()
+        self._set_eyedrop(False)
         self._tool = tool
         self._hover_handle = ''
         for tid, btn in self._tool_btns.items():
@@ -23254,66 +23502,49 @@ class SnapshotEditorDialog(QDialog):
             Qt.CursorShape.ArrowCursor if tool == 'select'
             else Qt.CursorShape.IBeamCursor if tool == 'text'
             else Qt.CursorShape.CrossCursor)
+        self._update_inspector()
 
     def _set_default_width(self, val: int) -> None:
         self._line_width = max(1, min(20, int(val)))
-        self._width_val.setText(str(self._line_width))
-        if 0 <= self._selected_idx < len(self._shapes):
-            s = self._shapes[self._selected_idx]
-            if s['type'] in self._STROKE_TYPES:
-                self._set_shape_prop('width', self._line_width)
+        s = self._sel_shape()
+        if s is not None and s['type'] in self._STROKE_TYPES:
+            self._set_shape_prop('width', self._line_width)
+        else:
+            self._update_inspector()
 
     def _on_dash_toggled(self, checked: bool) -> None:
         self._dashed = checked
 
-    def _show_color_menu(self) -> None:
-        self._color_menu.exec(
-            self._color_btn.mapToGlobal(QPoint(0, self._color_btn.height())))
+    def _set_dashed(self, on: bool) -> None:
+        self._on_dash_toggled(on)
+        self._set_shape_prop('dashed', on)
+        self._update_inspector()
 
-    def _build_color_menu(self) -> QMenu:
-        menu = QMenu(self)
-        grid_w = QWidget()
-        grid = QGridLayout(grid_w)
-        grid.setContentsMargins(8, 8, 8, 8)
-        grid.setSpacing(4)
-        per_row = 8
-        for i, hexs in enumerate(_SNAP_PRESET_COLORS):
-            sw = QPushButton()
-            sw.setFixedSize(20, 20)
-            sw.setCursor(Qt.CursorShape.PointingHandCursor)
-            sw.setToolTip(hexs)
-            sw.setStyleSheet(
-                f"QPushButton {{ background:{hexs}; border:1px solid #888;"
-                f" border-radius:4px; }}"
-                f"QPushButton:hover {{ border:2px solid #4A9EFF; }}")
-            sw.clicked.connect(lambda _c=False, h=hexs: self._pick_preset_color(h))
-            grid.addWidget(sw, i // per_row, i % per_row)
-        wa = QWidgetAction(menu)
-        wa.setDefaultWidget(grid_w)
-        menu.addAction(wa)
-        menu.addSeparator()
-        menu.addAction("Custom…", self._pick_color)
-        menu.addAction("Pick from image…", self._toolbar_eyedrop)
-        return menu
+    def _set_badge_size(self, val: int) -> None:
+        """How wide the numbers are: the selected one and the next ones."""
+        self._badge_size = int(val)
+        s = self._sel_shape()
+        if s is not None and s['type'] == 'badge':
+            self._set_shape_prop('r', self._badge_size / 2.0)
 
-    def _pick_preset_color(self, hexs: str) -> None:
-        self._color = QColor(hexs)
-        self._push_recent_color(hexs)
-        self._refresh_color_btn()
-        self._color_menu.close()
+    def _set_font_size(self, val: int) -> None:
+        self._font_size = int(val)
+        self._on_inspector_font(val)
+        self._place_text_edit()
+
+    def _set_color(self, col: QColor) -> None:
+        """The colour of the selected shape, if there is one, and of the next ones."""
+        self._apply_default_color(col)
+        self._set_shape_prop('color', QColor(col))
+        self._update_inspector()
+        self._place_text_edit()
 
     def _pick_color(self) -> None:
         from PySide6.QtWidgets import QColorDialog
-        color = QColorDialog.getColor(self._color, self, "Pick Colour")
+        s = self._sel_shape()
+        color = QColorDialog.getColor(s.get('color', self._color) if s else self._color, self, "Pick a Color")
         if color.isValid():
-            self._color = color
-            self._push_recent_color(color.name())
-            self._refresh_color_btn()
-
-    def _refresh_color_btn(self) -> None:
-        self._color_btn.setStyleSheet(
-            f"QPushButton {{ background-color: {self._color.name()};"
-            f" border: 1px solid #888; border-radius: 6px; }}")
+            self._set_color(color)
 
     def _push_recent_color(self, hexs: str) -> None:
         h = QColor(hexs).name().lower()
@@ -23326,27 +23557,38 @@ class SnapshotEditorDialog(QDialog):
             return QColor(self._orig_image.pixelColor(ix, iy))
         return None
 
-    def _toolbar_eyedrop(self) -> None:
-        self._eyedrop_cb = self._apply_default_color
-        self._canvas.setCursor(Qt.CursorShape.CrossCursor)
-
     def _apply_default_color(self, col: QColor) -> None:
         self._color = QColor(col)
         self._push_recent_color(col.name())
-        self._refresh_color_btn()
 
-    def _inspector_pick_custom(self) -> None:
-        from PySide6.QtWidgets import QColorDialog
-        s = self._sel_shape()
-        if s is None:
+    def _set_eyedrop(self, on: bool) -> None:
+        """With this on, the next click takes a colour from the picture."""
+        self._eyedrop = on
+        self._pick_btn.setChecked(on)
+        if on:
+            self._pick_tip.adjustSize()
+            self._pick_tip.move(max(0, (self._scroll.width() - self._pick_tip.width()) // 2), 12)
+            self._pick_tip.raise_()
+            self._canvas.setCursor(Qt.CursorShape.CrossCursor)
+        self._pick_tip.setVisible(on)
+        self._loupe.hide()
+
+    def _move_loupe(self, pos: QPointF, x: float, y: float) -> None:
+        """The colour under the pointer, next to it."""
+        col = self._sample_image_color(x, y)
+        if col is None:
+            self._loupe.hide()
             return
-        color = QColorDialog.getColor(s['color'], self, "Pick Colour")
-        if color.isValid():
-            self._set_shape_prop('color', color)
-
-    def _inspector_eyedrop(self) -> None:
-        self._eyedrop_cb = lambda col: self._set_shape_prop('color', col)
-        self._canvas.setCursor(Qt.CursorShape.CrossCursor)
+        self._loupe_code.setText(col.name())
+        self._loupe_color.setStyleSheet(
+            f"background:{col.name()}; border:1px solid {self._colors['dim']}; border-radius:{UI_RADIUS_XS}px;")
+        self._loupe.adjustSize()
+        at = self._canvas.mapTo(self._scroll, pos.toPoint())
+        w, h = self._loupe.width(), self._loupe.height()
+        self._loupe.move(at.x() + 16 if at.x() + 16 + w <= self._scroll.width() else at.x() - 16 - w,
+                         at.y() + 16 if at.y() + 16 + h <= self._scroll.height() else at.y() - 16 - h)
+        self._loupe.show()
+        self._loupe.raise_()
 
     # ==================================================================
     # Selection inspector
@@ -23359,7 +23601,7 @@ class SnapshotEditorDialog(QDialog):
 
     def _select(self, idx: int) -> None:
         self._selected_idx = idx
-        self._canvas.update()
+        self._canvas.refresh()
         self._update_inspector()
 
     def _set_shape_prop(self, key: str, val) -> None:
@@ -23375,7 +23617,7 @@ class SnapshotEditorDialog(QDialog):
                 s['label_font_size'] = self._font_size
         if key == 'color':
             self._push_recent_color(QColor(val).name())
-        self._canvas.update()
+        self._canvas.refresh()
         self._schedule_history()
         self._update_inspector()
 
@@ -23391,8 +23633,9 @@ class SnapshotEditorDialog(QDialog):
         else:
             s.pop('label', None)
             s.pop('label_font_size', None)
-        self._canvas.update()
+        self._canvas.refresh()
         self._schedule_history()
+        self._update_inspector()
 
     def _on_inspector_font(self, val) -> None:
         s = self._sel_shape()
@@ -23402,10 +23645,12 @@ class SnapshotEditorDialog(QDialog):
             s['font_size'] = int(val)
         else:
             s['label_font_size'] = int(val)
-        self._canvas.update()
+        self._canvas.refresh()
         self._schedule_history()
+        self._show_dims()
 
     def _z_selected(self, direction: str) -> None:
+        self._commit_text_edit()
         i = self._selected_idx
         n = len(self._shapes)
         if i < 0 or n < 2:
@@ -23421,28 +23666,60 @@ class SnapshotEditorDialog(QDialog):
             ni = min(n - 1, i + 1)
         self._shapes.insert(ni, sh)
         self._selected_idx = ni
+        if self._drag_idx == i:
+            self._drag_idx = ni
         self._push_history()
-        self._canvas.update()
+        self._canvas.refresh()
         self._update_inspector()
 
     def _duplicate_selected(self) -> None:
+        self._commit_text_edit()
         if self._selected_idx < 0:
             return
         ni = self._duplicate_shape(self._selected_idx)
         self._move_shape(ni, 12, 12)
         self._select(ni)
         self._push_history()
-        self._canvas.update()
 
     def _delete_selected(self) -> None:
         i = self._selected_idx
         if not (0 <= i < len(self._shapes)):
             return
+        if self._text_edit_active():
+            self._cancel_text_edit()
         self._shapes.pop(i)
         self._selected_idx = -1
+        self._end_drag()
         self._push_history()
-        self._canvas.update()
+        self._canvas.refresh()
         self._update_inspector()
+
+    def _end_drag(self) -> None:
+        """Nothing follows the pointer any more, also while the button is down."""
+        self._drag_idx = -1
+        self._drag_mode = 'none'
+        self._drag_handle = ''
+        self._drag_anchor = None
+        self._gesture_dirty = False
+
+    def _show_shape_menu(self, pos: QPoint) -> None:
+        """The menu of the selected shape."""
+        s = self._sel_shape()
+        if self._shape_menu is not None:
+            self._shape_menu.close()
+            self._shape_menu.deleteLater()
+        menu = self._shape_menu = QMenu(self)
+        if s['type'] == 'text' or s['type'] in self._DASHABLE:
+            name = ("Edit Text" if s['type'] == 'text'
+                    else "Edit Label" if s.get('label') else "Add Label")
+            menu.addAction(name, lambda: self._begin_edit_shape_text(self._selected_idx))
+        menu.addAction("Duplicate", self._duplicate_selected)
+        menu.addSeparator()
+        for name, to in (("Bring to Front", 'front'), ("Send to Back", 'back')):
+            menu.addAction(name, lambda a=to: self._z_selected(a)).setEnabled(len(self._shapes) > 1)
+        menu.addSeparator()
+        menu.addAction("Delete", self._delete_selected)
+        menu.popup(pos)
 
     def _inspector_dims(self, s: dict) -> str:
         t = s['type']
@@ -23453,87 +23730,95 @@ class SnapshotEditorDialog(QDialog):
         x, y, w, h = self._shape_bounds(s)
         if t in self._LINE_TOOLS:
             return f"{int(round(math.hypot(w, h)))} px"
-        return f"{int(round(w))} x {int(round(h))}"
+        return f"{int(round(w))} × {int(round(h))}"
+
+    def _shown_shape(self) -> Optional[dict]:
+        """The shape that the settings are about."""
+        # A text that is new belongs to no shape yet.
+        if self._drawing is not None or (self._text_edit_active() and self._text_edit_shape_idx < 0):
+            return None
+        return self._sel_shape()
+
+    def _show_dims(self) -> None:
+        s = self._drawing or self._shown_shape()
+        self._insp_dims.setText(
+            self._inspector_dims(s) if s else
+            _size_text(self._crop['w'], self._crop['h']) if self._crop and self._tool == 'crop' else "")
 
     def _update_inspector(self) -> None:
-        s = self._sel_shape()
-        if s is None or self._drawing is not None or self._exporting or self._text_edit_active():
-            self._inspector.hide()
+        """Show the settings of the selected shape, else those of the tool."""
+        if self._exporting:
             return
-        t = s['type']
-        self._insp_title.setText(self._SHAPE_LABELS.get(t, 'Shape'))
-        self._insp_dims.setText(self._inspector_dims(s))
-        self._insp_color_row.setVisible(t != 'blur')
-        for row, sl, val, sig in (
-            (self._insp_stroke_row, self._insp_stroke, s.get('width', 3), t in self._STROKE_TYPES),
-            (self._insp_strength_row, self._insp_strength, s.get('strength', 4), t == 'blur'),
+        s = self._shown_shape()
+        # "Select" has the settings of all kinds.
+        kind = s['type'] if s else None if self._tool == 'select' else self._tool
+
+        def on(kinds) -> bool:
+            return kind is None or kind in kinds
+
+        focus = QApplication.focusWidget()
+        if (kind, s is None) != self._panel_kind:
+            self._panel_kind = (kind, s is None)
+            # Else Qt gives the keyboard to whatever is next, such as a text field.
+            if focus is not None and self._inspector.isAncestorOf(focus):
+                self._canvas.setFocus()
+
+        self._insp_title.setText(self._SHAPE_LABELS.get(kind, 'Shape') if s else self._TOOL_NAMES[self._tool])
+        hint = self._SHAPE_HINTS.get(kind, '') if s else self._TOOL_HINTS[self._tool]
+        if s is None and self._tool == 'crop' and self._crop:
+            hint = 'Drag again to keep another part.'
+        self._insp_hint.setText(hint.format(n=self._next_badge_number()))
+        self._show_dims()
+
+        self._insp_color_row.setVisible(kind not in ('blur', 'crop'))
+        color = QColor(s.get('color', self._color) if s else self._color).name()
+        self._insp_color_code.setText(color)
+        recent = [c for c in self._recent_colors if c not in _SNAP_PRESET_COLORS][:4]
+        self._insp_swatches.show_colors(
+            [(_SNAP_PRESET_COLORS[i], _SNAP_COLOR_NAMES[i]) for i in _SNAP_COLOR_ORDER]
+            + [(c, "Used before") for c in recent], color)
+
+        get = (s or {}).get
+        words = bool(s) and (kind == 'text' or kind in self._DASHABLE)
+        sized = on(('text',)) or bool(words and get('label'))
+        for row, sl, val, show in (
+            (self._insp_stroke_row, self._insp_stroke,
+             get('width', 3) if s else self._line_width, on(self._STROKE_TYPES)),
+            (self._insp_size_row, self._insp_size,
+             int(round(2 * get('r', 15))) if s else self._badge_size, kind == 'badge'),
+            (self._insp_strength_row, self._insp_strength, get('strength', 4), bool(s) and kind == 'blur'),
             (self._insp_opacity_row, self._insp_opacity,
-             int(round(s.get('opacity', 1.0) * 100)), t != 'blur'),
+             int(round(get('opacity', 1.0) * 100)), bool(s) and kind != 'blur'),
+            (self._insp_font_row, self._insp_font,
+             get('font_size' if kind == 'text' else 'label_font_size', self._font_size), sized),
         ):
-            row.setVisible(bool(sig))
-            if sig:
-                sl.blockSignals(True); sl.setValue(int(val)); sl.blockSignals(False)
-        self._insp_dash_row.setVisible(t in self._DASHABLE)
-        dashed = bool(s.get('dashed')) or t == 'dash'
+            row.setVisible(show)
+            if show:
+                self._show_value(sl, val)
+        self._insp_dash_row.setVisible(on(self._DASHABLE))
+        dashed = self._shape_is_dashed(s) if s else self._dashed
         self._insp_dash_solid.setChecked(not dashed)
         self._insp_dash_dashed.setChecked(dashed)
+        self._insp_text_row.setVisible(words)
+        if words:
+            is_text = kind == 'text'
+            self._insp_text_lbl.setText("Text" if is_text else "Label")
+            self._insp_text_edit.setPlaceholderText("" if is_text else "None")
+            text = get('text' if is_text else 'label', '')
+            if self._insp_text_edit.text() != text:
+                self._insp_text_edit.setText(text)
 
-        is_text = t == 'text'
-        show_label = t in self._DASHABLE
-        self._insp_text_row.setVisible(is_text or show_label)
-        self._insp_text_lbl.setText("Text" if is_text else "Label")
-        self._insp_text_edit.blockSignals(True)
-        self._insp_text_edit.setText(s.get('text', '') if is_text else s.get('label', ''))
-        self._insp_text_edit.blockSignals(False)
-        show_font = is_text or (show_label and s.get('label'))
-        self._insp_font_row.setVisible(bool(show_font))
-        if show_font:
-            fv = s.get('font_size', self._font_size) if is_text else s.get('label_font_size', self._font_size)
-            self._insp_font.blockSignals(True); self._insp_font.setValue(int(fv)); self._insp_font.blockSignals(False)
+        cropping = s is None and self._tool == 'crop'
+        self._crop_row.setVisible(self._crop is not None)
+        self._crop_head.setVisible(not cropping)
+        if self._crop:
+            self._crop_dims.setText(_size_text(self._crop['w'], self._crop['h']))
 
-        # recent-colour chips
-        while self._insp_recent_layout.count():
-            it = self._insp_recent_layout.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
-        self._insp_recent_row.setVisible(bool(self._recent_colors) and t != 'blur')
-        for hexs in self._recent_colors:
-            b = QPushButton()
-            b.setFixedSize(15, 15)
-            b.setStyleSheet(f"QPushButton{{background:{hexs};border:1px solid #888;"
-                            f"border-radius:6px;}}")
-            b.clicked.connect(lambda _c, h=hexs: self._set_shape_prop('color', QColor(h)))
-            self._insp_recent_layout.addWidget(b)
-        self._insp_recent_layout.addStretch()
-
-        self._inspector.adjustSize()
-        self._position_inspector(s)
-        self._inspector.show()
-        self._inspector.raise_()
-
-    def _position_inspector(self, s: dict) -> None:
-        x, y, w, h = self._shape_bounds(s)
-        k = self._scale
-        left, top = int(x * k), int(y * k)
-        bw, bh = int(w * k), int(h * k)
-        iw, ih = self._inspector.width(), self._inspector.height()
-        px = max(4, min(left + bw // 2 - iw // 2, max(4, self._disp_w - iw - 4)))
-        gap = 12
-        above = top - ih - gap
-        below = top + bh + gap
-        if above >= 4:
-            py = above
-        elif below + ih <= self._disp_h - 4:
-            py = below
-        else:
-            # Not enough room above or below — dodge sideways so the shape
-            # (e.g. a small numbered badge) is never hidden under the panel.
-            py = max(4, min(self._disp_h - ih - 4, top))
-            if left + bw + gap + iw <= self._disp_w - 4:
-                px = left + bw + gap
-            elif left - gap - iw >= 4:
-                px = left - gap - iw
-        self._inspector.move(px, max(4, py))
+        self._actions.setVisible(s is not None)
+        n = len(self._shapes)
+        self._order_row.setVisible(n > 1)
+        for to, b in self._order_btns.items():
+            b.setEnabled(self._selected_idx > 0 if to in ('back', 'backward') else self._selected_idx < n - 1)
 
     # ==================================================================
     # Zoom & pan
@@ -23551,8 +23836,7 @@ class SnapshotEditorDialog(QDialog):
         self._fit_btn.setEnabled(not fit)
         self._zoom_out_btn.setEnabled(not fit)
         self._zoom_in_btn.setEnabled(self._zoom < self._max_zoom() - 1e-4)
-        self._update_inspector()
-        self._position_crop_chip()
+        self._place_text_edit()
 
     def _max_zoom(self) -> float:
         return max(1.0, 8.0 / max(self._fit_scale, 1e-6))
@@ -23561,8 +23845,22 @@ class SnapshotEditorDialog(QDialog):
         self._zoom = max(1.0, min(self._max_zoom(), z))
         self._apply_zoom()
 
+    def _fit_to_view(self) -> None:
+        """"Fit" follows the size of the window."""
+        if not self.isVisible():
+            return
+        view = self._scroll.maximumViewportSize()
+        iw, ih = self._orig_pixmap.width(), self._orig_pixmap.height()
+        fit = max(0.02, min(1.0, (view.width() - 2 * self._MAT) / max(iw, 1),
+                            (view.height() - 2 * self._MAT) / max(ih, 1)))
+        if abs(fit - self._fit_scale) < 1e-6:
+            return
+        fitted, scale = abs(self._zoom - 1.0) < 1e-4, self._scale
+        self._fit_scale = fit
+        self._set_zoom(1.0 if fitted else scale / fit)
+
     def _zoom_by(self, factor: float) -> None:
-        self._set_zoom(self._zoom * factor)
+        self._zoom_to(self._zoom * factor)
 
     def _zoom_fit(self) -> None:
         self._set_zoom(1.0)
@@ -23570,7 +23868,7 @@ class SnapshotEditorDialog(QDialog):
         self._scroll.verticalScrollBar().setValue(0)
 
     def _zoom_actual(self) -> None:
-        self._set_zoom(1.0 / self._fit_scale)
+        self._zoom_to(1.0 / self._fit_scale)
 
     @staticmethod
     def _gesture_zoom_factor(event) -> Optional[float]:
@@ -23587,10 +23885,17 @@ class SnapshotEditorDialog(QDialog):
 
     def _zoom_at(self, pos: QPointF, factor: float) -> None:
         """Zoom; what is at *pos* of the canvas stays where it is."""
+        self._zoom_to(self._zoom * factor, pos)
+
+    def _zoom_to(self, zoom: float, pos: Optional[QPointF] = None) -> None:
+        """Zoom; what is at *pos* of the canvas, else what is in the middle of
+        the view, stays where it is."""
         view = self._scroll.viewport()
+        if pos is None:
+            pos = self._canvas.mapFrom(view, QPointF(view.rect().center()))
         at = self._canvas.mapTo(view, pos)
         before = self._scale
-        self._set_zoom(self._zoom * factor)
+        self._set_zoom(zoom)
         if self._scale == before:
             return
         # Lay the canvas out now: the scroll bars get their new ranges.
@@ -23643,17 +23948,17 @@ class SnapshotEditorDialog(QDialog):
         snap = self._history[idx]
         self._shapes = [self._copy_shape(s) for s in snap['shapes']]
         self._crop = dict(snap['crop']) if snap['crop'] else None
+        self._end_drag()
         if self._selected_idx >= len(self._shapes):
             self._selected_idx = -1
         self._refresh_undo_redo()
-        self._canvas.update()
-        self._update_inspector()
-        self._update_crop_chip()
+        self._canvas.refresh()
+        self._show_crop_info()
 
     def _refresh_undo_redo(self) -> None:
-        if hasattr(self, '_undo_btn'):
-            self._undo_btn.setEnabled(self._hist_idx > 0 or self._text_edit_active())
-            self._redo_btn.setEnabled(self._hist_idx < len(self._history) - 1)
+        self._undo_btn.setEnabled(self._hist_idx > 0 or self._text_edit_active())
+        self._redo_btn.setEnabled(self._hist_idx < len(self._history) - 1)
+        self._clear_btn.setEnabled(bool(self._shapes or self._crop))
 
     def _undo(self) -> None:
         if self._text_edit_active():
@@ -23678,10 +23983,10 @@ class SnapshotEditorDialog(QDialog):
         self._shapes.clear()
         self._crop = None
         self._selected_idx = -1
+        self._end_drag()
         self._push_history()
-        self._canvas.update()
-        self._update_inspector()
-        self._update_crop_chip()
+        self._canvas.refresh()
+        self._show_crop_info()
 
     # ==================================================================
     # Crop
@@ -23693,31 +23998,23 @@ class SnapshotEditorDialog(QDialog):
         y = max(0.0, min(y, ih))
         self._crop = {'x': x, 'y': y, 'w': min(iw - x, w), 'h': min(ih - y, h)}
         self._push_history()
-        self._canvas.update()
-        self._update_crop_chip()
+        self._canvas.refresh()
+        self._show_crop_info()
 
     def _clear_crop(self) -> None:
         if not self._crop:
             return
         self._crop = None
         self._push_history()
-        self._canvas.update()
-        self._update_crop_chip()
+        self._canvas.refresh()
+        self._show_crop_info()
 
-    def _update_crop_chip(self) -> None:
-        if not self._crop:
-            self._crop_chip.hide()
-            return
-        self._crop_chip_lbl.setText(
-            f"Cropped {int(round(self._crop['w']))} x {int(round(self._crop['h']))}")
-        self._crop_chip.adjustSize()
-        self._position_crop_chip()
-        self._crop_chip.show()
-        self._crop_chip.raise_()
-
-    def _position_crop_chip(self) -> None:
-        if self._crop_chip.isVisible() or self._crop:
-            self._crop_chip.move(12, 12)
+    def _show_crop_info(self) -> None:
+        """Say below the picture what comes out."""
+        self._size_lbl.setText(
+            f"Cropped to {_size_text(self._crop['w'], self._crop['h'])}" if self._crop
+            else _size_text(self._orig_pixmap.width(), self._orig_pixmap.height()))
+        self._update_inspector()
 
     def _paint_crop_overlay(self, painter: QPainter) -> None:
         c = self._crop
@@ -23730,10 +24027,7 @@ class SnapshotEditorDialog(QDialog):
         painter.drawRect(QRectF(0, c['y'], max(0.0, c['x']), c['h']))
         painter.drawRect(QRectF(c['x'] + c['w'], c['y'],
                                 max(0.0, iw - c['x'] - c['w']), c['h']))
-        pen = QPen(QColor(255, 255, 255, 235),
-                   max(1.0, 1.5 / max(self._scale, 0.01)), Qt.PenStyle.DashLine)
-        pen.setDashPattern([6.0 / max(self._scale, 0.01), 4.0 / max(self._scale, 0.01)])
-        painter.setPen(pen)
+        painter.setPen(self._frame_pen(QColor(255, 255, 255, 235)))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRect(QRectF(c['x'], c['y'], c['w'], c['h']))
         painter.restore()
@@ -23745,20 +24039,24 @@ class SnapshotEditorDialog(QDialog):
     def _handle_key(self, event) -> bool:
         key = event.key()
         mods = event.modifiers()
-        typing = isinstance(QApplication.focusWidget(), QLineEdit)
+        focus = QApplication.focusWidget()
+        typing = isinstance(focus, QLineEdit)
 
         if key == Qt.Key.Key_Escape:
             if self._shortcuts_dlg is not None and self._shortcuts_dlg.isVisible():
                 self._shortcuts_dlg.close(); return True
             if self._text_edit_active():
                 self._cancel_text_edit(); return True
+            if self._eyedrop:
+                self._set_eyedrop(False); return True
+            if typing and self._inspector.isAncestorOf(focus):
+                self._canvas.setFocus(); return True
             if self._selected_idx >= 0:
-                self._select(-1); self._canvas.update(); return True
-            if self._crop:
-                self._clear_crop(); return True
+                self._select(-1); return True
             if self._tool != 'select':
                 self._select_tool('select'); return True
             # Nothing left to peel back — close, same as every other dialog.
+            # Not the crop: that has its own button.
             self.close()
             return True
 
@@ -23787,8 +24085,7 @@ class SnapshotEditorDialog(QDialog):
                 dx = -step if key == Qt.Key.Key_Left else step if key == Qt.Key.Key_Right else 0
                 dy = -step if key == Qt.Key.Key_Up else step if key == Qt.Key.Key_Down else 0
                 self._move_shape(self._selected_idx, dx, dy)
-                self._canvas.update()
-                self._update_inspector()
+                self._canvas.refresh()
                 self._schedule_history()
                 return True
             return False
@@ -23802,7 +24099,6 @@ class SnapshotEditorDialog(QDialog):
         if Qt.Key.Key_0 <= key <= Qt.Key.Key_9 and not (mods & Qt.KeyboardModifier.ControlModifier):
             digit = key - Qt.Key.Key_0
             self._set_default_width(10 if digit == 0 else digit)
-            self._dash_btn.setChecked(self._dashed)
             return True
 
         if not (mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)):
@@ -23854,6 +24150,8 @@ class SnapshotEditorDialog(QDialog):
                               if obj is not self._canvas else event.position(), factor)
                 event.accept()
                 return True
+        elif event.type() == QEvent.Type.Resize and obj is self._scroll.viewport():
+            self._fit_to_view()
         return super().eventFilter(obj, event)
 
     def _deferred_commit_text_edit(self) -> None:
@@ -23867,6 +24165,35 @@ class SnapshotEditorDialog(QDialog):
         self._commit_text_edit()
         super().closeEvent(event)
 
+    def reject(self) -> None:
+        """Every way to close the window comes here."""
+        self._commit_text_edit()
+        if self.isVisible() and self._unsaved() and not self._confirm_discard():
+            return
+        super().reject()
+
+    def _unsaved(self) -> bool:
+        return bool(self._shapes or self._crop) and (self._shapes, self._crop) != self._kept
+
+    def _keep(self) -> None:
+        """The annotations are saved or copied as they are now."""
+        self._kept = ([self._copy_shape(s) for s in self._shapes], dict(self._crop) if self._crop else None)
+
+    def _confirm_discard(self) -> bool:
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Discard the Annotations?")
+        box.setText("Discard the annotations?")
+        box.setInformativeText("They are neither saved nor copied, and are lost when this window closes.")
+        drop = box.addButton("Discard", QMessageBox.ButtonRole.DestructiveRole)
+        stay = box.addButton("Keep Editing", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(stay)
+        box.setEscapeButton(stay)
+        for b in (drop, stay):
+            b.setMinimumHeight(_snap_px(12) + 18)
+        box.exec()
+        return box.clickedButton() is drop
+
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         # Once shown, the real frame (incl. title bar) is known — clamp it fully
@@ -23875,6 +24202,7 @@ class SnapshotEditorDialog(QDialog):
         # available geometry. Do it now and once more after the event loop
         # settles (some WMs report decoration sizes asynchronously).
         self._recenter_on_screen()
+        self._fit_to_view()
         QTimer.singleShot(0, self._recenter_on_screen)
 
     def _recenter_on_screen(self) -> None:
@@ -23935,7 +24263,8 @@ class SnapshotEditorDialog(QDialog):
         self._text_input.hide()
         self._text_edit_shape_idx = -1
         self._canvas.setFocus()
-        self._canvas.update()
+        self._canvas.refresh()
+        self._refresh_undo_redo()
         self._update_inspector()
 
     def _cancel_text_edit(self) -> None:
@@ -23962,6 +24291,7 @@ class SnapshotEditorDialog(QDialog):
                             shape['text'] = text; mutated = True
                     else:
                         self._shapes.pop(idx); mutated = True
+                        self._end_drag()
                         if self._selected_idx == idx:
                             self._selected_idx = -1
                         elif self._selected_idx > idx:
@@ -23989,48 +24319,63 @@ class SnapshotEditorDialog(QDialog):
         if mutated:
             self._push_history()
 
-    def _position_text_edit(self, img_x: float, img_y: float, angle: float,
-                            color: QColor, font_size: int, initial: str,
-                            center: bool) -> None:
-        px = max(10, int(font_size * self._scale))
-        est_w = max(80, int(max(len(initial or 'M'), 4) * font_size * 0.65 * self._scale) + 16)
-        est_h = px + 10
-        dx = int(img_x * self._scale)
-        dy = int(img_y * self._scale)
-        x = dx - est_w // 2 if center else dx
-        y = dy - est_h // 2 if center else dy
-        x = max(0, min(x, self._disp_w - est_w))
-        y = max(0, min(y, self._disp_h - est_h))
+    def _place_text_edit(self) -> None:
+        """Put the open text field where its text will be, in its colour and size."""
+        if not self._text_edit_active():
+            return
+        s = self._shapes[self._text_edit_shape_idx] if self._text_edit_shape_idx >= 0 else None
+        col, fs = self._color, self._font_size
+        x, y = self._text_edit_img_x, self._text_edit_img_y
+        if s is not None:
+            col = s.get('color', col)
+            if s['type'] == 'text':
+                x, y, fs = s['x'], s['y'], s.get('font_size', fs)
+            else:
+                at = self._shape_label_anchor(s, fs)
+                x, y, fs = at['x'], at['y'], at['font_size']
+        px = max(10, int(fs * self._scale))
+        light = 0.299 * col.red() + 0.587 * col.green() + 0.114 * col.blue() > 90
         # Sized from the annotation, not Settings → UI font size.
         self._text_input.setProperty("btfFixedFontSize", True)
-        self._text_input.setStyleSheet(
+        style = (
             "QLineEdit {"
-            f"  color: {color.name()};"
-            "  background: rgba(0, 0, 0, 90);"
-            "  border: 1px dashed rgba(255,255,255,180);"
-            "  font-weight: bold;"
+            f"  color: {col.name()};"
+            f"  background: rgba({'0, 0, 0, 120' if light else '255, 255, 255, 190'});"
+            f"  border: 1px dashed {self._colors['ring']};"
+            "  border-radius: 4px; font-weight: bold;"
             f"  font-size: {px}px;"
-            "  padding: 2px 4px; }")
-        self._text_input.setGeometry(x, y, est_w, est_h)
-        self._text_input.setText(initial)
-        self._text_input.show()
-        self._text_input.raise_()
-        self._text_input.setFocus(Qt.FocusReason.OtherFocusReason)
-        self._text_input.selectAll()
+            "  padding: 0 4px; }")
+        if style != self._text_input.styleSheet():
+            self._text_input.setStyleSheet(style)
+            self._text_input.ensurePolished()
+        fm = self._text_input.fontMetrics()
+        w = min(self._disp_w, max(80, fm.horizontalAdvance(self._text_input.text()) + px + 16))
+        h = fm.height() + 8
+        # The letters stay where they are when the field closes.
+        x, y = int(x * self._scale) - 7, int(y * self._scale) - 4
+        if self._text_edit_center:
+            x, y = x + 7 - w // 2, y + 4 - h // 2
+        self._text_input.setGeometry(max(0, min(x, self._disp_w - w)), max(0, min(y, self._disp_h - h)), w, h)
 
     def _begin_text_edit(self, shape_idx: int = -1, img_x: float = 0.0,
                          img_y: float = 0.0, angle: float = 0.0, initial: str = '',
                          color: Optional[QColor] = None, font_size: Optional[int] = None,
                          center: bool = False) -> None:
         self._commit_text_edit()
-        col = color if color is not None else self._color
-        fs = font_size if font_size is not None else self._font_size
+        self._selected_idx = shape_idx
         self._text_edit_shape_idx = shape_idx
         self._text_edit_img_x = img_x
         self._text_edit_img_y = img_y
-        self._position_text_edit(img_x, img_y, angle, col, fs, initial, center)
-        self._inspector.hide()
-        self._canvas.update()
+        self._text_edit_center = center
+        self._text_input.setText(initial)
+        self._text_input.show()
+        self._place_text_edit()
+        self._text_input.raise_()
+        self._text_input.setFocus(Qt.FocusReason.OtherFocusReason)
+        self._text_input.selectAll()
+        self._canvas.refresh()
+        self._refresh_undo_redo()
+        self._update_inspector()
 
     def _begin_edit_shape_text(self, idx: int) -> None:
         if not (0 <= idx < len(self._shapes)):
@@ -24085,6 +24430,26 @@ class SnapshotEditorDialog(QDialog):
                     return i
         return -1
 
+    def _own_hit(self, x: float, y: float) -> int:
+        """The number, or the text, at this point, for the tool that makes such:
+        also under another shape, and not as far around it as `_hit_test`, so
+        that the next one can be placed close by."""
+        if self._tool not in ('badge', 'text'):
+            return -1
+        near = 3.0 / max(self._scale, 0.01)
+        for i in range(len(self._shapes) - 1, -1, -1):
+            s = self._shapes[i]
+            if s['type'] != self._tool:
+                continue
+            if s['type'] == 'badge':
+                if math.hypot(x - s['x'], y - s['y']) <= s.get('r', 15) + near:
+                    return i
+            else:
+                bx, by, bw, bh = self._shape_bounds(s)
+                if bx - near <= x <= bx + bw + near and by - near <= y <= by + bh + near:
+                    return i
+        return -1
+
     def _move_shape(self, idx: int, dx: float, dy: float) -> None:
         s = self._shapes[idx]
         t = s['type']
@@ -24119,7 +24484,7 @@ class SnapshotEditorDialog(QDialog):
         points = self._get_control_points(self._shapes[self._selected_idx])
         if not points:
             return None
-        thr = max(8.0, 10.0 / max(self._scale, 0.01))
+        thr = 10.0 / max(self._scale, 0.01)
         for hid, hx, hy in points:
             if math.hypot(x - hx, y - hy) <= thr:
                 return hid
@@ -24192,23 +24557,101 @@ class SnapshotEditorDialog(QDialog):
         y1 = min(shape['y1'], shape['y2'])
         return x1, y1, abs(shape['x2'] - shape['x1']), abs(shape['y2'] - shape['y1'])
 
+    @staticmethod
+    def _text_font(px: float) -> QFont:
+        font = QFont()
+        if sys.platform == "darwin":
+            font.setFamily("Apple SD Gothic Neo")   # as in the Rust app; has CJK letters
+        font.setBold(True)
+        font.setPixelSize(int(px))
+        return font
+
+    @staticmethod
+    def _halo(font_size: float) -> float:
+        """The width of the line around letters of this size, half of it outside."""
+        return max(3.0, 0.22 * font_size)
+
+    def _painted_rect(self, shape: dict) -> tuple:
+        """What a shape covers with its lines and its label, or somewhat more."""
+        t = shape['type']
+        x, y, w, h = self._shape_bounds(shape)
+        width = float(shape.get('width', 2) or 2)
+        # Letters are at most this wide, for their size.
+        wide = 1.3
+        if t == 'text':
+            fs = shape.get('font_size', 20)
+            w, h, pad = len(shape.get('text', '')) * fs * wide, fs * 1.7, self._halo(fs)
+        elif t == 'badge':
+            pad = 2.0 + 0.2 * shape.get('r', 15)
+        elif t == 'highlight':
+            pad = max(width * 3.0, 10.0) / 2.0 + 2.0
+        elif t in ('arrow', 'dblarrow'):
+            pad = max(12.0, width * 4.0) * 0.6 + 4.0
+        elif t in ('blur', 'crop'):
+            pad = 4.0 / max(self._scale, 0.01)
+        else:
+            pad = width + 4.0
+        x, y, w, h = x - pad, y - pad, w + 2 * pad, h + 2 * pad
+        label = shape.get('label')
+        if label and t != 'text':
+            fs = shape.get('label_font_size', self._font_size)
+            r = math.hypot(len(label) * fs * wide / 2.0, fs) + self._halo(fs)
+            cx, cy = x + w / 2.0, y + h / 2.0
+            x, y, right, bottom = (min(x, cx - r), min(y, cy - r), max(x + w, cx + r), max(y + h, cy + r))
+            w, h = right - x, bottom - y
+        return x, y, w, h
+
+    def _visible_parts(self) -> list:
+        """All that is painted over the picture: of each part where it is, and
+        what tells whether it has changed."""
+        def part(s: dict, *more) -> tuple:
+            return self._painted_rect(s), tuple(s.items()), more
+
+        none = (None,)
+        whole = (0, 0, self._orig_pixmap.width(), self._orig_pixmap.height())
+        parts = [
+            part(self._drawing) if self._drawing else none,
+            (whole, tuple(self._crop.items())) if self._crop else none,
+        ]
+        s = self._sel_shape()
+        if s is not None and self._drawing is None:
+            x, y, w, h = self._painted_rect(s)
+            pad = 20.0 / max(self._scale, 0.01) + 8.0
+            parts.append(((x - pad, y - pad, w + 2 * pad, h + 2 * pad), tuple(s.items())))
+        else:
+            parts.append(none)
+        parts.extend(part(s, self._should_skip_text_shape_paint(i, s), self._is_editing_shape_label(s))
+                     for i, s in enumerate(self._shapes))
+        return parts
+
+    def _frame_pen(self, col: QColor) -> QPen:
+        """For the frames of the selection and the crop, which look the same at
+        every zoom."""
+        pen = QPen(col, 1.5 / max(self._scale, 0.01), Qt.PenStyle.DashLine)
+        pen.setDashPattern([5.0 / 1.5, 4.0 / 1.5])
+        return pen
+
     def _paint_selection(self, painter: QPainter, shape: dict) -> None:
         x, y, w, h = self._shape_bounds(shape)
-        pad = 0.0
-        if shape['type'] in self._LINE_TOOLS:
-            pad = max(float(shape.get('width', 3) or 3), 6.0) + 4.0
+        t = shape['type']
         inv = 1.0 / max(self._scale, 0.01)
-        sel_pen = QPen(QColor('#50beff'), max(1.0, 1.5 * inv), Qt.PenStyle.DashLine)
-        sel_pen.setDashPattern([5.0 * inv, 4.0 * inv])
-        painter.setPen(sel_pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRect(QRectF(x - pad, y - pad,
-                                max(1.0, w) + 2 * pad, max(1.0, h) + 2 * pad))
+        # The frame would hide the lines of these; their handles say enough.
+        if t not in self._LINE_TOOLS and t != 'rect':
+            pad = 0.0
+            if t == 'text':
+                fm = QFontMetricsF(self._text_font(shape.get('font_size', 20)))
+                w, h = fm.horizontalAdvance(shape.get('text', '')), fm.height()
+            if t in ('text', 'badge'):
+                pad = 5.0 * inv
+            painter.setPen(self._frame_pen(QColor('#50beff')))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(QRectF(x - pad, y - pad,
+                                    max(1.0, w) + 2 * pad, max(1.0, h) + 2 * pad))
         points = self._get_control_points(shape)
         if not points:
             return
-        r = max(4.0, 6.0 * inv)
-        painter.setPen(QPen(QColor('#2c8cff'), max(1.2, 1.8 * inv)))
+        r = 6.0 * inv
+        painter.setPen(QPen(QColor('#2c8cff'), 1.8 * inv))
         painter.setBrush(QBrush(QColor('#ffffff')))
         for _hid, px, py in points:
             painter.drawEllipse(QPointF(px, py), r, r)
@@ -24221,11 +24664,21 @@ class SnapshotEditorDialog(QDialog):
     def _shape_is_dashed(shape: dict) -> bool:
         return bool(shape.get('dashed')) or shape.get('type') == 'dash'
 
-    def _stroke_pen(self, col: QColor, w: float, dashed: bool = False,
+    @staticmethod
+    def _dashes(shape: dict) -> Optional[tuple]:
+        """The dashes of a shape and the gaps between them, if it has any, in
+        pixels of the picture. The ends of a dash reach into the gap, by the
+        width of the line in all: the gap grows with it."""
+        if not SnapshotEditorDialog._shape_is_dashed(shape):
+            return None
+        w = shape.get('width', 2)
+        return 16.0 + 0.8 * w, 8.0 + 1.6 * w
+
+    def _stroke_pen(self, col: QColor, w: float, dash: Optional[tuple] = None,
                     cap=Qt.PenCapStyle.RoundCap, join=Qt.PenJoinStyle.RoundJoin) -> QPen:
-        if dashed:
+        if dash:
             pen = QPen(col, w, Qt.PenStyle.CustomDashLine, cap, join)
-            pen.setDashPattern([20.0 / max(w, 1), 10.0 / max(w, 1)])
+            pen.setDashPattern([v / max(w, 1) for v in dash])
         else:
             pen = QPen(col, w, Qt.PenStyle.SolidLine, cap, join)
         return pen
@@ -24242,6 +24695,7 @@ class SnapshotEditorDialog(QDialog):
     def _paint_shapes(self, painter: QPainter, shapes: list,
                       override_color: Optional[QColor] = None,
                       extra_width: int = 0) -> None:
+        """Paint the shapes, or with *override_color* the line around them."""
         for shape in shapes:
             t = shape['type']
             if t == 'crop':
@@ -24252,50 +24706,38 @@ class SnapshotEditorDialog(QDialog):
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawRect(QRectF(shape['x'], shape['y'], shape['w'], shape['h']))
                 continue
-            base = override_color if override_color is not None else shape.get('color', QColor('#ffffff'))
+            if override_color is not None and t in self._NO_OUTLINE:
+                continue
+            base = shape.get('color', QColor('#ffffff'))
+            col = override_color if override_color is not None else self._with_opacity(base, shape)
             w = shape.get('width', 2) + extra_width
+            painter.setBrush(Qt.BrushStyle.NoBrush)
 
             if t == 'text':
-                col = self._with_opacity(base, shape) if override_color is None else base
-                self._paint_text(painter, shape, col if override_color is None else override_color, extra_width)
+                self._paint_text(painter, shape, override_color, extra_width)
             elif t in ('arrow', 'dblarrow'):
-                col = self._with_opacity(base, shape) if override_color is None else base
                 self._paint_line_arrow(painter, shape, col, w, extra_width,
                                        double=(t == 'dblarrow'))
             elif t in ('line', 'dash'):
-                col = self._with_opacity(base, shape) if override_color is None else base
-                painter.setPen(self._stroke_pen(col, w, self._shape_is_dashed(shape)))
-                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(self._stroke_pen(col, w, self._dashes(shape)))
                 self._draw_line_with_label_gap(
                     painter, shape['x1'], shape['y1'], shape['x2'], shape['y2'],
                     self._line_label_gap_half(shape))
             elif t == 'highlight':
-                if override_color is not None:
-                    continue
-                col = self._with_opacity(base, shape, 0.3)
-                painter.setPen(self._stroke_pen(col, max(w * 3.0, 10.0)))
-                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(self._stroke_pen(self._with_opacity(base, shape, 0.3), max(w * 3.0, 10.0)))
                 painter.drawLine(QPointF(shape['x1'], shape['y1']),
                                  QPointF(shape['x2'], shape['y2']))
             elif t == 'rect':
-                col = self._with_opacity(base, shape) if override_color is None else base
-                painter.setPen(self._stroke_pen(col, w, self._shape_is_dashed(shape),
+                painter.setPen(self._stroke_pen(col, w, self._dashes(shape),
                                                 Qt.PenCapStyle.SquareCap,
                                                 Qt.PenJoinStyle.MiterJoin))
-                painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawRect(QRectF(shape['x'], shape['y'], shape['w'], shape['h']))
             elif t == 'circle':
-                col = self._with_opacity(base, shape) if override_color is None else base
-                painter.setPen(self._stroke_pen(col, w, self._shape_is_dashed(shape)))
-                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(self._stroke_pen(col, w, self._dashes(shape)))
                 painter.drawEllipse(QRectF(shape['x'], shape['y'], shape['w'], shape['h']))
             elif t == 'badge':
-                if override_color is not None:
-                    continue
                 self._paint_badge(painter, shape)
             elif t == 'blur':
-                if override_color is not None:
-                    continue
                 self._paint_blur(painter, shape)
 
             if (t != 'text' and shape.get('label')
@@ -24309,10 +24751,7 @@ class SnapshotEditorDialog(QDialog):
         painter.setPen(QPen(QColor('#ffffff'), max(2.0, r * 0.16)))
         painter.setBrush(QBrush(col))
         painter.drawEllipse(QPointF(cx, cy), r, r)
-        font = QFont()
-        font.setBold(True)
-        font.setPixelSize(int(round(r * 1.15)))
-        painter.setFont(font)
+        painter.setFont(self._text_font(round(r * 1.15)))
         painter.setPen(QColor('#ffffff'))
         painter.drawText(QRectF(cx - r, cy - r, 2 * r, 2 * r),
                          Qt.AlignmentFlag.AlignCenter, str(shape.get('n', 1)))
@@ -24327,13 +24766,19 @@ class SnapshotEditorDialog(QDialog):
             return
         strength = max(1, min(10, int(shape.get('strength', 4))))
         block = max(3, int(round(min(w, h) / (15 - strength))))
-        small = self._orig_image.copy(sx, sy, sw, sh).scaled(
-            max(1, sw // block), max(1, sh // block),
-            Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.FastTransformation)
-        big = small.scaled(sw, sh, Qt.AspectRatioMode.IgnoreAspectRatio,
-                           Qt.TransformationMode.FastTransformation)
+        key = (sx, sy, sw, sh, block)
+        big = self._blur_tiles.get(key)
+        if big is None:
+            small = self._orig_image.copy(sx, sy, sw, sh).scaled(
+                max(1, sw // block), max(1, sh // block),
+                Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.FastTransformation)
+            big = small.scaled(sw, sh, Qt.AspectRatioMode.IgnoreAspectRatio,
+                               Qt.TransformationMode.FastTransformation)
+            if len(self._blur_tiles) >= 16:
+                self._blur_tiles.clear()
+            self._blur_tiles[key] = big
         painter.save()
-        painter.setClipRect(QRectF(x, y, w, h))
+        painter.setClipRect(QRectF(x, y, w, h), Qt.ClipOperation.IntersectClip)
         painter.drawImage(QPointF(sx, sy), big)
         painter.restore()
 
@@ -24380,9 +24825,7 @@ class SnapshotEditorDialog(QDialog):
         t = shape['type']
         col = override_color if override_color is not None else self._with_opacity(shape['color'], shape)
         fs = shape.get('label_font_size', self._font_size)
-        font = QFont()
-        font.setBold(True)
-        font.setPixelSize(fs)
+        font = self._text_font(fs)
         fm = QFontMetrics(font)
         tw = fm.horizontalAdvance(label)
         if t in self._LINE_TOOLS:
@@ -24402,13 +24845,16 @@ class SnapshotEditorDialog(QDialog):
             painter.rotate(math.degrees(angle))
         path = QPainterPath()
         path.addText(QPointF(-tw / 2.0, fm.ascent() / 2.0), font, label)
-        if override_color is not None:
-            painter.strokePath(path, QPen(col, 4 + extra_width * 2, Qt.PenStyle.SolidLine,
+        self._paint_letters(painter, path, col, fs, override_color is not None)
+        painter.restore()
+
+    def _paint_letters(self, painter: QPainter, path: QPainterPath, col: QColor, fs: float, around: bool) -> None:
+        if around:
+            painter.strokePath(path, QPen(col, self._halo(fs), Qt.PenStyle.SolidLine,
                                           Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         else:
-            painter.setPen(Qt.PenStyle.NoPen)
+            path.setFillRule(Qt.FillRule.WindingFill)
             painter.fillPath(path, col)
-        painter.restore()
 
     def _paint_line_arrow(self, painter: QPainter, shape: dict, col: QColor,
                           w: int, extra_width: int, *, double: bool = False) -> None:
@@ -24430,7 +24876,7 @@ class SnapshotEditorDialog(QDialog):
             ex = x2 - arrow_len * 0.6 * math.cos(angle)
             ey = y2 - arrow_len * 0.6 * math.sin(angle)
             tips = ((x2, y2, angle),)
-        painter.setPen(self._stroke_pen(col, w, self._shape_is_dashed(shape)))
+        painter.setPen(self._stroke_pen(col, w, self._dashes(shape)))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         self._draw_line_with_label_gap(painter, sx, sy, ex, ey,
                                        self._line_label_gap_half(shape))
@@ -24446,20 +24892,12 @@ class SnapshotEditorDialog(QDialog):
 
     def _paint_text(self, painter: QPainter, shape: dict,
                     override_color: Optional[QColor], extra_width: int) -> None:
-        col = override_color if override_color is not None else shape['color']
-        font = QFont()
-        font.setBold(True)
-        font.setPixelSize(shape['font_size'])
-        fm = QFontMetrics(font)
-        baseline_y = shape['y'] + fm.ascent()
+        col = override_color if override_color is not None else self._with_opacity(shape['color'], shape)
+        fs = shape['font_size']
+        font = self._text_font(fs)
         path = QPainterPath()
-        path.addText(shape['x'], baseline_y, font, shape['text'])
-        if override_color is not None:
-            painter.strokePath(path, QPen(col, 4 + extra_width * 2, Qt.PenStyle.SolidLine,
-                                          Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-        else:
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.fillPath(path, col)
+        path.addText(shape['x'], shape['y'] + QFontMetrics(font).ascent(), font, shape['text'])
+        self._paint_letters(painter, path, col, fs, override_color is not None)
 
     # ==================================================================
     # Export
@@ -24488,6 +24926,7 @@ class SnapshotEditorDialog(QDialog):
 
     def _on_copy(self) -> None:
         _copy_pixmap_to_clipboard(self._render_final_pixmap(), self._capture_dpr)
+        self._keep()
         self._show_status("Copied to clipboard!")
 
     def _on_save(self) -> None:
@@ -24500,14 +24939,16 @@ class SnapshotEditorDialog(QDialog):
         if not _save_snapshot_png(pixmap, path, self._capture_dpr):
             QMessageBox.critical(self, "Save Error", f"Could not save image:\n{path}")
             return
+        self._keep()
         self._show_status(f"Saved: {os.path.basename(path)}")
 
     def _show_status(self, msg: str) -> None:
         lbl = self._status_lbl
         lbl.setText(msg)
         lbl.adjustSize()
-        lbl.move(max(8, (self.width() - lbl.width()) // 2),
-                 max(8, self.height() - lbl.height() - 88))
+        view = self._scroll.geometry()
+        lbl.move(max(8, view.center().x() - lbl.width() // 2),
+                 max(8, view.bottom() - lbl.height() - 16))
         lbl.raise_()
         lbl.show()
         self._toast_anim = QPropertyAnimation(self._toast_fx, b"opacity", self)
@@ -24515,13 +24956,9 @@ class SnapshotEditorDialog(QDialog):
         self._toast_anim.setStartValue(0.0)
         self._toast_anim.setEndValue(1.0)
         self._toast_anim.start()
-        self._toast_seq = getattr(self, "_toast_seq", 0) + 1
-        _seq = self._toast_seq
-        QTimer.singleShot(3000, lambda: self._hide_status(_seq))
+        self._toast_timer.start(3000)
 
-    def _hide_status(self, seq: int) -> None:
-        if getattr(self, "_toast_seq", 0) != seq:
-            return
+    def _hide_status(self) -> None:
         self._toast_anim = QPropertyAnimation(self._toast_fx, b"opacity", self)
         self._toast_anim.setDuration(240)
         self._toast_anim.setStartValue(1.0)

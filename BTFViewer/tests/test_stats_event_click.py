@@ -106,8 +106,9 @@ class StatsEventClickTest(unittest.TestCase):
         self._check_event_click("crit_path", 2, "exec_ev")
 
     def test_saved_font_size_applies_to_demo_banner_at_startup(self):
+        # Sizes were in points before; 18 of them are 27 pixels.
         win = self._open_window(ui_size=18)
-        self.assertEqual(win._ui_font_size_val, 18)
+        self.assertEqual(win._ui_font_size_val, 27)
         self.assertIn("font-size:25px", win._demo_status_banner._hint.styleSheet())
 
     def test_worst_events_rows_fit_the_live_ui_font(self):
@@ -115,6 +116,7 @@ class StatsEventClickTest(unittest.TestCase):
         panel = win._stats_panel
         panel._set_section_collapsed("worst", False)
         table = panel._section_bodies["worst"].findChild(QTableWidget)
+        usual = win._ui_font_size_val
         original_height = table.rowHeight(0)
         original_viewport = panel._section_table_heights["worst"]
 
@@ -129,8 +131,8 @@ class StatsEventClickTest(unittest.TestCase):
                          panel._section_height_bounds("worst")[0])
         self.assertGreaterEqual(table.height(), header.height() + table.rowHeight(0))
 
-        win._ui_font_size_val = 8
-        panel.apply_ui_font_size(8)
+        win._ui_font_size_val = usual
+        panel.apply_ui_font_size(usual)
         table = panel._section_bodies["worst"].findChild(QTableWidget)
         self.assertEqual(table.rowHeight(0), original_height)
         self.assertEqual(panel._section_table_heights["worst"], original_viewport)

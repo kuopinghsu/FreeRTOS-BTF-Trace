@@ -176,7 +176,7 @@ class AppSettingsTests(unittest.TestCase):
         vm = AppSettingsViewModel()
         rc = _MockRc({
             "view": {
-                "font_size": "10",
+                "timeline_font_px": "10",
                 "label_width": "220",
                 "show_cpu_load": "false",
                 "cpu_splitter_bottom_h": "140",

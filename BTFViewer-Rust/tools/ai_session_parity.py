@@ -2,7 +2,7 @@
 """AI panel conversation parity: Python ``AiAssistantPanel`` vs Rust
 ``btf_core::ai::session::Session`` against one scripted local mock LLM.
 
-    python3 tools/ai_session_parity.py TRACE [--rs target/release/btf-ai-session-dump]
+    python3 tools/ai_session_parity.py TRACE [--rs target/tools/btf-ai-session-dump]
 
 Both sides run the same scenarios (template runs, tool rounds, the agent
 round limit, errors, follow-ups) with the same deterministic tool executor;
@@ -321,7 +321,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("trace")
     ap.add_argument("--trace-b", default="", help="second trace for the Trace Compare scenarios")
-    ap.add_argument("--rs", default=os.path.join(HERE, "..", "target", "release", "btf-ai-session-dump"))
+    ap.add_argument("--rs", default=os.path.join(HERE, "..", "target", "tools", "btf-ai-session-dump"))
     args = ap.parse_args()
     tr = parse_btf(args.trace)
     span = tr.time_max - tr.time_min

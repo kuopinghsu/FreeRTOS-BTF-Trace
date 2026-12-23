@@ -6,7 +6,7 @@ use serde_json::Value;
 use crate::app::BtfApp;
 use crate::compare_dialog::qt_text;
 use crate::notebook_dialog::{adv, semi};
-use crate::theme::Tokens;
+use crate::theme::{readable_on, Tokens};
 use btf_core::trace_health as th;
 
 /// The result for one trace and scope.
@@ -23,7 +23,7 @@ fn status_color(status: &str, tk: &Tokens) -> Color32 {
         th::STATUS_PASS => tk.sem_ok,
         th::STATUS_CAUTION => tk.sem_warn,
         th::STATUS_INSUFFICIENT => tk.sem_err,
-        _ => tk.sub_text,
+        _ => tk.fg_dim,
     }
 }
 
@@ -57,6 +57,11 @@ impl BtfApp {
         s
     }
 
+    /// The text size of the status bar.
+    fn pill_px(&self) -> f32 {
+        (self.ui_font_px() * 0.94).round()
+    }
+
     fn health_pill_text(&mut self) -> String {
         let r = self.trace_health();
         let n = r["issue_count"].as_i64().unwrap_or(0);
@@ -65,50 +70,43 @@ impl BtfApp {
 
     pub(crate) fn health_pill_w(&mut self, ui: &Ui) -> f32 {
         let text = self.health_pill_text();
-        adv(ui, &text, &semi(self.ui_font_px())).ceil() + 37.0 + 2.0 * adv(ui, " ", &semi(self.ui_font_px())).round()
+        adv(ui, &text, &semi(self.pill_px())).ceil() + 36.0
     }
 
     /// The pill; true when it is pressed.
     pub(crate) fn health_pill(&mut self, ui: &mut Ui, rect: Rect) -> bool {
         let tk = self.tokens();
         let text = self.health_pill_text();
-        let px = self.ui_font_px();
+        let px = self.pill_px();
         let r = self.trace_health();
         let status = r["status"].as_str().unwrap_or_default().to_string();
         let tip = format!("{} — click for detail", th::trace_health_summary(Some(r)));
         let col = status_color(&status, &tk);
         let f = semi(px);
         let resp = ui.interact(rect, ui.scope_id().with("status_health"), Sense::click());
-        ui.painter().rect(rect.shrink(0.5), 8.5, if resp.hovered() { tk.tb_hover } else { tk.mid }, Stroke::new(1.0, col), StrokeKind::Middle);
-        ui.painter().circle_filled(Pos2::new(rect.left() + 17.0, rect.center().y), 4.0, col);
-        qt_text(ui, ui.painter(), rect.left() + 23.5, rect, Align::Min, &text, f, tk.fg);
+        let bg = tk.wash(col);
+        ui.painter().rect(rect, rect.height() / 2.0, if resp.hovered() { tk.wash_border(col) } else { bg }, Stroke::new(1.0, tk.wash_border(col)), StrokeKind::Inside);
+        ui.painter().circle_filled(Pos2::new(rect.left() + 14.0, rect.center().y), 4.0, col);
+        qt_text(ui, ui.painter(), rect.left() + 24.0, rect, Align::Min, &text, f, readable_on(bg, tk.fg, 4.5));
         resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked()
     }
 }
 
 /// Draws the window; false when it was closed.
-pub(crate) fn show(ctx: &egui::Context, r: &Value, tk: &Tokens, ui_pt: f32) -> bool {
+pub(crate) fn show(ctx: &egui::Context, r: &Value, tk: &Tokens, base: f32) -> bool {
     let mut open = true;
-    // Never smaller than 9 pt: this is meant to be read.
-    let pt = ui_pt.clamp(9.0, 24.0);
-    let px = |p: f32| p * 4.0 / 3.0;
     let status = r["status"].as_str().unwrap_or_default();
-    let dim = |s: String| RichText::new(s).size(px(pt)).color(tk.sub_text);
+    let dim = |s: String| RichText::new(s).size(base).color(tk.fg_dim);
     let list = |v: &Value| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
     crate::win::dialog(ctx, Id::unique("trace_health_dialog"), "Trace Health", &mut open, 460.0, None, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(RichText::new(th::trace_health_status_label(status)).font(semi(px(pt + 2.0))).color(status_color(status, tk)));
+            ui.label(RichText::new(th::trace_health_status_label(status)).font(semi((base * 1.25).round())).color(status_color(status, tk)));
             ui.label(dim(format!("· {} structural issue(s)", r["issue_count"].as_i64().unwrap_or(0))));
         });
         ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.label(dim("Structural checks on the parsed event model, independent of AI and of ".into()));
-            ui.label(dim("Trace Health (TICK)".into()).italics());
-            ui.label(dim(". Passing means the statistics below rest on a consistent event stream — not that the system is healthy.".into()));
-        });
+        ui.label(dim("Structural checks on the parsed event model, independent of AI and of “Trace Health (TICK)”. Passing means the statistics below rest on a consistent event stream — not that the system is healthy.".into()));
         let checks = r["checks"].as_array().cloned().unwrap_or_default();
         if checks.is_empty() {
             ui.add_space(10.0);
@@ -127,12 +125,12 @@ pub(crate) fn show(ctx: &egui::Context, r: &Value, tk: &Tokens, ui_pt: f32) -> b
                         let col = match c["severity"].as_str() {
                             Some("warning") => tk.sem_warn,
                             Some("error") => tk.sem_err,
-                            _ => tk.sub_text,
+                            _ => tk.fg_dim,
                         };
                         ui.painter().circle_filled(dot.center(), 4.0, col);
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.label(RichText::new(c["summary"].as_str().unwrap_or_default()).size(px(pt)).color(tk.fg));
+                            ui.label(RichText::new(c["summary"].as_str().unwrap_or_default()).size(base).color(tk.fg));
                             if let Some(t) = range_text(&c["affected_range"]) {
                                 ui.label(dim(format!("Range: {t}")));
                             }

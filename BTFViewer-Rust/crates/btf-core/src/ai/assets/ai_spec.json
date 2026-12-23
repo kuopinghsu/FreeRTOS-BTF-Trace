@@ -718,7 +718,7 @@
    "type": "function",
    "function": {
     "name": "clear_marks",
-    "description": "Clear timeline clutter before focusing a new issue. all = annotations + cursors (default). everything also clears bookmarks. [capability: viewer_mutation]",
+    "description": "Clear timeline clutter before focusing a new issue. all = annotations + cursors (default). everything also clears bookmarks and measurements. [capability: viewer_mutation]",
     "parameters": {
      "type": "object",
      "properties": {

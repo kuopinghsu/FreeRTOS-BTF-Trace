@@ -4,10 +4,11 @@
 //! (`render`). The egui dialog in btf-viewer drives it.
 
 pub mod editor;
+pub mod layer;
 pub mod model;
 pub mod ops;
 pub mod pymath;
 pub mod render;
 
-pub use editor::{Crop, Cursor, Editor, Eyedrop, Image, InspSnap, Key, KeyOutcome, Press, Prop, TextEdit};
+pub use editor::{Crop, Cursor, Editor, Image, Key, KeyOutcome, Press, Prop, TextEdit};
 pub use model::{Handle, Kind, Rgba, Shape, Tool};

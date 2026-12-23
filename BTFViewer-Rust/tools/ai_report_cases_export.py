@@ -85,26 +85,6 @@ TOOLSETS = {
 }
 
 
-def calls_summary(tools):
-    tl = [t for t in tools if isinstance(t, dict)]
-    failed = sum(1 for t in tl if str(t.get("status") or "") == "failed")
-    base = f"Tool calls · {len(tl)}"
-    return f"{base} · {failed} failed" if failed else base
-
-
-def batch_summary(tools, batch_id):
-    tl = [t for t in tools if isinstance(t, dict)]
-    noun = f"{len(tl)} tool" if len(tl) == 1 else f"{len(tl)} tools"
-    if batch_id and any(str(t.get("status") or "pending") == "pending" for t in tl):
-        return f"{noun} — review, then Apply"
-    failed = sum(1 for t in tl if str(t.get("status") or "") == "failed")
-    if failed:
-        return f"{noun} · {failed} failed"
-    if any(str(t.get("status") or "") == "skipped" for t in tl):
-        return f"{noun} · skipped"
-    return f"{noun} · done"
-
-
 LONG41 = "低" + "c" * 40
 ARGS_FULL = {
     "timestamps": [1200, 345678.5, 7.25], "start_time": 100, "end_time": 2500.5, "task_name_or_id": "Low[266]",
@@ -196,23 +176,15 @@ def tool_label_cases(env):
         argsets = [None, {}, ARGS_FULL, ARGS_ODD, ARGS_BLANK] + by_tool.get(name, [])
         for i, args in enumerate(argsets):
             yield {"id": f"label/{name or 'empty'}/{i}", "kind": "tool_cards",
-                   "in": {"tools": [tool(name, "pending" if i % 2 else "applied", args)], "batch_id": "b" if i % 3 == 0 else "",
-                          "light": i % 2 == 0, "open_folds": None}}
+                   "in": {"tools": [tool(name, "pending" if i % 2 else "applied", args)], "batch_id": "b" if i % 3 == 0 else ""}}
 
 
 def tool_card_cases(env):
+    """Tool cards of exported pages; in the chat each app draws its own."""
     yield from tool_label_cases(env)
-    fold_id = env["fold_id"]
     for name, tools in TOOLSETS.items():
         for bname, batch in (("nobatch", ""), ("batch", "batch-7"), ("oddbatch", "b\"<&>'/ é")):
-            # Every fold id this card could have, so the "expanded" branch runs.
-            ids = [fold_id(s, batch or s) for s in (calls_summary(tools), batch_summary(tools, batch))]
-            for vname, light, folds in (("light", True, None), ("dark", False, None), ("dark-open", False, ids),
-                                        ("light-open", True, ids), ("dark-other", False, ["nope"])):
-                if bname == "oddbatch" and vname not in ("light", "dark-open"):
-                    continue
-                yield {"id": f"cards/{name}/{bname}/{vname}", "kind": "tool_cards",
-                       "in": {"tools": tools, "batch_id": batch, "light": light, "open_folds": folds}}
+            yield {"id": f"cards/{name}/{bname}", "kind": "tool_cards", "in": {"tools": tools, "batch_id": batch}}
 
 
 # ---------------------------------------------------------------------------

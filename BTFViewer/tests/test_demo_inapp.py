@@ -117,7 +117,7 @@ class DemoInappParseTests(unittest.TestCase):
             # resolve(): macOS TemporaryDirectory is /var/... which is
             # /private/var/... (same as Path.resolve() in build_variables).
             self.assertEqual(
-                vars_["trace"], str(Path(tmp).resolve() / "demo.btf.gz"))
+                Path(vars_["trace"]), Path(tmp).resolve() / "demo.btf.gz")
             langs = parse_languages(root)
             self.assertEqual(langs["defaultId"], "en")
             self.assertEqual([x["id"] for x in langs["list"]], ["en", "zh-tw"])

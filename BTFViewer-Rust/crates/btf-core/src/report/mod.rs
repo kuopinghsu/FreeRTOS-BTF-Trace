@@ -88,7 +88,7 @@ impl<'a> ReportInput<'a> {
             full_labels: false,
             stamp: stamp.into(),
             filter_label: String::new(),
-            sans_font_family: "Apple SD Gothic Neo".into(),
+            sans_font_family: "Helvetica Neue".into(),
             mono_font_family: "Menlo".into(),
         }
     }

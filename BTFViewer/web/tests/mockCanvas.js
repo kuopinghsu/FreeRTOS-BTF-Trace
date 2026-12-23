@@ -26,6 +26,7 @@ export function createMockCanvas(textWidth = 80) {
     },
     setLineDash() {},
     beginPath() {},
+    closePath() {},
     moveTo(x, y) {
       log.lines.push({ op: 'moveTo', x, y })
     },

@@ -180,7 +180,7 @@ clean-package:
 # run `make -C BTFViewer web` first if it's stale.
 check-eclipse-resources:
 	@test -f $(P2_ZIP) || { \
-		echo "error: $(P2_ZIP) missing — run: make -C BTFViewer eclipse-update-site" >&2; exit 1; }
+		echo "error: $(P2_ZIP) missing — run: make -C BTFViewer eclipse-update-site (or eclipse-update-site-docker)" >&2; exit 1; }
 	@test -f $(VIEWER) || { \
 		echo "error: $(VIEWER) missing — run: make -C BTFViewer web" >&2; exit 1; }
 	@rm -rf $(RESOURCES_CHECK_DIR)
@@ -214,7 +214,7 @@ check-eclipse-resources:
 	if [ "$$ok" = "1" ]; then \
 		echo "OK: $(P2_ZIP) plug-in resources match current sources"; \
 	else \
-		echo "Run: make -C BTFViewer eclipse-update-site" >&2; exit 1; \
+		echo "Run: make -C BTFViewer eclipse-update-site (or eclipse-update-site-docker)" >&2; exit 1; \
 	fi
 
 # Recompile against the configured Eclipse SDK and verify the class list.
@@ -253,5 +253,5 @@ check-eclipse: check-eclipse-resources
 	if [ "$$ok" = "1" ]; then \
 		echo "OK: $(P2_ZIP) plug-in classes match a fresh rebuild"; \
 	else \
-		echo "Run: make -C BTFViewer eclipse-update-site" >&2; exit 1; \
+		echo "Run: make -C BTFViewer eclipse-update-site (or eclipse-update-site-docker)" >&2; exit 1; \
 	fi

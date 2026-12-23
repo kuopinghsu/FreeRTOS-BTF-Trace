@@ -48,7 +48,7 @@ class FixedFontFamilyTests(unittest.TestCase):
 
     def test_ui_font_covers_hangul_when_cjk_available(self) -> None:
         """WSL/Linux: register host CJK fonts so Korean AI text is not tofu."""
-        from PySide6.QtGui import QRawFont
+        from PySide6.QtGui import QTextLayout
         from btf_viewer_pkg.config import (
             _application_ui_font,
             _cjk_capable_ui_family,
@@ -60,13 +60,21 @@ class FixedFontFamilyTests(unittest.TestCase):
         if cjk is None and not os.path.isfile("/mnt/c/Windows/Fonts/malgun.ttf"):
             self.skipTest("no Hangul-capable font available")
         self.assertIsNotNone(cjk)
-        font = _application_ui_font(10)
-        gids = QRawFont.fromFont(font).glyphIndexesForString("한국어")
+
+        def drawn(text: str, font: QFont) -> list:
+            """As drawn: macOS and Windows take the letters from another font."""
+            layout = QTextLayout(text, font)
+            layout.beginLayout()
+            layout.createLine()
+            layout.endLayout()
+            return [g for run in layout.glyphRuns() for g in run.glyphIndexes()]
+
+        gids = drawn("한국어", _application_ui_font(13))
         self.assertTrue(gids)
         self.assertTrue(all(int(g) > 0 for g in gids), gids)
         sans = _get_sans_font_family()
         self.assertTrue(
-            all(int(g) > 0 for g in QRawFont.fromFont(QFont(sans)).glyphIndexesForString("한")),
+            all(int(g) > 0 for g in drawn("한", QFont(sans))),
             sans,
         )
 

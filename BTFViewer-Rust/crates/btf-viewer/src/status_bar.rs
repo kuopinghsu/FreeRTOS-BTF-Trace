@@ -6,18 +6,17 @@
 
 use crate::app::{loading_stage, scope_text, trace_summary, BtfApp, Dialog};
 use crate::compare_dialog::{elide_f, qt_text};
-use crate::notebook_dialog::{adv, check_box_at, label_h};
+use crate::notebook_dialog::{adv, check_box_at, label_h, pill_h};
 use crate::theme::*;
 use btf_core::timefmt::{format_time, format_timescale_per_px};
 use egui::{Align, Button, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2};
 
-const GAP: f32 = 6.0;
+const GAP: f32 = 8.0;
 /// The "x" of a cursor (`setFixedWidth(18)`).
-const X_W: f32 = 18.0;
+const X_W: f32 = 20.0;
 /// Between two cursors, and before the distances.
-const PILL_GAP: f32 = 4.0;
+const PILL_GAP: f32 = 6.0;
 const DELTA_GAP: f32 = 14.0;
-const PILL_H: f32 = 20.0;
 /// A cut text is never shorter, as long as the window allows it.
 const TEXT_MIN: f32 = 40.0;
 
@@ -47,6 +46,8 @@ struct Slot {
     least: f32,
     /// Free space on the left.
     inset: f32,
+    /// Left out when the window is too narrow, the lowest first; 0 = never.
+    spare: u8,
 }
 
 /// The widths of parts that want `.0` and need `.1`: the longest are cut to
@@ -105,7 +106,6 @@ enum Act {
 /// distances are cut first; then only the names are left.
 fn cursor_bar(ui: &mut Ui, slot: Rect, pills: &[Pill], deltas: &str, dark: bool, px: f32, tk: &Tokens) -> Option<Act> {
     let mono = FontId::monospace(px);
-    let pick = |d: u32, l: u32| hex(if dark { d } else { l });
     let short = pills_w(pills, |p| p.full) > slot.width() + 0.5;
     let mut act = None;
     let mut x = slot.left();
@@ -113,36 +113,30 @@ fn cursor_bar(ui: &mut Ui, slot: Rect, pills: &[Pill], deltas: &str, dark: bool,
         let w = if short { p.short } else { p.full };
         let more = if k + 1 < pills.len() { PILL_GAP + adv(ui, "…", &mono) } else { 0.0 };
         if short && x + w + X_W + more > slot.right() + 0.5 {
-            qt_text(ui, ui.painter(), x, slot, Align::Min, "…", mono.clone(), tk.sub_text);
+            qt_text(ui, ui.painter(), x, slot, Align::Min, "…", mono.clone(), tk.fg_dim);
             let rest = pills[k..].iter().map(|p| format!("C{}: {}", p.index + 1, p.time)).collect::<Vec<_>>().join("\n");
             ui.interact(Rect::from_min_max(Pos2::new(x, slot.top()), slot.max), ui.scope_id().with("status_more"), Sense::hover()).on_hover_text(rest);
             return act;
         }
         let c = cursor_color(dark, p.index);
         let name = format!("C{}", p.index + 1);
-        let body = Rect::from_center_size(Pos2::new(x + w / 2.0, slot.center().y), Vec2::new(w, PILL_H));
-        let del = Rect::from_min_size(body.right_top(), Vec2::new(X_W, PILL_H));
+        let body = Rect::from_center_size(Pos2::new(x + w / 2.0, slot.center().y), Vec2::new(w, pill_h(px)));
+        let del = Rect::from_min_size(body.right_top(), Vec2::new(X_W, pill_h(px)));
         let r = ui.interact(body, ui.scope_id().with(("status_cursor", p.index)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         let d = ui.interact(del, ui.scope_id().with(("status_cursor_x", p.index)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-        let left = CornerRadius { nw: 3, sw: 3, ne: 0, se: 0 };
-        let right = CornerRadius { nw: 0, sw: 0, ne: 3, se: 3 };
+        let left = CornerRadius { nw: R_SM as u8, sw: R_SM as u8, ne: 0, se: 0 };
+        let right = CornerRadius { nw: 0, sw: 0, ne: R_SM as u8, se: R_SM as u8 };
         let pa = ui.painter();
-        let bg = |r: &Response, hover: Color32| {
-            if r.is_pointer_button_down_on() {
-                pick(0x4A4A4A, 0xD0D0D0)
-            } else if r.hovered() {
-                hover
-            } else {
-                pick(0x2A2A2A, 0xF0F0F0)
-            }
-        };
-        pa.rect(body, left, bg(&r, pick(0x3A3A3A, 0xE0E0E0)), Stroke::new(1.0, c), StrokeKind::Inside);
-        let dc = if d.hovered() { hex(0xFF4444) } else { c };
+        let line = Stroke::new(1.0, tk.wash_border(c));
+        let bg = |r: &Response, c: Color32| if r.hovered() { tk.wash_border(c) } else { tk.wash(c) };
+        pa.rect(body, left, bg(&r, c), line, StrokeKind::Inside);
+        let dc = if d.hovered() { tk.sem_err } else { c };
         // One line between the two.
-        pa.rect(del.with_min_x(del.left() - 1.0), right, bg(&d, pick(0x5A1A1A, 0xFAEAEA)), Stroke::new(1.0, dc), StrokeKind::Inside);
+        pa.rect(del.with_min_x(del.left() - 1.0), right, bg(&d, dc), line, StrokeKind::Inside);
         let text = if short { name.clone() } else { format!("{name}: {}", p.time) };
-        qt_text(ui, pa, body.center().x, body, Align::Center, &text, mono.clone(), c);
-        qt_text(ui, pa, del.center().x, del, Align::Center, "x", FontId::proportional(px), dc);
+        let ink = readable_on(bg(&r, c), c, 4.5);
+        qt_text(ui, pa, body.center().x, body, Align::Center, &text, mono.clone(), ink);
+        crate::win::cross(pa, del.center(), 3.2, readable_on(bg(&d, dc), dc, 4.5));
         let tip = if short { format!("{name}: {} — click to jump to this cursor", p.time) } else { format!("{name}: click to jump to this cursor") };
         if r.on_hover_text(tip).clicked() {
             act = Some(Act::Jump(p.ns));
@@ -155,7 +149,7 @@ fn cursor_bar(ui: &mut Ui, slot: Rect, pills: &[Pill], deltas: &str, dark: bool,
     x += DELTA_GAP - PILL_GAP;
     if !deltas.is_empty() && !short && slot.right() - x >= TEXT_MIN {
         let r = Rect::from_min_max(Pos2::new(x, slot.top()), slot.max);
-        text(ui, r, deltas, mono, tk.sub_text, "status_deltas", &deltas.replace("   ", "\n"));
+        text(ui, r, deltas, mono, tk.fg_dim, "status_deltas", &deltas.replace("   ", "\n"));
     }
     act
 }
@@ -201,39 +195,40 @@ impl BtfApp {
     }
 
     pub(crate) fn status_bar(&mut self, ui: &mut Ui) {
-        let (tk, px) = (self.tokens(), self.ui_font_px());
+        let (tk, px) = (self.tokens(), (self.ui_font_px() * 0.94).round());
         let f = FontId::proportional(px);
         let text_w = |ui: &Ui, s: &str| adv(ui, s, &f).ceil();
         let label = |ui: &Ui, s: String, c: Color32, tip: String, extra: f32| {
             let want = text_w(ui, &s) + extra;
-            Slot { want, least: want.min(TEXT_MIN), inset: 0.0, part: Part::Text(s, c, tip) }
+            Slot { want, least: want.min(TEXT_MIN), inset: 0.0, spare: 0, part: Part::Text(s, c, tip) }
         };
-        let whole = |part: Part, want: f32| Slot { part, want, least: want, inset: 0.0 };
+        let whole = |part: Part, want: f32| Slot { part, want, least: want, inset: 0.0, spare: 0 };
         // The boxes stand closer than the other parts.
-        let check_w = |ui: &Ui, s: &str| adv(ui, s, &f).ceil() + 17.0;
+        let check_w = |ui: &Ui, s: &str| adv(ui, s, &f).ceil() + 27.0;
 
         // Left of the pill, the pill, right of it.
         let (mut left, mut mid, mut right): (Vec<Slot>, Vec<Slot>, Vec<Slot>) = (vec![], vec![], vec![]);
         let dec = self.cfg.time_decimals;
         if let Some(m) = self.status_message(ui.ctx()) {
-            left.push(label(ui, m.clone(), tk.status_text, m, 8.0));
+            left.push(label(ui, m.clone(), tk.fg_dim, m, 8.0));
         } else {
             if let Some(job) = &self.loading {
                 let mut parts = vec![format!("  Loading {}…", btf_core::io::trace_display_name(&job.path)), loading_stage(&job.message).to_string()];
                 if job.pct > 0 {
                     parts.push(format!("{}%", job.pct));
                 }
-                left.push(label(ui, parts.join(" · "), tk.sub_text, job.path.clone(), 0.0));
+                left.push(label(ui, parts.join(" · "), tk.fg_dim, job.path.clone(), 0.0));
                 left.push(whole(Part::Cancel, text_w(ui, "Cancel") + 2.0 * ui.spacing().button_padding.x));
             } else if let Some(d) = self.doc() {
                 let sum = trace_summary(d, dec);
-                left.push(label(ui, format!("  {}  |  {sum}", d.name), tk.sub_text, format!("{}\n{sum}", d.path), 0.0));
+                left.push(label(ui, format!("  {}  |  {sum}", d.name), tk.fg_dim, format!("{}\n{sum}", d.path), 0.0));
             } else {
-                left.push(label(ui, "  No file loaded".into(), tk.sub_text, String::new(), 0.0));
+                left.push(label(ui, "  No file loaded".into(), tk.fg_dim, String::new(), 0.0));
             }
             let line = self.task_inspector_line();
             let tip = if line == "No task selected" { "Selected task inspector".into() } else { format!("{line}\nSelected task inspector") };
-            left.push(label(ui, line, tk.sub_text, tip, 0.0));
+            let spare = if line == "No task selected" { 3 } else { 0 };
+            left.push(Slot { spare, ..label(ui, line, tk.fg_dim, tip, 0.0) });
             if self.has_trace() {
                 let w = self.health_pill_w(ui);
                 mid.push(whole(Part::Health, w));
@@ -243,11 +238,11 @@ impl BtfApp {
         let (full, short) = (pills_w(&pills, |p| p.full), pills_w(&pills, |p| p.short));
         if !pills.is_empty() {
             let more = if deltas.is_empty() { 0.0 } else { DELTA_GAP + adv(ui, &deltas, &FontId::monospace(px)).ceil() + 1.0 };
-            right.push(Slot { part: Part::Cursors, want: full + more, least: full, inset: 0.0 });
+            right.push(Slot { part: Part::Cursors, want: full + more, least: full, inset: 0.0, spare: 0 });
         }
         if let Some(d) = self.doc() {
             let mut chip = |text: String, tip: String, what: Filter| {
-                let w = text_w(ui, &text) + 6.0;
+                let w = text_w(ui, &text) + 16.0;
                 right.push(whole(Part::Filter(text, tip, what), w));
             };
             if d.migrated_only && d.heatmap_filter.is_none() {
@@ -261,36 +256,50 @@ impl BtfApp {
                 chip(elide_middle(ui, &format!("Migration: {name} ×"), &f, 200.0), format!("Clear this Migration Filter: {name}"), Filter::Heatmap);
             }
             let range = scope_text(d);
-            right.push(Slot { inset: 6.0, ..label(ui, range.clone(), tk.sub_text, range, 12.0) });
+            right.push(Slot { inset: 6.0, spare: 4, ..label(ui, range.clone(), tk.fg_dim, range, 12.0) });
             if !d.find_hits.is_empty() {
                 let s = format!(" Find {} / {} ", d.find_pos.map_or(1, |p| p + 1), d.find_hits.len());
-                let w = text_w(ui, &s) + 6.0;
+                let w = text_w(ui, &s) + 12.0;
                 right.push(whole(Part::Find(s), w));
             }
         }
         right.push(whole(Part::Sti, check_w(ui, "STI")));
         right.push(whole(Part::Grid, check_w(ui, "Grid")));
-        let mut scale = Slot { inset: 8.0, ..whole(Part::Text("—".into(), tk.status_text, String::new()), 80.0) };
+        let mut scale = Slot { inset: 8.0, ..whole(Part::Text("—".into(), tk.fg_dim, String::new()), 80.0) };
         let mut visible = None;
         if let Some(d) = self.doc() {
             let ts = &d.trace.time_scale;
             let (s, vis) = (format_timescale_per_px(d.tpp, ts), format_time((f64::from(d.vp_w - d.label_width) * d.tpp).max(1.0).trunc(), ts, 1));
             let w = (text_w(ui, &s) + 10.0).max(80.0);
-            scale = Slot { inset: 8.0, ..whole(Part::Text(s.clone(), tk.status_text, format!("Zoom: {s}\nVisible: {vis}")), w) };
-            let vis = format!("·  {vis} visible");
+            scale = Slot { inset: 8.0, spare: 2, ..whole(Part::Text(s.clone(), tk.fg_dim, format!("Zoom: {s}\nVisible: {vis}")), w) };
+            let vis = format!("{vis} visible");
             let w = text_w(ui, &vis) + 8.0;
-            visible = Some(whole(Part::Text(vis, tk.sub_text, String::new()), w));
+            visible = Some(Slot { spare: 1, ..whole(Part::Text(vis, tk.fg_dim, String::new()), w) });
         }
         right.push(scale);
         right.extend(visible);
 
         // The slots: equal room on both sides of the pill.
         let bar = ui.max_rect();
-        let count = left.len() + mid.len() + right.len();
-        // Python has an empty part on each side of the pill.
+        let needs = |all: [&[Slot]; 3], cursors: f32| all.into_iter().flatten().map(|s| (s.want, if matches!(s.part, Part::Cursors) { cursors.min(s.want) } else { s.least })).collect::<Vec<_>>();
+        // An empty part on each side of the pill.
         let around = if mid.is_empty() { [0.0; 2] } else { [GAP, 2.0 * GAP] };
-        let room = bar.width() - GAP * count.saturating_sub(1) as f32 - around[0] - around[1];
-        let needs = |cursors: f32| left.iter().chain(&mid).chain(&right).map(|s| (s.want, if matches!(s.part, Part::Cursors) { cursors.min(s.want) } else { s.least })).collect::<Vec<_>>();
+        let room = |count: usize| bar.width() - GAP * count.saturating_sub(1) as f32 - around[0] - around[1];
+        // A narrow window does without some parts, before the rest is cut: at
+        // first for the times of the cursors, then for their names.
+        let without = |k: u8, cursors: f32| {
+            let kept = |s: &&Slot| s.spare == 0 || s.spare > k;
+            let parts = left.iter().chain(&mid).chain(&right).filter(kept).map(|s| (s.want, if matches!(s.part, Part::Cursors) { cursors.min(s.want) } else { s.least }));
+            let parts = parts.collect::<Vec<_>>();
+            fit(&parts, room(parts.len())).is_some()
+        };
+        let gone = (0..=3).find(|k| without(*k, full)).or_else(|| (0..=4).find(|k| without(*k, short))).unwrap_or(4);
+        for side in [&mut left, &mut right] {
+            side.retain(|s| s.spare == 0 || s.spare > gone);
+        }
+        let count = left.len() + mid.len() + right.len();
+        let room = room(count);
+        let needs = |cursors: f32| needs([&left, &mid, &right], cursors);
         // Short of room, the cursors lose their times first, then some of them
         // are left out, and in a tiny window everything gets shorter.
         let least = |n: Vec<(f32, f32)>| n.into_iter().map(|p| if p.1 > 0.0 { (p.1, p.1) } else { p }).collect::<Vec<_>>();
@@ -364,9 +373,9 @@ impl BtfApp {
 
 /// A box with its text, in its slot.
 fn check(ui: &Ui, tk: &Tokens, slot: Rect, s: &str, f: &FontId, on: bool) -> Response {
-    let r = Rect::from_min_size(Pos2::new(slot.left() + 2.0, slot.center().y - 9.0), Vec2::new(slot.width() + 3.0, 18.0));
+    let r = Rect::from_min_size(Pos2::new(slot.left() + 2.0, slot.center().y - 9.0), Vec2::new(slot.width(), 18.0));
     check_box_at(ui, tk, r.min, on);
-    qt_text(ui, ui.painter(), r.left() + 20.0, slot, Align::Min, s, f.clone(), tk.sub_text);
+    qt_text(ui, ui.painter(), r.left() + 24.0, slot, Align::Min, s, f.clone(), tk.fg_dim);
     ui.interact(r, ui.scope_id().with(("status_check", s)), Sense::click())
 }
 
@@ -374,8 +383,8 @@ fn check(ui: &Ui, tk: &Tokens, slot: Rect, s: &str, f: &FontId, on: bool) -> Res
 fn tool(ui: &Ui, slot: Rect, s: &str, f: &FontId, tk: &Tokens) -> Response {
     let r = ui.interact(slot, ui.scope_id().with(("status_tool", s)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
     if r.hovered() {
-        let bg = if r.is_pointer_button_down_on() { tk.tb_pressed } else { tk.tb_hover };
-        ui.painter().rect_filled(Rect::from_center_size(slot.center(), Vec2::new(slot.width(), PILL_H)), 3.0, bg);
+        let bg = if r.is_pointer_button_down_on() { tk.pressed } else { tk.hover };
+        ui.painter().rect_filled(Rect::from_center_size(slot.center(), Vec2::new(slot.width(), pill_h(f.size))), R_SM, bg);
     }
     let shown = elide_f(ui, s, f.clone(), slot.width());
     qt_text(ui, ui.painter(), slot.center().x, slot, Align::Center, &shown, f.clone(), tk.fg);

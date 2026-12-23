@@ -26,7 +26,7 @@ from btf_viewer_pkg.btf_slice import filter_btf_file_to_range, reconstruct_btf_s
 from btf_viewer_pkg.parser import _parse_btf as parse_btf  # noqa: E402
 from btf_viewer_pkg.perfetto_export import export_perfetto  # noqa: E402
 
-RS = os.path.join(HERE, "target", "release", "btf-export")
+RS = os.path.join(HERE, "target", "tools", "btf-export")
 
 
 def first_diff(a: bytes, b: bytes) -> str:

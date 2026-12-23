@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from ._imports import *  # noqa: F403,F401
 from .config import *  # noqa: F403,F401
+from .ui_theme import skin_tokens, ui_theme_tokens
 from .parser import *  # noqa: F403,F401
 from .timeline_util import *  # noqa: F403,F401
 from .timeline_util import _process_ui_events_safely
@@ -95,7 +96,17 @@ class _NavigatorPopup(QWidget):
         if self._pix is None:
             return
         p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        frame = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        shape = QPainterPath()
+        shape.addRoundedRect(frame, UI_RADIUS_MD, UI_RADIUS_MD)
+        p.setClipPath(shape)
         p.drawPixmap(0, 0, self._pix)
+        p.setClipping(False)
+        dark = getattr(getattr(self.parent(), "_scene", None), "_is_dark_ui", True)
+        p.setPen(QPen(QColor(ui_theme_tokens(dark)["control_border"]), 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(shape)
         p.end()
 
     def _begin_nav_drag(self, grab_x: float, grab_y: float) -> None:
@@ -208,8 +219,7 @@ def _in_legend_panel(w: QWidget) -> bool:
     p: Optional[QWidget] = w
     while p is not None:
         if p.objectName() in (
-                "legend_root", "legend_list_host", "legend_task_list",
-                "legend_scroll", "legend_scroll_viewport"):
+                "legend_root", "legend_list_host", "legend_task_list"):
             return True
         p = p.parentWidget()
     return False
@@ -241,8 +251,9 @@ def _relax_widget_tree(root: QWidget) -> None:
             continue
         if w.objectName() in ("stats_scope_action", "panel_seam_resizer",
                               "cursors_clear_all_btn",
-                              "stats_section_grip", "stats_section_chevron"):
-            # Section-header grip + chevron are fixed-width spacers: clearing
+                              "stats_section_grip", "stats_section_chevron",
+                              "stats_section_help_icon"):
+            # Section-header grip, chevron and "i" are fixed-width spacers: clearing
             # their minimum lets them shrink to glyph/pixmap width, and that
             # width is measured inconsistently across rows on the macOS style,
             # so the title after them drifts out of line between sections.
@@ -351,11 +362,61 @@ def _install_splitter_handle_cursor(splitter: QSplitter, index: int) -> None:
     if getattr(handle, "_hover_cursor_filter", None) is None:
         handle._hover_cursor_filter = _SplitterHandleCursorFilter(handle, shape)
 
+def _paint_grip(p: QPainter, rect: QRect, upright: bool, hot: bool) -> None:
+    """The short bar in the middle of an edge that can be dragged."""
+    c = skin_tokens(p.device().palette().color(QPalette.ColorRole.Window).lightness() < 128)
+    size = QSize(3, 40) if upright else QSize(40, 3)
+    bar = QRectF(rect.center().x() + 0.5 - size.width() / 2, rect.center().y() + 0.5 - size.height() / 2,
+                 size.width(), size.height())
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(str(c["accent_ui" if hot else "sb_handle"])))
+    p.drawRoundedRect(bar, 1.5, 1.5)
+
+
+class _SeamSplitterHandle(QSplitterHandle):
+    """Handle of a splitter: a short bar in its middle, in the accent color
+    under the pointer. Qt's ``QSplitter::handle:hover`` is unreliable, so the
+    handle paints itself."""
+
+    def __init__(self, orientation, parent):
+        super().__init__(orientation, parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self._hover = False
+        self._pressed = False
+
+    def enterEvent(self, event):  # noqa: N802
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):  # noqa: N802
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):  # noqa: N802
+        self._pressed = True
+        self.update()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):  # noqa: N802
+        self._pressed = False
+        self.update()
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, _event):  # noqa: N802
+        p = QPainter(self)
+        _paint_grip(p, self.rect(), self.orientation() == Qt.Orientation.Horizontal,
+                    self._hover or self._pressed)
+        p.end()
+
+
 class _ResizeSplitter(QSplitter):
     """QSplitter whose handles show a resize cursor on hover."""
 
     def createHandle(self):
-        handle = super().createHandle()
+        handle = _SeamSplitterHandle(self.orientation(), self)
         idx = self.count() - 1
         if idx >= 1:
             _install_splitter_handle_cursor(self, idx)
@@ -569,9 +630,7 @@ class _PanelSeamResizer(QWidget):
         if not self._hover and not self._dragging:
             return
         p = QPainter(self)
-        accent = QColor("#4C8BF5")
-        accent.setAlpha(150)
-        p.fillRect(max(0, self.width() // 2 - 1), 0, 2, self.height(), accent)
+        _paint_grip(p, self.rect(), True, True)
 
 class _RightDockResizeGuard(QObject):
     """Keep the main-window frame fixed when the right dock column is resized."""
@@ -651,9 +710,9 @@ class _LabelColumnGripItem(QGraphicsItem):
 
     def paint(self, painter, _option, _widget=None) -> None:
         dark = getattr(self._scene, "_is_dark_ui", True)
-        line = QColor("#4a9eff") if (self._dragging or self._hovered) else (
-            QColor("#666666") if dark else QColor("#CCCCCC"))
-        painter.setPen(QPen(line, 2))
+        ui = ui_theme_tokens(dark)
+        hot = self._dragging or self._hovered
+        painter.setPen(QPen(QColor(ui["accent"] if hot else ui["divider"]), 2 if hot else 1))
         painter.drawLine(QPointF(0, 0), QPointF(0, self._total_h))
 
     def hoverEnterEvent(self, event) -> None:
@@ -801,16 +860,22 @@ class TimelineView(QGraphicsView):
     label_width_resizing = Signal(int)  # live drag; CPU load repaints without persisting
     orientation_changed  = Signal()     # horizontal <-> vertical, before the re-layout
     cursors_changed      = Signal(list)
-    mark_moved           = Signal(str, int, int)  # kind, id, new_ns - final drop
-    mark_dragging        = Signal(str, int, int)  # kind, id, new_ns - live during drag
-    bookmark_requested          = Signal(int)   # ns at right-click position
-    annotation_requested        = Signal(int)   # ns at right-click position
+    # Times are passed as objects: a Qt int has 32 bits, too few for a trace of
+    # more than 2.1 s in ns.
+    mark_moved           = Signal(str, int, object)  # kind, id, new_ns - final drop
+    mark_dragging        = Signal(str, int, object)  # kind, id, new_ns - live during drag
+    bookmark_requested          = Signal(object)   # ns at right-click position
+    annotation_requested        = Signal(object)   # ns at right-click position
+    measurement_requested       = Signal(object, object, str)  # ns_a, ns_b, row key
+    measurement_dragging        = Signal(int, object, object, str)  # id, ns, end, row key
+    measurement_moved           = Signal()   # let go: keep it where it is now
     explain_region_requested    = Signal()      # explain cursor region with AI
     add_region_to_investigation_requested = Signal()  # bookmark C1–Cn range in the notebook
     ask_ai_event_requested       = Signal(object)  # {task, core, start, stop, ns}
     clear_bookmarks_requested   = Signal()      # clear all bookmarks
     clear_annotations_requested = Signal()      # clear all annotations
-    clear_all_marks_requested   = Signal()      # cursors + bookmarks + annotations
+    clear_measurements_requested = Signal()     # clear all measurements
+    clear_all_marks_requested   = Signal()      # cursors + every kind of mark
     pre_change                  = Signal()      # emitted before any cursor/mark mutation
 
     def __init__(self, parent=None):
@@ -859,9 +924,13 @@ class TimelineView(QGraphicsView):
         self._mid_press_ns: Optional[int]   = None   # ns at middle-press
         self._mid_band_item = None                   # gray overlay QGraphicsRectItem
 
-        # Ctrl+drag measure ruler (double-arrow line + Δtime, hidden on release)
+        # Ctrl+drag measurement (double-arrow line + Δtime, kept on release)
         self._measure_press_ns: Optional[int] = None
-        self._measure_anchor_coord: float = 0.0   # perpendicular scene coord (row/col)
+        self._measure_row: str = ""
+        self._measure_anchor_coord: float = 0.0   # centre of that row / column
+        # Drag of a kept one: (it as it was, its part, scene point of the press)
+        self._held_measurement: Optional[Tuple[TraceMeasurement, str, QPointF]] = None
+        self._measurement_drags = False           # past the first few pixels
 
         # Double-click rollback: cursor is placed immediately on left-click;
         # if a doubleClickEvent follows, _dbl_click_undo_ns holds the time so
@@ -1478,7 +1547,7 @@ class TimelineView(QGraphicsView):
         self._reposition_frozen_top()
 
     def _refresh_nav_pan_window(self, *, force_show: bool = False) -> None:
-        """Repaint and show the navigator minimap (orange viewport box)."""
+        """Repaint and show the navigator minimap (with the viewport box)."""
         if not self._navigator_eligible():
             self._nav_hide_timer.stop()
             self._nav_popup.hide()
@@ -1991,6 +2060,34 @@ class TimelineView(QGraphicsView):
         self._scene.rebuild()
         self._navigate_time_to_ns(ns)
         self.viewport().update()
+
+    def show_measurement(self, m: TraceMeasurement) -> None:
+        """Bring a kept measurement into view, zooming out if it does not fit."""
+        sc = self._scene
+        if sc._trace is None:
+            return
+        lo, hi = self._visible_time_ns_range()
+        if m.end - m.ns > (hi - lo) * 0.9:
+            self._cancel_pending_zoom()
+            self._fit_mode = False
+            pad = max(1, (m.end - m.ns) // 10)
+            size = self.viewport().size()
+            sc.zoom_to_range(m.ns - pad, m.end + pad,
+                             max(size.width() if sc._horizontal else size.height(), 100))
+            self.zoom_changed.emit(sc.timescale_per_px)
+        self.scroll_to_ns((m.ns + m.end) // 2)
+        center = sc.measure_row_center(m.row)
+        if center is None:
+            return
+        view_lo, view_hi = (self.mapToScene(QPoint(0, 0)),
+                            self.mapToScene(self.viewport().rect().bottomRight()))
+        if sc._horizontal:
+            hidden = not view_lo.y() + RULER_HEIGHT < center < view_hi.y() - 10
+        else:
+            hidden = not view_lo.x() + RULER_WIDTH < center < view_hi.x() - 10
+        if hidden:
+            at = self.mapToScene(self.time_area_center())
+            self.centerOn(*((at.x(), center) if sc._horizontal else (center, at.y())))
 
     def time_at_left_edge(self) -> float:
         """Time at the left (vertical layout: upper) end of the time area."""
@@ -2685,8 +2782,7 @@ class TimelineView(QGraphicsView):
         super().keyPressEvent(event)
 
     def keyReleaseEvent(self, event) -> None:
-        # Releasing Ctrl mid-drag hides the measure-ruler even if the mouse
-        # button is still held down.
+        # Releasing Ctrl before the mouse button discards the measurement.
         if (not event.isAutoRepeat()
                 and _is_ctrl_like_key(event.key())
                 and self._measure_press_ns is not None):
@@ -2831,7 +2927,7 @@ class TimelineView(QGraphicsView):
         sc = self._scene
         if sc._trace is None:
             return
-        font = _monospace_font(sc._font_size)
+        font = _timeline_font(sc._font_size)
         fm   = QFontMetrics(font)
         max_w = 60
         for item in sc.items():
@@ -2913,9 +3009,8 @@ class TimelineView(QGraphicsView):
         scene_pt = self.mapToScene(pos)
         coord = scene_pt.x() if self._scene._horizontal else scene_pt.y()
         self._measure_press_ns = self._scene.scene_to_ns(coord)
-        self._measure_anchor_coord = (
-            scene_pt.y() if self._scene._horizontal else scene_pt.x()
-        )
+        self._measure_row, self._measure_anchor_coord = self._scene.measure_row_at(
+            scene_pt.y() if self._scene._horizontal else scene_pt.x())
         self.setDragMode(QGraphicsView.NoDrag)
         _HoverCursor.show(Qt.CursorShape.CrossCursor)
         return True
@@ -2967,8 +3062,18 @@ class TimelineView(QGraphicsView):
                     event.accept()
                     return
 
-            # --- Check if we're starting a cursor drag ---
+            # --- Check if we're starting the drag of a measurement. Before
+            #     the cursors and marks: their lines can be held elsewhere too. ---
             scene_pt = self.mapToScene(event.position().toPoint())
+            held = self._measurement_under(event.position())
+            if held is not None:
+                self._held_measurement = (*held, scene_pt)
+                self._measurement_drags = False
+                self.setDragMode(QGraphicsView.NoDrag)
+                event.accept()
+                return
+
+            # --- Check if we're starting a cursor drag ---
             th = self._cursor_drag_threshold
             for idx, cursor_ns in enumerate(self._scene._cursor_times):
                 cursor_coord = self._scene.ns_to_scene_coord(cursor_ns)
@@ -3016,6 +3121,47 @@ class TimelineView(QGraphicsView):
 
         super().mousePressEvent(event)
 
+    def _measurement_under(self, pos: QPointF) -> Optional[Tuple[TraceMeasurement, str]]:
+        """A copy of the kept measurement at *pos* of the viewport, and which
+        part of it is there."""
+        sc = self._scene
+        t, o = (pos.x(), pos.y()) if sc._horizontal else (pos.y(), pos.x())
+        # The labels and the ruler cover it.
+        if t < sc._label_width or o < (RULER_HEIGHT if sc._horizontal else RULER_WIDTH):
+            return None
+        hit = sc.measurement_at(self.mapToScene(pos.toPoint()))
+        m = next((m for m in sc._measurement_data if hit and m.id == hit[0]), None)
+        return None if m is None else (TraceMeasurement(m.id, m.ns, m.end, m.label, m.row), hit[1])
+
+    def _measure_part_cursor(self, part: str) -> Qt.CursorShape:
+        if part == "body":
+            return Qt.CursorShape.SizeAllCursor
+        return (Qt.CursorShape.SizeHorCursor if self._scene._horizontal
+                else Qt.CursorShape.SizeVerCursor)
+
+    def _drag_measurement(self, event) -> None:
+        """Move the held measurement, or the end of it that is held."""
+        sc = self._scene
+        m, part, start = self._held_measurement
+        if not self._measurement_drags:
+            moved = event.position().toPoint() - self._press_pos
+            if moved.manhattanLength() <= self._drag_threshold:
+                return
+            self._measurement_drags = True
+            self.pre_change.emit()
+            _HoverCursor.show(self._measure_part_cursor(part))
+        here = self.mapToScene(event.position().toPoint())
+        (t0, o0), (t1, o1) = (((p.x(), p.y()) if sc._horizontal else (p.y(), p.x()))
+                              for p in (start, here))
+        snap = (self._snap_to_boundary
+                if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else lambda ns: ns)
+        ns, end = m.moved(part, sc.scene_to_ns(t1) - sc.scene_to_ns(t0),
+                          sc._trace.time_min, sc._trace.time_max, snap)
+        row = sc.measure_row_moved(m.row, o0, o1) if part == "body" else m.row
+        self.measurement_dragging.emit(m.id, ns, end, row)
+        sc._hover_ns = sc.scene_to_ns(t1)
+        sc._draw_hover_line()
+
     def _info_popup_should_stay(self, scene_pt) -> bool:
         """True if the pointer is still over a hover-tip target."""
         for item in self._scene.items(scene_pt):
@@ -3060,7 +3206,8 @@ class TimelineView(QGraphicsView):
 
     def _mouse_move_impl(self, event) -> None:
         # Dispatch in order of drag states (mutually exclusive):
-        #   0. Ctrl+drag measure ruler  (_measure_press_ns is not None)
+        #   0. Ctrl+drag measure ruler  (_measure_press_ns is not None),
+        #      or drag of a kept measurement  (_held_measurement)
         #   1. Label-column resize drag  (_label_resize_dragging)
         #   2. Hover cursor near label border  (show resize cursor hint)
         #   3. Middle-button range selection  (_mid_press_ns)
@@ -3078,6 +3225,11 @@ class TimelineView(QGraphicsView):
             # Keep the ghost hover line tracking the mouse during the drag too.
             self._scene._hover_ns = cur_ns
             self._scene._draw_hover_line()
+            event.accept()
+            return
+
+        if self._held_measurement is not None:
+            self._drag_measurement(event)
             event.accept()
             return
 
@@ -3100,6 +3252,7 @@ class TimelineView(QGraphicsView):
             lw = self._scene._label_width
             _near_cursor = False
             _near_mark   = False
+            _over = self._measurement_under(event.position())
             _hover_coord = (self.mapToScene(event.position().toPoint()).x() if self._scene._horizontal
                             else self.mapToScene(event.position().toPoint()).y())
             if self._scene._cursor_times:
@@ -3115,6 +3268,8 @@ class TimelineView(QGraphicsView):
             if self._scene._horizontal:
                 if abs(event.position().x() - lw) <= self._LABEL_RESIZE_ZONE:
                     self._set_view_hover_cursor(Qt.CursorShape.SizeHorCursor)
+                elif _over is not None:
+                    self._set_view_hover_cursor(self._measure_part_cursor(_over[1]))
                 elif _near_cursor:
                     self._set_view_hover_cursor(Qt.CursorShape.SplitHCursor)
                 elif _near_mark:
@@ -3124,6 +3279,8 @@ class TimelineView(QGraphicsView):
             else:
                 if abs(event.position().y() - lw) <= self._LABEL_RESIZE_ZONE:
                     self._set_view_hover_cursor(Qt.CursorShape.SizeVerCursor)
+                elif _over is not None:
+                    self._set_view_hover_cursor(self._measure_part_cursor(_over[1]))
                 elif _near_cursor:
                     self._set_view_hover_cursor(Qt.CursorShape.SplitVCursor)
                 elif _near_mark:
@@ -3155,6 +3312,10 @@ class TimelineView(QGraphicsView):
             self._mid_band_item.setZValue(50)
             event.accept()
             return
+
+        if self._dragging_cursor_idx >= 0 or self._dragging_mark_idx >= 0:
+            # The dragged line shows the time; the pointer's own would stay behind.
+            self._scene.clear_hover_line()
 
         if self._dragging_cursor_idx >= 0:
             scene_pt = self.mapToScene(event.position().toPoint())
@@ -3205,7 +3366,10 @@ class TimelineView(QGraphicsView):
             if not in_label:
                 self._scene.clear_hover()
 
-        # Update mouse-hover ghost line (only when not dragging)
+        self._show_pointer_line(event)
+
+    def _show_pointer_line(self, event) -> None:
+        """Draw the ghost line at the pointer (only when not dragging)."""
         if (self._scene._trace is not None
                 and self._mid_press_ns is None
                 and self._dragging_cursor_idx < 0
@@ -3253,21 +3417,38 @@ class TimelineView(QGraphicsView):
 
     def mouseReleaseEvent(self, event) -> None:
         # Dispatch in order (first match returns early):
-        #   0. Ctrl+drag measure-ruler release -> hide the ruler overlay
+        #   0. Ctrl+drag measure-ruler release -> keep the measurement;
+        #      kept measurement: end of its drag (a mere click goes on to 4.)
         #   1. Middle-button release  -> zoom to dragged range
         #   2. Label-column resize end
         #   3. Cursor drag end
         #   4. Left-click (delta <= threshold) inside timeline  -> place cursor
         #   5. Right-click inside timeline -> remove cursor / clear all
 
-        # Ctrl+drag measure-ruler release: hide the ruler overlay
+        # Ctrl+drag measure-ruler release: keep it, unless it was only a click
         if self._measure_press_ns is not None:
-            self._measure_press_ns = None
+            start_ns, self._measure_press_ns = self._measure_press_ns, None
             self._scene.clear_measure_ruler()
+            scene_pt = self.mapToScene(event.position().toPoint())
+            coord = scene_pt.x() if self._scene._horizontal else scene_pt.y()
+            end_ns = self._scene.scene_to_ns(coord)
+            if (end_ns != start_ns
+                    and abs(coord - self._scene.ns_to_scene_coord(start_ns)) >= 4):
+                self.measurement_requested.emit(start_ns, end_ns, self._measure_row)
             self.setDragMode(QGraphicsView.ScrollHandDrag)
             self._set_view_hover_cursor(None)
             event.accept()
             return
+
+        if self._held_measurement is not None and event.button() == Qt.MouseButton.LeftButton:
+            self._held_measurement = None
+            if self._measurement_drags:
+                self._measurement_drags = False
+                self.setDragMode(QGraphicsView.ScrollHandDrag)
+                self._set_view_hover_cursor(None)
+                self.measurement_moved.emit()
+                event.accept()
+                return
 
         # Middle-button release: zoom to selected range
         if event.button() == Qt.MouseButton.MiddleButton and self._mid_press_ns is not None:
@@ -3310,6 +3491,7 @@ class TimelineView(QGraphicsView):
             self.setDragMode(QGraphicsView.ScrollHandDrag)
             self._set_view_hover_cursor(None)
             self.cursors_changed.emit(self._scene.cursor_times())
+            self._show_pointer_line(event)
             event.accept()
             return
 
@@ -3322,6 +3504,7 @@ class TimelineView(QGraphicsView):
             self.setDragMode(QGraphicsView.ScrollHandDrag)
             self._set_view_hover_cursor(None)
             self.mark_moved.emit(kind, mark_id, new_ns)
+            self._show_pointer_line(event)
             event.accept()
             return
 
@@ -3439,7 +3622,8 @@ class TimelineView(QGraphicsView):
         _has_cursors = bool(self._scene.cursor_times())
         _has_bm = getattr(self, '_has_bookmarks', False)
         _has_an = getattr(self, '_has_annotations', False)
-        _has_marks = _has_cursors or _has_bm or _has_an
+        _has_ms = getattr(self, '_has_measurements', False)
+        _has_marks = _has_cursors or _has_bm or _has_an or _has_ms
         act_marks = menu.addAction(
             _svg_icon(_IC_CLEAR, _icon_color),
             "Clear all marks",
@@ -3447,9 +3631,9 @@ class TimelineView(QGraphicsView):
         )
         act_marks.setEnabled(_has_marks)
         act_marks.setToolTip(
-            "Clear all cursors, bookmarks, and annotations"
+            "Clear all cursors, bookmarks, annotations, and measurements"
             if _has_marks else
-            "No cursors, bookmarks, or annotations to clear")
+            "No cursors, bookmarks, annotations, or measurements to clear")
         menu.addSeparator()
 
         # --- Segment-specific actions (shown when right-clicking on a segment) ---
@@ -3533,7 +3717,7 @@ class TimelineView(QGraphicsView):
                 f"Add Annotation here  ({_format_time(ns, self._scene._trace.time_scale, decimals=self._scene._time_decimals)})",
                 lambda: self.annotation_requested.emit(ns)
             )
-            if _has_bm or _has_an:
+            if _has_bm or _has_an or _has_ms:
                 menu.addSeparator()
                 if _has_bm:
                     menu.addAction(
@@ -3546,6 +3730,12 @@ class TimelineView(QGraphicsView):
                         _svg_icon(_IC_CLEAR, _icon_color),
                         "Clear all annotations",
                         lambda: self.clear_annotations_requested.emit()
+                    )
+                if _has_ms:
+                    menu.addAction(
+                        _svg_icon(_IC_CLEAR, _icon_color),
+                        "Clear all measurements",
+                        lambda: self.clear_measurements_requested.emit()
                     )
         try:
             menu.exec(event.globalPos())
@@ -3756,15 +3946,15 @@ class TimelineView(QGraphicsView):
     # ------------------------------------------------------------------
 
     def _build_nav_bg(self, W: int, H: int, sc, tr, v_total: float) -> 'QPixmap':
-        """Render the static background of the nav popup (rows + STI + border).
+        """Render the static background of the nav popup (rows + STI).
 
-        Does NOT include the orange viewport indicator - that is painted on a
+        Does NOT include the viewport indicator - that is painted on a
         copy of this pixmap in ``_paint_nav_pixmap`` so the expensive row
         painting only happens when the trace/mode/STI state actually changes.
         """
         is_dark_ui = getattr(sc, '_is_dark_ui', True)
-        nav_bg = QColor(30, 30, 30, 230) if is_dark_ui else QColor(245, 245, 245, 235)
-        nav_border = QColor(70, 70, 70) if is_dark_ui else QColor(170, 170, 170)
+        nav_bg = QColor(ui_theme_tokens(is_dark_ui)["surface"])
+        nav_bg.setAlpha(240)
 
         pix = QPixmap(W, H)
         pix.fill(nav_bg)
@@ -3828,13 +4018,7 @@ class TimelineView(QGraphicsView):
                 sti_row_data.append({'evs': ch_evs, 'color': ch_color, 'is_expanded': is_exp, 'channel': ch})
 
         if not row_data and not sti_row_data:
-            # Border only
-            try:
-                p.setPen(QPen(nav_border, 1))
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                p.drawRect(0, 0, W - 1, H - 1)
-            finally:
-                p.end()
+            p.end()
             return pix
 
         # Compute actual STI height in main-view pixels (matching scene layout) so
@@ -3895,8 +4079,7 @@ class TimelineView(QGraphicsView):
                     finite_values = [v for v in fvals if v is not None]
                     v_min, v_max = _tag_axis_bounds(finite_values, preferences)
                     # Use the same waveform colours as _BatchStiWaveformItem.
-                    _wf_line_col = QColor("#5BC8FF")
-                    _wf_dot_col  = QColor("#80DFFF")
+                    _wf_line_col = _wf_dot_col = QColor(ui_theme_tokens(is_dark_ui)["accent_ui"])
                     if math.isfinite(v_min) and v_min != v_max:
                         v_rng = _tag_transform(v_max, preferences) - _tag_transform(v_min, preferences)
                         pts: list = []
@@ -3935,13 +4118,7 @@ class TimelineView(QGraphicsView):
                         p.setBrush(QBrush(_sti_color(ev.note)))
                         p.drawEllipse(QPointF(x1, y + rh / 2), 2.0, 2.0)
 
-        # Static border
-        try:
-            p.setPen(QPen(nav_border, 1))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRect(0, 0, W - 1, H - 1)
-        finally:
-            p.end()
+        p.end()
         return pix
 
     def _paint_nav_pixmap(self) -> QPixmap:
@@ -3950,7 +4127,7 @@ class TimelineView(QGraphicsView):
         The static background (all rows + border) is cached and only rebuilt
         when the trace, view-mode, STI visibility or expansion state changes.
         On every scroll the function just copies the cache and draws the
-        orange rectangle, making per-scroll cost O(1) instead of O(segments).
+        indicator, making per-scroll cost O(1) instead of O(segments).
         """
         W, H = _NavigatorPopup.W, _NavigatorPopup.H
         sc   = self._scene
@@ -3979,15 +4156,17 @@ class TimelineView(QGraphicsView):
         if tr is None:
             return pix
 
-        # ---- Overlay: viewport indicator (orange rectangle) ---------------
+        # ---- Overlay: viewport indicator ---------------
         m = self._nav_popup_metrics()
         vx1, vy1, vw, vh = m['vx1'], m['vy1'], m['vw'], m['vh']
 
         p = QPainter(pix)
         p.setRenderHint(QPainter.Antialiasing, False)
         try:
-            p.setPen(QPen(QColor(255, 140, 0), 1.5))
-            p.setBrush(QBrush(QColor(255, 140, 0, 35)))
+            line = QColor(ui_theme_tokens(getattr(sc, '_is_dark_ui', True))["accent_ui"])
+            p.setPen(QPen(line, 1))
+            line.setAlpha(46)
+            p.setBrush(QBrush(line))
             p.drawRect(QRectF(vx1, vy1, vw, vh))
         finally:
             p.end()
@@ -4170,6 +4349,7 @@ class TimelineView(QGraphicsView):
                 self._reposition_frozen()
             if dy != 0:
                 self._reposition_frozen_top()
+            self._scene._draw_measurements()
             return
         super().scrollContentsBy(dx, dy)
         # Frozen label column only depends on scene X, so skip work on pure
@@ -4180,6 +4360,8 @@ class TimelineView(QGraphicsView):
         # horizontal (time-axis) scroll.
         if dy != 0:
             self._reposition_frozen_top()
+        # Their badges stay on the visible part of the line.
+        self._scene._draw_measurements()
         # Trigger a debounced rebuild on any scroll so that:
         #   * Time-axis scroll (dx in horizontal view / dy in vertical view)
         #     refreshes _vp_ns_lo/hi and repopulates segments that were outside

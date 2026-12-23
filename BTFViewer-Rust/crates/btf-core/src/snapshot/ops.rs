@@ -3,7 +3,7 @@
 //! dialog slot, in the format `tools/snapshot_dump.py` records.
 
 use super::model::{parse_color, Tool};
-use super::{Editor, Eyedrop, Key, Press, Prop};
+use super::{Editor, Key, Press, Prop};
 use serde_json::Value;
 
 pub fn key_of(name: &str) -> Key {
@@ -92,12 +92,13 @@ pub fn run_op(ed: &mut Editor, r: &mut Run, op: &Value) {
             ed.set_shape_prop(p);
         }
         "insp_text" => ed.inspector_text(&s("s")),
-        "insp_font" => ed.inspector_font(op["v"].as_i64().unwrap()),
+        "font" => ed.set_font_size(op["v"].as_i64().unwrap()),
+        "badge" => ed.set_badge_size(op["v"].as_i64().unwrap()),
         "width" => ed.set_default_width(op["v"].as_i64().unwrap()),
         "dash" => ed.set_dashed(b("v")),
-        "preset" => ed.pick_preset_color(&s("hex")),
+        "set_color" => ed.set_color(parse_color(&s("hex")).unwrap()),
         "default_color" => ed.apply_default_color(parse_color(&s("hex")).unwrap()),
-        "eyedrop" => ed.arm_eyedrop(if s("target") == "default" { Eyedrop::Default } else { Eyedrop::Shape }),
+        "eyedrop" => ed.set_eyedrop(b("v")),
         "z" => ed.z_selected(&s("d")),
         "dup" => ed.duplicate_selected(),
         "delete" => ed.delete_selected(),

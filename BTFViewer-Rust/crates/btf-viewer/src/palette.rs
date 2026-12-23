@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use crate::app::{BtfApp, RightTab};
 use crate::compare_dialog::qt_text;
 use crate::notebook_dialog::{adv, placeholder_color, qt_fm_row, qt_scroll_bars, qt_scroll_style, reg};
-use crate::theme::{Tokens, hex};
+use crate::theme::Tokens;
 
 /// What must be open before an action can run.
 #[derive(Clone, Copy, PartialEq)]
@@ -49,12 +49,13 @@ const ACTIONS: &[Action] = &[
     action("notebook", "Investigation Notebook", "", &["investigation", "bookmarks", "evidence chain", "case notes"], Needs::Trace),
     action("statistics", "Statistics", "", &["stats", "metrics"], Needs::Trace),
     action("find", "Find", "Ctrl+F", &["search", "locate"], Needs::Trace),
-    action("marks", "Marks", "Ctrl+B", &["bookmarks", "annotations", "notes"], Needs::Trace),
+    action("marks", "Marks", "Ctrl+B", &["bookmarks", "annotations", "notes", "measurements"], Needs::Trace),
     action("ai", "AI Assistant", "", &["assistant", "chat", "llm"], Needs::Trace),
     action("compare", "Trace Compare", "", &["diff", "regression"], Needs::TwoTraces),
     action("heatmap", "Migration & Corridor Inspector", "", &["migration", "corridor", "heatmap"], Needs::Trace),
     action("focus", "Focus Mode", "", &["zen", "distraction-free", "fullscreen", "hide panels"], Needs::Trace),
     action("settings", "Settings", "Ctrl+,", &["preferences", "options", "config"], Needs::Nothing),
+    action("theme-editor", "Theme Editor", "", &["colors", "colours", "dark", "light", "kde", "plasma", "breeze"], Needs::Nothing),
     action("limit-scope", "Limit to C1–Cn", "", &["scope", "c1", "c2"], Needs::Cursors),
     action("fit", "Fit Trace", "Ctrl+0", &["zoom", "reset", "overview", "fit trace"], Needs::Trace),
     action("preset-triage", "Statistics preset: Triage", "", &["workspace", "health"], Needs::Trace),
@@ -249,6 +250,7 @@ impl BtfApp {
             "heatmap" => self.open_inspector("heatmap"),
             "focus" => self.toggle_focus(),
             "settings" => self.open_settings(),
+            "theme-editor" => self.open_theme_editor(),
             "limit-scope" => self.limit_to_cursors = true,
             "fit" => {
                 if let Some(d) = self.doc_mut() {
@@ -290,7 +292,9 @@ impl Palette {
             (self.rows, self.current, self.follow, self.tip) = (app.palette_rows(&self.query), 0, true, None);
         }
         let hint = Rect::from_min_max(pos2(r.left(), r.bottom() - 15.0), r.max);
-        qt_text(ui, ui.painter(), hint.left(), hint, Align::Min, "Ctrl/Cmd+K · Enter to run · Esc to close", reg(base), tk.fg_dim);
+        let shortcut = ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(Modifiers::COMMAND, Key::K));
+        let keys = format!("{shortcut} · Enter to run · Esc to close");
+        qt_text(ui, ui.painter(), hint.left(), hint, Align::Min, &keys, reg(base), tk.fg_dim);
         let list = Rect::from_min_max(pos2(r.left(), r.top() + 42.0), pos2(r.right(), hint.top() - 7.0));
         let (clicked, at) = self.list(ui, list, tk, base);
         if let Some(i) = clicked {
@@ -341,11 +345,10 @@ impl Palette {
             )
             .changed();
         if has_clear {
-            let (c, a) = (clear.center(), 2.75);
-            ui.painter().circle_filled(c, 7.0, hex(0x4D4D4D));
-            for d in [vec2(a, a), vec2(a, -a)] {
-                ui.painter().line_segment([c - d, c + d], Stroke::new(2.0, Color32::WHITE));
+            if crate::win::pointer(ui).is_some_and(|q| clear.expand(4.0).contains(q)) {
+                ui.painter().rect_filled(clear.expand(4.0), crate::theme::R_SM, tk.hover);
             }
+            crate::win::cross(ui.painter(), clear.center(), 3.6, tk.fg_dim);
             if ui.interact(clear, window_id().with("clear"), Sense::click()).on_hover_cursor(egui::CursorIcon::Default).clicked() {
                 self.query.clear();
                 changed = true;
@@ -359,6 +362,10 @@ impl Palette {
     fn list(&mut self, ui: &mut Ui, r: Rect, tk: &Tokens, base: f32) -> (Option<usize>, Option<Pos2>) {
         const H: f32 = 30.0;
         let (mut clicked, mut at) = (None, None);
+        if self.rows.is_empty() {
+            let line = Rect::from_min_size(r.min, vec2(r.width(), 2.0 * H));
+            qt_text(ui, ui.painter(), line.center().x, line, Align::Center, "Nothing found", reg(base), tk.fg_dim);
+        }
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
         qt_scroll_style(&mut child, tk);
         let out = egui::ScrollArea::vertical().id_salt(window_id()).auto_shrink([false, false]).show(&mut child, |ui| {
@@ -373,15 +380,16 @@ impl Palette {
                     }
                 }
                 let fill = match (current, resp.hovered()) {
-                    (true, _) => hex(if tk.dark { 0x2A3A4D } else { 0xE8ECF3 }),
-                    (_, true) => tk.list_hover,
+                    (true, _) => tk.selected,
+                    (_, true) => tk.hover,
                     _ => Color32::TRANSPARENT,
                 };
-                ui.painter().rect_filled(row.shrink2(vec2(0.0, 1.0)), 6.0, fill);
+                ui.painter().rect_filled(row.shrink2(vec2(0.0, 1.0)), crate::theme::R_SM, fill);
                 let inner = row.shrink2(vec2(10.0, 4.0));
-                let c = if e.blocked.is_some() { tk.fg_dim } else { tk.fg };
+                let (ink, dim) = if current { (tk.on_selected, crate::theme::mix(tk.selected, tk.on_selected, 0.75)) } else { (tk.fg, tk.fg_dim) };
+                let c = if e.blocked.is_some() { dim } else { ink };
                 qt_text(ui, ui.painter(), inner.left(), inner, Align::Min, &e.label, reg(base), c);
-                qt_text(ui, ui.painter(), inner.right() - adv(ui, e.shortcut, &reg(base)).ceil(), inner, Align::Min, e.shortcut, reg(base), tk.fg_dim);
+                qt_text(ui, ui.painter(), inner.right() - adv(ui, e.shortcut, &reg(base)).ceil(), inner, Align::Min, e.shortcut, reg(base), dim);
                 if resp.clicked() {
                     clicked = Some(i);
                 }
@@ -410,7 +418,9 @@ mod tests {
         for case in v["cases"].as_array().unwrap() {
             let recent: Vec<String> = serde_json::from_value(case[1].clone()).unwrap();
             let used: HashMap<String, i64> = serde_json::from_value(case[2].clone()).unwrap();
-            let rows = rank(case[0].as_str().unwrap(), &recent, &used, &|n| matches!(n, Needs::TwoTraces | Needs::Cursors));
+            let mut rows = rank(case[0].as_str().unwrap(), &recent, &used, &|n| matches!(n, Needs::TwoTraces | Needs::Cursors));
+            // Python has no theme editor.
+            rows.retain(|e| e.id != "theme-editor");
             let ids: Vec<&str> = rows.iter().map(|e| e.id.as_str()).collect();
             assert_eq!(ids, case[3].as_str().unwrap().split_whitespace().collect::<Vec<_>>(), "{case}");
             for e in &rows {

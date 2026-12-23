@@ -130,7 +130,8 @@ class ColorblindSettingLabelTests(unittest.TestCase):
 
     def test_desktop_label_and_tooltip(self) -> None:
         stats_py = (BTF_ROOT / "btf_viewer_pkg/stats.py").read_text(encoding="utf-8")
-        self.assertIn('_switch("Colorblind-safe palette (Okabe-Ito)")', stats_py)
+        self.assertIn('"Colorblind-safe palette (Okabe-Ito)",', stats_py)
+        self.assertIn("Status always shows as text or symbols as well.", stats_py)
         self.assertNotIn("Colorblind-safe colors (Okabe-Ito palette)", stats_py)
 
     def test_web_label_and_tooltip(self) -> None:

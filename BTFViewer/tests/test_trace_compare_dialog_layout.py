@@ -98,7 +98,8 @@ class TraceCompareColumnFitTest(unittest.TestCase):
             app.processEvents()
             t = dlg._summary_table
             widths = [t.columnWidth(i) for i in range(t.columnCount())]
-            vp_w = dlg._pages.widget(0).viewport().width()
+            vp_w = t.viewport().width()
+            self.assertGreater(vp_w, dlg._pages.widget(0).viewport().width() - 20)
             # All columns together span the viewport (flush right edge) and none
             # is starved so another can absorb the slack.
             self.assertAlmostEqual(sum(widths), vp_w, delta=6)

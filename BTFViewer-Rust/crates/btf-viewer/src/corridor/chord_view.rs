@@ -7,7 +7,7 @@
 //! (forced above 16 cores): source rows × destination columns. Two 22 px
 //! toggle buttons sit in the top-right corner.
 
-use crate::theme::{core_color, hex, with_alpha, Tokens};
+use crate::theme::{core_color, with_alpha, Tokens, R_MD};
 use btf_core::corridor::chord::{self, ChordLayout};
 use egui::epaint::{Mesh, TextShape};
 use egui::{
@@ -60,7 +60,7 @@ const MATRIX_CORE_LIMIT: usize = 16;
 const GRAD_SOURCE_STOP: f64 = 0.7;
 /// Quadratic control-point pull toward the centre.
 const PULL: f64 = 0.18;
-const BTN: f32 = 22.0;
+const BTN: f32 = 28.0;
 /// Curve samples per ribbon edge (paint + hit outline).
 const RIBBON_STEPS: usize = 24;
 
@@ -84,59 +84,6 @@ enum Dir {
     All,
     Egress,
     Ingress,
-}
-
-/// `_ci_chrome_colors` subset used by the toggle buttons.
-struct Chrome {
-    btn_bg: Color32,
-    text: Color32,
-    border: Color32,
-    accent: Color32,
-}
-
-fn chrome(dark: bool) -> Chrome {
-    if dark {
-        Chrome {
-            btn_bg: hex(0x2D2D2D),
-            text: hex(0xD4D4D4),
-            border: hex(0x555555),
-            accent: hex(0x2a6fb2),
-        }
-    } else {
-        Chrome {
-            btn_bg: hex(0xF0F0F0),
-            text: hex(0x1E1E1E),
-            border: hex(0xAAAAAA),
-            accent: hex(0x0066CC),
-        }
-    }
-}
-
-/// `QCommonStyle::generatedIconPixmap(QIcon::Disabled)` applied to a flat
-/// icon colour over window background `bg` (what Qt shows for the disabled
-/// circle button: #BCBCBC dark, #707070 light).
-fn qt_disabled_icon(c: Color32, bg: Color32) -> Color32 {
-    let (r, g, b) = (bg.r() as i32, bg.g() as i32, bg.b() as i32);
-    let mut intensity = (77 * r + 150 * g + 28 * b) / 255;
-    let factor = 191;
-    if (r - factor > g && r - factor > b)
-        || (g - factor > r && g - factor > b)
-        || (b - factor > r && b - factor > g)
-    {
-        intensity = (intensity + 91).min(255);
-    } else if intensity <= 128 {
-        intensity -= 51;
-    }
-    let gray = (c.r() as i32 * 11 + c.g() as i32 * 16 + c.b() as i32 * 5) / 32;
-    let ci = (gray / 3 + (130 - intensity / 3)).clamp(0, 255);
-    let map = |ch: i32| {
-        (if ci < 128 {
-            (ch * (ci << 1)) >> 8
-        } else {
-            (ch + ((ci - 128) << 1)).min(255)
-        }) as u8
-    };
-    Color32::from_rgb(map(r), map(g), map(b))
 }
 
 fn alpha(c: Color32, a: f64) -> Color32 {
@@ -809,7 +756,6 @@ impl ChordView {
             }
         }
 
-        let c = chrome(tk.dark);
         for (r, checked, enabled, name, icon) in [
             (
                 circle_r,
@@ -828,18 +774,14 @@ impl ChordView {
         ] {
             painter.rect(
                 r,
-                6.0,
-                c.btn_bg,
-                Stroke::new(1.0, if checked { c.accent } else { c.border }),
+                R_MD,
+                if checked { tk.selected } else { tk.mid },
+                Stroke::new(1.0, if enabled { tk.control_border } else { tk.sep }),
                 StrokeKind::Inside,
             );
-            let fg = if enabled {
-                c.text
-            } else {
-                qt_disabled_icon(c.text, tk.win_bg)
-            };
+            let fg = if !enabled { tk.tb_disabled } else if checked { tk.on_selected } else { tk.icon_tint };
             crate::icons::ic(name, icon, fg, 14.0)
-                .paint_at(ui, Rect::from_center_size(r.center(), Vec2::splat(14.0)));
+                .paint_at(ui, Rect::from_center_size(r.center(), Vec2::splat(15.0)));
         }
         events
     }
@@ -847,15 +789,7 @@ impl ChordView {
     // ------------------------------------------------------------ painting
 
     fn label_color(tk: &Tokens) -> Color32 {
-        // palette WindowText (theme `text`) at alpha 160.
-        with_alpha(
-            if tk.dark {
-                hex(0xD4D4D4)
-            } else {
-                hex(0x1E1E1E)
-            },
-            160,
-        )
+        tk.fg_dim
     }
 
     fn paint_matrix(&self, painter: &Painter, o: Pos2, tk: &Tokens, colorblind: bool) {
@@ -868,7 +802,7 @@ impl ChordView {
             self.max_count as f64
         };
         let label_color = Self::label_color(tk);
-        let font = FontId::new(9.0, FontFamily::Monospace);
+        let font = FontId::new(11.0, FontFamily::Monospace);
         let extra = self.label_extra();
         let step = chord::label_step(n, 14.0, n as f64 * cell);
         let at = |x: f64, y: f64| Pos2::new(o.x + x as f32, o.y + y as f32);
@@ -898,7 +832,7 @@ impl ChordView {
             let off = egui::emath::Rot2::from_angle(ang) * Vec2::new(0.0, base);
             painter.add(TextShape::new(origin - off, g, label_color).with_angle(ang));
         }
-        let empty = alpha(hex(0x444444), 0.15);
+        let empty = with_alpha(tk.fg, 16);
         let (w, h) = self.size;
         for (i, core) in cores.iter().enumerate() {
             if MATRIX_PAD_T + i as f64 * cell > h {
@@ -978,8 +912,9 @@ impl ChordView {
         }
 
         let label_color = Self::label_color(tk);
-        let normal_font = FontId::new(10.0, FontFamily::Monospace);
-        let bold_font = crate::fonts::mono_bold(11.0);
+        let size = (12.0 * crate::fonts::px(ui) / crate::app::UI_FONT_PX).round().clamp(11.0, 15.0);
+        let normal_font = FontId::new(size, FontFamily::Monospace);
+        let bold_font = crate::fonts::mono_bold(size - 1.0);
         let extra = self.label_extra();
         let circ = 2.0 * PI * r.max(1.0);
         let step = chord::label_step(n, 16.0, circ);
@@ -1202,18 +1137,6 @@ mod tests {
         assert_eq!(v.view_mode(), "circle");
         v.set_view_mode("matrix");
         assert_eq!(v.view_mode(), "matrix");
-    }
-
-    #[test]
-    fn disabled_icon_matches_qt() {
-        assert_eq!(
-            qt_disabled_icon(hex(0xD4D4D4), hex(0x1E1E1E)),
-            hex(0xBCBCBC)
-        );
-        assert_eq!(
-            qt_disabled_icon(hex(0x1E1E1E), hex(0xF5F5F5)),
-            hex(0x707070)
-        );
     }
 
     #[test]

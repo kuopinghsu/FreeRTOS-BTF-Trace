@@ -182,7 +182,7 @@ class ReportExpandTest(unittest.TestCase):
             self.assertIsNotNone(btn)
             self.assertEqual(btn.accessibleName(), btn.toolTip())
             self.assertIn(f'aria-label="{btn.accessibleName()}"', app_vue)
-            self.assertEqual(btn.iconSize().width(), 18)
+            self.assertEqual(btn.iconSize().width(), 19)
         act = win._activity_rail
         for key in ("heatmap", "analysis", "notebook", "compare", "snapshot",
                     "help", "settings"):
@@ -191,10 +191,11 @@ class ReportExpandTest(unittest.TestCase):
             self.assertTrue(btn.accessibleName())
             self.assertIn(f'aria-label="{html.escape(btn.accessibleName(), quote=False)}"',
                           app_vue)
-            self.assertEqual(btn.iconSize().width(), 18)
+            self.assertEqual(btn.iconSize().width(), 19)
 
     def test_controls_render_near_28px_with_focus_token(self) -> None:
         from PySide6.QtWidgets import QLineEdit, QPushButton
+        from btf_viewer_pkg.config import UI_RADIUS_MD
         from btf_viewer_pkg.ui_theme import ui_theme_tokens
         win = self._make_win()
         find = win._find_input
@@ -212,7 +213,7 @@ class ReportExpandTest(unittest.TestCase):
         focus = str(ui_theme_tokens(bool(win._is_dark))["focus"])
         self.assertIn(f"QLineEdit:focus", qss)
         self.assertIn(focus, qss)
-        self.assertIn("border-radius:6px", qss)
+        self.assertIn(f"border-radius:{UI_RADIUS_MD}px", qss)
 
     def test_theme_switch_refreshes_token_driven_chrome(self) -> None:
         from btf_viewer_pkg.ui_theme import ui_theme_tokens
@@ -222,9 +223,8 @@ class ReportExpandTest(unittest.TestCase):
             self._app.processEvents()
             qss = win.styleSheet() or self._app.styleSheet()
             ui = ui_theme_tokens(is_dark)
-            for name in ("marks_empty_hint", "muted_mono", "stats_empty_hint",
-                         "find_mode_help"):
-                self.assertIn(f"QLabel#{name} {{ color:{ui['fg_dim']};", qss, name)
+            for name in ("marks_empty_hint", "stats_empty_hint", "find_mode_help"):
+                self.assertRegex(qss, rf"QLabel#{name}\b[^{{}}]*{{ color:{ui['fg_dim']};", name)
             self.assertIn(f"border:1px solid {ui['control_border']}", qss)
             self.assertIn(str(ui["focus"]), qss)
 

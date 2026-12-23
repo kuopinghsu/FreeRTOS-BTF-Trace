@@ -746,7 +746,7 @@ export function aiViewerTools() {
         description:
           'Clear timeline clutter before focusing a new issue. '
           + 'all = annotations + cursors (default). everything also '
-          + 'clears bookmarks.',
+          + 'clears bookmarks and measurements.',
         parameters: {
           type: 'object',
           properties: {

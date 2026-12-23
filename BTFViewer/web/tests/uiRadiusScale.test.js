@@ -4,8 +4,8 @@ import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, it } from 'node:test'
 
-// One corner-radius scale (App.vue --app-r-*, lockstep with desktop
-// config.py UI_RADIUS_*). Guards keep ad-hoc px radii from creeping back.
+// One corner-radius scale (App.vue --app-r-*). Guards keep ad-hoc px radii from
+// creeping back. The desktop apps have a scale of their own, which they share.
 const SRC = join(dirname(fileURLToPath(import.meta.url)), '../src')
 const SCALE = { xs: 3, sm: 4, md: 6, lg: 9, xl: 14, pill: 999 }
 
@@ -18,12 +18,10 @@ function vueFiles(dir) {
 }
 
 describe('UI radius scale', () => {
-  it('defines the scale in App.vue and matches desktop config.py', () => {
+  it('defines the scale in App.vue', () => {
     const app = readFileSync(join(SRC, 'App.vue'), 'utf8')
-    const cfg = readFileSync(join(SRC, '../../btf_viewer_pkg/config.py'), 'utf8')
     for (const [name, px] of Object.entries(SCALE)) {
       assert.match(app, new RegExp(`--app-r-${name}:\\s*${px}px;`), `--app-r-${name}`)
-      assert.match(cfg, new RegExp(`^UI_RADIUS_${name.toUpperCase()} = ${px}$`, 'm'), `UI_RADIUS_${name.toUpperCase()}`)
     }
   })
 

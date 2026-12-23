@@ -203,7 +203,7 @@ def run_pure(kind, a):
                 open_folds=as_set(a["open_folds"]), closed_folds=as_set(a["closed_folds"]))
     if kind == "tool_cards":
         return A._tool_cards_html(
-            copy.deepcopy(a["tools"]), a["batch_id"], light=a["light"], page=a["light"], open_folds=as_set(a["open_folds"]))
+            copy.deepcopy(a["tools"]), a["batch_id"], light=True, page=True)
     if kind == "conv_html":
         with font(a["font"]), no_raster():
             return A.format_ai_conversation_html_body(entries_in(a["entries"]), a["lang"])

@@ -98,10 +98,8 @@ class PanelTabChromeTest(unittest.TestCase):
         )
         self.assertEqual(rail.width(), rail.RAIL_W)
         # Header title tracks the current panel.
-        self.assertEqual(
-            win._rp_page_header.text(),
-            win._panel_tabs.tabText(win._panel_tabs.currentIndex()),
-        )
+        name = win._panel_tabs.tabText(win._panel_tabs.currentIndex())
+        self.assertEqual(win._rp_page_header.text(), "AI Assistant" if name == "AI" else name)
         # The active rail button matches the active panel.
         checked = [i for i, b in enumerate(rail._buttons) if b.isChecked()]
         self.assertEqual(checked, [win._panel_tabs.currentIndex()])
@@ -128,10 +126,8 @@ class PanelTabChromeTest(unittest.TestCase):
         self.assertTrue(rail._buttons[_PANEL_TAB_LEGEND].isHidden())
         self.assertFalse(rail._buttons[_PANEL_TAB_MARKS].isHidden())
         self.assertTrue(win._panel_tabs.isTabVisible(win._panel_tabs.currentIndex()))
-        self.assertEqual(
-            win._rp_page_header.text(),
-            win._panel_tabs.tabText(win._panel_tabs.currentIndex()),
-        )
+        name = win._panel_tabs.tabText(win._panel_tabs.currentIndex())
+        self.assertEqual(win._rp_page_header.text(), "AI Assistant" if name == "AI" else name)
 
 
 if __name__ == "__main__":

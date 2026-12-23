@@ -327,7 +327,7 @@ def trace_tool_results(trace, findings, lo, hi):
     add("assess_evidence_sufficiency", lambda: T.assess_evidence_sufficiency_tool(findings, tools_run=["investigate"]))
     add("cluster_findings", lambda: T.cluster_findings_tool(findings))
     add("generate_fingerprint", lambda: T.generate_fingerprint_tool(findings))
-    add("find_similar_investigations", lambda: T.find_similar_investigations_tool(findings, history=[]))
+    add("find_similar_investigations", lambda: T.find_similar_investigations_tool(findings))
     add("build_causal_chain", lambda: T.build_causal_chain_tool(findings))
     add("generate_experiment_plan", lambda: T.generate_experiment_plan_tool(findings, task=task))
     add("record_experiment_outcome", lambda: T.record_experiment_outcome_tool(

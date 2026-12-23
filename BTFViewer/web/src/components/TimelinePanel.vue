@@ -111,8 +111,8 @@
             class="ctx-item"
             :class="{ disabled: !hasMarks }"
             :title="hasMarks
-              ? 'Clear all cursors, bookmarks, and annotations'
-              : 'No cursors, bookmarks, or annotations to clear'"
+              ? 'Clear all cursors, bookmarks, annotations, and measurements'
+              : 'No cursors, bookmarks, annotations, or measurements to clear'"
             @click="onCtxClearAllMarks"
           >
             Clear all marks
@@ -228,7 +228,7 @@
             </svg>
             Add Annotation here{{ ctxTimeLabel ? `  (${ctxTimeLabel})` : '' }}
           </div>
-          <template v-if="hasBookmarks || hasAnnotations">
+          <template v-if="hasBookmarks || hasAnnotations || hasMeasurements">
             <div
               class="ctx-sep"
               role="separator"
@@ -246,6 +246,13 @@
               @click="onCtxClearAnnotations"
             >
               Clear all annotations
+            </div>
+            <div
+              v-if="hasMeasurements"
+              class="ctx-item"
+              @click="onCtxClearMeasurements"
+            >
+              Clear all measurements
             </div>
           </template>
           <div
@@ -341,7 +348,12 @@ import LabelColumn from './LabelColumn.vue'
 import ColumnHeaderRow from './ColumnHeaderRow.vue'
 import StiTooltip  from './StiTooltip.vue'
 import SegmentTooltip from './SegmentTooltip.vue'
-import { render as renderTimeline, renderVertical, buildRowLayout, buildColumnLayout, drawHoverLine, drawHoverLineVertical, drawRangeSelect, drawRangeSelectVertical, drawMeasureRuler, drawMeasureRulerVertical, drawCursors, drawCursorsVertical, drawMarksHorizontal, drawMarksVertical, drawFindHits, drawFindHitsVertical, drawFindingHits, drawFindingHitsVertical, RULER_H, isStiTagChannel, RULER_W, COL_W, HEADER_H, formatTime, rowBandHeight, visibleRowIndexRange, taskPassesRowFilter, filteredCoreViewTasks, coreViewTaskFilterActive } from '../renderer/TimelineRenderer.js'
+import { render as renderTimeline, renderVertical, buildRowLayout, buildColumnLayout, drawHoverLine, drawHoverLineVertical, drawRangeSelect, drawRangeSelectVertical, drawCursors, drawCursorsVertical, drawMarksHorizontal, drawMarksVertical, drawFindHits, drawFindHitsVertical, drawFindingHits, drawFindingHitsVertical, RULER_H, isStiTagChannel, RULER_W, COL_W, HEADER_H, formatTime, rowBandHeight, visibleRowIndexRange, taskPassesRowFilter, filteredCoreViewTasks, coreViewTaskFilterActive } from '../renderer/TimelineRenderer.js'
+import {
+  MEASUREMENT_FONT, drawMeasurements, layoutMeasurements, measureRowAt, measureRowCenter,
+  measurementAt, movedMeasureRow,
+} from '../renderer/measurements.js'
+import { markKind } from '../utils/marks.js'
 import { getTimelineLayout, setTimelineLayout } from '../utils/timelineLayout.js'
 import { buildZoomPresetOptions, matchZoomPresetValue, oneToOneTpp } from '../utils/zoomPresets.js'
 import { renderToSvg } from '../renderer/SvgExporter.js'
@@ -390,7 +402,8 @@ const emit = defineEmits([
   'viewportChange', 'cursorsChange', 'hoverTimeChange', 'highlightChange', 'highlightClick',
   'segmentClick', 'clearSelection', 'addBookmark', 'addAnnotation', 'markMove', 'copyScreenshot',
   'beforeCursorChange', 'beforeMarkChange', 'labelWidthChange', 'explainRegion', 'askAiEvent',
-  'clearBookmarks', 'clearAnnotations', 'clearAllMarks', 'addRegionToInvestigation',
+  'clearBookmarks', 'clearAnnotations', 'clearMeasurements', 'clearAllMarks',
+  'addMeasurement', 'addRegionToInvestigation',
   'tagRepresentationChange',
 ])
 
@@ -559,7 +572,7 @@ const segmentTooltipLines = computed(() => {
 })
 const hoverTime   = ref(null)
 const rangeSelect = ref(null)  // { t0, t1 } while middle-dragging a zoom region
-const measureRuler = ref(null) // { t0, t1, anchorPx } while Ctrl-dragging the measure tool
+const measureRuler = ref(null) // { ns, end, row } while Ctrl-dragging a measurement
 
 // Right-click context menu
 const contextMenu = reactive({ visible: false, x: 0, y: 0, ns: 0, shiftKey: false, segment: null })
@@ -574,11 +587,14 @@ const ctxSegmentTaskName = computed(() => {
 const hasPlacedCursors = computed(() => props.cursors.some(c => c != null))
 const hasTwoCursors = computed(() => props.cursors.filter(c => c != null).length >= 2)
 const hasBookmarks = computed(() =>
-  (props.options.marks || []).some(m => m && m.type !== 'annotation'))
+  (props.options.marks || []).some(m => m && markKind(m) === 'bookmark'))
 const hasAnnotations = computed(() =>
   (props.options.marks || []).some(m => m && m.type === 'annotation'))
+const measurements = computed(() =>
+  (props.options.marks || []).filter(m => m && m.type === 'measurement'))
+const hasMeasurements = computed(() => measurements.value.length > 0)
 const hasMarks = computed(() =>
-  hasPlacedCursors.value || hasBookmarks.value || hasAnnotations.value)
+  hasPlacedCursors.value || hasBookmarks.value || hasAnnotations.value || hasMeasurements.value)
 const ctxTimeLabel = computed(() => {
   if (!props.trace || contextMenu.ns == null) return ''
   return formatTime(contextMenu.ns, props.trace.timeScale, props.timeDecimals)
@@ -881,6 +897,7 @@ function paintHoverOverlay() {
   const { timeStart, timeEnd, canvasW, canvasH } = viewport
   const marks   = props.options.marks || []
   const darkMode = props.options.darkMode
+  keptShapes = paintMeasurements(ctx, measurements.value)
 
   if (orientation.value === 'v') {
     const hh = vertCanvasHeaderH
@@ -892,8 +909,6 @@ function paintHoverOverlay() {
     drawFindingHitsVertical(ctx, props.findingHits, props.trace, timeStart, pxPerNs, canvasW, canvasH, hh, darkMode)
     if (rangeSelect.value)
       drawRangeSelectVertical(ctx, rangeSelect.value.t0, rangeSelect.value.t1, timeStart, pxPerNs, canvasW, canvasH, hh, darkMode)
-    if (measureRuler.value)
-      drawMeasureRulerVertical(ctx, measureRuler.value.t0, measureRuler.value.t1, measureRuler.value.anchorPx, props.trace, timeStart, pxPerNs, canvasW, canvasH, hh, darkMode, props.timeDecimals)
     if (hoverTime.value !== null)
       drawHoverLineVertical(ctx, hoverTime.value, props.trace, timeStart, pxPerNs, canvasW, canvasH, hh, darkMode, props.timeDecimals)
   } else {
@@ -904,11 +919,51 @@ function paintHoverOverlay() {
     drawFindingHits(ctx, props.findingHits, props.trace, timeStart, pxPerNs, canvasW, canvasH, darkMode)
     if (rangeSelect.value)
       drawRangeSelect(ctx, rangeSelect.value.t0, rangeSelect.value.t1, timeStart, pxPerNs, canvasW, canvasH, darkMode)
-    if (measureRuler.value)
-      drawMeasureRuler(ctx, measureRuler.value.t0, measureRuler.value.t1, measureRuler.value.anchorPx, props.trace, timeStart, pxPerNs, canvasW, canvasH, darkMode, props.timeDecimals)
     if (hoverTime.value !== null)
       drawHoverLine(ctx, hoverTime.value, props.trace, timeStart, pxPerNs, canvasW, canvasH, darkMode, props.timeDecimals)
   }
+  if (measureRuler.value) paintMeasurements(ctx, [measureRuler.value])
+}
+
+/** Rows of the current layout, and the canvas position of their coordinate 0. */
+function measureRows() {
+  return orientation.value === 'v'
+    ? { rows: cachedColumnLayout.value?.cols || [], rowOffset: -(viewport.scrollX || 0) }
+    : { rows: cachedRowLayout.value?.rows || [], rowOffset: RULER_H - viewport.scrollY }
+}
+
+/** The kept measurements as they were painted last. */
+let keptShapes = []
+
+function paintMeasurements(ctx, items) {
+  if (!items.length) return []
+  const vertical = orientation.value === 'v'
+  const { timeStart, timeEnd, canvasW, canvasH } = viewport
+  const top = vertical ? vertCanvasHeaderH : RULER_H
+  const viewLo = vertical ? top : 0
+  const viewHi = vertical ? canvasH : canvasW
+  ctx.font = MEASUREMENT_FONT
+  const shapes = layoutMeasurements(items, {
+    vertical,
+    ...measureRows(),
+    trace: props.trace,
+    timeStart,
+    // The body height already leaves out the header (as in paintHoverOverlay).
+    pxPerNs: (vertical ? canvasH : canvasW) / (timeEnd - timeStart),
+    timeOffset: viewLo,
+    viewLo,
+    viewHi,
+    orthLo: vertical ? RULER_W : RULER_H,
+    decimals: props.timeDecimals,
+    textWidth: text => ctx.measureText(text).width,
+  })
+  const left = vertical ? RULER_W : 0
+  drawMeasurements(ctx, shapes, {
+    vertical,
+    clip: [left, top, canvasW - left, canvasH - top],
+    selectedId: props.options.selectedMarkId ?? null,
+  })
+  return shapes
 }
 
 // ---- ResizeObserver -------------------------------------------------------
@@ -986,8 +1041,20 @@ function setupHandler() {
     onCursorsChange(cursors) {
       emit('cursorsChange', cursors)
     },
-    onMarkMove({ id, ns }) {
-      emit('markMove', { id, ns })
+    onMarkMove(moved) {
+      emit('markMove', moved)
+    },
+    measurementAt(x, y) {
+      const vertical = orientation.value === 'v'
+      // The ruler and the column headers cover it.
+      if (vertical ? x < RULER_W || y < vertCanvasHeaderH : y < RULER_H) return null
+      return measurementAt(keptShapes, x, y, vertical)
+    },
+    movedMeasureRow(row, from, to) {
+      const { rows, rowOffset } = measureRows()
+      const vertical = orientation.value === 'v'
+      const orth = p => (vertical ? p.x : p.y) - rowOffset
+      return movedMeasureRow(row, rows, props.trace, vertical, orth(from), orth(to))
     },
     onStiHover(ev) {
       stiHover.value = ev
@@ -1077,16 +1144,27 @@ function setupHandler() {
     },
     onMeasureChange({ t0, t1, anchorPx }) {
       contextMenu.visible = false
-      measureRuler.value = { t0, t1, anchorPx }
+      let row = measureRuler.value?.row
+      if (row == null) {
+        const { rows, rowOffset } = measureRows()
+        row = measureRowAt(rows, anchorPx - rowOffset, orientation.value === 'v')
+      }
+      measureRuler.value = { ...measureSpan(t0, t1), row }
       markInteracting(true)
       paintHoverOverlay()
     },
-    onMeasureEnd() {
+    onMeasureEnd(kept) {
+      const row = measureRuler.value?.row ?? ''
       measureRuler.value = null
+      if (kept) emit('addMeasurement', { ...measureSpan(kept.t0, kept.t1), row })
       paintHoverOverlay()
     },
   })
   _handler.setCursors(props.cursors)
+}
+
+function measureSpan(t0, t1) {
+  return { ns: Math.round(Math.min(t0, t1)), end: Math.round(Math.max(t0, t1)) }
 }
 
 // ---- Context menu actions -------------------------------------------------
@@ -1137,6 +1215,11 @@ function onCtxClearBookmarks() {
 function onCtxClearAnnotations() {
   contextMenu.visible = false
   emit('clearAnnotations')
+}
+
+function onCtxClearMeasurements() {
+  contextMenu.visible = false
+  emit('clearMeasurements')
 }
 
 function onCtxClearAllMarks() {
@@ -1209,7 +1292,9 @@ function captureAsSvg() {
     tagRepresentations: props.options.tagRepresentations || {},
     cursors:     props.cursors || [],
     highlightInterval: props.options.highlightInterval ?? null,
-    marks:    (props.options.marks || []).map(m => [
+    measurements: measurements.value,
+    timeDecimals: props.timeDecimals,
+    marks:    (props.options.marks || []).filter(m => m.type !== 'measurement').map(m => [
       m.ns,
       m.label || '',
       m.type === 'annotation' ? '#FF8C00' : '#FFD700',
@@ -1520,6 +1605,27 @@ function jumpToNs(ns) {
   viewport.timeStart = ns - span / 2
   viewport.timeEnd   = ns + span / 2
   emitViewportChange()
+  scheduleRender()
+}
+
+/** Bring a kept measurement into view, zooming out if it does not fit. */
+function showMeasurement(m) {
+  if (!props.trace) return
+  if (m.end - m.ns > (viewport.timeEnd - viewport.timeStart) * 0.9) {
+    zoomToTimeRange(m.ns, m.end, 0.1)
+  } else {
+    jumpToNs((m.ns + m.end) / 2)
+  }
+  const vertical = orientation.value === 'v'
+  const { rows, rowOffset } = measureRows()
+  const center = measureRowCenter(m.row, rows, props.trace, vertical)
+  if (center == null) return
+  const at = center + rowOffset
+  const size = vertical ? viewport.canvasW : viewport.canvasH
+  if (at > (vertical ? RULER_W : RULER_H) && at < size - 10) return
+  if (vertical) viewport.scrollX = Math.max(0, center - size / 2)
+  else viewport.scrollY = Math.max(0, center + RULER_H - size / 2)
+  clampScrollToContent()
   scheduleRender()
 }
 
@@ -2032,7 +2138,7 @@ function getViewport() { return { ...viewport } }
 
 defineExpose({
   fitToTrace, applyViewport, applyTraceViewport, ensureTraceViewport, beginLoadSettle, scheduleRender,
-  zoomCenter, expandAll, collapseAll, expandCoresForMergeKeys, jumpToNs, moveView, zoomToTimeRange, zoomToCursorRange, zoom1to1,
+  zoomCenter, expandAll, collapseAll, expandCoresForMergeKeys, jumpToNs, showMeasurement, moveView, zoomToTimeRange, zoomToCursorRange, zoom1to1,
   zoomToPercent, getZoomPresetSnapshot,
   jumpToTraceStart, jumpToTraceEnd, jumpSegmentBoundary, scrollTimeAxis, scrollRowAxis,
   placeCursorAtCenter, placeCursorAtTime, removeNearestCursorAt, clearAllCursorsViaHandler,

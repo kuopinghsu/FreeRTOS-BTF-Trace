@@ -11,7 +11,7 @@ pub mod chord_view;
 use crate::compare_dialog::{elide_f, qt_text};
 use crate::fonts::px;
 use crate::notebook_dialog::{adv, bld, edit_row, label_h, line_edit_text, paint_wrapped, placeholder_color, qt_scroll_in, reg, semi, text_at, wrap_galley};
-use crate::theme::{hex, Tokens};
+use crate::theme::{mix, readable_on, row_h, text_on, with_alpha, Tokens, R_LG, R_MD, R_SM};
 use btf_core::corridor::{
     self as cor, AnalysisScope, Corridor, CorridorGroup, CorridorTask, InspectorModel,
 };
@@ -37,13 +37,11 @@ const SPLIT_RATIO: [f32; 3] = [1.0, 2.0, 1.0];
 const SPLIT_PANE_MIN: f32 = 160.0;
 const TREE_COL_MIN: f32 = 40.0;
 const TREE_NAME_W: f32 = 140.0;
-const TREE_NUM_W: f32 = 56.0;
-/// `_CI_FIELD_H`: the fields of the toolbar.
-const FIELD_H: f32 = 22.0;
-/// The buttons: `_CI_FIELD_H` and a border.
-const BTN_H: f32 = 24.0;
+const TREE_NUM_W: f32 = 64.0;
+/// The least width of the field for a task.
+const TASK_W: f32 = 140.0;
 /// `_CorridorTimelineCanvas` geometry.
-const ROW_H: f32 = 22.0;
+const ROW_H: f32 = 24.0;
 const LABEL_W: f32 = 78.0;
 const HEAD_H: f32 = 28.0;
 const FOOT_H: f32 = 16.0;
@@ -260,51 +258,28 @@ fn format_int_csv(v: &[f32]) -> String {
         .join(",")
 }
 
-/// `_ci_chrome_colors`.
+/// The colours of its controls.
 struct Chrome {
+    tk: Tokens,
     btn_bg: Color32,
     combo_bg: Color32,
     text: Color32,
     border: Color32,
     hover: Color32,
-    accent: Color32,
-    accent_hover: Color32,
     dim: Color32,
-    panel: Color32,
 }
 
 fn chrome(dark: bool) -> Chrome {
-    if dark {
-        Chrome {
-            btn_bg: hex(0x2D2D2D),
-            combo_bg: hex(0x2D2D2D),
-            text: hex(0xD4D4D4),
-            border: hex(0x555555),
-            hover: Color32::from_rgba_unmultiplied(91, 155, 213, 56),
-            accent: hex(0x2A6FB2),
-            accent_hover: hex(0x1A5A9A),
-            dim: hex(0x858585),
-            panel: hex(0x252526),
-        }
-    } else {
-        Chrome {
-            btn_bg: hex(0xF0F0F0),
-            combo_bg: hex(0xFFFFFF),
-            text: hex(0x1E1E1E),
-            border: hex(0xAAAAAA),
-            hover: hex(0xE0E8F0),
-            accent: hex(0x0066CC),
-            accent_hover: hex(0x1472B5),
-            dim: hex(0x666666),
-            panel: hex(0xF5F5F5),
-        }
+    let tk = crate::theme::tokens(dark);
+    Chrome {
+        tk,
+        btn_bg: tk.mid,
+        combo_bg: tk.mid,
+        text: tk.fg,
+        border: tk.control_border,
+        hover: tk.hover,
+        dim: tk.fg_dim,
     }
-}
-
-/// `_hex_mix(fg, bg, t)`.
-fn hex_mix(fg: Color32, bg: Color32, t: f32) -> Color32 {
-    let m = |a: u8, b: u8| (b as f32 + (a as f32 - b as f32) * t) as i32 as u8;
-    Color32::from_rgb(m(fg.r(), bg.r()), m(fg.g(), bg.g()), m(fg.b(), bg.b()))
 }
 
 impl Inspector {
@@ -830,20 +805,22 @@ impl Inspector {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         // What the layout keeps free: around it, between its rows, below the
         // label and between the buttons. A picture has another style.
-        let (margin, gap, below, between) = if self.still { (11.0, 6.0, 6.0, 6.0) } else { (20.0, 10.0, 8.0, 14.0) };
+        let (margin, gap, below, between) = if self.still { (11.0, 6.0, 6.0, 6.0) } else { (16.0, 10.0, 6.0, 8.0) };
         let area = ui.max_rect().shrink(margin);
         let mut y = self.overview_ui(ui, area, tk, &ch, ev) + gap;
-        self.toolbar_ui(ui, Rect::from_min_size(Pos2::new(area.left(), y), Vec2::new(area.width(), FIELD_H + 4.0)), inp, tk, &ch);
-        y += FIELD_H + 4.0 + gap;
+        self.toolbar_ui(ui, Rect::from_min_size(Pos2::new(area.left(), y), Vec2::new(area.width(), field_h(ui) + 4.0)), inp, tk, &ch);
+        y += field_h(ui) + 4.0 + gap;
         // `margin-top: 2px`
         let banner = Pos2::new(area.left(), y + 2.0);
         y += 2.0 + scope_banner_at(ui, tk, banner, area.width(), self.scope.scoped, if self.scope.label.is_empty() { "Full Trace" } else { &self.scope.label }, &self.scope.detail) + below;
-        self.filter_bar_ui(ui, Rect::from_min_size(Pos2::new(area.left(), y + 4.0), Vec2::new(area.width(), BTN_H)), inp, tk, &ch, ev);
-        y += 4.0 + BTN_H + gap;
-        let foot = Rect::from_min_max(Pos2::new(area.left(), area.bottom() - 32.0), area.max);
+        y += 4.0 + self.filter_bar_ui(ui, area.with_min_y(y + 4.0), inp, tk, &ch, ev) + gap;
+        let foot = Rect::from_min_max(Pos2::new(area.left(), area.bottom() - field_h(ui).max(32.0)), area.max);
         let ws = Rect::from_min_max(Pos2::new(area.left(), y), Pos2::new(area.right(), foot.top() - 4.0 - gap));
         if self.display.iter().any(|c| c.count > 0) {
-            self.workspace_ui(ui, ws, inp, tk, &ch, colorblind, ev);
+            // A low window has no room for all of it.
+            let mut part = ui.new_child(egui::UiBuilder::new().max_rect(ws).id_salt("ci_workspace"));
+            part.set_clip_rect(ws.expand(2.0).intersect(ui.clip_rect()));
+            self.workspace_ui(&mut part, ws, inp, tk, &ch, colorblind, ev);
         } else {
             qt_text(ui, ui.painter(), ws.center().x, ws, egui::Align::Center, &self.empty_text, reg(px(ui)), dim_text(tk));
         }
@@ -855,32 +832,39 @@ impl Inspector {
         let f = semi(ui_px(ui, 12.0));
         let label = "Investigate with AI";
         let at = Rect::from_min_size(r.min, Vec2::new(adv(ui, label, &f).ceil() + 34.0, r.height()));
-        let resp = ui.interact(at, ui.scope_id().with("ci_ai"), Sense::click());
-        let fill = if resp.hovered() { ch.accent_hover } else { ch.accent };
-        ui.painter().rect(at.shrink(0.5), 5.5, fill, Stroke::new(1.0, ch.accent), StrokeKind::Middle);
-        qt_text(ui, ui.painter(), at.center().x, at, egui::Align::Center, label, f, Color32::WHITE);
+        let id = ui.scope_id().with("ci_ai");
+        let resp = crate::notebook_dialog::qprimary_at(ui, &ch.tk, f.size, at, label, true, id);
         let on = crate::ai_panel::ai_enabled();
         let tip = if on { "Open the AI Assistant with structured migration context" } else { "Enable AI Assistant in Settings → AI" };
         if resp.on_hover_text(tip).clicked() {
             ev.push(InspectorEvent::AskAi("path".into()));
         }
-        let row = r.shrink2(Vec2::new(0.0, (r.height() - BTN_H) / 2.0));
+        let row = r.shrink2(Vec2::new(0.0, (r.height() - field_h(ui)) / 2.0));
         let mut x = at.right() + gap;
-        for (action, label) in [
-            ("path", "Investigate this path"),
-            ("burst", "Explain this migration burst"),
-            ("pingpong", "Verify possible ping-pong"),
-            ("compare", "Compare with another trace"),
-        ] {
+        let all = [
+            ("path", "Investigate this path", "This path"),
+            ("burst", "Explain this migration burst", "This burst"),
+            ("pingpong", "Verify possible ping-pong", "Ping-pong"),
+            ("compare", "Compare with another trace", "Other trace"),
+        ];
+        // A narrow window has room for the short names only.
+        let need = all.iter().map(|a| button_w(ui, a.1) + gap).sum::<f32>() + button_w(ui, "Close");
+        let short = x + need > r.right();
+        for (action, long, brief) in all {
             let b = row.with_min_x(x);
-            let resp = button(ui, ch, b.min, label, true, false);
+            let mut resp = button(ui, ch, b.min, if short { brief } else { long }, true, false);
+            if short {
+                resp = resp.on_hover_text(long);
+            }
             x = resp.rect.right() + gap;
             if resp.clicked() {
                 ev.push(InspectorEvent::AskAi(action.into()));
             }
         }
         let w = button_w(ui, "Close");
-        button(ui, ch, Pos2::new((r.right() - w).max(x), row.top()), "Close", true, false).clicked()
+        let close = button(ui, ch, Pos2::new((r.right() - w).max(x), row.top()), "Close", true, false);
+        crate::win::mark(ui.ctx(), "ci/close", close.rect);
+        close.clicked()
     }
 
     /// Draws the summary at the top of `area`; where it ends.
@@ -902,14 +886,14 @@ impl Inspector {
             ("Main concern", or(&ov.main_concern, "None")),
         ];
         // The button for a load balance that is not known yet makes its row higher.
-        let rows = [if ov.evaluated { line } else { line.max(BTN_H) }, line];
-        let r = Rect::from_min_size(area.min, Vec2::new(area.width(), 24.0 + line + rows[0] + rows[1]));
-        ui.painter().rect_stroke(r.shrink(0.5), 5.5, Stroke::new(1.0, ch.border), StrokeKind::Middle);
-        let inner = r.shrink(8.0);
+        let rows = [if ov.evaluated { line } else { line.max(field_h(ui)) }, line];
+        let r = Rect::from_min_size(area.min, Vec2::new(area.width(), 34.0 + line + rows[0] + rows[1]));
+        ui.painter().rect(r, R_LG, tk.win_base, Stroke::new(1.0, tk.sep), StrokeKind::Inside);
+        let inner = r.shrink2(Vec2::new(14.0, 12.0));
         text_at(ui, Rect::from_min_size(inner.min, Vec2::new(inner.width(), line)), &ov.headline, semi(size), tk.fg);
         // QGridLayout: three columns of the same width, 16 px apart.
         let w = (inner.width() - 32.0) / 3.0;
-        let mut y = inner.top() + line + 4.0;
+        let mut y = inner.top() + line + 6.0;
         for (row, h) in rows.into_iter().enumerate() {
             for col in 0..3 {
                 let (k, v) = &cells[row * 3 + col];
@@ -918,7 +902,7 @@ impl Inspector {
                 if *k == "Load balance" && !ov.evaluated {
                     let label = "Open load-balance details";
                     let b = cell.right() - button_w(ui, label);
-                    if button(ui, ch, Pos2::new(b, y + (h - BTN_H) / 2.0), label, true, false).clicked() {
+                    if button(ui, ch, Pos2::new(b, y + (h - field_h(ui)) / 2.0), label, true, false).clicked() {
                         ev.push(InspectorEvent::OpenLoadBalance);
                     }
                     cell.max.x = b - 6.0;
@@ -938,13 +922,13 @@ impl Inspector {
         let t = inp.trace;
         let size = ui_px(ui, 12.0);
         let f = reg(size);
-        // As in its scroll area: what does not fit is cut off.
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).id_salt("ci_toolbar"));
         let ui = &mut child;
         ui.set_clip_rect(r.intersect(ui.clip_rect()));
         let mut x = r.left();
+        let h = field_h(ui);
         let mut next = |w: f32| {
-            let at = Rect::from_min_size(Pos2::new(x, r.top() + 2.0), Vec2::new(w, FIELD_H));
+            let at = Rect::from_min_size(Pos2::new(x, r.top() + 2.0), Vec2::new(w, h));
             x += w + 8.0;
             at
         };
@@ -953,8 +937,28 @@ impl Inspector {
         };
         let label_w = |ui: &egui::Ui, s: &str| adv(ui, s, &f).ceil() + 6.0;
 
-        let w = label_w(ui, "Inspector Scope");
-        label(ui, next(w), "Inspector Scope");
+        let labels = ["Task filter", "Inspector Scope", "Show", "Direction"].map(|s| label_w(ui, s) + 8.0);
+        // In a narrow window the labels go that can be done without: the
+        // lists and the field say what they are for.
+        let mut need = labels.iter().sum::<f32>() + TASK_W + 4.0 * 8.0;
+        need += [(&["Follow zoom", "Full Trace", "Viewport", "Cursor C1–Cn"][..], 128.0), (&["Top 25", "All paths"], 108.0), (&["All", "Egress Only", "Ingress Only"], 108.0)]
+            .map(|(l, min)| combo_w(ui, &l.iter().map(|l| (*l, None)).collect::<Vec<Item>>(), min))
+            .iter()
+            .sum::<f32>();
+        if self.show_bounce_btn {
+            need += ["All Migrations", "Handoff suspects only"].map(|l| adv(ui, l, &f).ceil()).into_iter().fold(0.0, f32::max) + 22.0;
+        }
+        let mut named = [true; 4];
+        for (on, w) in named.iter_mut().zip(labels) {
+            if need > r.width() {
+                (*on, need) = (false, need - w);
+            }
+        }
+
+        if named[1] {
+            let w = label_w(ui, "Inspector Scope");
+            label(ui, next(w), "Inspector Scope");
+        }
         let scopes = [("auto", "Follow zoom"), ("full", "Full Trace"), ("viewport", "Viewport"), ("cursor", "Cursor C1–Cn")];
         let items = scopes.map(|(k, l)| (l, if k == "cursor" && !self.scope.can_cursor { Some(self.scope.cursor_disabled_reason.as_str()) } else { None }));
         let sel = scopes.iter().position(|s| s.0 == self.analysis_mode).unwrap_or(0);
@@ -964,8 +968,10 @@ impl Inspector {
             self.refresh_scope(inp);
         }
 
-        let w = label_w(ui, "Show");
-        label(ui, next(w), "Show");
+        if named[2] {
+            let w = label_w(ui, "Show");
+            label(ui, next(w), "Show");
+        }
         let tops = [(5, "Top 5"), (10, "Top 10"), (25, "Top 25"), (0, "All paths")];
         let items = tops.map(|(_, l)| (l, None));
         let sel = tops.iter().position(|x| x.0 == self.top_n).unwrap_or(3);
@@ -980,15 +986,15 @@ impl Inspector {
             let w = labels.map(|l| adv(ui, l, &f).ceil()).into_iter().fold(0.0, f32::max) + 22.0;
             let at = next(w);
             let resp = ui.interact(at, ui.scope_id().with("ci_bounce"), Sense::click());
-            let amber = hex(0xE8A020);
+            let amber = readable_on(tk.wash(tk.sem_warn), tk.sem_warn, 4.5);
             let (fill, edge) = if self.bounce_only {
-                (Color32::from_rgba_unmultiplied(232, 160, 32, 31), amber)
+                (tk.wash(tk.sem_warn), tk.wash_border(tk.sem_warn))
             } else if resp.hovered() {
-                (ch.hover, ch.accent)
+                (ch.hover, ch.border)
             } else {
                 (ch.combo_bg, ch.border)
             };
-            ui.painter().rect(at.shrink(0.5), 3.5, fill, Stroke::new(1.0, edge), StrokeKind::Middle);
+            ui.painter().rect(at, R_MD, fill, Stroke::new(1.0, edge), StrokeKind::Inside);
             let (font, c) = if self.bounce_only { (semi(size), amber) } else { (f.clone(), ch.text) };
             qt_text(ui, ui.painter(), at.center().x, at, egui::Align::Center, labels[self.bounce_only as usize], font, c);
             if resp.clicked() {
@@ -997,8 +1003,10 @@ impl Inspector {
             }
         }
 
-        let w = label_w(ui, "Direction");
-        label(ui, next(w), "Direction");
+        if named[3] {
+            let w = label_w(ui, "Direction");
+            label(ui, next(w), "Direction");
+        }
         let dirs = [("all", "All"), ("egress", "Egress Only"), ("ingress", "Ingress Only")];
         let items = dirs.map(|(_, l)| (l, None));
         let sel = dirs.iter().position(|x| x.0 == self.direction).unwrap_or(0);
@@ -1008,12 +1016,17 @@ impl Inspector {
             self.refresh_filtered_view(t);
         }
 
-        let w = label_w(ui, "Task filter");
-        label(ui, next(w), "Task filter");
-        let at = next(140.0);
+        if named[0] {
+            let w = label_w(ui, "Task filter");
+            label(ui, next(w), "Task filter");
+        }
+        // The field takes the rest of the row.
+        let mut at = next(TASK_W);
+        at.max.x = r.right().clamp(at.left() + TASK_W, at.left() + 2.0 * TASK_W);
+        crate::win::mark(ui.ctx(), "ci/task", at);
         let id = ui.scope_id().with("ci_task");
-        let edge = if ui.memory(|m| m.has_focus(id)) { tk.accent_ui } else { ch.border };
-        ui.painter().rect(at.shrink(0.5), 3.5, ch.combo_bg, Stroke::new(1.0, edge), StrokeKind::Middle);
+        let typing = ui.memory(|m| m.has_focus(id));
+        crate::notebook_dialog::field_at(ui, tk, at, typing);
         let clear = Rect::from_center_size(Pos2::new(at.right() - 12.0, at.center().y), Vec2::splat(16.0));
         let mut text = at.shrink2(Vec2::new(9.0, 0.0));
         if !self.task_query.is_empty() {
@@ -1023,8 +1036,7 @@ impl Inspector {
         let row = edit_row(ui, text, &f);
         let mut changed = line_edit_text(ui, row, &mut self.task_query, id, &hint, size, ch.text, placeholder_color(tk), false).changed();
         if !self.task_query.is_empty() {
-            crate::panels::clear_mark(ui.painter(), clear.center());
-            if ui.interact(clear, id.with("clear"), Sense::click()).on_hover_text("Clear").clicked() {
+            if crate::win::close_at(ui, tk, clear, id.with("clear")).on_hover_text("Clear").clicked() {
                 self.task_query.clear();
                 changed = true;
             }
@@ -1034,7 +1046,9 @@ impl Inspector {
         }
     }
 
-    fn filter_bar_ui(&mut self, ui: &mut egui::Ui, r: Rect, inp: &InspectorInput, tk: &Tokens, ch: &Chrome, ev: &mut Vec<InspectorEvent>) {
+    /// The filters in use and their buttons, in as many rows as they need; how
+    /// high they are.
+    fn filter_bar_ui(&mut self, ui: &mut egui::Ui, r: Rect, inp: &InspectorInput, tk: &Tokens, ch: &Chrome, ev: &mut Vec<InspectorEvent>) -> f32 {
         let t = inp.trace;
         let f = reg(px(ui));
         let active = self.filter_label();
@@ -1042,21 +1056,35 @@ impl Inspector {
             Some((label, n)) => format!("{n} task(s): {label}"),
             None => "None".into(),
         };
-        let mut x = r.left();
-        for s in [format!("Inspector filters: {active}"), format!("Timeline filter: {timeline}")] {
-            text_at(ui, r.with_min_x(x), &s, f.clone(), tk.fg);
-            x += adv(ui, &s, &f).ceil() + 8.0;
-        }
+        let h = field_h(ui);
+        let said = [format!("Inspector filters: {active}"), format!("Timeline filter: {timeline}")].map(|s| elide_f(ui, &s, f.clone(), r.width()));
         let selected = self.selected.is_some();
         let mut clicked = "";
-        for (label, on) in [
-            ("Filter Inspector", selected),
-            ("Filter Timeline", selected),
-            ("Clear Inspector filters", active != "None"),
-            ("Return timeline to all tasks", self.tl_filter.is_some()),
-        ] {
-            let resp = button(ui, ch, Pos2::new(x, r.top()), label, on, false);
-            x = resp.rect.right() + 8.0;
+        let buttons = [
+            ("Filter Inspector", "Filter Inspector", selected),
+            ("Filter Timeline", "Filter Timeline", selected),
+            ("Clear Inspector filters", "Clear filters", active != "None"),
+            ("Return timeline to all tasks", "All tasks", self.tl_filter.is_some()),
+        ];
+        let place = |short: bool| {
+            let sizes: Vec<Vec2> = said.iter().map(|s| Vec2::new(adv(ui, s, &f).ceil(), h)).chain(buttons.iter().map(|b| Vec2::new(button_w(ui, if short { b.1 } else { b.0 }), h))).collect();
+            crate::ai_panel::flow(r.min, r.width(), 8.0, &sizes)
+        };
+        // The short names where the others need a second row.
+        let (mut at, mut high) = place(false);
+        let short = high > h;
+        if short {
+            (at, high) = place(true);
+        }
+        for (s, at) in said.iter().zip(&at) {
+            text_at(ui, *at, s, f.clone(), tk.fg);
+        }
+        for ((label, brief, on), at) in buttons.into_iter().zip(&at[said.len()..]) {
+            let mut resp = button(ui, ch, at.min, if short { brief } else { label }, on, false);
+            if short && brief != label {
+                resp = resp.on_hover_text(label);
+            }
+            crate::win::mark(ui.ctx(), &format!("ci/{label}"), resp.rect);
             if resp.clicked() {
                 clicked = label;
             }
@@ -1084,6 +1112,7 @@ impl Inspector {
             "Return timeline to all tasks" => ev.push(InspectorEvent::ClearTimelineFilter),
             _ => {}
         }
+        high
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1097,12 +1126,12 @@ impl Inspector {
         colorblind: bool,
         ev: &mut Vec<InspectorEvent>,
     ) {
-        let handle = 6.0;
+        let handle = 11.0;
         let total = (ws.width() - handle * 2.0).max(SPLIT_PANE_MIN * 3.0);
         let mut sizes = scale_split_sizes(self.split, total);
         if self.still {
             // The columns, the frame, a scroll bar and a margin.
-            let more = (self.shown_cols().iter().sum::<f32>() + 28.0 - sizes[0]).clamp(0.0, (sizes[1] - SPLIT_PANE_MIN).max(0.0));
+            let more = (self.shown_cols(ui).iter().sum::<f32>() + 28.0 - sizes[0]).clamp(0.0, (sizes[1] - SPLIT_PANE_MIN).max(0.0));
             sizes[0] += more;
             sizes[1] -= more;
         }
@@ -1140,7 +1169,7 @@ impl Inspector {
             }
             let hot = resp.hovered() || resp.dragged();
             if !self.still {
-                ui.painter().rect_filled(hr, 0.0, if hot { tk.accent } else { tk.sep });
+                ui.painter().rect_filled(Rect::from_center_size(hr.center(), Vec2::new(3.0, 36.0)), 1.5, if hot { tk.accent_ui } else { tk.control_border });
             }
         }
         let t = inp.trace.clone();
@@ -1151,9 +1180,11 @@ impl Inspector {
 
     // ---------------------------------------------------------- core tree
 
-    /// The widths of the columns in the table.
-    fn shown_cols(&self) -> &[f32] {
-        &self.tree_cols[..if self.still { 3 } else { TREE_COLS.len() }]
+    /// The widths of the columns in the table: what is kept is for the usual
+    /// text size, numbers in larger text need more.
+    fn shown_cols(&self, ui: &egui::Ui) -> Vec<f32> {
+        let shown = if self.still { 3 } else { TREE_COLS.len() };
+        self.tree_cols[..shown].iter().enumerate().map(|(i, w)| (w * col_scale(ui, i)).round()).collect()
     }
 
     fn tree_rows(&self) -> Vec<TreeRow> {
@@ -1205,19 +1236,12 @@ impl Inspector {
         let size = px(ui);
         let line = label_h(ui, size);
         let (row_h, head_h) = if self.still { (line + 4.0, line + 8.0) } else { (line + 6.0, line + 12.0) };
-        // The native frame: a hairline, and the palette's Base inside.
-        let edge = if tk.dark { [hex(0x0A0A0A), hex(0x0D0D0D)] } else { [hex(0x8E8E8E), hex(0xB6B6B6)] };
         let outer = r;
         let r = r.shrink(1.0);
-        let pa = ui.painter();
-        pa.rect_filled(r, 0.0, tk.win_base);
-        for x in [outer.left() + 0.25, outer.right() - 0.75] {
-            pa.vline(x, outer.top()..=outer.bottom() - 0.5, Stroke::new(0.5, edge[1]));
-        }
-        pa.hline(outer.left()..=outer.right() - 0.5, outer.top() + 0.25, Stroke::new(0.5, edge[0]));
-        pa.hline(outer.left()..=outer.right() - 0.5, outer.bottom() - 0.75, Stroke::new(0.5, edge[1]));
+        ui.painter().rect_filled(outer, R_MD, tk.win_base);
         let rows = self.tree_rows();
-        let content_w: f32 = self.shown_cols().iter().sum();
+        let cols = self.shown_cols(ui);
+        let content_w: f32 = cols.iter().sum();
         let body = Rect::from_min_max(Pos2::new(r.left(), r.top() + head_h), r.max);
         let font = reg(size);
         let mut child = ui.new_child(
@@ -1261,16 +1285,8 @@ impl Inspector {
                     );
                     let sel = self.row_selected(row);
                     let hot = hover_row == Some(ri);
-                    if sel {
-                        // The part before the text has the palette's color below it.
-                        let depth = match row {
-                            TreeRow::Group(_) => 0,
-                            TreeRow::Corridor { depth, .. } | TreeRow::Task { depth, .. } => *depth,
-                        };
-                        p.rect_filled(rr.with_max_x(rr.left() + 12.0 * (depth + 1) as f32), 0.0, tk.accent);
-                        p.rect_filled(rr, 0.0, Color32::from_rgba_unmultiplied(100, 160, 255, if hot { 92 } else { 71 }));
-                    } else if hot {
-                        p.rect_filled(rr, 0.0, Color32::from_rgba_unmultiplied(127, 127, 127, 46));
+                    if sel || hot {
+                        p.rect_filled(rr, 0.0, if sel { tk.selected } else { tk.hover });
                     }
                     let (cells, depth, expandable, expanded): (Vec<String>, usize, bool, bool) =
                         match row {
@@ -1305,21 +1321,21 @@ impl Inspector {
                             }
                         };
                     let mut x = rect.left();
-                    for (ci, (cell, &w)) in cells.iter().zip(self.shown_cols()).enumerate() {
+                    for (ci, (cell, &w)) in cells.iter().zip(&cols).enumerate() {
                         let cr = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, row_h));
                         let clip = p.with_clip_rect(cr.intersect(p.clip_rect()));
                         if ci == 0 {
                             let ind = 12.0 * (depth + 1) as f32;
                             if expandable {
-                                let col = if sel { Color32::WHITE } else { ch.dim };
+                                let col = if sel { tk.on_selected } else { ch.dim };
                                 chevron(&clip, Pos2::new(cr.left() + ind - 6.0, cr.center().y), !expanded, col);
                             }
                             let text = cr.with_min_x(cr.left() + ind + 5.0);
                             let cell = elide_f(ui, cell, font.clone(), (text.width() - 5.0).max(4.0));
-                            qt_text(ui, &clip, text.left(), text, egui::Align::Min, &cell, font.clone(), tk.fg);
+                            qt_text(ui, &clip, text.left(), text, egui::Align::Min, &cell, font.clone(), if sel { tk.on_selected } else { tk.fg });
                         } else {
                             let cell = elide_f(ui, cell, font.clone(), (w - 10.0).max(4.0));
-                            qt_text(ui, &clip, cr.right() - 5.0, cr, egui::Align::Max, &cell, font.clone(), tk.fg);
+                            qt_text(ui, &clip, cr.right() - 5.0, cr, egui::Align::Max, &cell, font.clone(), if sel { tk.on_selected } else { tk.fg });
                         }
                         x += w;
                     }
@@ -1346,11 +1362,12 @@ impl Inspector {
         let hx = out.state.clamped_offset().x;
         let head = Rect::from_min_size(r.min, Vec2::new(r.width(), head_h));
         let hp = ui.painter_at(head);
-        hp.rect_filled(head, 0.0, if tk.dark { hex(0x2D2D2D) } else { hex(0xE0E0E0) });
+        hp.rect_filled(head, egui::CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, tk.view_alt);
+        hp.hline(head.x_range(), head.bottom() - 0.5, Stroke::new(1.0, tk.sep));
         let mut x = r.left() - hx;
-        let sep = Color32::from_rgba_unmultiplied(127, 127, 127, 102);
-        for (ci, (key, label, tip)) in TREE_COLS.iter().enumerate().take(self.shown_cols().len()) {
-            let w = self.tree_cols[ci];
+        let hfont = semi(size);
+        for (ci, (key, label, tip)) in TREE_COLS.iter().enumerate().take(cols.len()) {
+            let w = cols[ci];
             let cr = Rect::from_min_size(Pos2::new(x, r.top()), Vec2::new(w, head_h));
             let vis = cr.intersect(head);
             if vis.is_positive() {
@@ -1367,16 +1384,15 @@ impl Inspector {
                 }
                 resp.on_hover_text(*tip);
                 let sorted = self.sort_by == *key;
-                let label = elide_f(ui, label, font.clone(), (w - if sorted { 22.0 } else { 9.0 }).max(4.0));
-                qt_text(ui, &hp.with_clip_rect(vis), cr.left() + 4.0, cr, egui::Align::Min, &label, font.clone(), tk.fg);
+                let label = elide_f(ui, label, hfont.clone(), (w - if sorted { 24.0 } else { 10.0 }).max(4.0));
+                // It stands over the text of its column.
+                let clip = hp.with_clip_rect(vis);
+                let said = if ci == 0 { qt_text(ui, &clip, cr.left() + 10.0, cr, egui::Align::Min, &label, hfont.clone(), tk.fg_dim) } else { qt_text(ui, &clip, cr.right() - 5.0, cr, egui::Align::Max, &label, hfont.clone(), tk.fg_dim) };
                 if sorted {
-                    let c = Pos2::new(cr.right() - 11.0, cr.center().y);
-                    let v = if self.sort_desc { 2.0 } else { -2.0 };
-                    let pts = vec![c + Vec2::new(-3.75, -v), c + Vec2::new(0.0, v), c + Vec2::new(3.75, -v)];
-                    hp.add(egui::Shape::line(pts, Stroke::new(1.5, tk.fg)));
+                    let x = if ci == 0 { said.right() + 8.0 } else { said.left() - 8.0 };
+                    crate::notebook_dialog::chevron(&hp, Pos2::new(x, cr.center().y), 8.0, if self.sort_desc { 0.0 } else { 0.5 }, tk.accent_ui);
                 }
             }
-            hp.vline(cr.right() - 0.5, head.y_range(), Stroke::new(1.0, sep));
             // column resize grip
             let grip = Rect::from_center_size(
                 Pos2::new(cr.right(), head.center().y),
@@ -1394,7 +1410,7 @@ impl Inspector {
                 if gr.dragged() {
                     if let Some((c, w0, acc)) = self.col_drag {
                         let acc = acc + gr.drag_delta().x;
-                        self.tree_cols[c] = (w0 + acc).clamp(TREE_COL_MIN, 800.0);
+                        self.tree_cols[c] = ((w0 + acc) / col_scale(ui, c)).clamp(TREE_COL_MIN, 800.0);
                         self.col_drag = Some((c, w0, acc));
                         self.layout_dirty = true;
                     }
@@ -1405,6 +1421,7 @@ impl Inspector {
             }
             x += w;
         }
+        ui.painter().rect_stroke(outer, R_MD, Stroke::new(1.0, tk.sep), StrokeKind::Inside);
         if let Some((ri, dbl, on_arrow)) = clicked {
             self.tree_click(&rows[ri], dbl, on_arrow, t, ev);
         }
@@ -1545,7 +1562,13 @@ impl Inspector {
     ) {
         let corridors = self.display.clone();
         let n = corridors.len();
-        let content_h = HEAD_H + n as f32 * ROW_H + FOOT_H;
+        let mono = FontId::monospace((px(ui) * 0.9).round());
+        // Larger where the text needs it.
+        let line = (mono.size * 1.25).round();
+        let (row_h, head_h, foot_h) = (ROW_H.max(line + 9.0), HEAD_H.max(line + 13.0), FOOT_H.max(line + 1.0));
+        let names = corridors.iter().map(|c| c.label.as_str()).chain(["src→dst"]).map(|s| adv(ui, s, &mono).ceil()).fold(0.0, f32::max);
+        let label_w = LABEL_W.max((names + 12.0).min(r.width() * 0.4));
+        let content_h = head_h + n as f32 * row_h + foot_h;
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).id_salt("ci_grid"));
         child.set_clip_rect(r);
         let reveal = if self.reveal_grid {
@@ -1559,7 +1582,9 @@ impl Inspector {
         let bins = self.model.time_bins.max(1);
         let max_bin = self.max_bin() as f32;
         let bg = tk.win_bg;
-        let fg = hex(0x888888);
+        let fg = tk.fg_dim;
+        // The colour of a cell: the more, the stronger.
+        let shade = |c: Color32, k: f32| mix(tk.win_bg, c, k);
         let mut action: Option<(usize, usize, bool)> = None;
         let mut new_hover: Option<(usize, usize)> = None;
         let mut tip: Option<(Pos2, String)> = None;
@@ -1572,20 +1597,20 @@ impl Inspector {
                     .allocate_exact_size(Vec2::new(w, content_h.max(vp.height())), Sense::click());
                 if let Some(ri) = reveal {
                     // `_ensure_corridor_visible`: keep the row between the sticky axis and footer.
-                    let y = HEAD_H + ri as f32 * ROW_H;
-                    let (top, bot) = (vp.top() + HEAD_H, vp.bottom() - FOOT_H);
+                    let y = head_h + ri as f32 * row_h;
+                    let (top, bot) = (vp.top() + head_h, vp.bottom() - foot_h);
                     if y < top {
                         ui.scroll_to_rect(
                             Rect::from_min_size(
-                                Pos2::new(rect.left(), rect.top() + y - HEAD_H),
+                                Pos2::new(rect.left(), rect.top() + y - head_h),
                                 Vec2::new(1.0, 1.0),
                             ),
                             Some(egui::Align::Min),
                         );
-                    } else if y + ROW_H > bot {
+                    } else if y + row_h > bot {
                         ui.scroll_to_rect(
                             Rect::from_min_size(
-                                Pos2::new(rect.left(), rect.top() + y + ROW_H + FOOT_H - 1.0),
+                                Pos2::new(rect.left(), rect.top() + y + row_h + foot_h - 1.0),
                                 Vec2::new(1.0, 1.0),
                             ),
                             Some(egui::Align::Max),
@@ -1596,23 +1621,23 @@ impl Inspector {
                 let o = rect.min; // content origin
                 let vtop = o.y + vp.top();
                 let vbot = o.y + vp.bottom();
-                let plot_w = (w - LABEL_W).max(1.0);
+                let plot_w = (w - label_w).max(1.0);
                 let cell_w = plot_w / bins as f32;
                 p.rect_filled(
                     Rect::from_min_max(Pos2::new(o.x, vtop), Pos2::new(o.x + w, vbot)),
                     0.0,
                     bg,
                 );
-                let plot_top = vtop + HEAD_H;
-                let plot_bot = (vbot - FOOT_H).max(plot_top);
+                let plot_top = vtop + head_h;
+                let plot_bot = (vbot - foot_h).max(plot_top);
                 let pc = p.with_clip_rect(
                     Rect::from_min_max(Pos2::new(o.x, plot_top), Pos2::new(o.x + w, plot_bot))
                         .intersect(ui.clip_rect()),
                 );
                 let hatch_min = cor::HANDOFF_HATCH_PCT / 100.0;
                 for (ri, c) in corridors.iter().enumerate() {
-                    let y = o.y + HEAD_H + ri as f32 * ROW_H;
-                    if y + ROW_H < plot_top || y > plot_bot {
+                    let y = o.y + head_h + ri as f32 * row_h;
+                    if y + row_h < plot_top || y > plot_bot {
                         continue;
                     }
                     let selected = self
@@ -1622,22 +1647,22 @@ impl Inspector {
                         .unwrap_or(false);
                     if selected {
                         pc.rect_filled(
-                            Rect::from_min_size(Pos2::new(o.x, y), Vec2::new(w, ROW_H)),
+                            Rect::from_min_size(Pos2::new(o.x, y), Vec2::new(w, row_h)),
                             0.0,
-                            Color32::from_rgba_unmultiplied(100, 160, 255, 30),
+                            tk.selected,
                         );
                     }
-                    // `_monospace_font(8)` is 11 px on macOS; bold when selected.
-                    let lf = if selected { crate::fonts::mono_bold(11.0) } else { FontId::monospace(11.0) };
-                    let lp = Pos2::new(o.x + LABEL_W - 4.0, y + ROW_H / 2.0);
-                    pc.text(lp, Align2::RIGHT_CENTER, &c.label, lf, fg);
+                    let lf = if selected { crate::fonts::mono_bold(mono.size) } else { mono.clone() };
+                    let lp = Pos2::new(o.x + label_w - 8.0, y + row_h / 2.0);
+                    pc.text(lp, Align2::RIGHT_CENTER, &c.label, lf, if selected { tk.on_selected } else { fg });
+                    let round = if cell_w > 7.0 { 2.0 } else { 0.0 };
                     for b in 0..bins {
                         let v = c.bins.get(b).copied().unwrap_or(0);
                         let bv = c.bounce_bins.get(b).copied().unwrap_or(0);
-                        let x = o.x + LABEL_W + b as f32 * cell_w;
+                        let x = o.x + label_w + b as f32 * cell_w;
                         let cell = Rect::from_min_size(
                             Pos2::new(x + 0.5, y + 2.0),
-                            Vec2::new(cell_w - 1.0, ROW_H - 4.0),
+                            Vec2::new(cell_w - 1.0, row_h - 4.0),
                         );
                         if v > 0 {
                             let inten = (v as f32 / max_bin).min(1.0);
@@ -1645,16 +1670,11 @@ impl Inspector {
                             if ratio >= hatch_min {
                                 pc.rect_filled(
                                     cell,
-                                    0.0,
-                                    Color32::from_rgba_unmultiplied(
-                                        232,
-                                        120,
-                                        32,
-                                        (51.0 + 140.0 * inten) as u8,
-                                    ),
+                                    round,
+                                    shade(tk.sem_warn, 0.25 + 0.6 * inten),
                                 );
                                 let hp = pc.with_clip_rect(cell.intersect(pc.clip_rect()));
-                                let chh = ROW_H - 4.0;
+                                let chh = row_h - 4.0;
                                 let mut s = -chh;
                                 let stroke = Stroke::new(
                                     1.0,
@@ -1678,44 +1698,33 @@ impl Inspector {
                             } else {
                                 pc.rect_filled(
                                     cell,
-                                    0.0,
-                                    Color32::from_rgba_unmultiplied(
-                                        70,
-                                        130,
-                                        220,
-                                        (38.0 + 191.0 * inten) as u8,
-                                    ),
+                                    round,
+                                    shade(tk.accent_ui, 0.2 + 0.75 * inten),
                                 );
                             }
                         } else {
                             pc.rect_filled(
                                 cell,
-                                0.0,
-                                Color32::from_rgba_unmultiplied(127, 127, 127, 15),
+                                round,
+                                with_alpha(tk.fg, 12),
                             );
                         }
                         let outline = Rect::from_min_size(
                             Pos2::new(x + 0.5, y + 1.0),
-                            Vec2::new(cell_w - 1.0, ROW_H - 2.0),
+                            Vec2::new(cell_w - 1.0, row_h - 2.0),
                         );
                         if selected && self.highlight_bin == Some(b) {
                             pc.rect_stroke(
                                 outline,
-                                0.0,
-                                Stroke::new(
-                                    1.0,
-                                    Color32::from_rgba_unmultiplied(255, 220, 80, 220),
-                                ),
+                                round,
+                                Stroke::new(1.5, tk.fg),
                                 StrokeKind::Inside,
                             );
                         } else if self.hover_cell == Some((ri, b)) {
                             pc.rect_stroke(
                                 outline,
-                                0.0,
-                                Stroke::new(
-                                    1.0,
-                                    Color32::from_rgba_unmultiplied(180, 200, 255, 180),
-                                ),
+                                round,
+                                Stroke::new(1.0, tk.fg_dim),
                                 StrokeKind::Inside,
                             );
                         }
@@ -1723,14 +1732,14 @@ impl Inspector {
                 }
                 // sticky time axis
                 p.rect_filled(
-                    Rect::from_min_size(Pos2::new(o.x, vtop), Vec2::new(w, HEAD_H)),
+                    Rect::from_min_size(Pos2::new(o.x, vtop), Vec2::new(w, head_h)),
                     0.0,
                     bg,
                 );
-                let af = FontId::monospace(11.0);
+                let af = mono.clone();
                 p.text(
-                    Pos2::new(o.x + 4.0, vtop + 2.0),
-                    Align2::LEFT_TOP,
+                    Pos2::new(o.x + label_w - 8.0, vtop + 2.0),
+                    Align2::RIGHT_TOP,
                     "src→dst",
                     af.clone(),
                     fg,
@@ -1740,11 +1749,13 @@ impl Inspector {
                 let tw = |s: &str| {
                     ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), af.clone(), fg).size().x)
                 };
-                let slot = tw(&sample) + 10.0;
+                // The first and the last label begin and end with the axis,
+                // the others are centred: these need half as much again.
+                let slot = 1.5 * tw(&sample) + 12.0;
                 let axis_w = (plot_w - 8.0).max(1.0);
-                let n_lab = ((axis_w / slot.max(1.0)) as i64).clamp(2, 7);
+                let n_lab = (1 + (axis_w / slot.max(1.0)) as i64).clamp(2, 7);
                 let pa = p.with_clip_rect(
-                    Rect::from_min_size(Pos2::new(o.x + LABEL_W, vtop), Vec2::new(plot_w, HEAD_H))
+                    Rect::from_min_size(Pos2::new(o.x + label_w, vtop), Vec2::new(plot_w, head_h))
                         .intersect(ui.clip_rect()),
                 );
                 for ti in 0..n_lab {
@@ -1756,7 +1767,7 @@ impl Inspector {
                     let ns = (self.model.t_min as f64
                         + frac * (self.model.t_max - self.model.t_min) as f64)
                         as i64;
-                    let x = o.x + LABEL_W + frac as f32 * axis_w;
+                    let x = o.x + label_w + frac as f32 * axis_w;
                     let label = format_time(ns as f64, &ts, 3);
                     let lw = tw(&label);
                     let lx = if frac < 0.05 {
@@ -1775,22 +1786,22 @@ impl Inspector {
                     );
                 }
                 // footer
-                let foot_y = vbot - FOOT_H;
+                let foot_y = vbot - foot_h;
                 p.rect_filled(
-                    Rect::from_min_size(Pos2::new(o.x, foot_y), Vec2::new(w, FOOT_H)),
+                    Rect::from_min_size(Pos2::new(o.x, foot_y), Vec2::new(w, foot_h)),
                     0.0,
                     bg,
                 );
                 if let Some((_, hb)) = self.hover_cell {
-                    let hx = o.x + LABEL_W + hb as f32 * cell_w;
+                    let hx = o.x + label_w + hb as f32 * cell_w;
                     p.rect_filled(
-                        Rect::from_min_size(Pos2::new(hx, foot_y), Vec2::new(cell_w, FOOT_H)),
+                        Rect::from_min_size(Pos2::new(hx, foot_y), Vec2::new(cell_w, foot_h)),
                         0.0,
-                        Color32::from_rgba_unmultiplied(91, 155, 213, 90),
+                        with_alpha(tk.accent_ui, 90),
                     );
                 }
                 p.text(
-                    Pos2::new(o.x + LABEL_W + plot_w / 2.0, foot_y + FOOT_H / 2.0),
+                    Pos2::new(o.x + label_w + plot_w / 2.0, foot_y + foot_h / 2.0),
                     Align2::CENTER_CENTER,
                     "Time →",
                     af,
@@ -1798,16 +1809,16 @@ impl Inspector {
                 );
                 // hit testing (`_hit`)
                 let hit = |pp: Pos2| -> Option<(usize, usize)> {
-                    if pp.y < vtop + HEAD_H {
+                    if pp.y < vtop + head_h {
                         return None;
                     }
-                    let y = if pp.y > vbot - FOOT_H {
-                        vbot - FOOT_H - 0.01
+                    let y = if pp.y > vbot - foot_h {
+                        vbot - foot_h - 0.01
                     } else {
                         pp.y
                     };
-                    let ri = ((y - o.y - HEAD_H) / ROW_H).floor();
-                    let bi = ((pp.x - o.x - LABEL_W) / cell_w).floor();
+                    let ri = ((y - o.y - head_h) / row_h).floor();
+                    let bi = ((pp.x - o.x - label_w) / cell_w).floor();
                     if ri < 0.0 || ri as usize >= n || bi < 0.0 || bi as usize >= bins {
                         return None;
                     }
@@ -1953,14 +1964,14 @@ impl Inspector {
         t: &BtfTrace,
         ev: &mut Vec<InspectorEvent>,
     ) {
-        let first = button(ui, ch, r.min + Vec2::splat(4.0), "Topology", true, self.pane == Pane::Topology);
-        if first.clicked() {
-            self.pane = Pane::Topology;
+        let size = ui_px(ui, 12.0);
+        let tabs = ["Topology", "Path info"];
+        let bar = Rect::from_min_size(r.min, Vec2::new(crate::form::segmented_w(ui, size, &tabs).min(r.width()), field_h(ui)));
+        let id = ui.scope_id().with("ci_pane");
+        if let Some(i) = crate::form::segmented_at(ui, tk, size, bar, &tabs, usize::from(self.pane == Pane::Info), id) {
+            self.pane = if i == 0 { Pane::Topology } else { Pane::Info };
         }
-        if button(ui, ch, first.rect.right_top() + Vec2::new(4.0, 0.0), "Path info", true, self.pane == Pane::Info).clicked() {
-            self.pane = Pane::Info;
-        }
-        let body = Rect::from_min_max(Pos2::new(r.left(), first.rect.bottom() + 2.0), r.max);
+        let body = Rect::from_min_max(Pos2::new(r.left(), bar.bottom() + 6.0), r.max);
         match self.pane {
             Pane::Topology => {
                 let mut cui =
@@ -2104,7 +2115,7 @@ impl Inspector {
                 ("inspect", "Inspect task", task.is_some(), ""),
                 ("ai", "Ask AI", true, ""),
             ];
-            let sizes = buttons.map(|b| Vec2::new(button_w(ui, b.1), BTN_H));
+            let sizes = buttons.map(|b| Vec2::new(button_w(ui, b.1), field_h(ui)));
             let (at, h) = crate::ai_panel::flow(Pos2::new(x, y), r.width() - 16.0, 6.0, &sizes);
             y += h + 4.0;
             for (at, (id, label, on, tip)) in at.into_iter().zip(buttons) {
@@ -2152,7 +2163,7 @@ impl Inspector {
             buttons.push(("inspect", format!("Inspect {}", t.label), ""));
         }
         buttons.push(("ai", "Ask AI".into(), ""));
-        let sizes: Vec<Vec2> = buttons.iter().map(|b| Vec2::new(button_w(ui, &b.1), BTN_H)).collect();
+        let sizes: Vec<Vec2> = buttons.iter().map(|b| Vec2::new(button_w(ui, &b.1), field_h(ui))).collect();
         let (_, flow_h) = crate::ai_panel::flow(Pos2::ZERO, w, 6.0, &sizes);
         let below_h: f32 = below.iter().map(|g| g.size().y.round() + 4.0).sum::<f32>() + 8.0 + flow_h + 8.0;
         let end = (y + text_h + below_h).max(r.bottom());
@@ -2201,41 +2212,46 @@ fn ui_px(ui: &egui::Ui, n: f32) -> f32 {
     (n * pt / 8.0).round_ties_even()
 }
 
-/// `_dim_css_color`: between the text and the window behind it.
 fn dim_text(tk: &Tokens) -> Color32 {
-    let m = |fg: u8, bg: u8| (bg as f32 * 0.55 + fg as f32 * 0.45) as u8;
-    Color32::from_rgb(m(tk.fg.r(), tk.win_bg.r()), m(tk.fg.g(), tk.win_bg.g()), m(tk.fg.b(), tk.win_bg.b()))
+    tk.fg_dim
+}
+
+/// How much wider column `i` of the table is than at the usual text size.
+fn col_scale(ui: &egui::Ui, i: usize) -> f32 {
+    if i == 0 {
+        return 1.0;
+    }
+    (px(ui) / crate::app::UI_FONT_PX).max(1.0)
+}
+
+/// The height of the fields and buttons.
+fn field_h(ui: &egui::Ui) -> f32 {
+    crate::theme::control_h(px(ui)).max(30.0)
 }
 
 /// The width of a [`button`].
 fn button_w(ui: &egui::Ui, label: &str) -> f32 {
-    adv(ui, label, &reg(ui_px(ui, 12.0))).ceil() + 22.0
+    adv(ui, label, &reg(ui_px(ui, 12.0))).ceil() + 24.0
 }
 
 /// A `_ci_button_qss` button at `at`.
 fn button(ui: &mut egui::Ui, ch: &Chrome, at: Pos2, label: &str, enabled: bool, checked: bool) -> egui::Response {
-    let r = Rect::from_min_size(at, Vec2::new(button_w(ui, label), BTN_H));
+    let r = Rect::from_min_size(at, Vec2::new(button_w(ui, label), field_h(ui)));
     let resp = ui.interact(r, ui.scope_id().with(("ci_btn", label)), if enabled { Sense::click() } else { Sense::hover() });
     let hot = enabled && resp.hovered();
     let down = enabled && resp.is_pointer_button_down_on();
-    let fill = if down {
-        ch.accent
-    } else if hot || checked {
-        ch.hover
-    } else {
-        ch.btn_bg
+    let tk = &ch.tk;
+    let fill = match (enabled, checked) {
+        (false, _) => mix(tk.win_bg, ch.btn_bg, 0.5),
+        (_, true) => tk.selected,
+        _ if down => tk.pressed,
+        _ if hot => ch.hover,
+        _ => ch.btn_bg,
     };
-    let edge = if hot { ch.accent } else { ch.border };
-    ui.painter().rect(r.shrink(0.5), 3.5, fill, Stroke::new(1.0, edge), StrokeKind::Middle);
+    ui.painter().rect(r, R_MD, fill, Stroke::new(1.0, if enabled { ch.border } else { tk.sep }), StrokeKind::Inside);
     let size = ui_px(ui, 12.0);
     let font = if checked { semi(size) } else { reg(size) };
-    let c = if !enabled {
-        hex(0x888888)
-    } else if down {
-        Color32::WHITE
-    } else {
-        ch.text
-    };
+    let c = if !enabled { tk.tb_disabled } else if checked { tk.on_selected } else { ch.text };
     qt_text(ui, &ui.painter_at(r.shrink2(Vec2::new(1.0, 0.0))), r.center().x, r, egui::Align::Center, label, font, c);
     resp
 }
@@ -2260,35 +2276,27 @@ fn combo(ui: &mut egui::Ui, tk: &Tokens, ch: &Chrome, r: Rect, items: &[Item], s
     let f = reg(ui_px(ui, 12.0));
     let resp = ui.interact(r, ui.scope_id().with(("ci_combo", name)), Sense::click());
     let p = ui.painter();
-    let edge = Stroke::new(1.0, ch.border);
-    p.rect(r.shrink(0.5), 3.5, ch.combo_bg, edge, StrokeKind::Middle);
-    p.vline(r.right() - 17.5, r.shrink(1.0).y_range(), edge);
-    chevron(p, Pos2::new(r.right() - 9.0, r.center().y), false, ch.text);
-    let text = Rect::from_min_max(Pos2::new(r.left() + 7.0, r.top()), Pos2::new(r.right() - 18.0, r.bottom()));
+    p.rect(r, R_MD, if resp.hovered() { ch.hover } else { ch.combo_bg }, Stroke::new(1.0, ch.border), StrokeKind::Inside);
+    crate::notebook_dialog::chevron(p, Pos2::new(r.right() - 14.0, r.center().y), 9.0, 0.0, ch.dim);
+    let text = Rect::from_min_max(Pos2::new(r.left() + 11.0, r.top()), Pos2::new(r.right() - 24.0, r.bottom()));
     let clip = p.with_clip_rect(text.intersect(ui.clip_rect()));
     qt_text(ui, &clip, text.left(), text, egui::Align::Min, items.get(sel).map_or("", |i| i.0), f.clone(), ch.text);
 
     let mut picked = None;
-    let frame = egui::Frame::new().fill(if tk.dark { ch.panel } else { ch.combo_bg }).stroke(edge).corner_radius(8).inner_margin(2);
-    egui::Popup::menu(&resp).frame(frame).gap(0.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+    let frame = crate::notebook_dialog::menu_frame(ui.ctx(), tk);
+    egui::Popup::menu(&resp).frame(frame).gap(4.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
-        let w = (items.iter().map(|i| adv(ui, i.0, &f)).fold(0.0, f32::max).ceil() + 12.0).max(r.width() - 6.0);
-        let h = 26.0;
+        let w = (items.iter().map(|i| adv(ui, i.0, &f)).fold(0.0, f32::max).ceil() + 24.0).max(r.width() - 10.0);
+        let h = row_h(f.size) + 2.0;
         let over = ui.rect_contains_pointer(Rect::from_min_size(ui.cursor().min, Vec2::new(w, h * items.len() as f32)));
         for (i, (label, off)) in items.iter().enumerate() {
             let (at, it) = ui.allocate_exact_size(Vec2::new(w, h), if off.is_none() { Sense::click() } else { Sense::hover() });
             let hot = off.is_none() && (it.hovered() || (i == sel && !over));
             if hot {
-                ui.painter().rect_filled(at, 4.0, tk.accent);
+                ui.painter().rect_filled(at, R_SM, if i == sel { tk.selected } else { tk.hover });
             }
-            let c = if off.is_some() {
-                hex(0x888888)
-            } else if hot {
-                Color32::WHITE
-            } else {
-                ch.text
-            };
-            text_at(ui, at.with_min_x(at.left() + 6.0), label, f.clone(), c);
+            let c = if off.is_some() { tk.tb_disabled } else if hot && i == sel { tk.on_selected } else { ch.text };
+            text_at(ui, at.with_min_x(at.left() + 10.0), label, f.clone(), c);
             if it.clicked() {
                 picked = Some(i);
             }
@@ -2316,7 +2324,9 @@ fn rich_galley(ui: &egui::Ui, key: &str, value: &str, size: f32, c: Color32, w: 
 
 /// A one-line label of an overview: `<b>key</b> value`; its text can be selected.
 fn rich_label(ui: &mut egui::Ui, r: Rect, key: &str, value: &str, size: f32, c: Color32) -> egui::Response {
-    let left = r.width() - adv(ui, key, &bld(size)) - adv(ui, " ", &reg(size));
+    let space = adv(ui, " ", &reg(size));
+    let key = &elide_f(ui, key, bld(size), (r.width() - space - adv(ui, "…", &reg(size)) - 1.0).max(1.0));
+    let left = r.width() - adv(ui, key, &bld(size)) - space;
     let g = rich_galley(ui, key, &elide_f(ui, value, reg(size), left), size, c, f32::INFINITY);
     select_label(ui, r.min, g, size, key)
 }
@@ -2329,41 +2339,29 @@ fn select_label(ui: &mut egui::Ui, at: Pos2, g: Arc<egui::Galley>, size: f32, id
     child.add(egui::Label::new(g).selectable(true).extend())
 }
 
-/// `_apply_scope_banner` at `at`; how high it is.
+/// The banner that tells which part of the trace is shown, at `at`; how high it is.
 pub(crate) fn scope_banner_at(ui: &egui::Ui, tk: &Tokens, at: Pos2, w: f32, scoped: bool, badge: &str, detail: &str) -> f32 {
-    let ch = chrome(tk.dark);
-    let (bg, edge, badge_bg, badge_fg, fg) = match (scoped, tk.dark) {
-        (true, true) => (hex(0x4E342E), hex(0xFF9800), hex(0xFF9800), hex(0x1A1200), hex(0xFFE0B2)),
-        (true, false) => (hex(0xFFF3E0), hex(0xF57C00), hex(0xFF9800), hex(0x1A1200), hex(0x5D4037)),
-        _ => (hex_mix(ch.dim, ch.panel, 0.10), ch.dim, ch.border, ch.text, ch.dim),
-    };
-    let size = px(ui);
-    let line_height = Some(label_h(ui, size));
-    let mut job = egui::text::LayoutJob::default();
-    let format = egui::TextFormat { font_id: bld(size), color: badge_fg, background: badge_bg, expand_bg: 0.0, extra_letter_spacing: 0.5, line_height, ..Default::default() };
-    job.append(&format!("\u{a0}{}\u{a0}", badge.to_uppercase()), 0.0, format);
-    job.append(&format!("\u{a0}\u{a0}{detail}"), 0.0, egui::TextFormat { font_id: reg(size), color: fg, line_height, ..Default::default() });
-    let indent = (adv(ui, "x", &reg(size)).round() / 2.0).floor();
-    job.wrap.max_width = w - 28.0 - indent;
-    let g = ui.painter().layout_job(job);
-    let r = Rect::from_min_size(at, Vec2::new(w, g.size().y.round() + 16.0));
+    let (bg, line, badge_bg) = if scoped { (tk.wash(tk.sem_warn), tk.wash_border(tk.sem_warn), tk.sem_warn) } else { (tk.view_alt, tk.sep, tk.mid) };
+    let (size, small) = (px(ui), (px(ui) * 0.82).round());
+    let badge = badge.to_uppercase();
+    let badge_w = adv(ui, &badge, &bld(small)).ceil() + 16.0;
+    let g = wrap_galley(ui, detail, reg(size), readable_on(bg, if scoped { tk.fg } else { tk.fg_dim }, 4.5), w - badge_w - 32.0, 0.0);
+    let line_h = label_h(ui, size);
+    let r = Rect::from_min_size(at, Vec2::new(w, g.size().y.round().max(line_h) + 14.0));
     let p = ui.painter();
-    p.rect_filled(r, 4.0, bg);
-    // Its line on the left has the round corners cut off at an angle.
-    p.rect_filled(Rect::from_min_max(Pos2::new(r.left(), r.top() + 3.8), Pos2::new(r.left() + 4.0, r.bottom() - 3.8)), 0.0, edge);
-    for (y, down) in [(r.top(), 1.0), (r.bottom(), -1.0)] {
-        let cap = [(0.0, 4.0), (0.3, 2.5), (1.2, 1.2), (2.7, 0.0), (5.4, 2.7), (4.0, 4.0)];
-        p.add(egui::Shape::convex_polygon(cap.map(|(x, v)| Pos2::new(r.left() + x, y + v * down)).to_vec(), edge, Stroke::NONE));
-    }
-    paint_wrapped(ui, r.min + Vec2::new(16.0 + indent, 8.0), g, size, fg);
+    p.rect(r, R_MD, bg, Stroke::new(1.0, line), StrokeKind::Inside);
+    let tag = Rect::from_min_size(Pos2::new(r.left() + 10.0, r.top() + 7.0 + (line_h - small - 6.0) / 2.0), Vec2::new(badge_w, small + 6.0));
+    p.rect_filled(tag, R_SM, badge_bg);
+    qt_text(ui, p, tag.center().x, tag, egui::Align::Center, &badge, bld(small), text_on(badge_bg));
+    paint_wrapped(ui, Pos2::new(tag.right() + 10.0, r.top() + 7.0), g, size, tk.fg);
     r.height()
 }
 
 /// `corridorGridTip`: monospace tooltip at the pointer + 12, kept inside.
 fn grid_tip(ui: &egui::Ui, r: Rect, pp: Pos2, text: &str, tk: &Tokens) {
-    let font = FontId::monospace(11.0);
-    let galley = ui.fonts_mut(|f| f.layout(text.to_string(), font, tk.fg, 360.0));
-    let size = galley.size() + Vec2::new(16.0, 12.0);
+    let font = FontId::monospace((px(ui) * 0.92).round());
+    let galley = ui.fonts_mut(|f| f.layout(text.to_string(), font, tk.fg, 420.0));
+    let size = galley.size() + Vec2::new(22.0, 16.0);
     let x = (pp.x + 12.0)
         .min(r.right() - size.x - 4.0)
         .max(r.left() + 4.0);
@@ -2375,12 +2373,12 @@ fn grid_tip(ui: &egui::Ui, r: Rect, pp: Pos2, text: &str, tk: &Tokens) {
     let p = ui.ctx().layer_painter(layer);
     p.rect(
         rect,
-        4.0,
-        tk.win_bg,
+        R_MD,
+        tk.menu_bg,
         Stroke::new(1.0, tk.control_border),
         StrokeKind::Inside,
     );
-    p.galley(rect.min + Vec2::new(8.0, 6.0), galley, tk.fg);
+    p.galley(rect.min + Vec2::new(11.0, 8.0), galley, tk.fg);
 }
 
 /// Python `f"{n:,}"`.

@@ -24,6 +24,9 @@ $env:JAVA_HOME = 'C:/path/to/jdk'
 make -C BTFViewer eclipse-update-site "ECLIPSE_HOME=C:/path/to/eclipse"
 ```
 
+With Docker, `make -C BTFViewer eclipse-update-site-docker` builds the same ZIP
+without a JDK or Eclipse installation.
+
 See the [Eclipse plug-in guide](../../ECLIPSE_PLUGIN.md) for installation and
 the Java requirements for building the update site.
 

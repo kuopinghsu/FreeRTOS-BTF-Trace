@@ -35,6 +35,8 @@ class NumericThemeTokenParity(unittest.TestCase):
             for key, value in table.items():
                 if isinstance(value, bool) or not isinstance(value, (int, float)):
                     continue
+                if key in ("ctrl_h", "radius_ctrl", "radius_card"):
+                    continue    # those of the Rust app: test_ui_theme_parity
                 found = re.findall(rf"\b{re.escape(key)}:\s*([-\d.]+)", js)
                 with self.subTest(mode=mode, key=key):
                     self.assertTrue(found, f"{key} missing from uiTheme.js")
@@ -78,7 +80,7 @@ class CpuLoadPaneCapParity(unittest.TestCase):
         for row_h in (20, 30, 45):
             with self.subTest(row_h=row_h):
                 cap = mw._cpu_load_pane_max_h(row_h)
-                self.assertEqual(cap, 22 + 8 * (row_h + mw.CPU_LOAD_ROW_GAP) + 6)
+                self.assertEqual(cap, mw.CPU_LOAD_TITLE_H + 8 * (row_h + mw.CPU_LOAD_ROW_GAP) + 6)
         # Scales with the row height instead of a fixed 480 px.
         self.assertLess(mw._cpu_load_pane_max_h(20), mw._cpu_load_pane_max_h(45))
 

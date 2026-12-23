@@ -80,6 +80,7 @@ from btf_viewer_pkg.ai_assistant import (  # noqa: E402
     _btf_fold_href,
     _ev_fold_id,
 )
+from btf_viewer_pkg.ui_theme import UI_THEME  # noqa: E402
 from btf_viewer_pkg.ai_tools import (  # noqa: E402
     GEMINI_SKIP_THOUGHT_SIGNATURE,
     ai_viewer_tools,
@@ -1034,7 +1035,7 @@ class AiAssistantHelpersTests(unittest.TestCase):
         self.assertNotIn("ai-ev-panel-toggle", collapsed)
         self.assertIn("padding-right:40px", collapsed)
         self.assertIn("Evidence", collapsed)
-        self.assertIn("color:#8a96a8", collapsed)
+        self.assertIn(f"color:{UI_THEME['dark']['fg_dim']}", collapsed)
         self.assertIn("table-layout:fixed", collapsed)
         self.assertIn("Verdict:", collapsed)
         self.assertIn("Leading explanation", collapsed)
@@ -1062,7 +1063,7 @@ class AiAssistantHelpersTests(unittest.TestCase):
         light = _format_ai_log_html(
             "evidence", md, is_dark=False,
             open_folds=set(), closed_folds=set(inner))
-        self.assertIn("color:#5a6a7c", light)
+        self.assertIn(f"color:{UI_THEME['light']['fg_dim']}", light)
         zh = _format_ai_log_html(
             "evidence",
             md,
