@@ -118,6 +118,7 @@ section.
 - Desktop: while a trace loads, the status bar no longer shows two texts on top of each other.
 - Desktop: **Undo** and Ctrl+Z work in a trace you have just opened. They did nothing until you changed to another tab.
 - Desktop: at large text sizes, the time per pixel in the status bar is no longer cut off.
+- Desktop: the numbers at the top of **Statistics** go below their names when large text in a wide font leaves no room beside them; they were cut off.
 - Desktop: **Settings ▸ AI** no longer jumps for a moment when **Test connection** reports something.
 - Desktop: while you drag a cursor, bookmark, or annotation, the pointer's own time line no longer stays behind.
 - Web: numbers in Settings can be typed again. Each digit was corrected to the allowed range at once, so typing 16 for the text size gave 18. A number now counts as soon as it is in the range, and an emptied field gets its last number back.

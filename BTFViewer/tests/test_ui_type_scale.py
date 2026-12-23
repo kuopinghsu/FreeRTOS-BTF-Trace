@@ -138,6 +138,22 @@ class LayoutAtEverySizeTests(unittest.TestCase):
             for _label, number in card._cells:
                 self.assertGreaterEqual(number.width(), number.sizeHint().width(), f"{number.text()} at {px}")
 
+    def test_statistics_numbers_go_below_their_names_when_there_is_no_room(self) -> None:
+        items = [("STI events", "9,682", ""), ("Core gap", "16.0 / 22.0 µs", "")]
+        card = _StatsSummaryCard(items, 28)
+        self.addCleanup(card.deleteLater)
+        card.show()
+        self.addCleanup(card.hide)
+        # Room for the widest text, whatever the font, but not for a name beside it.
+        tight = 40 + max(w.sizeHint().width() for cell in card._cells for w in cell)
+        for width, below in ((tight, True), (3 * tight, False), (tight, True)):
+            card.resize(width, 300)
+            for _ in range(3):
+                self._app.processEvents()
+            for name, number in card._cells:
+                self.assertGreaterEqual(number.width(), number.sizeHint().width(), f"{number.text()} at {width}")
+                self.assertEqual(number.y() >= name.y() + name.height(), below, f"{number.text()} at {width}")
+
     def test_marks_panel_hint_wraps(self) -> None:
         cursors = _CursorListWidget()
         self.addCleanup(cursors.deleteLater)

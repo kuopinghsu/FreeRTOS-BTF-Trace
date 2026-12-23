@@ -68948,6 +68948,7 @@ class _StatsSummaryCard(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._px = int(px)
         self._cols = 0
+        self._stacked = False
         self._grid = QGridLayout(self)
         self._grid.setContentsMargins(12, 9, 12, 9)
         self._grid.setHorizontalSpacing(0)
@@ -68972,11 +68973,13 @@ class _StatsSummaryCard(QWidget):
         """All that the card says, for the clipboard and for screen readers."""
         return " | ".join(f"{a.text()}: {b.text()}" for a, b in self._cells)
 
-    def _arrange(self, cols: int) -> None:
+    def _arrange(self, cols: int, stacked: bool = False) -> None:
+        """Lay the numbers out in *cols* columns, beside their names or, when
+        *stacked*, each on a line of its own below its name."""
         cols = max(1, min(cols, len(self._cells)))
-        if cols == self._cols:
+        if (cols, stacked) == (self._cols, self._stacked):
             return
-        self._cols = cols
+        self._cols, self._stacked = cols, stacked
         while self._grid.count():
             self._grid.takeAt(0)
         for c in range(self._grid.columnCount()):
@@ -68984,8 +68987,12 @@ class _StatsSummaryCard(QWidget):
             self._grid.setColumnMinimumWidth(c, 0)
         for i, (label, number) in enumerate(self._cells):
             r, c = divmod(i, cols)
-            self._grid.addWidget(label, r, 3 * c)
-            self._grid.addWidget(number, r, 3 * c + 1)
+            if stacked:
+                self._grid.addWidget(label, 2 * r, 0, 1, 2)
+                self._grid.addWidget(number, 2 * r + 1, 0, 1, 2)
+            else:
+                self._grid.addWidget(label, r, 3 * c)
+                self._grid.addWidget(number, r, 3 * c + 1)
             self._grid.setColumnStretch(3 * c + 1, 1)
             if c:
                 self._grid.setColumnMinimumWidth(3 * c - 1, self._GAP)
@@ -68996,7 +69003,8 @@ class _StatsSummaryCard(QWidget):
         cols = max(1, min(int(self.width() / (13.5 * self._px)), len(self._cells)))
         while cols > 1 and not self._fits(cols):
             cols -= 1
-        self._arrange(cols)
+        # Large text in a wide font: not even one column has room for both.
+        self._arrange(cols, stacked=cols == 1 and not self._fits(1))
 
     def _fits(self, cols: int) -> bool:
         """Whether every number is shown whole in that many columns."""
