@@ -7320,3 +7320,138 @@ fn snapshot_editor_speed() {
         }
     }
 }
+
+impl T {
+    /// "zoomed to … " above the lowest histogram.
+    fn zoomed(&self) -> Option<String> {
+        self.texts().iter().rev().find(|t| t.starts_with("zoomed to ")).map(|t| t.split(" · ").next().unwrap().to_string())
+    }
+
+    /// Zooms, moves and fits the chart around `at` with the buttons `name`.
+    fn try_zoom(&mut self, at: Pos2, name: &str) {
+        let zoom = |t: &mut T, y: f32, m: Modifiers| t.wheel(at, Vec2::new(0.0, y), m);
+        assert_eq!(self.zoomed(), None);
+        zoom(self, 90.0, Modifiers::CTRL);
+        let one = self.zoomed().expect("Ctrl and the wheel zoom");
+        zoom(self, 90.0, Modifiers::COMMAND);
+        let two = self.zoomed().unwrap();
+        assert_ne!(one, two);
+        // A drag moves it, and so does Shift with the wheel.
+        self.drag(at, Vec2::new(-40.0, 0.0));
+        let moved = self.zoomed().unwrap();
+        assert_ne!(moved, two);
+        self.drag(at, Vec2::new(40.0, 0.0));
+        assert_eq!(self.zoomed().unwrap(), two, "a drag back brings it back");
+        self.wheel(at, Vec2::new(-40.0, 0.0), Modifiers::NONE);
+        assert_ne!(self.zoomed().unwrap(), two);
+        // The buttons.
+        for (icon, zoomed) in [("zin", true), ("zout", true), ("fit", false), ("zout", false), ("zin", true), ("zout", false)] {
+            self.click_spot(&format!("{name}/{icon}"));
+            assert_eq!(self.zoomed().is_some(), zoomed, "after {icon}");
+        }
+        // A double click.
+        zoom(self, 90.0, Modifiers::COMMAND);
+        assert!(self.zoomed().is_some());
+        for pressed in [true, false, true, false] {
+            self.button(at, pressed, PointerButton::Primary);
+        }
+        self.settle(2);
+        assert_eq!(self.zoomed(), None);
+        zoom(self, 90.0, Modifiers::COMMAND);
+        assert!(self.zoomed().is_some());
+    }
+
+    fn busy_task(&self) -> String {
+        let d = self.app.doc().unwrap();
+        d.trace.tasks.iter().find(|k| d.trace.seg_map_by_merge_key.get(*k).is_some_and(|v| v.len() > 50)).unwrap().clone()
+    }
+}
+
+#[test]
+fn a_histogram_zooms_along_its_values() {
+    let mut t = T::new(1);
+    let task = t.busy_task();
+    t.app.open_plot("exec", &task);
+    t.settle(6);
+    let id = Id::unique("metrics_plot_dialog");
+    let near = t.text("Histogram scale").unwrap();
+    let r = t.rect(id);
+    let at = Pos2::new(r.center().x, near.y + 110.0);
+    let main = t.main();
+    t.try_zoom(at, "histogram");
+    assert_eq!(t.main(), main, "the timeline below has not moved");
+    // Another scale, and another metric, show all again.
+    let combo = t.text_near("Auto", near).unwrap();
+    t.click(combo);
+    t.click_text("Linear");
+    assert_eq!(t.zoomed(), None);
+    t.wheel(at, Vec2::new(0.0, 90.0), Modifiers::COMMAND);
+    assert!(t.zoomed().is_some());
+    t.app.open_plot("block", &task);
+    t.settle(6);
+    assert_eq!(t.zoomed(), None);
+    if std::env::var("BTF_VIEWER_PICTURES").is_ok() {
+        let r = t.rect(id);
+        t.picture(r, "plot_all");
+        t.wheel(at, Vec2::new(0.0, 200.0), Modifiers::COMMAND);
+        t.run(vec![Event::PointerMoved(at + Vec2::new(30.0, 0.0))]);
+        t.settle(3);
+        t.picture(r, "plot_zoomed");
+    }
+}
+
+#[test]
+fn the_samples_over_time_zoom() {
+    let mut t = T::new(1);
+    let task = t.busy_task();
+    t.app.open_plot("exec", &task);
+    t.settle(6);
+    let near = t.text("Samples over time").unwrap();
+    let r = t.rect(Id::unique("metrics_plot_dialog"));
+    let at = Pos2::new(r.center().x, near.y + 40.0);
+    let main = t.main();
+    let histogram = |t: &T| t.texts().iter().rposition(|x| x.contains("full range")).map(|i| t.texts()[i].to_string());
+    let below = histogram(&t);
+    t.try_zoom(at, "time");
+    assert_eq!(t.main(), main, "the timeline below has not moved");
+    assert_eq!(histogram(&t), below, "the histogram has all samples still");
+    // The same samples once more, as after a jump: what is shown stays.
+    let zoomed = t.zoomed();
+    t.app.open_plot("exec", &task);
+    t.settle(6);
+    assert_eq!(t.zoomed(), zoomed);
+    if std::env::var("BTF_VIEWER_PICTURES").is_ok() {
+        t.picture(r, "time_zoomed");
+    }
+    t.app.open_plot("block", &task);
+    t.settle(6);
+    assert_eq!(t.zoomed(), None);
+    assert!(t.text("Samples over time").is_some());
+}
+
+#[test]
+fn the_histogram_of_the_distribution_explorer_zooms() {
+    for (width, below) in [(300.0, true), (450.0, false), (700.0, false)] {
+        let mut t = T::new(1);
+        t.app.force_right_w = Some(width);
+        t.open_section("distrib");
+        let scale = t.text("Scale").unwrap();
+        // Down to where all of it is in sight.
+        t.wheel(scale, Vec2::new(0.0, (SCREEN.y - 360.0 - scale.y).min(0.0)), Modifiers::NONE);
+        let scale = t.text("Scale").unwrap();
+        // In a narrow panel the buttons are below the scale.
+        let fit = t.spot("distrib/fit").center();
+        assert_eq!(fit.y > scale.y + 10.0, below, "at {width}");
+        assert!(t.spot("distrib/fit").right() < SCREEN.x - crate::app::ICON_RAIL_W - 8.0, "at {width}");
+        let at = Pos2::new(scale.x + 90.0, fit.y + 130.0);
+        t.try_zoom(at, "distrib");
+        if std::env::var("BTF_VIEWER_PICTURES").is_ok() {
+            t.picture(Rect::from_min_size(Pos2::new(SCREEN.x - width, fit.y - 160.0), Vec2::new(width, 400.0)), &format!("distrib_zoomed_{width}"));
+        }
+        // Without Ctrl the wheel moves the page.
+        let zoomed = t.zoomed();
+        t.wheel(at, Vec2::new(0.0, 60.0), Modifiers::NONE);
+        assert_eq!(t.zoomed(), zoomed);
+        assert_ne!(t.text("Scale"), Some(scale));
+    }
+}

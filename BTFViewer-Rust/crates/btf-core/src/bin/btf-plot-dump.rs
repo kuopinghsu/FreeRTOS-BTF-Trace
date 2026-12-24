@@ -27,6 +27,55 @@ fn hex(c: u32) -> String {
     format!("#{c:06X}")
 }
 
+fn hist_json(m: &hist::HistModel) -> Value {
+    json!({
+        "summary": m.summary,
+        "effective_mode": m.effective_mode,
+        "caption": m.caption,
+        "plot_w": m.plot_w,
+        "plot_h": m.plot_h,
+        "n": m.n,
+        "bars": m.bars.iter().map(|b| json!([b.x, b.y, b.w, b.h, b.kind, b.count, b.edge_lo, b.edge_hi])).collect::<Vec<_>>(),
+        "x_ticks": m.x_ticks,
+        "y_ticks": m.y_ticks,
+        "cdf_points": m.cdf_points,
+        "cdf_ticks": m.cdf_ticks,
+        "ref_lines": m.ref_lines.iter().map(|(x, l, c)| json!([x, l, hex(*c)])).collect::<Vec<_>>(),
+        "sigma_band": m.sigma_band,
+        "log_y": m.log_y,
+        "max_count": m.max_count,
+    })
+}
+
+/// `ZOOM_STEPS` and `zoom_dump` of tools/plot_dump.py.
+fn zoom_json(build: impl Fn(Option<hist::View>) -> hist::HistModel, ts: &str, y_as_time: bool) -> Value {
+    let steps = [
+        (true, 0.5, 1.15),
+        (true, 0.3, 4.0),
+        (false, 0.25, 0.0),
+        (true, 0.8, 40.0),
+        (false, -0.4, 0.0),
+        (true, 0.1, 1e6),
+        (true, 0.5, 1.0 / 1.5),
+        (false, 30.0, 0.0),
+        (true, 0.6, 1e-2),
+        (true, 0.5, 1e-9),
+    ];
+    let mut view = None;
+    let after = steps.map(|(zoom, at, factor)| {
+        let m = build(view);
+        view = match view {
+            _ if zoom => m.zoom.zoomed(at, factor),
+            Some(v) => Some(m.zoom.panned(v, at)),
+            None => None,
+        };
+        let m = build(view);
+        let tip = m.bars.first().map(|b| hist::bar_tip_lines(b, m.n, ts, y_as_time, m.bin_decimals));
+        json!([view, m.zoom.can_zoom(), tip, hist_json(&m)])
+    });
+    json!(after)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let (mut trace, mut keys, mut out, mut lo, mut hi, mut tags) = (None, None, None, None, None, None);
@@ -152,34 +201,17 @@ fn main() {
                 json!({"p5": st.p5, "p50": st.p50, "avg": st.avg, "stddev": st.stddev, "p95": st.p95,
                        "y0": ax.y0, "y1": ax.y1, "ylabels": ax.ylabels, "xlabels": ax.xlabels}),
             );
+            let build = |mode: &str, view| hist::build_model(&ys, &ts, mode, y_as_time, show_var, view);
             let mut hm = serde_json::Map::new();
             for mode in ["auto", "linear", "percentile", "log"] {
-                let m = hist::build_model(&ys, &ts, mode, y_as_time, show_var);
-                hm.insert(
-                    mode.into(),
-                    match m {
-                        None => Value::Null,
-                        Some(m) => json!({
-                            "summary": m.summary,
-                            "effective_mode": m.effective_mode,
-                            "caption": m.caption,
-                            "plot_w": m.plot_w,
-                            "plot_h": m.plot_h,
-                            "n": m.n,
-                            "bars": m.bars.iter().map(|b| json!([b.x, b.y, b.w, b.h, b.kind, b.count, b.edge_lo, b.edge_hi])).collect::<Vec<_>>(),
-                            "x_ticks": m.x_ticks,
-                            "y_ticks": m.y_ticks,
-                            "cdf_points": m.cdf_points,
-                            "cdf_ticks": m.cdf_ticks,
-                            "ref_lines": m.ref_lines.iter().map(|(x, l, c)| json!([x, l, hex(*c)])).collect::<Vec<_>>(),
-                            "sigma_band": m.sigma_band,
-                            "log_y": m.log_y,
-                            "max_count": m.max_count,
-                        }),
-                    },
-                );
+                hm.insert(mode.into(), build(mode, None).map_or(Value::Null, |m| hist_json(&m)));
             }
             rec.insert("hist".into(), Value::Object(hm));
+            let mut zoom = serde_json::Map::new();
+            for mode in ["linear", "percentile", "log"] {
+                zoom.insert(mode.into(), zoom_json(|view| build(mode, view).unwrap(), &ts, y_as_time));
+            }
+            rec.insert("zoom".into(), Value::Object(zoom));
         }
         writeln!(w, "{}", Value::Object(rec)).unwrap();
     }

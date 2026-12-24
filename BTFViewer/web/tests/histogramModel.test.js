@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { describe, it } from 'node:test'
 
 import {
   buildHistogramModel,
   histogramBarTooltip,
+  histogramZoomStates,
+  panHistogramView,
+  zoomHistogramView,
   summarizeNumericSamples,
 } from '../src/utils/histogramModel.js'
 
@@ -78,5 +82,102 @@ describe('tag histogram precision', () => {
       assert.ok(model.xTicks.length)
       assert.ok(model.xTicks.every(t => Number(t.label) > 0))
     }
+  })
+})
+
+// What the Python and the Rust viewer show, too: tests/test_histogram_zoom.py.
+const golden = JSON.parse(readFileSync(
+  new URL('../../tests/fixtures/histogram-zoom-golden.json', import.meta.url), 'utf8'))
+
+describe('histogram size', () => {
+  const values = Array.from({ length: 158 }, (_, i) => 29000 * 1.05 ** i) // to about 60 ms
+  const formatValue = value => `${value}`
+  const build = options => buildHistogramModel(values, { scaleMode: 'log', formatValue, ...options })
+
+  it('fills the size it is given', () => {
+    for (const [width, height] of [[383, 200], [864, 238], [1900, 700]]) {
+      const { margin, bars, axis } = build({ width, height })
+      assert.equal(axis.x, margin.left)
+      assert.ok(Math.abs(axis.x + axis.width - (width - margin.right)) < 1e-6)
+      assert.ok(Math.max(...bars.map(bar => bar.x + bar.width)) > width - margin.right - 3)
+      assert.ok(Math.abs(Math.min(...bars.map(bar => bar.y)) - margin.top) < 1e-6)
+    }
+  })
+
+  it('names round values up to the end of a log axis', () => {
+    const names = model => model.xTicks.map(tick => tick.label)
+    assert.deepEqual(names(build({})), ['100000', '1000000', '10000000'])
+    const few = buildHistogramModel(values.filter(v => v < 1e6), { scaleMode: 'log', formatValue })
+    assert.deepEqual(names(few), ['50000', '100000', '200000', '500000'])
+    assert.equal(buildHistogramModel([7, 7, 7], { scaleMode: 'log', formatValue }).xTicks.length, 3)
+  })
+
+  it('keeps large names apart and in the picture', () => {
+    for (const charW of [8, 12, 18]) {
+      const { xTicks, width } = build({ width: 383, charW, margin: { left: 16, right: 16 } })
+      let end = 0
+      for (const { x, label } of xTicks) {
+        const half = label.length * charW / 2
+        assert.ok(x - half >= end && x + half <= width, `${label} at ${x}`)
+        end = x + half
+      }
+    }
+  })
+})
+
+describe('histogram zoom', () => {
+  const near = (a, b, what) => assert.ok(
+    Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(b)), `${what}: ${a}, not ${b}`)
+
+  for (const { name, mode, values, after } of golden.cases) {
+    it(`shows what the other viewers do: ${name}, ${mode}`, () => {
+      let view = null
+      golden.steps.forEach(([what, at, factor], i) => {
+        const build = () => buildHistogramModel(values, { scaleMode: mode, valueAsTime: false, view })
+        let model = build()
+        if (what === 'zoom') {
+          const { left, right } = model.margin
+          view = zoomHistogramView(model, factor, left + at * (model.width - left - right))
+        } else if (view) {
+          view = panHistogramView(model, view, at)
+        }
+        const want = after[i]
+        assert.equal(!!view, !!want.view, `step ${i}`)
+        // The desktop viewers have their bars at whole pixels.
+        const pixel = want.view && (want.view[1] - want.view[0]) / 700
+        view?.forEach((edge, k) => assert.ok(Math.abs(edge - want.view[k]) <= pixel, `step ${i}: ${edge}, not ${want.view[k]}`))
+        view = want.view
+        model = build()
+        const { canIn, canOut } = histogramZoomStates(model)
+        assert.deepEqual([canIn, canOut], want.can, `step ${i}`)
+        assert.deepEqual(model.bars.map(bar => bar.count), want.counts, `step ${i}`)
+        near(model.bars[0].edgeLo, want.from, `step ${i}: first edge`)
+        near(model.bars.at(-1).edgeHi, want.to, `step ${i}: last edge`)
+      })
+    })
+  }
+
+  it('zooms at the middle without a position, and out to the usual view', () => {
+    const values = [20, 400, 90000]
+    const build = view => buildHistogramModel(values, { scaleMode: 'linear', view })
+    const view = zoomHistogramView(build(null), 1.5)
+    near(view[1] - view[0], (90000 - 20) / 1.5, 'width')
+    assert.equal(zoomHistogramView(build(view), 1 / 1.5), null)
+  })
+
+  it('names the ticks and the edges so that they differ', () => {
+    const values = Array.from({ length: 200 }, (_, i) => 1e9 + i * 7)
+    const formatValue = (v, decimals = 3) => `${(v / 1e9).toFixed(decimals)} s`
+    const usual = buildHistogramModel(values, { scaleMode: 'linear', formatValue })
+    const model = buildHistogramModel(values, { scaleMode: 'linear', formatValue, view: zoomHistogramView(usual, 1.1) })
+    const names = model.xTicks.map(tick => tick.label)
+    assert.ok(names.length > 1)
+    assert.equal(new Set(names).size, names.length)
+    assert.notEqual(model.formatEdge(model.bars[0].edgeLo), model.formatEdge(model.bars[0].edgeHi))
+  })
+
+  it('has nothing to zoom without samples', () => {
+    assert.deepEqual(histogramZoomStates(null), { canIn: false, canOut: false, canFit: false })
+    assert.equal(zoomHistogramView(null, 2), null)
   })
 })

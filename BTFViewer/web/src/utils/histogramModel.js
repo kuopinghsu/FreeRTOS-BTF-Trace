@@ -187,6 +187,201 @@ function buildBins(values, scaleMode, summary, valueAsTime = true) {
   }
 }
 
+// ── Zoom along the value axis ────────────────────────────────────────────────
+// A view is the part [lo, hi] of the axis that is shown, in the unit of the
+// values; null is the usual view of the scale. Desktop (stats.py `_hist_view_*`)
+// and Rust (plot/hist.rs) do the same.
+
+export const HISTOGRAM_ZOOM_CLICK = 1.5 // a click on a zoom button
+
+/** The widest view there is, the width of the narrowest one, and whether all
+ * values are whole numbers. A whole number v fills its unit [v, v + 1). */
+function histogramLimits(sorted, valueAsTime) {
+  const lo = sorted[0]
+  const hi = sorted[sorted.length - 1]
+  if (Math.max(Math.abs(lo), Math.abs(hi)) < 2 ** 53 && sorted.every(Number.isInteger)) {
+    return { lo, hi: hi + 1, narrowest: 10, whole: true }
+  }
+  const span = positiveSpan(lo, hi, valueAsTime)
+  return { lo, hi: lo + span, narrowest: span * 1e-4, whole: false }
+}
+
+/** 1, 2, 5 or 10 times a power of ten, near `raw`. */
+function niceStep(raw) {
+  const power = 10 ** Math.floor(Math.log10(raw))
+  const part = raw / power
+  return (part < 1.5 ? 1 : part < 3.5 ? 2 : part < 7.5 ? 5 : 10) * power
+}
+
+/** How many of `sorted` are below `value` (or, with `upTo`, not above it). */
+function countBelow(sorted, value, upTo = false) {
+  let lo = 0
+  let hi = sorted.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (upTo ? sorted[mid] <= value : sorted[mid] < value) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
+function stepsBetween(first, last, step) {
+  const out = []
+  for (let k = first; k <= last; k++) out.push(k * step)
+  return out
+}
+
+/** About `binCount` bins for a view. Their edges are at multiples of a round
+ * step, so that they keep their samples while the view moves. */
+function buildViewBins(sorted, view, log, binCount, whole) {
+  const [lo, hi] = view
+  let edges
+  if (log) {
+    const uLo = Math.log10(lo)
+    const uHi = Math.log10(hi)
+    const step = niceStep((uHi - uLo) / binCount)
+    edges = stepsBetween(Math.floor(uLo / step), Math.ceil(uHi / step), step).map(u => 10 ** u)
+    if (whole) {
+      edges = [...new Set(edges.map(edge => Math.floor(edge + 0.5)))]
+      if (edges[edges.length - 1] <= Math.floor(hi)) edges.push(Math.floor(hi) + 1)
+    }
+  } else {
+    let step = niceStep((hi - lo) / binCount)
+    if (whole) step = Math.max(1, step)
+    edges = stepsBetween(Math.floor(lo / step), Math.ceil(hi / step), step)
+  }
+  const at = edges.map(edge => countBelow(sorted, edge))
+  if (!whole) at[at.length - 1] = countBelow(sorted, edges[edges.length - 1], true)
+  return {
+    counts: at.slice(1).map((n, i) => n - at[i]),
+    edges,
+    displayMin: lo,
+    displayMax: hi,
+    overflow: 0,
+    underflow: 0,
+    hasOverflowBin: false,
+    hasUnderflowBin: false,
+    xScale: log ? 'log' : 'linear',
+    seen: [countBelow(sorted, lo), countBelow(sorted, hi, !whole)],
+  }
+}
+
+/** The round values to name on the axis of a view. */
+export function viewTicks([lo, hi], log, whole) {
+  if (log) {
+    const first = Math.floor(Math.log10(lo))
+    const last = Math.ceil(Math.log10(hi))
+    for (const marks of [[1, 2, 5], [1]]) {
+      const ticks = []
+      for (let d = first; d <= last; d++) {
+        for (const m of marks) {
+          const value = m * 10 ** d
+          if (value >= lo && value <= hi) ticks.push(value)
+        }
+      }
+      if (ticks.length < 3) break
+      if (ticks.length <= 7 || marks.length === 1) {
+        const every = Math.ceil(ticks.length / 7)
+        return ticks.filter((_, i) => i % every === 0)
+      }
+    }
+  }
+  let step = niceStep((hi - lo) / 5)
+  if (whole) step = Math.max(1, step)
+  return stepsBetween(Math.ceil(lo / step), Math.floor(hi / step), step)
+}
+
+/** `formatValue` with as many decimals as tell `values` from each other. */
+export function viewFormat(values, formatValue) {
+  for (let decimals = 3; decimals < 9; decimals++) {
+    const names = values.map(value => formatValue(value, decimals))
+    if (names.every((name, i) => i === 0 || name !== names[i - 1])) {
+      return value => formatValue(value, decimals)
+    }
+  }
+  return value => formatValue(value, 9)
+}
+
+/** To the axis's own, even units, and back. */
+function axisMaps(log) {
+  return log ? [Math.log10, u => 10 ** u] : [v => v, u => u]
+}
+
+/** The view moved, and if need be cut, to where there are values. */
+function clampView(lo, hi, limits, log) {
+  const [to, back] = axisMaps(log)
+  let a = to(lo)
+  let b = to(hi)
+  const first = to(limits.lo)
+  const last = to(limits.hi)
+  if (a < first) {
+    b += first - a
+    a = first
+  }
+  if (b > last) {
+    a -= b - last
+    b = last
+  }
+  const near = (b - a) * 1e-9 // what is left of a zoom in and out again
+  return [a <= first + near ? limits.lo : back(a), b >= last - near ? limits.hi : back(b)]
+}
+
+/** Which way there is to zoom, and whether there is a view to leave. */
+export function histogramZoomStates(model) {
+  if (!model) return { canIn: false, canOut: false, canFit: false }
+  const { view, limits, axis } = model
+  const [lo, hi] = view || [axis.lo, axis.hi]
+  return {
+    canIn: hi - lo > limits.narrowest * (1 + 1e-9),
+    canOut: view
+      ? view[0] !== limits.lo || view[1] !== limits.hi
+      : model.bars.some(bar => bar.kind !== 'regular'),
+    canFit: !!view,
+  }
+}
+
+/** The view after a zoom by `factor` that keeps the value at `x` of the
+ * picture (its middle by default) in its place. */
+export function zoomHistogramView(model, factor, x = null) {
+  const states = histogramZoomStates(model)
+  if (factor === 1 || !(factor > 1 ? states.canIn : states.canOut)) return model?.view ?? null
+  const { axis, limits, margin } = model
+  const [to, back] = axisMaps(axis.log)
+  const share = part => Math.min(1, Math.max(0, part))
+  const plotW = model.width - margin.left - margin.right
+  const at = x ?? margin.left + plotW / 2
+  const value = back(to(axis.lo) + share((at - axis.x) / axis.width) * (to(axis.hi) - to(axis.lo)))
+  // Beside the bars for what is below p5 and above p95 the axis has less than
+  // all of the width.
+  const part = share((at - margin.left) / plotW)
+  let [lo, hi] = model.view || [axis.lo, axis.hi]
+  const span = (to(hi) - to(lo)) / factor
+  const start = to(value) - part * span
+  lo = back(start)
+  hi = back(start + span)
+  if (hi - lo < limits.narrowest) {
+    lo = Math.max(limits.lo, value - part * limits.narrowest)
+    hi = lo + limits.narrowest
+  }
+  const view = clampView(lo, hi, limits, axis.log)
+  // The usual view ends at the largest value, not at the end of its unit.
+  const end = limits.hi - (limits.whole ? 1 : 0) - (hi - lo) * 1e-9
+  if (factor < 1 && view[0] === limits.lo && view[1] >= end) {
+    return model.scaleMode === 'percentile' ? [limits.lo, limits.hi] : null
+  }
+  return view
+}
+
+/** `view` moved by `part` of its width. */
+export function panHistogramView(model, view, part) {
+  const { axis, limits } = model
+  const [to, back] = axisMaps(axis.log)
+  const a = to(view[0])
+  const b = to(view[1])
+  const by = Math.min(to(limits.hi) - b, Math.max(to(limits.lo) - a, part * (b - a)))
+  return by === 0 ? view : clampView(back(a + by), back(b + by), limits, axis.log)
+}
+
 function histSlotLayout(binSpec, plotW) {
   const { counts, hasOverflowBin, hasUnderflowBin } = binSpec
   const leading = hasUnderflowBin ? 1 : 0
@@ -218,7 +413,9 @@ function valueToX(value, binSpec, plotW, marginLeft, valueAsTime = true) {
     const logHi = Math.log10(hi)
     t = (Math.log10(Math.max(value, lo)) - logLo) / Math.max(1e-9, logHi - logLo)
   } else {
-    const span = positiveSpan(displayMin, displayMax, valueAsTime)
+    const span = binSpec.seen
+      ? displayMax - displayMin
+      : positiveSpan(displayMin, displayMax, valueAsTime)
     t = (value - displayMin) / span
   }
   return regionLeft + t * regularW
@@ -226,7 +423,7 @@ function valueToX(value, binSpec, plotW, marginLeft, valueAsTime = true) {
 
 function buildBarLayout(binSpec, plotW, plotH, margin, logY, summary) {
   const { counts, edges, hasOverflowBin, hasUnderflowBin, overflow, underflow } = binSpec
-  const { slotCount, slotW, leading } = histSlotLayout(binSpec, plotW)
+  const { slotCount, slotW } = histSlotLayout(binSpec, plotW)
   const maxCount = Math.max(1, ...counts, overflow, underflow)
   const countHeight = count => {
     if (count <= 0) return 0
@@ -235,7 +432,32 @@ function buildBarLayout(binSpec, plotW, plotH, margin, logY, summary) {
   }
 
   const bars = []
-  let slot = leading
+  if (binSpec.seen) {
+    const { displayMin, displayMax } = binSpec
+    const xOf = edge => valueToX(
+      Math.min(displayMax, Math.max(displayMin, edge)), binSpec, plotW, margin.left)
+    for (let i = 0; i < counts.length; i++) {
+      if (edges[i] >= displayMax || edges[i + 1] <= displayMin) continue
+      // One that is cut to nothing still shows that it is there.
+      const from = xOf(edges[i])
+      const width = xOf(edges[i + 1]) - from
+      const x = Math.min(from, margin.left + plotW - 1)
+      const h = countHeight(counts[i])
+      bars.push({
+        index: i,
+        x,
+        y: margin.top + plotH - h,
+        width: Math.max(1, width - 1),
+        height: h,
+        kind: 'regular',
+        count: counts[i],
+        edgeLo: edges[i],
+        edgeHi: edges[i + 1],
+      })
+    }
+    return { bars, maxCount, slotCount, slotW }
+  }
+  let slot = 0
 
   if (hasUnderflowBin) {
     const h = countHeight(underflow)
@@ -298,51 +520,18 @@ export function histogramBarTooltip(bar, n, formatValue) {
   return { line1, line2: `${bar.count} of ${n} (${pct}%)` }
 }
 
+/** The names of the ends and the middle of the axis, and of the bar beside it. */
 function buildXTicks(binSpec, plotW, margin, formatValue) {
   const { displayMin, displayMax, xScale, hasOverflowBin } = binSpec
   const { slotW, leading, regularSlots, regularW } = histSlotLayout(binSpec, plotW)
   const regionLeft = margin.left + leading * slotW
+  const [to, back] = axisMaps(xScale === 'log')
 
-  if (xScale === 'log') {
-    // xScale is only ever 'log' once displayMin > 0 is established.
-    const lo = displayMin > 0 ? displayMin : 1
-    const hi = displayMax > lo ? displayMax : lo * (1 + 1e-6) + 1e-300
-    const logLo = Math.log10(lo)
-    const logHi = Math.log10(hi)
-    const ticks = []
-    const startDecade = Math.floor(logLo)
-    const endDecade = Math.ceil(logHi)
-    let idx = 0
-    for (let d = startDecade; d <= endDecade; d++) {
-      for (const m of [1, 2, 5]) {
-        const value = m * 10 ** d
-        if (value < lo * 0.999 || value > hi * 1.001) continue
-        const t = (Math.log10(value) - logLo) / Math.max(1e-9, logHi - logLo)
-        ticks.push({
-          index: idx++,
-          x: regionLeft + t * regularW,
-          label: formatValue(value),
-        })
-      }
-    }
-    if (ticks.length === 0) {
-      return [0, 0.5, 1].map((ratio, index) => {
-        const logVal = logLo + (logHi - logLo) * ratio
-        const value = 10 ** logVal
-        return { index, x: regionLeft + ratio * regularW, label: formatValue(value) }
-      })
-    }
-    return ticks.slice(0, 7)
-  }
-
-  const ticks = [0, 0.5, 1].map((ratio, index) => {
-    const value = displayMin + (displayMax - displayMin) * ratio
-    return {
-      index,
-      x: regionLeft + ratio * regularW,
-      label: formatValue(value),
-    }
-  })
+  const ticks = [0, 0.5, 1].map((ratio, index) => ({
+    index,
+    x: regionLeft + ratio * regularW,
+    label: formatValue(back(to(displayMin) + (to(displayMax) - to(displayMin)) * ratio)),
+  }))
 
   if (hasOverflowBin) {
     ticks.push({
@@ -360,13 +549,22 @@ function buildCdfPoints(values, binSpec, plotW, plotH, margin, valueAsTime = tru
 
   const sorted = [...values].sort((a, b) => a - b)
   const raw = []
-  for (let i = 0; i < n; i++) {
-    const pct = ((i + 1) / n) * 100
-    raw.push({
-      x: valueToX(sorted[i], binSpec, plotW, margin.left, valueAsTime),
-      y: margin.top + plotH - (pct / 100) * plotH,
-      pct,
-    })
+  const add = (x, count) => {
+    const pct = (count / n) * 100
+    raw.push({ x, y: margin.top + plotH - (pct / 100) * plotH, pct })
+  }
+  const addSample = i => add(valueToX(sorted[i], binSpec, plotW, margin.left, valueAsTime), i + 1)
+  if (binSpec.seen) {
+    // From edge to edge; of many samples as many as there is width for.
+    const [first, end] = binSpec.seen
+    const every = Math.max(1, Math.ceil((end - first) / plotW))
+    add(margin.left, first)
+    let i = first
+    for (; i < end; i += every) addSample(i)
+    if (end > first && i - every !== end - 1) addSample(end - 1)
+    add(margin.left + plotW, end)
+  } else {
+    for (let i = 0; i < n; i++) addSample(i)
   }
 
   // ECDF: keep the highest percentile at each x so the polyline never hooks backward.
@@ -405,9 +603,14 @@ function buildCdfPoints(values, binSpec, plotW, plotH, margin, valueAsTime = tru
   return { points, ticks }
 }
 
-function buildCaption(scaleMode, summary, binSpec, logY, formatValue, valueAsTime = true) {
+function buildCaption(scaleMode, summary, binSpec, logY, formatValue, valueAsTime, formatEdge, n) {
   const parts = []
-  if (scaleMode === 'percentile') {
+  const { seen } = binSpec
+  if (seen) {
+    parts.push(`zoomed to ${formatEdge(binSpec.displayMin)}–${formatEdge(binSpec.displayMax)}`)
+    parts.push(`${seen[1] - seen[0]} of ${n} samples`)
+  }
+  if (scaleMode === 'percentile' && !seen) {
     parts.push('p5–p95 view')
     if (binSpec.overflow > 0) parts.push(`${binSpec.overflow} above p95`)
     if (binSpec.underflow > 0) parts.push(`${binSpec.underflow} below p5`)
@@ -425,9 +628,10 @@ function buildCaption(scaleMode, summary, binSpec, logY, formatValue, valueAsTim
  * @param {number[]} values
  * @param {object} options
  * @param {'auto'|'linear'|'percentile'|'log'} [options.scaleMode='auto']
- * @param {(ns:number)=>string} options.formatValue
+ * @param {(ns:number, decimals?:number)=>string} options.formatValue
  * @param {string} [options.color]
  * @param {boolean} [options.showVariability=false]
+ * @param {number[]|null} [options.view=null] the part [lo, hi] of the values to show
  * @param {number} [options.width=820]
  * @param {number} [options.height=240]
  */
@@ -438,8 +642,11 @@ export function buildHistogramModel(values, options = {}) {
     valueAsTime = true,
     color = '#5B9BD5',
     showVariability = false,
+    view = null,
     width = 820,
     height = 240,
+    charW = 8,
+    margin: sides = {},
   } = options
 
   const sorted = [...values].sort((a, b) => a - b)
@@ -451,15 +658,51 @@ export function buildHistogramModel(values, options = {}) {
     : scaleMode
 
   const effectiveMode = (resolvedMode === 'log' && summary.min <= 0) ? 'percentile' : resolvedMode
-  const binSpec = buildBins(sorted, effectiveMode, summary, valueAsTime)
-  const margin = { left: 72, right: 44, top: 28, bottom: 38 }
+  const limits = histogramLimits(sorted, valueAsTime)
+  const log = effectiveMode === 'log'
+  let binSpec
+  let formatEdge = formatValue
+  if (view) {
+    // As many bins as the usual view has.
+    const [from, to] = effectiveMode === 'percentile'
+      ? [summary.p5, summary.p95]
+      : [summary.min, summary.max]
+    const binCount = log
+      ? DEFAULT_BIN_COUNT
+      : freedmanDiaconisBinCount(sorted, from, to, valueAsTime)
+    binSpec = buildViewBins(sorted, view, log, binCount, limits.whole)
+    formatEdge = viewFormat(binSpec.edges, formatValue)
+  } else {
+    binSpec = buildBins(sorted, effectiveMode, summary, valueAsTime)
+  }
+  const margin = { left: 72, right: Math.max(44, 4 * charW + 12), top: 28, bottom: 38, ...sides }
   const plotW = width - margin.left - margin.right
   const plotH = height - margin.top - margin.bottom
   const logY = shouldUseLogY([...binSpec.counts, binSpec.overflow, binSpec.underflow])
   const { bars, maxCount } = buildBarLayout(binSpec, plotW, plotH, margin, logY, summary)
 
   const scaleX = value => valueToX(value, binSpec, plotW, margin.left, valueAsTime)
-  const xTicks = buildXTicks(binSpec, plotW, margin, formatValue)
+  let xTicks
+  const round = view || (log && binSpec.displayMin < binSpec.displayMax)
+    ? viewTicks(view || [binSpec.displayMin, binSpec.displayMax], log, limits.whole)
+    : []
+  if (view || round.length > 1) {
+    const name = viewFormat(round, formatValue)
+    xTicks = round.map((value, index) => ({ index, x: scaleX(value), label: name(value) }))
+  } else {
+    xTicks = buildXTicks(binSpec, plotW, margin, formatValue)
+  }
+  // Names stay in the picture; those that would touch the one before are left out.
+  let used = -Infinity
+  xTicks = xTicks.map(tick => {
+    const half = tick.label.length * charW / 2
+    return { ...tick, half, x: Math.max(half, Math.min(tick.x, width - half)) }
+  }).filter(({ x, half }) => {
+    if (x - half < used + 6) return false
+    used = x + half
+    return true
+  })
+  const inView = value => !view || (value >= view[0] && value <= view[1])
   const yTicks = Array.from({ length: 5 }, (_, index) => {
     const ratio = 1 - index / 4
     const count = logY
@@ -490,7 +733,8 @@ export function buildHistogramModel(values, options = {}) {
     const x0 = scaleX(lo)
     const x1 = scaleX(hi)
     const plotRight = width - margin.right
-    if (x1 >= margin.left && x0 <= plotRight) {
+    const beside = view && (hi < view[0] || lo > view[1])
+    if (x1 >= margin.left && x0 <= plotRight && !beside) {
       sigmaBand = {
         x: Math.max(margin.left, Math.min(x0, x1)),
         width: Math.max(1, Math.min(plotRight, Math.max(x0, x1))
@@ -499,21 +743,34 @@ export function buildHistogramModel(values, options = {}) {
     }
   }
 
+  const { slotW, leading, regularW } = histSlotLayout(binSpec, plotW)
   return {
     width,
     height,
     margin,
     color,
+    view,
+    limits,
+    axis: {
+      x: margin.left + leading * slotW,
+      width: regularW,
+      lo: binSpec.displayMin,
+      hi: binSpec.displayMax,
+      log: binSpec.xScale === 'log',
+    },
+    formatEdge,
     bars,
     xTicks,
     yTicks,
     cdfPoints: cdf.points,
     cdfTicks: cdf.ticks,
     referenceLines: refs
+      .filter(ref => inView(ref.value))
       .map(ref => ({ label: ref.label, x: scaleX(ref.value), color: ref.color }))
       .filter(line => line.x >= margin.left && line.x <= width - margin.right),
     sigmaBand,
-    caption: buildCaption(effectiveMode, summary, binSpec, logY, formatValue, valueAsTime),
+    caption: buildCaption(
+      effectiveMode, summary, binSpec, logY, formatValue, valueAsTime, formatEdge, sorted.length),
     scaleMode: effectiveMode,
     requestedScaleMode: scaleMode,
     logY,

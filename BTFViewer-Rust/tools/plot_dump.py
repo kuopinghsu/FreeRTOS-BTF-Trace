@@ -83,6 +83,31 @@ def hist_dump(model):
     }
 
 
+# What a user does to a histogram, one after the other: a zoom at a share of
+# the chart's width, or a move by a share of it.
+ZOOM_STEPS = (("zoom", 0.5, 1.15), ("zoom", 0.3, 4.0), ("pan", 0.25, 0), ("zoom", 0.8, 40.0),
+              ("pan", -0.4, 0), ("zoom", 0.1, 1e6), ("zoom", 0.5, 1 / 1.5), ("pan", 30.0, 0),
+              ("zoom", 0.6, 1e-2), ("zoom", 0.5, 1e-9))
+
+
+def zoom_dump(build, ts, y_as_time):
+    """The model after each of ZOOM_STEPS, the way there is to zoom on, and
+    the tip of its first bar."""
+    out, view = [], None
+    for what, at, factor in ZOOM_STEPS:
+        model = build(view)
+        if what == "zoom":
+            view = S._hist_zoom_view(model, model["margin_left"] + at * model["plot_w"], factor)
+        elif view:
+            view = S._hist_pan_view(model, view, at)
+        model = build(view)
+        bar = model["bars"][0] if model["bars"] else None
+        tip = bar and list(S._hist_bar_tip_lines(*bar[4:], model["n"], ts, value_as_time=y_as_time,
+                                                 decimals=model["bin_decimals"]))
+        out.append([list(view) if view else None, list(S._hist_can_zoom(model)), tip, hist_dump(model)])
+    return out
+
+
 def scatter_dump(pts, ts, y_as_time, prefs):
     """Reference lines and axis labels exactly as _ScatterWidget.paintEvent."""
     xs = [p[0] for p in pts]
@@ -235,6 +260,12 @@ def main():
                     mode: hist_dump(S._hist_build_model(values, ts, mode, value_as_time=y_as_time,
                                                         show_variability=show_var))
                     for mode in ("auto", "linear", "percentile", "log")
+                }
+                rec["zoom"] = {
+                    mode: zoom_dump(lambda view, mode=mode: S._hist_build_model(
+                        values, ts, mode, value_as_time=y_as_time, show_variability=show_var,
+                        view=view), ts, y_as_time)
+                    for mode in ("linear", "percentile", "log")
                 }
             out.write(json.dumps(rec, ensure_ascii=False) + "\n")
     return 0

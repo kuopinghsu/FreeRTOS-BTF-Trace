@@ -253,7 +253,7 @@ from .graphics_items import *  # noqa: F403,F401
 from .scene import *  # noqa: F403,F401
 from .view import *  # noqa: F403,F401
 from .view import (  # underscore names: not re-exported by ``*``
-    _ResizeSplitter, _is_zoom_native_gesture, _native_gesture_zoom_factor,
+    _ResizeSplitter, _ctrl_like_held, _is_zoom_native_gesture, _native_gesture_zoom_factor,
 )
 from .ai_case import (
     anonymize_text,
@@ -1574,7 +1574,7 @@ def _plot_tip(p: QPainter, at: QPoint, size: QSize, is_dark: bool, line1: str, l
     h = fm.height() * 2 + 16
     x = at.x() + 10
     if x + w > size.width() - 2:
-        x = at.x() - w - 10
+        x = max(2, at.x() - w - 10)
     y = max(2, min(at.y() - h // 2, size.height() - h - 2))
     p.setBrush(QColor(str(c["tooltip_bg"])))
     p.setPen(QPen(QColor(str(c["tooltip_border"])), 1))
@@ -1585,8 +1585,129 @@ def _plot_tip(p: QPainter, at: QPoint, size: QSize, is_dark: bool, line1: str, l
     p.drawText(x + 10, y + 8 + fm.height() + fm.ascent(), line2)
 
 
-class _ScatterWidget(QWidget):
-    """Scatter plot: X = trace timestamp, Y = metric value.  Click a point to jump."""
+class _ZoomPlot(QWidget):
+    """A chart that zooms along its horizontal axis: Ctrl+wheel or a pinch at
+    the pointer, a drag or Shift+wheel moves the view, a double-click shows all
+    again."""
+
+    zoom_changed = Signal()
+    _VIEW_CURSOR = Qt.CursorShape.OpenHandCursor
+    _USUAL_CURSOR = Qt.CursorShape.ArrowCursor
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._view: Optional[tuple] = None      # the part that is shown
+        self._drag: Optional[tuple] = None      # (x, view) where a drag began
+        self._dragged = False
+
+    def _model(self) -> Optional[dict]:
+        """What is shown, as `_hist_zoom_view` and its like need it."""
+        raise NotImplementedError
+
+    def _plot_box(self) -> tuple:
+        """(left, width) of the part with the axis."""
+        raise NotImplementedError
+
+    def _show_view(self, view: Optional[tuple]) -> None:
+        self._view = view
+        self._hover_idx = -1
+        if view is None:
+            self._drag = None
+        self._sync_cursor()
+        self.update()
+        self.zoom_changed.emit()
+
+    def _sync_cursor(self) -> None:
+        self.setCursor(self._USUAL_CURSOR if self._view is None else
+                       Qt.CursorShape.ClosedHandCursor if self._drag and self._dragged else
+                       self._VIEW_CURSOR)
+
+    def can_zoom(self) -> tuple:
+        """(in, out, fit): what there is to do."""
+        return (*_hist_can_zoom(self._model()), self._view is not None)
+
+    def zoom_by(self, factor: float, x: Optional[float] = None) -> None:
+        """Zoom; the value at *x*, else the one in the middle, stays there."""
+        model = self._model()
+        if model is None:
+            return
+        left, width = self._plot_box()
+        part = 0.5 if x is None else (x - left) / max(1, width)
+        view = _hist_zoom_view(model, model["margin_left"] + part * model["plot_w"], factor)
+        if view != self._view:
+            self._show_view(view)
+
+    def zoom_fit(self) -> None:
+        if self._view is not None:
+            self._show_view(None)
+
+    def _pan(self, view: Optional[tuple], part: float) -> None:
+        """Show *view* moved by *part* of its width."""
+        model = self._model()
+        if model is None or view is None:
+            return
+        view = _hist_pan_view(model, view, part)
+        if view != self._view:
+            self._show_view(view)
+
+    def event(self, event) -> bool:
+        if event.type() == QEvent.Type.NativeGesture and _is_zoom_native_gesture(event):
+            self.zoom_by(max(0.1, _native_gesture_zoom_factor(event)), event.position().x())
+            return True
+        return super().event(event)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        turn = event.angleDelta()
+        if _ctrl_like_held(event.modifiers()):
+            self.zoom_by(_HIST_ZOOM_NOTCH ** (turn.y() / 120), event.position().x())
+            event.accept()
+            return
+        # Shift turns the wheel sideways, on a Mac before Qt has it.
+        sideways = turn.x() or (turn.y() if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else 0)
+        if self._view is not None and abs(sideways) >= abs(turn.y()) and sideways:
+            self._pan(self._view, -sideways / 120 * 0.1)
+            event.accept()
+            return
+        event.ignore()      # the page around it scrolls
+
+    def _clicked(self, pos) -> None:
+        """The left button went down and up at *pos*."""
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag = (event.position().x(), self._view)
+            self._dragged = False
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._drag is not None:
+            clicked = not self._dragged
+            self._drag = None
+            self._sync_cursor()
+            if clicked:
+                self._clicked(event.position())
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.zoom_fit()
+
+    def _drag_to(self, x: float) -> bool:
+        """Whether the move of the pointer to *x* is a drag, which it does."""
+        if self._drag is None:
+            return False
+        start, view = self._drag
+        if not self._dragged and abs(x - start) > 3:
+            self._dragged = True
+            self._sync_cursor()
+        if self._dragged:
+            self._pan(view, (start - x) / max(1, self._plot_box()[1]))
+        return self._dragged
+
+
+class _ScatterWidget(_ZoomPlot):
+    """Scatter plot: X = trace timestamp, Y = metric value.  Click a point to
+    jump. Zooms along the time."""
+
+    _VIEW_CURSOR = _USUAL_CURSOR = Qt.CursorShape.CrossCursor
 
     point_clicked = Signal(object)   # payload: TaskSegment (exec) or int ns (inter-arrival)
 
@@ -1610,16 +1731,69 @@ class _ScatterWidget(QWidget):
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.CrossCursor)
 
-    def set_points(self, points: list) -> None:
-        """Replace plotted points and repaint (live cursor-range updates)."""
-        self._points = list(points)
+    def set_points(self, points: list) -> bool:
+        """Replace plotted points and repaint (live cursor-range updates).
+        Other samples end the zoom; returns whether they are others."""
+        points = list(points)
+        others = [p[:2] for p in points] != [p[:2] for p in self._points]
+        self._points = points
         if self._highlight >= len(self._points):
             self._highlight = -1
         if self._hover_idx >= len(self._points):
             self._hover_idx = -1
         if self._crosshair_idx >= len(self._points):
             self._crosshair_idx = -1
+        if others:
+            self._show_view(None)
         self.update()
+        return others
+
+    def _x_range(self) -> tuple:
+        """The times at the ends of the axis."""
+        if self._view is not None:
+            return self._view
+        xs = [p[0] for p in self._points]
+        return min(xs), max(xs)
+
+    def _seen(self) -> list:
+        """The indexes of the points that are in the view."""
+        x0, x1 = self._x_range()
+        return [i for i, p in enumerate(self._points) if x0 <= p[0] <= x1]
+
+    def _model(self) -> Optional[dict]:
+        if not self._points:
+            return None
+        xs = [p[0] for p in self._points]
+        lo, hi = float(min(xs)), float(max(xs))
+        limits = (lo, max(hi, lo + 1), 10.0, False)
+        left, width = self._plot_box()
+        return {"view": self._view, "limits": limits, "bars": [], "effective_mode": "linear",
+                "axis": (left, width, *(self._view or limits[:2]), False),
+                "margin_left": left, "plot_w": width}
+
+    def _plot_box(self) -> tuple:
+        ml, _mt, _mb, _mr, pw, _ph = self._plot_margins()
+        return ml, max(1, pw)
+
+    def caption(self) -> str:
+        """What the chart shows, for the line above it."""
+        if self._view is None or not self._points:
+            return "Samples over time"
+        lo, hi = self._view
+        decimals = _hist_view_decimals([lo, lo + (hi - lo) / 100], self._time_scale)
+        lo, hi = (_format_time(v, self._time_scale, decimals=decimals) for v in (lo, hi))
+        return f"zoomed to {lo}–{hi} · {len(self._seen())} of {len(self._points)} samples"
+
+    def _x_ticks(self) -> list:
+        """(time, name) on the time axis."""
+        x0, x1 = self._x_range()
+        if self._view is None:
+            span = max(x1 - x0, 1)
+            return [(v, _format_time(int(v), self._time_scale, decimals=1))
+                    for v in (x0 + span * i / 2 for i in range(3))]
+        ticks = _hist_view_ticks(self._view, False, True)
+        decimals = _hist_view_decimals(ticks, self._time_scale)
+        return [(v, _format_time(v, self._time_scale, decimals=decimals)) for v in ticks]
 
     def set_dark(self, is_dark: bool) -> None:
         self._is_dark = is_dark
@@ -1645,7 +1819,7 @@ class _ScatterWidget(QWidget):
             return [], []
         xs = [p[0] for p in self._points]
         ys = [p[1] for p in self._points]
-        x0, x1 = min(xs), max(xs)
+        x0, x1 = self._x_range()
         y0, y1 = self._y_axis_bounds(ys)
         xspan = max(x1 - x0, 1)
         yspan = (y1 - y0 if y1 > y0 else 1) if self._y_as_time else (self._chart_y(y1) - self._chart_y(y0))
@@ -1673,9 +1847,8 @@ class _ScatterWidget(QWidget):
             p.end()
             return
 
-        xs = [pt[0] for pt in self._points]
         ys = [pt[1] for pt in self._points]
-        x0, x1 = min(xs), max(xs)
+        x0, x1 = self._x_range()
         y0, y1 = self._y_axis_bounds(ys)
         xspan = max(x1 - x0, 1)
         yspan = (y1 - y0 if y1 > y0 else 1) if self._y_as_time else (self._chart_y(y1) - self._chart_y(y0))
@@ -1712,11 +1885,15 @@ class _ScatterWidget(QWidget):
                 lbl = _format_tag_value(val)
             p.drawText(QRect(0, gy - 12, ML - 8, 24), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, lbl)
 
-        # X-axis labels (3 ticks)
-        for fi in range(3):
-            val = x0 + xspan * fi / 2
-            gx  = sx(val)
-            lbl = _format_time(int(val), self._time_scale, decimals=1)
+        # X-axis labels: those that would touch the one before are left out.
+        fm = p.fontMetrics()
+        used = -1e9
+        for val, lbl in self._x_ticks():
+            gx = sx(val)
+            half = fm.horizontalAdvance(lbl) / 2
+            if gx - half < used + 6:
+                continue
+            used = gx + half
             p.drawText(QRect(gx - 60, MT + ph + 6, 120, 24),
                        Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, lbl)
 
@@ -1758,7 +1935,8 @@ class _ScatterWidget(QWidget):
         # Points
         hl_color = QColor(str(skin_tokens(dark)["text"]))
         p.setPen(Qt.PenStyle.NoPen)
-        for i, pt in enumerate(self._points):
+        for i in self._seen():
+            pt = self._points[i]
             cx = sx(pt[0])
             cy = sy(pt[1])
             if i == self._highlight:
@@ -1824,9 +2002,8 @@ class _ScatterWidget(QWidget):
     def _plot_coord_funcs(self, ml: int, mt: int, pw: int, ph: int):
         if not self._points:
             return None, None, None, None
-        xs = [p[0] for p in self._points]
         ys = [p[1] for p in self._points]
-        x0, x1 = min(xs), max(xs)
+        x0, x1 = self._x_range()
         y0, y1 = self._y_axis_bounds(ys)
         xspan = max(x1 - x0, 1)
         yspan = (y1 - y0 if y1 > y0 else 1) if self._y_as_time else (self._chart_y(y1) - self._chart_y(y0))
@@ -1846,7 +2023,8 @@ class _ScatterWidget(QWidget):
         if sx is None:
             return -1
         best_d, best_i = float("inf"), -1
-        for i, pt in enumerate(self._points):
+        for i in self._seen():
+            pt = self._points[i]
             dx = sx(pt[0]) - ex
             dy = sy(pt[1]) - ey
             d = dx * dx + dy * dy
@@ -1872,6 +2050,8 @@ class _ScatterWidget(QWidget):
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         ex = event.position().x()
         ey = event.position().y()
+        if self._drag_to(ex):
+            return
         cross_idx = self._nearest_point_index(ex, ey)
         _, hover_idx = self._nearest_point(ex, ey, threshold=12)
         if cross_idx != self._crosshair_idx or hover_idx != self._hover_idx:
@@ -1885,15 +2065,21 @@ class _ScatterWidget(QWidget):
             self._crosshair_idx = -1
             self.update()
 
-    def mousePressEvent(self, event) -> None:  # noqa: N802
-        if event.button() != Qt.MouseButton.LeftButton or not self._points:
-            return
-        _, best_i = self._nearest_point(event.position().x(), event.position().y(), threshold=8)
+    def _show_view(self, view: Optional[tuple]) -> None:
+        self._crosshair_idx = -1
+        super()._show_view(view)
 
-        if best_i >= 0:
-            self._highlight = best_i
+    def _clicked(self, pos) -> None:
+        _, i = self._nearest_point(pos.x(), pos.y(), threshold=8)
+        if i >= 0:
+            self._highlight = i
             self.update()
-            self.point_clicked.emit(self._points[best_i])
+            self.point_clicked.emit(self._points[i])
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        pos = event.position()
+        if self._nearest_point(pos.x(), pos.y(), threshold=8)[1] < 0:
+            super().mouseDoubleClickEvent(event)
 
 def _hist_percentile(sorted_vals: list, p: float) -> float:
     n = len(sorted_vals)
@@ -2046,6 +2232,154 @@ def _hist_build_bins(values: list, scale_mode: str, summary: dict,
         "x_scale": "linear",
     }
 
+# -- Zoom along the value axis -------------------------------------------------
+# A *view* is the part (lo, hi) of the axis that is shown, in the unit of the
+# values; None is the usual view of the scale. Web (histogramModel.js) and
+# Rust (plot/hist.rs) do the same.
+
+_HIST_ZOOM_NOTCH = 1.15     # a notch of the wheel
+_HIST_ZOOM_CLICK = 1.5      # a click on a zoom button
+
+def _hist_limits(values: list, *, value_as_time: bool = True) -> tuple:
+    """(lo, hi, narrowest, whole) for sorted *values*: the widest view there
+    is, the width of the narrowest one, and whether all values are whole
+    numbers. A whole number v fills its unit [v, v + 1)."""
+    lo, hi = float(values[0]), float(values[-1])
+    if max(abs(lo), abs(hi)) < 2 ** 53 and all(float(v).is_integer() for v in values):
+        return lo, hi + 1.0, 10.0, True
+    hi = lo + _hist_positive_span(lo, hi, value_as_time=value_as_time)
+    return lo, hi, (hi - lo) * 1e-4, False
+
+def _hist_nice_step(raw: float) -> float:
+    """1, 2, 5 or 10 times a power of ten, near *raw*."""
+    power = 10.0 ** math.floor(math.log10(raw))
+    part = raw / power
+    return (1.0 if part < 1.5 else 2.0 if part < 3.5 else 5.0 if part < 7.5 else 10.0) * power
+
+def _hist_view_bins(values: list, view: tuple, log: bool, bin_count: int,
+                    whole: bool) -> dict:
+    """About *bin_count* bins for a view. Their edges are at multiples of a
+    round step, so that they keep their samples while the view moves."""
+    lo, hi = view
+    if log:
+        u_lo, u_hi = math.log10(lo), math.log10(hi)
+        step = _hist_nice_step((u_hi - u_lo) / bin_count)
+        edges = [10.0 ** (k * step)
+                 for k in range(math.floor(u_lo / step), math.ceil(u_hi / step) + 1)]
+        if whole:
+            edges = sorted({float(math.floor(e + 0.5)) for e in edges})
+            if edges[-1] <= math.floor(hi):
+                edges.append(math.floor(hi) + 1.0)
+    else:
+        step = _hist_nice_step((hi - lo) / bin_count)
+        if whole:
+            step = max(1.0, step)
+        edges = [k * step for k in range(math.floor(lo / step), math.ceil(hi / step) + 1)]
+    at = [bisect_left(values, e) for e in edges]
+    if not whole:
+        at[-1] = bisect_right(values, edges[-1])
+    return {
+        "counts": [b - a for a, b in zip(at, at[1:])], "edges": edges,
+        "display_min": lo, "display_max": hi,
+        "overflow": 0, "underflow": 0,
+        "has_overflow_bin": False, "has_underflow_bin": False,
+        "x_scale": "log" if log else "linear",
+        "seen": (bisect_left(values, lo),
+                 (bisect_left if whole else bisect_right)(values, hi)),
+    }
+
+def _hist_view_ticks(view: tuple, log: bool, whole: bool) -> list:
+    """The round values to name on the axis of a view."""
+    lo, hi = view
+    if log:
+        decades = range(math.floor(math.log10(lo)), math.ceil(math.log10(hi)) + 1)
+        for marks in ((1, 2, 5), (1,)):
+            ticks = [v for v in (m * 10.0 ** d for d in decades for m in marks) if lo <= v <= hi]
+            if len(ticks) < 3:
+                break
+            if len(ticks) <= 7 or marks == (1,):
+                return ticks[::math.ceil(len(ticks) / 7)]
+    step = _hist_nice_step((hi - lo) / 5)
+    if whole:
+        step = max(1.0, step)
+    return [k * step for k in range(math.ceil(lo / step), math.floor(hi / step) + 1)]
+
+def _hist_view_decimals(values: list, time_scale: str) -> int:
+    """So many decimals tell the times in *values* from each other."""
+    for decimals in range(1, 9):
+        names = [_format_time(v, time_scale, decimals=decimals) for v in values]
+        if all(a != b for a, b in zip(names, names[1:])):
+            return decimals
+    return 9
+
+def _hist_axis_maps(log: bool) -> tuple:
+    """To the axis's own, even units, and back."""
+    if log:
+        return math.log10, lambda u: 10.0 ** min(300.0, max(-300.0, u))
+    return (lambda v: v), (lambda u: u)
+
+def _hist_clamp_view(lo: float, hi: float, limits: tuple, log: bool) -> tuple:
+    """The view moved, and if need be cut, to where there are values."""
+    full_lo, full_hi = limits[0], limits[1]
+    to, back = _hist_axis_maps(log)
+    a, b, first, last = to(lo), to(hi), to(full_lo), to(full_hi)
+    if a < first:
+        a, b = first, b + (first - a)
+    if b > last:
+        a, b = a - (b - last), last
+    near = (b - a) * 1e-9   # what is left of a zoom in and out again
+    return (full_lo if a <= first + near else back(a),
+            full_hi if b >= last - near else back(b))
+
+def _hist_can_zoom(model: Optional[dict]) -> tuple:
+    """(in, out): which way there is to zoom."""
+    if not model:
+        return False, False
+    view, limits = model["view"], model["limits"]
+    lo, hi = view or model["axis"][2:4]
+    if view is None:
+        wider = any(bar[4] != "regular" for bar in model["bars"])
+    else:
+        wider = view != limits[:2]
+    return hi - lo > limits[2] * (1 + 1e-9), wider
+
+def _hist_zoom_view(model: dict, x: float, factor: float) -> Optional[tuple]:
+    """The view after a zoom by *factor* that keeps the value at *x* of the
+    model's frame in its place."""
+    can_in, can_out = _hist_can_zoom(model)
+    if factor == 1 or not (can_in if factor > 1 else can_out):
+        return model["view"]
+    left, width, axis_lo, axis_hi, log = model["axis"]
+    limits = model["limits"]
+    lo, hi = model["view"] or (axis_lo, axis_hi)
+    to, back = _hist_axis_maps(log)
+    part = min(1.0, max(0.0, (x - left) / width))
+    value = back(to(axis_lo) + part * (to(axis_hi) - to(axis_lo)))
+    # Beside the bars for what is below p5 and above p95 the axis has less
+    # than all of the width.
+    part = min(1.0, max(0.0, (x - model["margin_left"]) / model["plot_w"]))
+    span = (to(hi) - to(lo)) / factor
+    start = to(value) - part * span
+    lo, hi = back(start), back(start + span)
+    if hi - lo < limits[2]:
+        lo = max(limits[0], value - part * limits[2])
+        hi = lo + limits[2]
+    view = _hist_clamp_view(lo, hi, limits, log)
+    # The usual view ends at the largest value, not at the end of its unit.
+    end = limits[1] - (1 if limits[3] else 0) - (hi - lo) * 1e-9
+    if factor < 1 and view[0] == limits[0] and view[1] >= end:
+        return limits[:2] if model["effective_mode"] == "percentile" else None
+    return view
+
+def _hist_pan_view(model: dict, view: tuple, part: float) -> tuple:
+    """*view* moved by *part* of its width."""
+    limits, log = model["limits"], model["axis"][4]
+    to, back = _hist_axis_maps(log)
+    a, b, first, last = to(view[0]), to(view[1]), to(limits[0]), to(limits[1])
+    by = min(last - b, max(first - a, part * (b - a)))
+    return (view if by == 0 else
+            _hist_clamp_view(back(a + by), back(b + by), limits, log))
+
 def _hist_slot_layout(bin_spec: dict, plot_w: int) -> tuple:
     counts = bin_spec["counts"]
     leading = 1 if bin_spec["has_underflow_bin"] else 0
@@ -2076,7 +2410,8 @@ def _hist_value_to_x(value: float, bin_spec: dict, plot_w: int, margin_left: int
         log_hi = math.log10(hi)
         t = (math.log10(max(value, lo)) - log_lo) / max(1e-9, log_hi - log_lo)
         return region_left + int(t * regular_w)
-    span = _hist_positive_span(display_min, display_max, value_as_time=value_as_time)
+    span = (display_max - display_min if "seen" in bin_spec else
+            _hist_positive_span(display_min, display_max, value_as_time=value_as_time))
     t = (value - display_min) / span
     return region_left + int(t * regular_w)
 
@@ -2101,6 +2436,18 @@ def _hist_build_bar_layout(bin_spec: dict, plot_w: int, plot_h: int,
         return int(math.log10(count + 1) / math.log10(max_count + 1) * plot_h)
 
     bars = []
+    if "seen" in bin_spec:
+        lo, hi = bin_spec["display_min"], bin_spec["display_max"]
+        for cnt, e0, e1 in zip(counts, edges, edges[1:]):
+            if e0 >= hi or e1 <= lo:
+                continue
+            x0, x1 = (_hist_value_to_x(min(hi, max(lo, e)), bin_spec, plot_w, margin_left)
+                      for e in (e0, e1))
+            h = count_height(cnt)
+            # One that is cut to nothing still shows that it is there.
+            bars.append((min(x0, margin_left + plot_w - 1), margin_top + plot_h - h,
+                         max(1, x1 - x0 - 1), h, "regular", cnt, e0, e1))
+        return bars, max_count, slot_count, slot_w
     slot = 0
     if has_underflow:
         h = count_height(underflow)
@@ -2123,23 +2470,31 @@ def _hist_build_bar_layout(bin_spec: dict, plot_w: int, plot_h: int,
 
 
 def _hist_bar_tip_lines(kind: str, count: int, edge_lo: float, edge_hi: float,
-                        n: int, time_scale: str, *, value_as_time: bool) -> tuple:
+                        n: int, time_scale: str, *, value_as_time: bool,
+                        decimals: Optional[int] = None) -> tuple:
     if kind == "underflow":
         line1 = "< p5"
     elif kind == "overflow":
         line1 = "> p95"
     else:
-        lo = _hist_format_axis_value(edge_lo, time_scale, value_as_time=value_as_time)
-        hi = _hist_format_axis_value(edge_hi, time_scale, value_as_time=value_as_time)
+        lo, hi = (_hist_format_axis_value(edge, time_scale, value_as_time=value_as_time,
+                                          decimals=decimals) for edge in (edge_lo, edge_hi))
         line1 = f"{lo}–{hi}"
     pct = int(round(100.0 * count / n)) if n else 0
     return line1, f"{count} of {n} ({pct}%)"
 
 def _hist_build_caption(scale_mode: str, summary: dict, bin_spec: dict,
                         log_y: bool, time_scale: str,
-                        *, value_as_time: bool = True) -> str:
+                        *, value_as_time: bool = True,
+                        decimals: Optional[int] = None, samples: int = 0) -> str:
     parts = []
-    if scale_mode == "percentile":
+    seen = bin_spec.get("seen")
+    if seen is not None:
+        lo, hi = (_hist_format_axis_value(bin_spec[end], time_scale, value_as_time=value_as_time,
+                                          decimals=decimals) for end in ("display_min", "display_max"))
+        parts.append(f"zoomed to {lo}–{hi}")
+        parts.append(f"{seen[1] - seen[0]} of {samples} samples")
+    if scale_mode == "percentile" and seen is None:
         parts.append("p5–p95 view")
         if bin_spec["overflow"] > 0:
             parts.append(f"{bin_spec['overflow']} above p95")
@@ -2163,21 +2518,37 @@ def _axis_time_value(val: float):
     return val if abs(val) < 10 else int(val)
 
 
-def _hist_format_axis_value(val: float, time_scale: str, *, value_as_time: bool) -> str:
+def _hist_format_axis_value(val: float, time_scale: str, *, value_as_time: bool,
+                            decimals: Optional[int] = None) -> str:
+    """*decimals*: those of a view; the usual view has one, of whole units."""
+    if value_as_time and decimals is not None:
+        return _format_time(val, time_scale, decimals=decimals)
     if value_as_time:
         return _format_time(_axis_time_value(val), time_scale, decimals=1)
     return _format_tag_value(val)
 
 def _hist_build_model(values: list, time_scale: str, scale_mode: str = "auto",
                       *, value_as_time: bool = True,
-                      show_variability: bool = False) -> Optional[dict]:
+                      show_variability: bool = False,
+                      view: Optional[tuple] = None) -> Optional[dict]:
     if not values:
         return None
     sorted_vals = sorted(values)
     summary = _hist_summarize(sorted_vals)
     resolved = _hist_detect_scale_mode(sorted_vals, summary) if scale_mode == "auto" else scale_mode
     effective = "percentile" if resolved == "log" and summary["min"] <= 0 else resolved
-    bin_spec = _hist_build_bins(sorted_vals, effective, summary, value_as_time=value_as_time)
+    limits = _hist_limits(sorted_vals, value_as_time=value_as_time)
+    bin_decimals = None
+    if view is None:
+        bin_spec = _hist_build_bins(sorted_vals, effective, summary, value_as_time=value_as_time)
+    else:
+        # As many bins as the usual view has.
+        ends = ("p5", "p95") if effective == "percentile" else ("min", "max")
+        bin_count = 40 if effective == "log" else _hist_fd_bin_count(
+            sorted_vals, summary[ends[0]], summary[ends[1]], value_as_time=value_as_time)
+        bin_spec = _hist_view_bins(sorted_vals, view, effective == "log", bin_count, limits[3])
+        if value_as_time:
+            bin_decimals = _hist_view_decimals(bin_spec["edges"], time_scale)
     margin_left, margin_right, margin_top, margin_bottom = 56, 44, 28, 36
     plot_w = 820 - margin_left - margin_right
     plot_h = 240 - margin_top - margin_bottom
@@ -2192,35 +2563,19 @@ def _hist_build_model(values: list, time_scale: str, scale_mode: str = "auto",
         return _hist_value_to_x(val, bin_spec, plot_w, margin_left, value_as_time=value_as_time)
 
     x_ticks = []
-    if bin_spec["x_scale"] == "log":
-        # x_scale is only ever "log" once display_min > 0 is established.
-        lo = bin_spec["display_min"] if bin_spec["display_min"] > 0 else 1.0
-        hi = bin_spec["display_max"] if bin_spec["display_max"] > lo else lo * (1 + 1e-6) + 1e-300
-        log_lo = math.log10(lo)
-        log_hi = math.log10(hi)
-        for d in range(int(math.floor(log_lo)), int(math.ceil(log_hi)) + 1):
-            for m in (1, 2, 5):
-                val = m * (10 ** d)
-                if val < lo * 0.999 or val > hi * 1.001:
-                    continue
-                t = (math.log10(val) - log_lo) / max(1e-9, log_hi - log_lo)
-                x_ticks.append((region_left + int(t * regular_w),
-                                _hist_format_axis_value(val, time_scale,
-                                                        value_as_time=value_as_time)))
-                if len(x_ticks) >= 7:
-                    break
-            if len(x_ticks) >= 7:
-                break
-        if not x_ticks:
-            for fi in range(3):
-                log_val = log_lo + (log_hi - log_lo) * fi / 2
-                val = 10 ** log_val
-                x_ticks.append((region_left + int(fi / 2 * regular_w),
-                                _hist_format_axis_value(val, time_scale,
-                                                        value_as_time=value_as_time)))
+    log = bin_spec["x_scale"] == "log"
+    ends = bin_spec["display_min"], bin_spec["display_max"]
+    rounds = view or (log and ends[0] < ends[1])
+    ticks = _hist_view_ticks(view or ends, log, limits[3]) if rounds else []
+    if view is not None or len(ticks) > 1:
+        decimals = _hist_view_decimals(ticks, time_scale) if value_as_time else None
+        x_ticks = [(scale_x(v), _hist_format_axis_value(v, time_scale, value_as_time=value_as_time,
+                                                        decimals=decimals)) for v in ticks]
     else:
+        to, back = _hist_axis_maps(log)
+        lo, hi = map(to, ends)
         for fi in range(3):
-            val = bin_spec["display_min"] + (bin_spec["display_max"] - bin_spec["display_min"]) * fi / 2
+            val = back(lo + (hi - lo) * fi / 2)
             x_ticks.append((region_left + int(fi / 2 * regular_w),
                             _hist_format_axis_value(val, time_scale,
                                                     value_as_time=value_as_time)))
@@ -2242,11 +2597,21 @@ def _hist_build_model(values: list, time_scale: str, scale_mode: str = "auto",
     n = len(sorted_vals)
     if n >= 2:
         raw_cdf = []
-        for i, val in enumerate(sorted_vals):
+        first, end = bin_spec.get("seen", (0, n))
+        shown = list(range(n))
+        if view is not None:
+            # From edge to edge; of many samples as many as there is width for.
+            raw_cdf.append((margin_left, margin_top + plot_h - int(first / n * plot_h)))
+            shown = list(range(first, end, max(1, math.ceil((end - first) / plot_w))))
+            if shown and shown[-1] != end - 1:
+                shown.append(end - 1)
+        for i in shown:
             pct = (i + 1) / n
-            gx = _hist_value_to_x(val, bin_spec, plot_w, margin_left, value_as_time=value_as_time)
+            gx = scale_x(sorted_vals[i])
             gy = margin_top + plot_h - int(pct * plot_h)
             raw_cdf.append((gx, gy))
+        if view is not None:
+            raw_cdf.append((margin_left + plot_w, margin_top + plot_h - int(end / n * plot_h)))
         for gx, gy in raw_cdf:
             if cdf_points and abs(cdf_points[-1][0] - gx) < 1:
                 cdf_points[-1] = (gx, gy)
@@ -2268,6 +2633,8 @@ def _hist_build_model(values: list, time_scale: str, scale_mode: str = "auto",
     ]
     ref_lines = []
     for val, lbl, color in refs:
+        if view is not None and not view[0] <= val <= view[1]:
+            continue
         gx = scale_x(val)
         if margin_left <= gx <= margin_left + plot_w:
             ref_lines.append((gx, lbl, color))
@@ -2279,7 +2646,8 @@ def _hist_build_model(values: list, time_scale: str, scale_mode: str = "auto",
         x0 = scale_x(sigma_lo)
         x1 = scale_x(sigma_hi)
         plot_right = margin_left + plot_w
-        if x1 >= margin_left and x0 <= plot_right:
+        beside = view is not None and (sigma_hi < view[0] or sigma_lo > view[1])
+        if x1 >= margin_left and x0 <= plot_right and not beside:
             sigma_band = (
                 max(margin_left, min(x0, x1)),
                 min(plot_right, max(x0, x1)),
@@ -2289,7 +2657,14 @@ def _hist_build_model(values: list, time_scale: str, scale_mode: str = "auto",
         "summary": summary,
         "effective_mode": effective,
         "caption": _hist_build_caption(effective, summary, bin_spec, log_y, time_scale,
-                                       value_as_time=value_as_time),
+                                       value_as_time=value_as_time, decimals=bin_decimals,
+                                       samples=n),
+        "view": view,
+        "limits": limits,
+        # (left, width, lo, hi, log) of the axis itself
+        "axis": (region_left, regular_w, bin_spec["display_min"], bin_spec["display_max"],
+                 bin_spec["x_scale"] == "log"),
+        "bin_decimals": bin_decimals,
         "margin_left": margin_left,
         "margin_right": margin_right,
         "margin_top": margin_top,
@@ -2308,8 +2683,9 @@ def _hist_build_model(values: list, time_scale: str, scale_mode: str = "auto",
         "max_count": max_count,
     }
 
-class _HistogramWidget(QWidget):
-    """Histogram of metric values with adaptive scaling, CDF overlay, and markers."""
+class _HistogramWidget(_ZoomPlot):
+    """Histogram of metric values with adaptive scaling, CDF overlay, and
+    markers. Zooms along its values."""
 
     def __init__(self, values, time_scale: str, color: "QColor",
                  is_dark: bool, parent=None, *, value_as_time: bool = True,
@@ -2326,6 +2702,9 @@ class _HistogramWidget(QWidget):
         self._hit_slots = []
         self._plot_top = 0
         self._plot_bot = 0
+        self._plot_left = 0
+        self._plot_w = 1
+        self._built: Optional[dict] = None      # the model of what is shown
         self.setMinimumHeight(140)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMouseTracking(True)
@@ -2333,11 +2712,26 @@ class _HistogramWidget(QWidget):
     def set_values(self, values: list) -> None:
         """Replace histogram samples and repaint."""
         self._values = sorted(values)
-        self.update()
+        self._show_view(None)
 
     def set_scale_mode(self, mode: str) -> None:
         self._scale_mode = mode if mode in ("auto", "linear", "percentile", "log") else "auto"
-        self.update()
+        self._show_view(None)
+
+    def _model(self) -> Optional[dict]:
+        if self._built is None:
+            self._built = _hist_build_model(
+                self._values, self._time_scale, self._scale_mode,
+                value_as_time=self._value_as_time,
+                show_variability=self._show_variability, view=self._view)
+        return self._built
+
+    def _show_view(self, view: Optional[tuple]) -> None:
+        self._built = None
+        super()._show_view(view)
+
+    def _plot_box(self) -> tuple:
+        return self._plot_left, self._plot_w
 
     def set_dark(self, is_dark: bool) -> None:
         self._is_dark = is_dark
@@ -2355,9 +2749,7 @@ class _HistogramWidget(QWidget):
             p.end()
             return
 
-        model = _hist_build_model(self._values, self._time_scale, self._scale_mode,
-                                  value_as_time=self._value_as_time,
-                                  show_variability=self._show_variability)
+        model = self._model()
         if not model:
             p.end()
             return
@@ -2373,10 +2765,13 @@ class _HistogramWidget(QWidget):
         ph = h - MT - MB
         scale = pw / max(1, model["plot_w"])
 
-        # Caption
+        # As much of the caption as there is room for.
+        caption = model["caption"]
+        while " · " in caption and fm.horizontalAdvance(caption) > pw:
+            caption = caption.rpartition(" · ")[0]
         p.setPen(txt)
         p.drawText(QRect(ML, 6, pw, fm.height() + 4), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                   model["caption"])
+                   caption)
 
         # Grid + axes
         p.setPen(QPen(grid, 1, Qt.PenStyle.DotLine))
@@ -2435,6 +2830,8 @@ class _HistogramWidget(QWidget):
         self._hit_slots = []
         self._plot_top = MT
         self._plot_bot = MT + ph
+        self._plot_left = ML
+        self._plot_w = max(1, pw)
         for i, (bx, by, bw, bh, kind, count, edge_lo, edge_hi) in enumerate(model["bars"]):
             x = int(ML + (bx - model["margin_left"]) * scale)
             y = int(MT + (by - model["margin_top"]) * ph / max(1, model["plot_h"]))
@@ -2487,7 +2884,7 @@ class _HistogramWidget(QWidget):
             hx, hw, hy, kind, count, edge_lo, edge_hi = self._hit_slots[self._hover_idx]
             line1, line2 = _hist_bar_tip_lines(
                 kind, count, edge_lo, edge_hi, model["n"], self._time_scale,
-                value_as_time=self._value_as_time)
+                value_as_time=self._value_as_time, decimals=model["bin_decimals"])
             _plot_tip(p, QPoint(hx + hw // 2, hy), self.size(), dark, line1, line2)
 
         p.end()
@@ -2495,6 +2892,8 @@ class _HistogramWidget(QWidget):
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         ex = event.position().x()
         ey = event.position().y()
+        if self._drag_to(ex):
+            return
         idx = -1
         if self._plot_top <= ey <= self._plot_bot:
             for i, (sx, sw, *_rest) in enumerate(self._hit_slots):
@@ -2509,6 +2908,112 @@ class _HistogramWidget(QWidget):
         if self._hover_idx != -1:
             self._hover_idx = -1
             self.update()
+
+class _PlotZoomButtons(QWidget):
+    """The zoom icons of a chart: out, in and fit. They have no frame until
+    the pointer is on them, so that the chart stays what one sees."""
+
+    def __init__(self, plot: _ZoomPlot, name: str, parent=None) -> None:
+        super().__init__(parent)
+        self._plot = plot
+        self._look: Optional[Tuple[bool, int]] = None
+        self.buttons: List[QToolButton] = []
+        self._icons = (_IC_ZOUT, _IC_ZIN, _IC_FIT)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(2)
+        for action, tip, slot in (
+                ("Zoom out", "Zoom out  (Ctrl+wheel)",
+                 lambda: plot.zoom_by(1 / _HIST_ZOOM_CLICK)),
+                ("Zoom in", "Zoom in  (Ctrl+wheel). Drag the chart to move along it.",
+                 lambda: plot.zoom_by(_HIST_ZOOM_CLICK)),
+                ("Fit", "Show all of it  (double-click the chart)",
+                 plot.zoom_fit)):
+            btn = QToolButton()
+            btn.setAutoRaise(True)
+            btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            btn.setToolTip(tip)
+            btn.setAccessibleName(f"{action} the {name}")
+            btn.clicked.connect(lambda _checked=False, do=slot: do())
+            row.addWidget(btn)
+            self.buttons.append(btn)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        plot.zoom_changed.connect(self.sync)
+        self.restyle()
+        self.sync()
+
+    def sync(self) -> None:
+        can_in, can_out, can_fit = self._plot.can_zoom()
+        for btn, on in zip(self.buttons, (can_out, can_in, can_fit)):
+            btn.setEnabled(on)
+
+    def restyle(self) -> None:
+        """The colors of the chart's theme, and the size of the texts."""
+        look = (self._plot._is_dark, _ui_font_px())
+        if look == self._look:
+            return
+        self._look = look
+        t = skin_tokens(look[0])
+        size = _icon_px(16, look[1])
+        for btn, path in zip(self.buttons, self._icons):
+            btn.setIcon(_tool_icon(path, {**t, "icon_tint": t["fg_dim"]}, size))
+            btn.setIconSize(QSize(size, size))
+        self.setStyleSheet(
+            f"QToolButton {{ background:transparent; border:1px solid transparent;"
+            f" border-radius:{UI_RADIUS_MD}px; padding:0; min-width:{size + 8}px;"
+            f" max-width:{size + 8}px; min-height:{size + 8}px; max-height:{size + 8}px; }}"
+            f"QToolButton:hover {{ background:{t['hover']}; }}"
+            f"QToolButton:pressed {{ background:{t['pressed']}; }}"
+            f"QToolButton:focus {{ border-color:{t['focus']}; }}"
+            f"QToolButton:disabled {{ background:transparent; }}")
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange,
+                            QEvent.Type.PaletteChange):
+            self.restyle()
+
+
+class _HistScaleRow(QWidget):
+    """The scale of a histogram and its zoom buttons, which go below the scale
+    where there is no room beside it."""
+
+    def __init__(self, scale: QComboBox, zoom: _PlotZoomButtons, parent=None) -> None:
+        super().__init__(parent)
+        self._scale = QWidget()
+        self._zoom = zoom
+        row = QHBoxLayout(self._scale)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(QLabel("Scale"))
+        row.addWidget(scale)
+        self._grid = QGridLayout(self)
+        self._grid.setContentsMargins(0, 0, 0, 0)
+        self._grid.setColumnStretch(1, 1)
+        self._grid.addWidget(self._scale, 0, 0)
+        self._grid.addWidget(zoom, 0, 2)
+        self._below = False
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def _arrange(self) -> None:
+        need = (self._scale.sizeHint().width() + self._zoom.sizeHint().width()
+                + 2 * self._grid.horizontalSpacing())
+        below = need > self.width()
+        if below != self._below:
+            self._below = below
+            self._grid.removeWidget(self._zoom)
+            self._grid.addWidget(self._zoom, 1 if below else 0, 0 if below else 2,
+                                 Qt.AlignmentFlag.AlignLeft if below else Qt.AlignmentFlag(0))
+            self.updateGeometry()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._arrange()
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        hint = self._grid.minimumSize()
+        hint.setWidth(max(w.minimumSizeHint().width() for w in (self._scale, self._zoom)))
+        return hint
+
 
 _MIG_PLOT_TABS = (("mig_dwell", "Dwell"), ("mig_rate", "Rate"), ("mig_gap", "Gap"))
 _PAIR_PLOT_TABS = (("pair_gap", "Gap"), ("pair_rate", "Rate"))
@@ -2627,6 +3132,8 @@ class _MetricsPlotDialog(QDialog):
         hist_toolbar.addWidget(hist_lbl)
         hist_toolbar.addWidget(self._hist_scale)
         hist_toolbar.addStretch()
+        self._hist_zoom = _PlotZoomButtons(self._histogram, "histogram")
+        hist_toolbar.addWidget(self._hist_zoom)
 
         if tag_trace is not None and tag_channel is not None:
             self._scatter._tag_preferences = _tag_chart_preferences(tag_trace, tag_channel)
@@ -2635,7 +3142,23 @@ class _MetricsPlotDialog(QDialog):
         splitter = _ResizeSplitter(Qt.Orientation.Vertical)
         splitter.setChildrenCollapsible(False)
         splitter.setHandleWidth(12)
-        splitter.addWidget(self._scatter)
+        scatter_bar = QHBoxLayout()
+        scatter_bar.setContentsMargins(0, 0, 0, 0)
+        scatter_bar.setSpacing(8)
+        self._scatter_lbl = _dialog_label(self._scatter.caption(), "dim", wrap=False)
+        self._scatter_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._scatter_zoom = _PlotZoomButtons(self._scatter, "samples over time")
+        self._scatter.zoom_changed.connect(
+            lambda: self._scatter_lbl.setText(self._scatter.caption()))
+        scatter_bar.addWidget(self._scatter_lbl, 1)
+        scatter_bar.addWidget(self._scatter_zoom)
+        scatter_panel = QWidget()
+        scatter_layout = QVBoxLayout(scatter_panel)
+        scatter_layout.setContentsMargins(0, 0, 0, 0)
+        scatter_layout.setSpacing(8)
+        scatter_layout.addLayout(scatter_bar)
+        scatter_layout.addWidget(self._scatter, 1)
+        splitter.addWidget(scatter_panel)
         hist_panel = QWidget()
         hist_panel.setMinimumHeight(180)
         hist_layout = QVBoxLayout(hist_panel)
@@ -2689,6 +3212,7 @@ class _MetricsPlotDialog(QDialog):
         btn_row.addWidget(btn_cls)
         btn_row.addWidget(btn_ai)
         root.addLayout(btn_row)
+        self._hist_scale.setFocus()     # not the first zoom button
 
     def set_ai_enabled(self, enabled: bool) -> None:
         """Gray out Query with AI… when Settings → AI is off."""
@@ -2738,7 +3262,8 @@ class _MetricsPlotDialog(QDialog):
         self._scope_badge = scope_badge
         self._scope_detail = scope_detail
         self._set_scope_banner(scope_scoped, scope_badge, scope_detail)
-        self._scatter.set_points(points)
+        if not self._scatter.set_points(points):
+            return      # the same samples: their view and scale stay
         self._histogram.set_values([p[1] for p in points])
         self._hist_scale.blockSignals(True)
         self._hist_scale.setCurrentIndex(0)
@@ -2785,6 +3310,8 @@ class _MetricsPlotDialog(QDialog):
         self._is_dark = is_dark
         self._scatter.set_dark(is_dark)
         self._histogram.set_dark(is_dark)
+        self._scatter_zoom.restyle()
+        self._hist_zoom.restyle()
         self._set_scope_banner(self._scope_scoped, self._scope_badge, self._scope_detail)
         self._content.update()
         self.update()
@@ -18173,15 +18700,8 @@ class _StatsPanel(QWidget):
             tools.addLayout(hist_btns)
             blay.addWidget(tools_w)
             blay.addWidget(summary)
-            scale_row_w = QWidget()
-            scale_row_w.setSizePolicy(
-                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            scale_row = QHBoxLayout(scale_row_w)
-            scale_row.setContentsMargins(0, 0, 0, 0)
-            scale_row.addWidget(QLabel("Histogram scale"))
-            scale_row.addWidget(scale_box)
-            scale_row.addStretch(1)
-            blay.addWidget(scale_row_w)
+            zoom_btns = _PlotZoomButtons(hist, "histogram")
+            blay.addWidget(_HistScaleRow(scale_box, zoom_btns))
             blay.addWidget(hist)
             _refresh_summary()
 
@@ -22448,7 +22968,8 @@ class _AnnotationCanvas(QWidget):
         self.setCursor(Qt.CursorShape.ArrowCursor)
         # The picture covers all of it.
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
-        self._pan_origin = None  # (mouse_global, hbar, vbar) while space-panning
+        self._pan_origin = None  # (mouse_global, hbar, vbar) while panning
+        self._pan_click = False  # it may still become a click on nothing
         self._small = None       # the picture made smaller, ((w, h), pixmap)
         self._shown: list = []   # what `refresh` saw last
 
@@ -22524,15 +23045,12 @@ class _AnnotationCanvas(QWidget):
         if event.button() != Qt.MouseButton.LeftButton:
             return
         ed = self._editor
+        self._pan_origin = None  # also when its release got lost
         self.setFocus(Qt.FocusReason.MouseFocusReason)
 
         # Space-held → pan the scroll area.
         if ed._space_down:
-            sb_h = ed._scroll.horizontalScrollBar()
-            sb_v = ed._scroll.verticalScrollBar()
-            self._pan_origin = (event.globalPosition().toPoint(),
-                                sb_h.value(), sb_v.value())
-            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self._begin_pan(event, click=False)
             return
 
         if ed._text_edit_active() and ed._tool != 'text':
@@ -22601,6 +23119,9 @@ class _AnnotationCanvas(QWidget):
             return
 
         # Empty space.
+        if ed._tool == 'select' and self._can_pan():
+            self._begin_pan(event, click=True)
+            return
         ed._select(-1)
         if ed._tool == 'select':
             return
@@ -22614,6 +23135,19 @@ class _AnnotationCanvas(QWidget):
         }
         if ed._tool == 'blur':
             self._drawing_strength()
+
+    def _can_pan(self) -> bool:
+        """Whether there is more of the picture than the view shows."""
+        scroll = self._editor._scroll
+        return max(scroll.horizontalScrollBar().maximum(), scroll.verticalScrollBar().maximum()) > 0
+
+    def _begin_pan(self, event, click: bool) -> None:
+        """The picture follows the pointer, or was clicked if that stays put."""
+        scroll = self._editor._scroll
+        self._pan_origin = (event.globalPosition().toPoint(), scroll.horizontalScrollBar().value(),
+                            scroll.verticalScrollBar().value())
+        self._pan_click = click
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
 
     def _grab(self, idx: int, x: float, y: float) -> None:
         """The button is down on a shape: it is selected, and follows the pointer."""
@@ -22647,9 +23181,12 @@ class _AnnotationCanvas(QWidget):
         ed = self._editor
         if self._pan_origin is not None:
             g0, h0, v0 = self._pan_origin
-            g = event.globalPosition().toPoint()
-            ed._scroll.horizontalScrollBar().setValue(h0 - (g.x() - g0.x()))
-            ed._scroll.verticalScrollBar().setValue(v0 - (g.y() - g0.y()))
+            by = event.globalPosition().toPoint() - g0
+            if self._pan_click and math.hypot(by.x(), by.y()) < 3:
+                return
+            self._pan_click = False
+            ed._scroll.horizontalScrollBar().setValue(h0 - by.x())
+            ed._scroll.verticalScrollBar().setValue(v0 - by.y())
             return
         x, y = ed._to_img(event.position().x(), event.position().y())
         shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
@@ -22689,7 +23226,8 @@ class _AnnotationCanvas(QWidget):
             elif hit >= 0 and not own:
                 self.setCursor(Qt.CursorShape.SizeAllCursor)
             elif ed._tool == 'select':
-                self.setCursor(Qt.CursorShape.ArrowCursor)
+                self.setCursor(Qt.CursorShape.OpenHandCursor if self._can_pan()
+                               else Qt.CursorShape.ArrowCursor)
             else:
                 self.setCursor(Qt.CursorShape.CrossCursor)
 
@@ -22699,7 +23237,10 @@ class _AnnotationCanvas(QWidget):
         ed = self._editor
         if self._pan_origin is not None:
             self._pan_origin = None
-            self.setCursor(Qt.CursorShape.OpenHandCursor if ed._space_down
+            if self._pan_click:
+                ed._select(-1)
+            self.setCursor(Qt.CursorShape.OpenHandCursor
+                           if ed._space_down or (ed._tool == 'select' and self._can_pan())
                            else Qt.CursorShape.ArrowCursor)
             return
         if ed._drag_mode in ('move', 'handle') and ed._drag_idx >= 0:
@@ -22748,6 +23289,7 @@ class _AnnotationCanvas(QWidget):
         if event.button() != Qt.MouseButton.LeftButton:
             return
         ed = self._editor
+        self._pan_origin = None  # also when its release got lost
         x, y = ed._to_img(event.position().x(), event.position().y())
         idx = ed._hit_test(x, y)
         if idx >= 0 and ed._text_edit_active():
@@ -22755,6 +23297,9 @@ class _AnnotationCanvas(QWidget):
             ed._commit_text_edit()
             idx = ed._hit_test(x, y)
         if idx < 0:
+            # Two quick drags from the same place count as a double click.
+            if ed._space_down or (ed._tool == 'select' and self._can_pan()):
+                self._begin_pan(event, click=not ed._space_down)
             return
         if ed._shapes[idx]['type'] in ('badge', 'blur', 'highlight'):
             ed._select(idx)
@@ -22852,7 +23397,7 @@ class SnapshotEditorDialog(QDialog):
         'badge': 'Number', 'blur': 'Blur', 'crop': 'Crop',
     }
     _TOOL_HINTS = {
-        'select':    'Click a shape to change it, or pick a tool to add one.',
+        'select':    'Click a shape to change it, or pick a tool to add one. When zoomed in, drag the picture to move it.',
         'arrow':     'Drag from the tail to the tip. Shift snaps the angle.',
         'dblarrow':  'Drag from end to end. Shift snaps the angle.',
         'line':      'Drag from end to end. Shift snaps the angle.',
@@ -22910,7 +23455,7 @@ class SnapshotEditorDialog(QDialog):
             ("Ctrl++ / Ctrl+-", "Zoom in, out"),
             ("Ctrl+0", "Show all of the picture"),
             ("Ctrl+wheel or pinch", "Zoom at the pointer"),
-            ("Space + drag", "Move the picture"),
+            ("Space + drag", "Move the picture, with any tool"),
         )),
         ("Edit", (
             ("Ctrl+C", "Copy the picture"),

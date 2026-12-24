@@ -122,6 +122,9 @@ pub enum Press {
     Done,
     /// Space is held: the UI pans its scroll area
     Pan,
+    /// nothing is there, and there is more of the picture than the view
+    /// shows: the UI pans, or says that it was a click
+    PanOrClick,
 }
 
 pub struct Editor {
@@ -148,6 +151,8 @@ pub struct Editor {
     pub crop: Option<Crop>,
     pub exporting: bool,
     pub space_down: bool,
+    /// There is more of the picture than the view shows (the UI knows).
+    pub can_pan: bool,
     /// The next click takes a color from the picture.
     pub eyedrop: bool,
     pub text_edit: Option<TextEdit>,
@@ -201,6 +206,7 @@ impl Editor {
             crop: None,
             exporting: false,
             space_down: false,
+            can_pan: false,
             eyedrop: false,
             text_edit: None,
             cursor: Cursor::Arrow,
@@ -1101,6 +1107,10 @@ impl Editor {
         }
 
         // Empty space.
+        if self.tool == Tool::Select && self.can_pan {
+            self.cursor = Cursor::ClosedHand;
+            return Press::PanOrClick;
+        }
         self.select(-1);
         if self.tool == Tool::Select {
             self.update();
@@ -1179,7 +1189,7 @@ impl Editor {
             } else if hit >= 0 && !own {
                 Cursor::SizeAll
             } else if self.tool == Tool::Select {
-                Cursor::Arrow
+                self.rest_cursor()
             } else {
                 Cursor::Cross
             };
@@ -1196,9 +1206,22 @@ impl Editor {
         self.gesture_dirty = false;
     }
 
-    /// End of a Space-drag pan (`mouseReleaseEvent` with `_pan_origin`).
-    pub fn end_pan(&mut self) {
-        self.cursor = if self.space_down { Cursor::OpenHand } else { Cursor::Arrow };
+    /// Where there is no shape.
+    fn rest_cursor(&self) -> Cursor {
+        if self.space_down || (self.tool == Tool::Select && self.can_pan) {
+            Cursor::OpenHand
+        } else {
+            Cursor::Arrow
+        }
+    }
+
+    /// End of a pan, or of a `click` (`mouseReleaseEvent` with `_pan_origin`).
+    pub fn end_pan(&mut self, click: bool) {
+        if click {
+            self.select(-1);
+            self.update();
+        }
+        self.cursor = self.rest_cursor();
     }
 
     /// `mouseReleaseEvent` (left button, no pan in progress).
@@ -1240,7 +1263,7 @@ impl Editor {
     }
 
     /// `mouseDoubleClickEvent` (left button).
-    pub fn double_click(&mut self, cx: f64, cy: f64) {
+    pub fn double_click(&mut self, cx: f64, cy: f64) -> Press {
         let (x, y) = self.to_img(cx, cy);
         let mut idx = self.hit_test(x, y);
         if idx >= 0 && self.text_edit_active() {
@@ -1249,16 +1272,22 @@ impl Editor {
             idx = self.hit_test(x, y);
         }
         if idx < 0 {
-            return;
+            // Two quick drags from the same place count as a double click.
+            if self.space_down || (self.tool == Tool::Select && self.can_pan) {
+                self.cursor = Cursor::ClosedHand;
+                return if self.space_down { Press::Pan } else { Press::PanOrClick };
+            }
+            return Press::Done;
         }
         if matches!(self.shapes[idx as usize].kind, Kind::Badge | Kind::Blur | Kind::Highlight) {
             self.select(idx);
             self.update();
-            return;
+            return Press::Done;
         }
         self.end_drag();
         self.begin_edit_shape_text(idx as usize);
         self.update();
+        Press::Done
     }
 
     // ============================================================ keyboard

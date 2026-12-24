@@ -1081,12 +1081,13 @@ watch([discardOpen, shortcutsOpen], (now) => { if (!now.some(Boolean)) focusWin(
 
 let _gesture = null     // { kind: 'move' | 'handle' | 'draw' | 'pan', … }
 const cursor = ref('default')
+const panning = ref(false)
 const spaceDown = ref(false)
 
 const picStyle = computed(() => ({
   width:  `${Math.round(imgW.value * scale.value)}px`,
   height: `${Math.round(imgH.value * scale.value)}px`,
-  cursor: spaceDown.value ? 'grab' : picking.value ? 'crosshair' : cursor.value,
+  cursor: panning.value ? 'grabbing' : spaceDown.value ? 'grab' : picking.value ? 'crosshair' : cursor.value,
 }))
 
 function getPos(e) {
@@ -1100,6 +1101,7 @@ function getPos(e) {
 /** Nothing follows the pointer any more, also while the button is down. */
 function endGesture() {
   _gesture = null
+  panning.value = false
   drawing.value = null
 }
 
@@ -1109,13 +1111,26 @@ function grab(idx, pos, changed = false) {
   _gesture = { kind: 'move', shape: shapes.value[idx], prev: pos, changed }
 }
 
+/** Whether there is more of the picture than the view shows. */
+function canPan() {
+  const body = bodyEl.value
+  return !!body && (body.scrollWidth > body.clientWidth || body.scrollHeight > body.clientHeight)
+}
+
+/** The picture follows the pointer; `click`: it may still become a click. */
+function beginPan(e, click) {
+  const body = bodyEl.value
+  panning.value = !click
+  _gesture = { kind: 'pan', click, at: { x: e.clientX, y: e.clientY }, left: body.scrollLeft, top: body.scrollTop }
+}
+
 function onMouseDown(e) {
   if (e.button !== 0) return
   e.preventDefault()
   const pos = getPos(e)
   if (spaceDown.value) {
-    const from = { x: bodyEl.value.scrollLeft + e.clientX, y: bodyEl.value.scrollTop + e.clientY }
-    track(m => bodyEl.value.scrollTo(from.x - m.clientX, from.y - m.clientY))
+    beginPan(e, false)
+    track(onDrag, onDrop)
     return
   }
   if (picking.value) {
@@ -1170,6 +1185,7 @@ function press(e, pos) {
       return
     }
   }
+  if (tool.value === 'select' && canPan()) { beginPan(e, true); return }
   selectedIdx.value = -1
   if (tool.value === 'select') return
   _gesture = { kind: 'draw', from: pos }
@@ -1181,6 +1197,14 @@ const drawn = (from, pos, e) => buildShape(
 function onDrag(e) {
   const g = _gesture
   if (!g) return
+  if (g.kind === 'pan') {
+    const [dx, dy] = [e.clientX - g.at.x, e.clientY - g.at.y]
+    if (g.click && Math.hypot(dx, dy) < 3) return
+    g.click = false
+    panning.value = true
+    bodyEl.value.scrollTo(g.left - dx, g.top - dy)
+    return
+  }
   const pos = getPos(e)
   if (g.kind === 'draw') {
     drawing.value = drawn(g.from, pos, e)
@@ -1203,6 +1227,10 @@ function onDrop(e) {
   const g = _gesture
   if (!g) return
   endGesture()
+  if (g.kind === 'pan') {
+    if (g.click) selectedIdx.value = -1
+    return
+  }
   if (g.kind !== 'draw') {
     if (g.changed) pushHistory()
     return
@@ -1235,7 +1263,7 @@ function onHover(e) {
   const handle = hitControlPoint(shapes.value[selectedIdx.value], pos.x, pos.y, near)
   cursor.value = handle ? cursorForHandle(handle)
     : hitTest(shapes.value, pos.x, pos.y, near) >= 0 ? 'move'
-    : tool.value === 'select' ? 'default' : 'crosshair'
+    : tool.value !== 'select' ? 'crosshair' : canPan() ? 'grab' : 'default'
 }
 
 function onLeave() {

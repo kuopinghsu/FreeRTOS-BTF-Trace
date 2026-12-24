@@ -81,7 +81,10 @@ pub struct PlotDialog {
     scope_key: Option<(u64, Option<(i64, i64)>, usize)>,
     banner: (bool, String, String),
     hist_mode: usize,
-    model: Option<(usize, Option<hist::HistModel>)>,
+    hist_zoom: PlotZoom,
+    /// Of the samples over time.
+    time_zoom: PlotZoom,
+    model: Option<((usize, Option<hist::View>), Option<hist::HistModel>)>,
     sstats: Option<(hist::ScatterStats, hist::ScatterAxis)>,
     tag_prefs: Option<misc::TagPrefs>,
     highlight: Option<usize>,
@@ -141,8 +144,16 @@ impl PlotDialog {
                 ),
             )
         });
-        // update_data resets the histogram scale to Auto.
-        self.hist_mode = 0;
+        // update_data resets the histogram scale to Auto, and shows all of
+        // other samples.
+        let same = self.data.as_ref().is_some_and(|o| {
+            o.kind == d.kind && o.points.len() == d.points.len() && o.points.iter().zip(&d.points).all(|(a, b)| a.x == b.x && a.y == b.y)
+        });
+        if !same {
+            self.hist_mode = 0;
+            self.hist_zoom = PlotZoom::default();
+            self.time_zoom = PlotZoom::default();
+        }
         self.model = None;
         self.highlight = self.highlight.filter(|&i| i < d.points.len());
         self.hover = None;
@@ -196,7 +207,8 @@ impl PlotDialog {
 
     fn model(&mut self) -> Option<&hist::HistModel> {
         let d = self.data.as_ref()?;
-        if self.model.as_ref().map(|m| m.0) != Some(self.hist_mode) {
+        let key = (self.hist_mode, self.hist_zoom.view);
+        if self.model.as_ref().map(|m| m.0) != Some(key) {
             // `_HistogramWidget` keeps its values sorted.
             let mut ys: Vec<f64> = d.points.iter().map(|p| p.y).collect();
             ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -207,8 +219,9 @@ impl PlotDialog {
                 mode,
                 plot::y_as_time(&d.kind),
                 plot::show_variability(&d.kind),
+                self.hist_zoom.view,
             );
-            self.model = Some((self.hist_mode, m));
+            self.model = Some((key, m));
         }
         self.model.as_ref().and_then(|m| m.1.as_ref())
     }
@@ -420,7 +433,7 @@ impl PlotDialog {
         let handle_h = HANDLE_H;
         let total = content.height() - handle_h;
         let hist_min = 180.0;
-        let scatter_min = 160.0;
+        let scatter_min = 200.0;
         let frac = self.split.unwrap_or_else(|| {
             // `_fit_plot_panes`: histogram ≈ 42 %, at least 180 px.
             let hist = (total * 0.42).max(hist_min);
@@ -447,9 +460,17 @@ impl PlotDialog {
         }
         let hot = hr.hovered() || hr.dragged();
         ui.painter().rect_filled(Rect::from_center_size(handle.center(), Vec2::new(36.0, 3.0)), 1.5, if hot { tk.accent_ui } else { tk.control_border });
-        self.scatter_ui(ui, sc_rect, tk, colorblind, ev);
-        // histogram toolbar + histogram
+        // zoom of the samples over time, and what it shows
         let px = crate::fonts::px(ui);
+        let sc_bar = Rect::from_min_size(sc_rect.min, Vec2::new(sc_rect.width(), control_h(px)));
+        let time = self.time_axis();
+        let mut zoom = self.time_zoom;
+        zoom_buttons(ui, tk, px, sc_bar.min, time.as_ref().map(|t| &t.zoom), &mut zoom, "time");
+        self.time_zoom = zoom;
+        let said = sc_bar.with_min_x(sc_bar.left() + zoom_buttons_w(px) + 12.0);
+        text_at(ui, said, time.as_ref().map_or("", |t| &t.caption), reg(px), tk.fg_dim);
+        self.scatter_ui(ui, sc_rect.with_min_y(sc_bar.bottom() + 8.0), tk, colorblind, ev);
+        // histogram toolbar + histogram
         let tb = Rect::from_min_size(hp_rect.min, Vec2::new(hp_rect.width(), control_h(px)));
         let y_time = self
             .data
@@ -468,8 +489,13 @@ impl PlotDialog {
         let id = ui.scope_id().with("plot_hist_scale");
         if let Some(i) = qcombo_at(ui, tk, px, r, &items, self.hist_mode, id) {
             self.hist_mode = i;
+            self.hist_zoom = PlotZoom::default();
             self.hist_hover = None;
         }
+        let at = Pos2::new(r.right() + 12.0, tb.top());
+        let mut zoom = self.hist_zoom;
+        zoom_buttons(ui, tk, px, at, self.model().map(|m| &m.zoom), &mut zoom, "histogram");
+        self.hist_zoom = zoom;
         let h_rect = Rect::from_min_max(Pos2::new(hp_rect.left(), tb.bottom() + 8.0), hp_rect.max);
         self.hist_ui(ui, h_rect, tk, colorblind);
     }
@@ -485,6 +511,11 @@ impl PlotDialog {
         }
     }
 
+    fn time_axis(&self) -> Option<hist::TimeAxis> {
+        let d = self.data.as_ref()?;
+        hist::time_axis(d.points.iter().map(|p| p.x), &self.time_scale, self.time_zoom.view)
+    }
+
     fn scatter_ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -493,7 +524,7 @@ impl PlotDialog {
         colorblind: bool,
         ev: &mut Vec<PlotEvent>,
     ) {
-        let resp = ui.interact(r, ui.scope_id().with("plot_scatter"), Sense::click());
+        let resp = ui.interact(r, ui.scope_id().with("plot_scatter"), self.time_zoom.sense());
         let fonts_ctx = ui.ctx().clone();
         let geo = {
             let mut c = EguiCanvas {
@@ -504,10 +535,13 @@ impl PlotDialog {
             self.paint_scatter(&mut c, r, tk.dark, colorblind, true)
         };
         let Some(geo) = geo else { return };
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        let on_point = resp.interact_pointer_pos().is_some_and(|p| geo.nearest(p, Some(8.0)).is_some());
+        self.time_zoom.follow(ui, &resp, geo.area, &geo.time.zoom, !on_point);
+        let dragged = self.time_zoom.drag.is_some();
+        if resp.hovered() || dragged {
+            ui.ctx().set_cursor_icon(if dragged { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Crosshair });
         }
-        let (cross, hover) = match resp.hover_pos() {
+        let (cross, hover) = match resp.hover_pos().filter(|_| !dragged && self.time_zoom.view == geo.time.zoom.view) {
             Some(p) => (geo.nearest(p, None), geo.nearest(p, Some(12.0))),
             None => (None, None),
         };
@@ -582,9 +616,8 @@ impl PlotDialog {
             + 18.0;
         let pw = w - ml - mr;
         let ph = h - mt - mb;
-        let x0 = d.points.iter().map(|p| p.x).min().unwrap_or(0);
-        let x1 = d.points.iter().map(|p| p.x).max().unwrap_or(0);
-        let xspan = ((x1 - x0) as f64).max(1.0);
+        let time = self.time_axis()?;
+        let (x0, xspan) = (time.zoom.axis.lo, time.zoom.axis.hi - time.zoom.axis.lo);
         let prefs = self.tag_prefs.clone().unwrap_or_default();
         let chart = |v: f64| {
             if y_time {
@@ -603,7 +636,7 @@ impl PlotDialog {
         } else {
             chart(y1) - chart(y0)
         };
-        let sx = |x: f64| r.left() + ml + (((x - x0 as f64) / xspan * pw as f64) as i64) as f32;
+        let sx = |x: f64| r.left() + ml + (((x - x0) / xspan * pw as f64) as i64) as f32;
         let sy = |y: f64| {
             r.top() + mt + ph - (((chart(y) - chart(y0)) / yspan * ph as f64) as i64) as f32
         };
@@ -639,8 +672,17 @@ impl PlotDialog {
                 txt,
             );
         }
-        for (fi, lbl) in ax.xlabels.iter().enumerate() {
-            let gx = sx(x0 as f64 + xspan * fi as f64 / 2.0);
+        let usual = ax.xlabels.iter().enumerate().map(|(i, name)| (x0 + xspan * i as f64 / 2.0, name));
+        let ticks: Vec<(f64, &String)> = if time.zoom.view.is_none() { usual.collect() } else { time.ticks.iter().map(|t| (t.0, &t.1)).collect() };
+        // Names that would touch the one before are left out.
+        let mut used = f32::MIN;
+        for (v, lbl) in ticks {
+            let gx = sx(v);
+            let half = c.text_width(lbl, sf) / 2.0;
+            if gx - half < used + 6.0 {
+                continue;
+            }
+            used = gx + half;
             c.text(
                 Pos2::new(gx, t + mt + ph + 6.0),
                 Align2::CENTER_TOP,
@@ -683,8 +725,9 @@ impl PlotDialog {
             .iter()
             .map(|p| Pos2::new(sx(p.x as f64), sy(p.y)))
             .collect();
+        let shown = |i: &usize| time.zoom.shows(d.points[*i].x as f64);
         if interactive {
-            if let Some(i) = self.cross {
+            if let Some(i) = self.cross.filter(shown) {
                 let p = pts[i];
                 c.grad_line(
                     Pos2::new(p.x, t + mt),
@@ -701,7 +744,7 @@ impl PlotDialog {
             }
         }
         let base = self.base_color(dark, colorblind);
-        for (i, (p, pt)) in pts.iter().zip(&d.points).enumerate() {
+        for (i, (p, pt)) in pts.iter().zip(&d.points).enumerate().filter(|t| shown(&t.0)) {
             if interactive && self.highlight == Some(i) {
                 c.circle(*p, 6.0, accent);
                 c.circle(*p, 3.0, bg);
@@ -711,7 +754,7 @@ impl PlotDialog {
             }
         }
         if interactive {
-            if let Some(i) = self.hover {
+            if let Some(i) = self.hover.filter(shown) {
                 let pt = &d.points[i];
                 let ts = &self.time_scale;
                 let line1 = if y_time {
@@ -726,6 +769,7 @@ impl PlotDialog {
         Some(ScatterGeo {
             pts,
             area: Rect::from_min_size(Pos2::new(l + ml, t + mt), Vec2::new(pw, ph)),
+            time,
         })
     }
 
@@ -743,6 +787,7 @@ impl PlotDialog {
             .unwrap_or(true);
         let ts = self.time_scale.clone();
         let mut hover = self.hist_hover;
+        let mut zoom = self.hist_zoom;
         let m = self.model().cloned();
         hist_widget(
             ui,
@@ -755,8 +800,10 @@ impl PlotDialog {
             &ts,
             y_time,
             &mut hover,
+            &mut zoom,
         );
         self.hist_hover = hover;
+        self.hist_zoom = zoom;
     }
 
     /// `_HistogramWidget.paintEvent` for the dialog's samples.
@@ -767,7 +814,7 @@ impl PlotDialog {
         dark: bool,
         colorblind: bool,
         hover: Option<usize>,
-    ) -> Vec<HitSlot> {
+    ) {
         let base = self.base_color(dark, colorblind);
         let y_time = self
             .data
@@ -781,7 +828,7 @@ impl PlotDialog {
             .unwrap_or(true);
         let ts = self.time_scale.clone();
         let m = self.model().cloned();
-        paint_hist_model(c, r, empty, m.as_ref(), base, dark, &ts, y_time, hover)
+        paint_hist_model(c, r, empty, m.as_ref(), base, dark, &ts, y_time, hover);
     }
 
     /// `_export_svg`: the content widget rendered to SVG.
@@ -805,8 +852,10 @@ impl PlotDialog {
         let sc = Rect::from_min_size(Pos2::ZERO, Vec2::new(size.x, scatter_h));
         let hp = Rect::from_min_max(Pos2::new(0.0, scatter_h + handle_h), size.to_pos2());
         c.rect(Rect::from_min_size(Pos2::ZERO, size), tk.win_bg);
-        self.paint_scatter(&mut c, sc, tk.dark, colorblind, false);
         let fg = tk.fg;
+        let said = self.time_axis().map(|t| t.caption).unwrap_or_default();
+        c.text(Pos2::new(0.0, 13.0), Align2::LEFT_CENTER, &said, 12.0, fg);
+        self.paint_scatter(&mut c, sc.with_min_y(28.0), tk.dark, colorblind, false);
         c.text(
             Pos2::new(0.0, hp.top() + 13.0),
             Align2::LEFT_CENTER,
@@ -871,6 +920,7 @@ fn tag_color(ch: &str) -> Color32 {
 struct ScatterGeo {
     pts: Vec<Pos2>,
     area: Rect,
+    time: hist::TimeAxis,
 }
 
 impl ScatterGeo {
@@ -881,7 +931,9 @@ impl ScatterGeo {
             return None;
         }
         let mut best = (f32::INFINITY, None);
-        for (i, q) in self.pts.iter().enumerate() {
+        // Those beside the area are not in the view.
+        let seen = self.area.x_range().expand(0.5);
+        for (i, q) in self.pts.iter().enumerate().filter(|t| seen.contains(t.1.x)) {
             let d = (q.x - p.x).powi(2) + (q.y - p.y).powi(2);
             if d < best.0 {
                 best = (d, Some(i));
@@ -912,7 +964,7 @@ fn tip_box(c: &mut dyn Canvas, anchor: Pos2, r: Rect, line1: &str, line2: &str, 
     let mut bx = anchor.x + 10.0;
     let mut by = anchor.y - bh / 2.0;
     if bx + bw > r.right() - 2.0 {
-        bx = anchor.x - bw - 10.0;
+        bx = (anchor.x - bw - 10.0).max(r.left() + 2.0);
     }
     if by < r.top() + 2.0 {
         by = r.top() + 2.0;
@@ -947,6 +999,109 @@ fn scope_banner(ui: &mut egui::Ui, tk: &Tokens, b: &(bool, String, String)) {
     ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
 }
 
+/// The part of a chart that is shown.
+#[derive(Clone, Copy, Default)]
+pub struct PlotZoom {
+    /// `None`: the usual view.
+    pub view: Option<hist::View>,
+    /// Where a drag began: the pointer, and the view.
+    drag: Option<(f32, hist::View)>,
+}
+
+/// The side of a button of [`zoom_buttons`].
+fn zoom_button_w(px: f32) -> f32 {
+    crate::app::icon_px(16.0, px) + 10.0
+}
+
+/// The width of [`zoom_buttons`].
+pub fn zoom_buttons_w(px: f32) -> f32 {
+    3.0 * zoom_button_w(px) + 4.0
+}
+
+/// `_PlotZoomButtons`: out, in and fit, from `at` on. The icons have no frame
+/// until the pointer is on them, so that the chart stays what one sees.
+pub fn zoom_buttons(ui: &mut egui::Ui, tk: &Tokens, px: f32, at: Pos2, m: Option<&hist::ZoomAxis>, zoom: &mut PlotZoom, name: &str) {
+    use crate::icons_gen::{IC_FIT, IC_ZIN, IC_ZOUT};
+    let (can_in, can_out) = m.map_or((false, false), |m| m.can_zoom());
+    let w = zoom_button_w(px);
+    let id = ui.scope_id().with(("plot_zoom", name));
+    // In the middle of the row.
+    let top = at.y + ((control_h(px) - w) / 2.0).round();
+    for (i, (icon, data, tip, on)) in [
+        ("zout", IC_ZOUT, "Zoom out  (Ctrl+wheel)", can_out),
+        ("zin", IC_ZIN, "Zoom in  (Ctrl+wheel). Drag the chart to move along it.", can_in),
+        ("fit", IC_FIT, "Show all of it  (double-click the chart)", zoom.view.is_some()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = Rect::from_min_size(Pos2::new(at.x + i as f32 * (w + 2.0), top), Vec2::splat(w));
+        crate::win::mark(ui.ctx(), &format!("{name}/{icon}"), r);
+        let resp = ui.interact(r, id.with(icon), if on { Sense::click() } else { Sense::hover() });
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, on, tip));
+        let hot = on && resp.hovered();
+        if hot {
+            let fill = if resp.is_pointer_button_down_on() { tk.pressed } else { tk.hover };
+            ui.painter().rect_filled(r, R_MD, fill);
+        }
+        if resp.has_focus() {
+            crate::notebook_dialog::focus_ring(ui.painter(), tk, r, R_MD);
+        }
+        let ink = if !on { tk.tb_disabled } else if hot { tk.fg } else { tk.fg_dim };
+        let size = Vec2::splat(w - 10.0);
+        crate::icons::ic(icon, data, ink, size.x).paint_at(ui, Rect::from_center_size(r.center(), size));
+        if !resp.on_hover_text(tip).clicked() {
+            continue;
+        }
+        zoom.drag = None;
+        zoom.view = m.filter(|_| icon != "fit").and_then(|m| m.zoomed(0.5, if icon == "zin" { hist::ZOOM_CLICK } else { 1.0 / hist::ZOOM_CLICK }));
+        ui.ctx().request_repaint();
+    }
+}
+
+impl PlotZoom {
+    /// The page around a chart can be dragged while there is nothing to move.
+    fn sense(&self) -> Sense {
+        if self.view.is_some() {
+            Sense::click_and_drag()
+        } else {
+            Sense::click()
+        }
+    }
+
+    /// `_ZoomPlot`: Ctrl+wheel or a pinch zooms at the pointer; a drag or
+    /// Shift+wheel moves the view, a double-click (where it is one for
+    /// `fit`) shows all again. `plot` is where the axis `m` is.
+    fn follow(&mut self, ui: &egui::Ui, resp: &egui::Response, plot: Rect, m: &hist::ZoomAxis, fit: bool) {
+        let before = self.view;
+        let part = |dx: f32| f64::from(dx / plot.width().max(1.0));
+        if resp.contains_pointer() {
+            let (factor, scroll) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta));
+            if let Some(p) = resp.hover_pos().filter(|_| factor != 1.0) {
+                self.view = m.zoomed(part(p.x - plot.left()), f64::from(factor));
+            } else if let Some(v) = self.view.filter(|_| scroll.x.abs() > scroll.y.abs()) {
+                self.view = Some(m.panned(v, part(-scroll.x)));
+                ui.input_mut(|i| i.smooth_scroll_delta.x = 0.0);
+            }
+        }
+        if resp.drag_started() {
+            let from = ui.input(|i| i.pointer.press_origin());
+            self.drag = from.map(|p| p.x).zip(self.view);
+        }
+        if let (true, Some((from, v)), Some(p)) = (resp.dragged(), self.drag, resp.interact_pointer_pos()) {
+            self.view = Some(m.panned(v, part(from - p.x)));
+        } else {
+            self.drag = None;
+        }
+        if fit && resp.double_clicked() {
+            *self = PlotZoom::default();
+        }
+        if self.view != before {
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
 /// An interactive `_HistogramWidget` at `r`: paints `m` and tracks the
 /// hovered bar in `hover` (`mouseMoveEvent` / `leaveEvent`).
 #[allow(clippy::too_many_arguments)]
@@ -961,10 +1116,11 @@ pub fn hist_widget(
     ts: &str,
     y_time: bool,
     hover: &mut Option<usize>,
+    zoom: &mut PlotZoom,
 ) {
-    let resp = ui.interact(r, id, Sense::hover());
+    let resp = ui.interact(r, id, zoom.sense());
     let ctx = ui.ctx().clone();
-    let slots = {
+    let (slots, plot) = {
         let mut c = EguiCanvas {
             p: ui.painter_at(r),
             ctx: &ctx,
@@ -972,7 +1128,13 @@ pub fn hist_widget(
         };
         paint_hist_model(&mut c, r, empty, m, base, dark, ts, y_time, *hover)
     };
-    let idx = resp.hover_pos().and_then(|p| {
+    if let Some(m) = m.filter(|_| plot.is_positive()) {
+        zoom.follow(ui, &resp, plot, &m.zoom, true);
+        if zoom.view.is_some() && resp.contains_pointer() {
+            ui.ctx().set_cursor_icon(if zoom.drag.is_some() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+        }
+    }
+    let idx = resp.hover_pos().filter(|_| zoom.drag.is_none()).and_then(|p| {
         slots
             .iter()
             .position(|s| p.y >= s.top && p.y <= s.bottom && p.x >= s.x && p.x <= s.x + s.w)
@@ -984,7 +1146,7 @@ pub fn hist_widget(
 }
 
 /// `_HistogramWidget.paintEvent`: the model (built on an 820×240 frame)
-/// rescaled into `r`. Returns the bar hit slots.
+/// rescaled into `r`. Returns the bar hit slots, and where the bars are.
 #[allow(clippy::too_many_arguments)]
 fn paint_hist_model(
     c: &mut dyn Canvas,
@@ -996,7 +1158,7 @@ fn paint_hist_model(
     ts: &str,
     y_time: bool,
     hover: Option<usize>,
-) -> Vec<HitSlot> {
+) -> (Vec<HitSlot>, Rect) {
     let (sf, tf) = text_sizes(c);
     let Look { bg, grid, txt, axis: axln, accent, band } = look(dark);
     c.rrect(r, R_MD, bg, Stroke::new(1.0, grid));
@@ -1008,9 +1170,9 @@ fn paint_hist_model(
             tf + 1.0,
             txt,
         );
-        return vec![];
+        return (vec![], Rect::NOTHING);
     }
-    let Some(m) = m else { return vec![] };
+    let Some(m) = m else { return (vec![], Rect::NOTHING) };
     let (w, h) = (r.width(), r.height());
     let (l, t) = (r.left(), r.top());
     let ml = m.y_ticks.iter().map(|t| c.text_width(&t.1, sf)).fold(20.0f32, f32::max).round() + 18.0;
@@ -1173,7 +1335,7 @@ fn paint_hist_model(
         );
     }
     if let Some(i) = hover.filter(|&i| i < m.bars.len() && i < slots.len()) {
-        let (l1, l2) = hist::bar_tip_lines(&m.bars[i], m.n, ts, y_time);
+        let (l1, l2) = hist::bar_tip_lines(&m.bars[i], m.n, ts, y_time, m.bin_decimals);
         let s = &slots[i];
         tip_box(
             c,
@@ -1184,7 +1346,7 @@ fn paint_hist_model(
             dark,
         );
     }
-    slots
+    (slots, Rect::from_min_size(Pos2::new(l + ml, t + mt), Vec2::new(pw, ph)))
 }
 
 /// Which of the labels at `ys` have `gap` for themselves: the first and the

@@ -7,7 +7,7 @@
 
 /** The tools from top to bottom: id, key, name, what to do with it. */
 export const TOOLS = [
-  { id: 'select', key: 'V', name: 'Select', hint: 'Click a shape to change it, or pick a tool to add one.' },
+  { id: 'select', key: 'V', name: 'Select', hint: 'Click a shape to change it, or pick a tool to add one. When zoomed in, drag the picture to move it.' },
   { id: 'arrow', key: 'A', name: 'Arrow', hint: 'Drag from the tail to the tip. Shift snaps the angle.' },
   { id: 'dblarrow', key: 'D', name: 'Double arrow', hint: 'Drag from end to end. Shift snaps the angle.' },
   { id: 'line', key: 'L', name: 'Line', hint: 'Drag from end to end. Shift snaps the angle.' },
@@ -57,7 +57,7 @@ export const SHORTCUTS = [
     ['Ctrl++ / Ctrl+-', 'Zoom in, out'],
     ['Ctrl+0', 'Show all of the picture'],
     ['Ctrl+wheel or pinch', 'Zoom at the pointer'],
-    ['Space + drag', 'Move the picture'],
+    ['Space + drag', 'Move the picture, with any tool'],
   ]],
   ['Edit', [
     ['Ctrl+C', 'Copy the picture'],

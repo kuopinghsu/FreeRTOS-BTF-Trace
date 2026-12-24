@@ -188,6 +188,14 @@ impl<'a> Btn<'a> {
     }
 }
 
+/// The picture follows the pointer.
+struct Pan {
+    from: Pos2,
+    scroll: Vec2,
+    /// It has not moved yet: a click, if that stays so.
+    click: bool,
+}
+
 /// `_AnnotationCanvas` scroll content geometry for one frame.
 struct CanvasGeo {
     canvas: Rect,
@@ -216,7 +224,7 @@ pub struct SnapshotEditor {
     zoom_at: Option<(Pos2, Vec2)>,
     /// Where the last frame drew the view, and the canvas in it.
     seen: Option<(Rect, Rect)>,
-    pan: Option<(Pos2, Vec2)>,
+    pan: Option<Pan>,
     pressed: bool,
     last_press: Option<(f64, Pos2)>,
     pub shortcuts_open: bool,
@@ -626,7 +634,7 @@ impl SnapshotEditor {
     /// What to do with a tool.
     fn hint(&self, t: Tool) -> String {
         match t {
-            Tool::Select => "Click a shape to change it, or pick a tool to add one.",
+            Tool::Select => "Click a shape to change it, or pick a tool to add one. When zoomed in, drag the picture to move it.",
             Tool::Arrow => "Drag from the tail to the tip. Shift snaps the angle.",
             Tool::DblArrow | Tool::Line => "Drag from end to end. Shift snaps the angle.",
             Tool::Rect => "Drag to draw one. Shift makes it a square.",
@@ -769,6 +777,7 @@ impl SnapshotEditor {
         let need_x0 = cw > area.width();
         let need_y = ch > area.height() || (need_x0 && ch > area.height() - 10.0);
         let need_x = need_x0 || (need_y && cw > area.width() - 10.0);
+        self.ed.can_pan = need_x || need_y;
         let vp = Vec2::new(area.width() - if need_y { 10.0 } else { 0.0 }, area.height() - if need_x { 10.0 } else { 0.0 });
         let content = Vec2::new(vp.x.max(cw), vp.y.max(ch));
         let cpos = Vec2::new(MAT + ((content.x - 2.0 * MAT - dw) / 2.0).floor(), MAT + ((content.y - 2.0 * MAT - dh) / 2.0).floor());
@@ -911,8 +920,12 @@ impl SnapshotEditor {
         for ev in events {
             match ev {
                 egui::Event::PointerMoved(pos) => {
-                    if let Some((p0, s0)) = self.pan {
-                        self.want_scroll = Some(s0 - (pos - p0));
+                    if let Some(pan) = &mut self.pan {
+                        let by = pos - pan.from;
+                        pan.click &= by.length() < 3.0;
+                        if !pan.click {
+                            self.want_scroll = Some(pan.scroll - by);
+                        }
                         continue;
                     }
                     if self.pressed || (interactive && over(pos)) {
@@ -934,14 +947,15 @@ impl SnapshotEditor {
                     let (x, y) = local(pos);
                     let dbl = self.last_press.is_some_and(|(t0, p0)| time - t0 <= DBL_CLICK_S && (pos - p0).length() <= DBL_CLICK_PX);
                     self.pressed = true;
-                    if dbl {
+                    let press = if dbl {
                         self.last_press = None;
-                        self.ed.double_click(x, y);
-                        continue;
-                    }
-                    self.last_press = Some((time, pos));
-                    if self.ed.mouse_press(x, y, modifiers.command) == Press::Pan {
-                        self.pan = Some((pos, self.scroll));
+                        self.ed.double_click(x, y)
+                    } else {
+                        self.last_press = Some((time, pos));
+                        self.ed.mouse_press(x, y, modifiers.command)
+                    };
+                    if press != Press::Done {
+                        self.pan = Some(Pan { from: pos, scroll: self.scroll, click: press == Press::PanOrClick });
                     }
                 }
                 egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => {
@@ -949,8 +963,12 @@ impl SnapshotEditor {
                         continue;
                     }
                     self.pressed = false;
-                    if self.pan.take().is_some() {
-                        self.ed.end_pan();
+                    if let Some(pan) = self.pan.take() {
+                        self.ed.end_pan(pan.click);
+                        if !pan.click {
+                            // The next press is no double click.
+                            self.last_press = None;
+                        }
                     } else {
                         let (x, y) = local(pos);
                         self.ed.mouse_release(x, y, mods.shift);
@@ -1792,7 +1810,7 @@ const SHORTCUTS: [(&str, Keys); 4] = [
             ("Esc", "Deselect, then back to Select"),
         ],
     ),
-    ("View", &[("Ctrl++ / Ctrl+-", "Zoom in, out"), ("Ctrl+0", "Show all of the picture"), ("Ctrl+wheel or pinch", "Zoom at the pointer"), ("Space + drag", "Move the picture")]),
+    ("View", &[("Ctrl++ / Ctrl+-", "Zoom in, out"), ("Ctrl+0", "Show all of the picture"), ("Ctrl+wheel or pinch", "Zoom at the pointer"), ("Space + drag", "Move the picture, with any tool")]),
     (
         "Edit",
         &[
@@ -2414,6 +2432,51 @@ mod tests {
         assert_eq!(h.ed.scroll, Vec2::new(80.0, 60.0));
         h.step(vec![sp(false)]);
         assert!(h.ed.ed.shapes.is_empty() && !h.ed.ed.space_down);
+    }
+
+    #[test]
+    fn a_drag_pans_a_zoomed_picture() {
+        let mut h = H::new();
+        // All of it shows: nothing to pan.
+        let c = h.canvas().min + Vec2::new(300.0, 300.0);
+        h.step(vec![Event::PointerMoved(c)]);
+        assert_eq!(h.ed.ed.cursor, Cursor::Arrow);
+        h.drag(c, c + Vec2::new(40.0, 30.0));
+        assert_eq!(h.ed.scroll, Vec2::ZERO);
+        h.ed.ed.select_tool(Tool::Rect);
+        let (a, b) = (h.at(60.0, 60.0), h.at(110.0, 110.0));
+        h.drag(a, b);
+        h.ed.ed.select_tool(Tool::Select);
+        assert_eq!((h.ed.ed.shapes.len(), h.ed.ed.selected), (1, 0));
+        for _ in 0..4 {
+            h.ed.ed.zoom_by(1.25);
+        }
+        h.step(vec![]);
+        h.step(vec![]);
+        h.step(vec![Event::PointerMoved(c)]);
+        assert_eq!(h.ed.ed.cursor, Cursor::OpenHand);
+        h.drag(c, c - Vec2::new(80.0, 60.0));
+        h.step(vec![]);
+        assert_eq!(h.ed.scroll, Vec2::new(80.0, 60.0));
+        assert_eq!(h.ed.ed.selected, 0, "what was selected stays so");
+        // A click, also with an unsteady hand, moves nothing and deselects.
+        h.drag(c, c + Vec2::new(1.0, 1.0));
+        h.step(vec![]);
+        assert_eq!((h.ed.scroll, h.ed.ed.selected), (Vec2::new(80.0, 60.0), -1));
+        // A click and then a drag, as quick as a double click.
+        h.click(c);
+        h.drag(c, c + Vec2::new(30.0, 20.0));
+        h.step(vec![]);
+        assert_eq!(h.ed.scroll, Vec2::new(50.0, 40.0));
+        h.drag(c, c - Vec2::new(30.0, 20.0));
+        h.step(vec![]);
+        // The shape is dragged still.
+        let (s, k) = (h.ed.ed.shapes[0].clone(), h.ed.ed.scale);
+        let a = h.at(((s.x + s.w / 2.0) * k) as f32, ((s.y + s.h / 2.0) * k) as f32);
+        h.drag(a, a + Vec2::new(20.0, 10.0));
+        h.step(vec![]);
+        assert!((h.ed.ed.shapes[0].x - s.x - 20.0 / k).abs() < 1.0);
+        assert_eq!(h.ed.scroll, Vec2::new(80.0, 60.0));
     }
 
     #[test]

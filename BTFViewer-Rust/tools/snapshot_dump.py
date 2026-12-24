@@ -510,6 +510,7 @@ def main() -> int:
         states = []
         ran = []
         for op in case["ops"]:
+            op = {**op, "can_pan": dlg._canvas._can_pan()}
             r.run(op)
             ran.append(op)
             states.append(r.state())

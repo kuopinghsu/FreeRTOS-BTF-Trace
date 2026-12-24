@@ -7,6 +7,8 @@ When preparing a release, rename `## Unreleased` to the exact tag (for example,
 `## v1.0.3`) and add a fresh `## Unreleased` above it. CI copies the matching
 section into the GitHub release notes. Use `###` for any headings inside that
 section.
+- Distribution charts, all viewers: zoom in and out along the horizontal axis with Ctrl+wheel, a pinch, or the new magnifier icons. This works for both charts of the plot window, the samples over time and the histogram, and in **Statistics ▸ Distribution Explorer**. Drag to move along the axis, and double-click or use the frame icon to show all again. The histogram counts its bars anew for the range you see, so close values come apart.
+- Distribution charts, web: the charts fill their window, and their text has the size of the text around them. All viewers: the logarithmic axis has labels along all of its length; before, they ended after the seventh.
 
 ## Unreleased
 
@@ -90,6 +92,7 @@ section.
 - **Snapshot editor**, desktop: the handles and the frames of the selection and the crop keep their size on the screen when zoomed in.
 - **Snapshot editor**, desktop: drawing, moving, and scrolling on a large picture are now several times faster.
 - **Snapshot editor**, desktop and web: pinch with two fingers, or turn the wheel with **Ctrl** (**⌘** or Ctrl on a Mac), to zoom in and out. What is under the pointer stays there, also at the edges of the picture and when the wheel is turned beside it.
+- **Snapshot editor**, all viewers: when zoomed in, drag the picture with the **Select** tool to move it. A click on an empty part still deselects, and **Space** + drag still moves the picture with any tool.
 - Desktop: **Ctrl**+wheel now zooms the timeline on a Mac too, like ⌘+wheel.
 - Desktop: the drop-down lists of the Migration & Corridor Inspector and Analysis Findings now have an arrow.
 - Desktop: Migration & Corridor Inspector: the arrows that open a path are now visible in the light theme on a Mac in dark mode. With a large UI font the **Path info** page scrolls and its buttons wrap, "All paths" is no longer cut, and there is room around the scope label.

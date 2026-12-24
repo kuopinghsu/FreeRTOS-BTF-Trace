@@ -303,8 +303,11 @@ pub struct DistribUi {
     task: usize,
     scale: usize,
     hover: Option<usize>,
+    zoom: crate::plot_dialog::PlotZoom,
+    /// Of what `zoom` is: the metric, the task and the scale.
+    zoomed: (usize, usize, usize),
     model: Option<(
-        (usize, usize, usize),
+        ((usize, usize, usize), Option<btf_core::plot::hist::View>),
         Option<btf_core::plot::hist::HistModel>,
     )>,
 }
@@ -1904,7 +1907,7 @@ fn task_core_strip(ui: &mut Ui, tk: &Tokens, px: f32, sel: Option<&CoreCell>) ->
 }
 
 /// `_populate_distrib`'s widgets: Metric / Task combos, Open histogram /
-/// Query with AI…, the summary line, Histogram scale and the histogram.
+/// Query with AI…, the summary line, the scale and zoom of the histogram, and the histogram.
 fn distrib_block(ui: &mut Ui, d: &mut DistribUi, m: &DistribModel, tk: &Tokens, actions: &mut Vec<StatsAction>) {
     if d.gen != m.gen {
         *d = DistribUi { gen: m.gen, ..Default::default() };
@@ -1990,24 +1993,35 @@ fn distrib_block(ui: &mut Ui, d: &mut DistribUi, m: &DistribModel, tk: &Tokens, 
     ui.add(egui::Label::new(text).wrap().selectable(true));
     ui.add_space(8.0);
     let (r, _) = ui.allocate_exact_size(Vec2::new(w, combo_h), Sense::hover());
-    let x = label(ui, r.left(), r, "Histogram scale");
+    let x = label(ui, r.left(), r, "Scale");
     let scales = ["Auto", "Linear", "p5–p95", "Log duration"].map(String::from);
     let cr = Rect::from_min_size(Pos2::new(x, r.top()), Vec2::new(combo_w(ui, px, &scales), combo_h));
     if let Some(i) = combo(ui, cr, &scales, d.scale, id.with("scale")) {
         d.scale = i;
     }
-    let key = (d.kind, d.task, d.scale);
+    if d.zoomed != (d.kind, d.task, d.scale) {
+        d.zoomed = (d.kind, d.task, d.scale);
+        d.zoom = Default::default();
+    }
+    let key = (d.zoomed, d.zoom.view);
     if d.model.as_ref().map(|x| x.0) != Some(key) {
         let mut ys: Vec<f64> = samples.iter().map(|&v| v as f64).collect();
         ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let mode = ["auto", "linear", "percentile", "log"][d.scale.min(3)];
-        d.model = Some((key, btf_core::plot::hist::build_model(&ys, ts, mode, true, true)));
+        d.model = Some((key, btf_core::plot::hist::build_model(&ys, ts, mode, true, true, d.zoom.view)));
         d.hover = None;
     }
+    let hm = d.model.as_ref().and_then(|x| x.1.as_ref());
+    // Below the scale where there is no room beside it.
+    let mut at = Pos2::new(cr.right() + 8.0, r.top());
+    if at.x + crate::plot_dialog::zoom_buttons_w(px) > r.right() {
+        ui.add_space(6.0);
+        at = ui.allocate_exact_size(Vec2::new(w, combo_h), Sense::hover()).0.min;
+    }
+    crate::plot_dialog::zoom_buttons(ui, tk, px, at, hm.map(|m| &m.zoom), &mut d.zoom, "distrib");
     ui.add_space(8.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 200.0), Sense::hover());
-    let hm = d.model.as_ref().and_then(|x| x.1.as_ref());
-    crate::plot_dialog::hist_widget(ui, rect, id.with("hist"), samples.is_empty(), hm, tk.accent, tk.dark, ts, true, &mut d.hover);
+    crate::plot_dialog::hist_widget(ui, rect, id.with("hist"), samples.is_empty(), hm, tk.accent, tk.dark, ts, true, &mut d.hover, &mut d.zoom);
 }
 
 #[cfg(test)]

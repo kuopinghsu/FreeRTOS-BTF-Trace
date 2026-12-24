@@ -1209,6 +1209,21 @@ On a CDF, the horizontal axis is the metric value and the vertical axis is cumul
 
 Use Linear scale for compact distributions, p5–p95 to focus on the main population while retaining edge buckets, and Log duration when short and long samples differ by orders of magnitude. The scale changes only the horizontal mapping; it does not change the samples or percentiles.
 
+To look at a cluster more closely, zoom a chart along its horizontal axis. This works for both charts of the plot window, the samples over time and the histogram, and for the histogram of the Distribution Explorer:
+
+| Action | Result |
+|---|---|
+| Ctrl+wheel (⌘ or Ctrl on a Mac), or a pinch | Zooms in or out at the pointer |
+| The magnifier icons (− and +) | Zoom out or in around the middle |
+| Drag, or Shift+wheel | Moves along the axis |
+| The frame icon, or a double-click on the chart | Shows all of it again |
+
+The line above the chart names the range and how many samples are in it. The two charts zoom on their own: the upper one along the time, the histogram along the values.
+
+In the samples over time, the vertical axis and the lines for the average and the percentiles stay as they are, so any two parts of the trace can be compared. Clicking a sample still jumps to it.
+
+In the histogram, the bars are counted anew for the part you see, so the zoom shows finer groups instead of wider bars. Percentiles, the average, and the CDF still count all samples, so the CDF starts at the share of samples below the range. With **p5–p95**, zooming out goes on to the full range.
+
 For a deadline `D`, read the CDF height at `D` to estimate the observed completion percentage. This is a result for the selected Scope, not a future guarantee or a proof of worst-case timing.
 
 ### Trace Compare reading order

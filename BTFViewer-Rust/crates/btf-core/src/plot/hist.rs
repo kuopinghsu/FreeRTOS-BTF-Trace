@@ -70,6 +70,69 @@ pub struct HistModel {
     pub sigma_band: Option<(i64, i64)>,
     pub log_y: bool,
     pub max_count: i64,
+    #[serde(skip)]
+    pub zoom: ZoomAxis,
+    /// The decimals of the bins of a view.
+    #[serde(skip)]
+    pub bin_decimals: Option<usize>,
+}
+
+/// A part `(lo, hi)` of the axis, in the unit of the values.
+pub type View = (f64, f64);
+
+/// The horizontal axis of a chart, as far as a zoom along it needs it.
+#[derive(Clone, Copy, Debug)]
+pub struct ZoomAxis {
+    /// The part that is shown; `None`: the usual view.
+    pub view: Option<View>,
+    pub limits: Limits,
+    pub axis: Axis,
+    /// Where the plot is in the model's frame.
+    left: i64,
+    width: f64,
+    /// The usual view has bars for what is outside of it.
+    beside: bool,
+    /// A view of everything is not the usual view.
+    apart: bool,
+}
+
+/// `_hist_limits`: the widest view there is, the width of the narrowest one,
+/// and whether all values are whole numbers. A whole number `v` fills its
+/// unit `[v, v + 1)`.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub lo: f64,
+    pub hi: f64,
+    pub narrowest: f64,
+    pub whole: bool,
+}
+
+/// The value axis in the model's frame.
+#[derive(Clone, Copy, Debug)]
+pub struct Axis {
+    pub left: i64,
+    pub width: f64,
+    pub lo: f64,
+    pub hi: f64,
+    pub log: bool,
+}
+
+impl Axis {
+    /// `_hist_axis_maps`: to the axis's own, even units, and back.
+    fn to(&self, v: f64) -> f64 {
+        if self.log {
+            v.log10()
+        } else {
+            v
+        }
+    }
+    fn back(&self, u: f64) -> f64 {
+        if self.log {
+            py_pow(10.0, u)
+        } else {
+            u
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -355,6 +418,8 @@ struct BinSpec {
     has_underflow_bin: bool,
     /// `x_scale == "log"`.
     x_log: bool,
+    /// Of a view: the first of the sorted samples in it, and the first after.
+    seen: Option<(usize, usize)>,
 }
 
 fn linear_edges(lo: f64, step: f64, bins: usize) -> Vec<f64> {
@@ -395,6 +460,7 @@ fn hist_build_bins(
             has_overflow_bin: overflow > 0,
             has_underflow_bin: underflow > 0,
             x_log: false,
+            seen: None,
         };
     }
     if scale_mode == "log" && s.min > 0.0 {
@@ -414,6 +480,7 @@ fn hist_build_bins(
             has_overflow_bin: false,
             has_underflow_bin: false,
             x_log: true,
+            seen: None,
         };
     }
     let lo = s.min;
@@ -436,6 +503,194 @@ fn hist_build_bins(
         has_overflow_bin: false,
         has_underflow_bin: false,
         x_log: false,
+        seen: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zoom along the value axis (stats.py `_hist_view_*`)
+// ---------------------------------------------------------------------------
+
+/// How much a click on a zoom button zooms. A notch of the wheel is 1.15.
+pub const ZOOM_CLICK: f64 = 1.5;
+
+/// `_hist_limits(values, value_as_time=…)`; `values` sorted.
+fn hist_limits(values: &[f64], value_as_time: bool) -> Limits {
+    let (lo, hi) = (values[0], values[values.len() - 1]);
+    if lo.abs().max(hi.abs()) < 9_007_199_254_740_992.0 && values.iter().all(|v| v.fract() == 0.0) {
+        return Limits { lo, hi: hi + 1.0, narrowest: 10.0, whole: true };
+    }
+    let hi = lo + hist_positive_span(lo, hi, value_as_time);
+    Limits { lo, hi, narrowest: (hi - lo) * 1e-4, whole: false }
+}
+
+/// `_hist_nice_step`: 1, 2, 5 or 10 times a power of ten, near `raw`.
+fn nice_step(raw: f64) -> f64 {
+    let power = py_pow(10.0, raw.log10().floor());
+    let part = raw / power;
+    let of = match part {
+        p if p < 1.5 => 1.0,
+        p if p < 3.5 => 2.0,
+        p if p < 7.5 => 5.0,
+        _ => 10.0,
+    };
+    of * power
+}
+
+/// The multiples of `step` from its `first` to its `last`.
+fn multiples(first: f64, last: f64, step: f64) -> impl Iterator<Item = f64> {
+    (first as i64..=last as i64).map(move |k| k as f64 * step)
+}
+
+/// `_hist_view_bins`: about `bin_count` bins for a view. Their edges are at
+/// multiples of a round step, so that they keep their samples while the view
+/// moves.
+fn hist_view_bins(values: &[f64], (lo, hi): View, log: bool, bin_count: usize, whole: bool) -> BinSpec {
+    let mut edges: Vec<f64>;
+    if log {
+        let (u_lo, u_hi) = (lo.log10(), hi.log10());
+        let step = nice_step((u_hi - u_lo) / bin_count as f64);
+        edges = multiples((u_lo / step).floor(), (u_hi / step).ceil(), step).map(|u| py_pow(10.0, u)).collect();
+        if whole {
+            edges.iter_mut().for_each(|e| *e = (*e + 0.5).floor());
+            edges.dedup();
+            if edges[edges.len() - 1] <= hi.floor() {
+                edges.push(hi.floor() + 1.0);
+            }
+        }
+    } else {
+        let step = nice_step((hi - lo) / bin_count as f64);
+        let step = if whole { py_max(1.0, step) } else { step };
+        edges = multiples((lo / step).floor(), (hi / step).ceil(), step).collect();
+    }
+    let below = |e: f64| values.partition_point(|v| *v < e);
+    let up_to = |e: f64| values.partition_point(|v| *v <= e);
+    let mut at: Vec<usize> = edges.iter().map(|e| below(*e)).collect();
+    if !whole {
+        *at.last_mut().unwrap() = up_to(edges[edges.len() - 1]);
+    }
+    BinSpec {
+        counts: at.windows(2).map(|w| (w[1] - w[0]) as i64).collect(),
+        edges,
+        display_min: lo,
+        display_max: hi,
+        overflow: 0,
+        underflow: 0,
+        has_overflow_bin: false,
+        has_underflow_bin: false,
+        x_log: log,
+        seen: Some((below(lo), if whole { below(hi) } else { up_to(hi) })),
+    }
+}
+
+/// `_hist_view_ticks`: the round values to name on the axis of a view.
+fn hist_view_ticks((lo, hi): View, log: bool, whole: bool) -> Vec<f64> {
+    if log {
+        let (first, last) = (lo.log10().floor() as i64, hi.log10().ceil() as i64);
+        for marks in [&[1.0, 2.0, 5.0][..], &[1.0]] {
+            let ticks: Vec<f64> = (first..=last)
+                .flat_map(|d| marks.iter().map(move |m| m * py_pow(10.0, d as f64)))
+                .filter(|v| lo <= *v && *v <= hi)
+                .collect();
+            if ticks.len() < 3 {
+                break;
+            }
+            if ticks.len() <= 7 || marks.len() == 1 {
+                return ticks.iter().copied().step_by(ticks.len().div_ceil(7)).collect();
+            }
+        }
+    }
+    let step = nice_step((hi - lo) / 5.0);
+    let step = if whole { py_max(1.0, step) } else { step };
+    multiples((lo / step).ceil(), (hi / step).floor(), step).collect()
+}
+
+/// `_hist_view_decimals`: so many decimals tell the times in `values` from
+/// each other.
+fn hist_view_decimals(values: &[f64], time_scale: &str) -> usize {
+    (1..9)
+        .find(|&d| {
+            let names: Vec<String> = values.iter().map(|v| format_time(*v, time_scale, d)).collect();
+            names.windows(2).all(|w| w[0] != w[1])
+        })
+        .unwrap_or(9)
+}
+
+impl ZoomAxis {
+    /// Whether the view has `v`.
+    pub fn shows(&self, v: f64) -> bool {
+        self.axis.lo <= v && v <= self.axis.hi
+    }
+
+    /// `_hist_clamp_view`: the view moved, and if need be cut, to where there
+    /// are values.
+    fn clamp_view(&self, (lo, hi): View) -> View {
+        let (ax, lim) = (&self.axis, &self.limits);
+        let (mut a, mut b, first, last) = (ax.to(lo), ax.to(hi), ax.to(lim.lo), ax.to(lim.hi));
+        if a < first {
+            b += first - a;
+            a = first;
+        }
+        if b > last {
+            a -= b - last;
+            b = last;
+        }
+        let near = (b - a) * 1e-9; // what is left of a zoom in and out again
+        (if a <= first + near { lim.lo } else { ax.back(a) }, if b >= last - near { lim.hi } else { ax.back(b) })
+    }
+
+    /// `_hist_can_zoom`: which way there is to zoom, in and out.
+    pub fn can_zoom(&self) -> (bool, bool) {
+        let (lo, hi) = self.view.unwrap_or((self.axis.lo, self.axis.hi));
+        let wider = match self.view {
+            Some(v) => v != (self.limits.lo, self.limits.hi),
+            None => self.beside,
+        };
+        (hi - lo > self.limits.narrowest * (1.0 + 1e-9), wider)
+    }
+
+    /// `_hist_zoom_view`: the view after a zoom by `factor` that keeps the
+    /// value at the share `at` of the plot's width in its place.
+    pub fn zoomed(&self, at: f64, factor: f64) -> Option<View> {
+        let (can_in, can_out) = self.can_zoom();
+        if factor == 1.0 || !(if factor > 1.0 { can_in } else { can_out }) {
+            return self.view;
+        }
+        let ax = &self.axis;
+        let share = |part: f64| part.clamp(0.0, 1.0);
+        let x = self.left as f64 + at * self.width;
+        let (first, last) = (ax.to(ax.lo), ax.to(ax.hi));
+        let value = ax.back(first + share((x - ax.left as f64) / ax.width) * (last - first));
+        // Beside the bars for what is below p5 and above p95 the axis has less
+        // than all of the width.
+        let part = share((x - self.left as f64) / self.width);
+        let (lo, hi) = self.view.unwrap_or((ax.lo, ax.hi));
+        let span = (ax.to(hi) - ax.to(lo)) / factor;
+        let start = ax.to(value) - part * span;
+        let (mut lo, mut hi) = (ax.back(start), ax.back(start + span));
+        let narrowest = self.limits.narrowest;
+        if hi - lo < narrowest {
+            lo = py_max(self.limits.lo, value - part * narrowest);
+            hi = lo + narrowest;
+        }
+        let view = self.clamp_view((lo, hi));
+        // The usual view ends at the largest value, not at the end of its unit.
+        let end = self.limits.hi - f64::from(u8::from(self.limits.whole)) - (hi - lo) * 1e-9;
+        if factor < 1.0 && view.0 == self.limits.lo && view.1 >= end {
+            return self.apart.then_some((self.limits.lo, self.limits.hi));
+        }
+        Some(view)
+    }
+
+    /// `_hist_pan_view`: `view` moved by `part` of its width.
+    pub fn panned(&self, view: View, part: f64) -> View {
+        let ax = &self.axis;
+        let (a, b) = (ax.to(view.0), ax.to(view.1));
+        let by = (part * (b - a)).max(ax.to(self.limits.lo) - a).min(ax.to(self.limits.hi) - b);
+        if by == 0.0 {
+            return view;
+        }
+        self.clamp_view((ax.back(a + by), ax.back(b + by)))
     }
 }
 
@@ -472,7 +727,11 @@ fn hist_value_to_x(
         let t = (py_max(value, lo).log10() - log_lo) / py_max(1e-9, log_hi - log_lo);
         return region_left + (t * regular_w) as i64;
     }
-    let span = hist_positive_span(b.display_min, b.display_max, value_as_time);
+    let span = if b.seen.is_some() {
+        b.display_max - b.display_min
+    } else {
+        hist_positive_span(b.display_min, b.display_max, value_as_time)
+    };
     let t = (value - b.display_min) / span;
     region_left + (t * regular_w) as i64
 }
@@ -506,6 +765,25 @@ fn hist_build_bar_layout(
             (((count + 1) as f64).log10() / ((max_count + 1) as f64).log10() * plot_h as f64) as i64
         }
     };
+    if b.seen.is_some() {
+        let x = |e: f64| hist_value_to_x(py_min(b.display_max, py_max(b.display_min, e)), b, plot_w, margin_left, true);
+        let bars = b.counts.iter().zip(b.edges.windows(2)).filter(|(_, e)| e[0] < b.display_max && e[1] > b.display_min).map(|(&count, e)| {
+            let (x0, x1) = (x(e[0]), x(e[1]));
+            let h = count_height(count);
+            HistBar {
+                // One that is cut to nothing still shows that it is there.
+                x: x0.min(margin_left + plot_w - 1),
+                y: margin_top + plot_h - h,
+                w: (x1 - x0 - 1).max(1),
+                h,
+                kind: "regular",
+                count,
+                edge_lo: e[0],
+                edge_hi: e[1],
+            }
+        });
+        return (bars.collect(), max_count);
+    }
     let bar_w = ((slot_w as i64) - 1).max(1);
     let mut bars = Vec::with_capacity(slot_count as usize);
     let mut slot = 0i64;
@@ -537,20 +815,21 @@ fn hist_build_bar_layout(
 }
 
 /// `_hist_bar_tip_lines(kind, count, edge_lo, edge_hi, n, time_scale,
-/// value_as_time=…)`.
+/// value_as_time=…, decimals=…)`.
 pub fn bar_tip_lines(
     bar: &HistBar,
     n: usize,
     time_scale: &str,
     value_as_time: bool,
+    decimals: Option<usize>,
 ) -> (String, String) {
     let line1 = match bar.kind {
         "underflow" => "< p5".to_string(),
         "overflow" => "> p95".to_string(),
         _ => format!(
             "{}–{}",
-            format_axis_value(bar.edge_lo, time_scale, value_as_time),
-            format_axis_value(bar.edge_hi, time_scale, value_as_time)
+            format_view_value(bar.edge_lo, time_scale, value_as_time, decimals),
+            format_view_value(bar.edge_hi, time_scale, value_as_time, decimals)
         ),
     };
     let pct = if n > 0 {
@@ -562,7 +841,8 @@ pub fn bar_tip_lines(
 }
 
 /// `_hist_build_caption(scale_mode, summary, bin_spec, log_y, time_scale,
-/// value_as_time=…)`.
+/// value_as_time=…, decimals=…, samples=…)`.
+#[allow(clippy::too_many_arguments)]
 fn hist_build_caption(
     scale_mode: &str,
     s: &HistSummary,
@@ -570,10 +850,17 @@ fn hist_build_caption(
     log_y: bool,
     time_scale: &str,
     value_as_time: bool,
+    decimals: Option<usize>,
+    samples: usize,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
+    if let Some((first, end)) = b.seen {
+        let fmt = |v: f64| format_view_value(v, time_scale, value_as_time, decimals);
+        parts.push(format!("zoomed to {}–{}", fmt(b.display_min), fmt(b.display_max)));
+        parts.push(format!("{} of {samples} samples", end - first));
+    }
     match scale_mode {
-        "percentile" => {
+        "percentile" if b.seen.is_none() => {
             parts.push("p5–p95 view".into());
             if b.overflow > 0 {
                 parts.push(format!("{} above p95", b.overflow));
@@ -610,18 +897,8 @@ pub fn axis_time_value(v: f64) -> f64 {
     }
 }
 
-/// `m * (10 ** d)` exactly as Python: an exact int for `d >= 0`, a float
-/// `pow(10, d)` otherwise.
-fn decade_value(m: i64, d: i64) -> f64 {
-    if (0..=30).contains(&d) {
-        (m as i128 * 10i128.pow(d as u32)) as f64
-    } else {
-        m as f64 * py_pow(10.0, d as f64)
-    }
-}
-
 /// `_hist_build_model(values, time_scale, scale_mode, value_as_time=…,
-/// show_variability=…)`; `scale_mode` is `"auto"`, `"linear"`,
+/// show_variability=…, view=…)`; `scale_mode` is `"auto"`, `"linear"`,
 /// `"percentile"` or `"log"` (anything else behaves as `"linear"`).
 pub fn build_model(
     values: &[f64],
@@ -629,6 +906,7 @@ pub fn build_model(
     scale_mode: &str,
     value_as_time: bool,
     show_variability: bool,
+    view: Option<View>,
 ) -> Option<HistModel> {
     if values.is_empty() {
         return None;
@@ -647,7 +925,20 @@ pub fn build_model(
     } else {
         resolved
     };
-    let b = hist_build_bins(&sorted_vals, effective, &summary, value_as_time);
+    let limits = hist_limits(&sorted_vals, value_as_time);
+    let b = match view {
+        None => hist_build_bins(&sorted_vals, effective, &summary, value_as_time),
+        Some(v) => {
+            // As many bins as the usual view has.
+            let bin_count = match effective {
+                "log" => 40,
+                "percentile" => hist_fd_bin_count(&sorted_vals, summary.p5, summary.p95, value_as_time),
+                _ => hist_fd_bin_count(&sorted_vals, summary.min, summary.max, value_as_time),
+            };
+            hist_view_bins(&sorted_vals, v, effective == "log", bin_count, limits.whole)
+        }
+    };
+    let bin_decimals = (view.is_some() && value_as_time).then(|| hist_view_decimals(&b.edges, time_scale));
     let (margin_left, margin_right, margin_top, margin_bottom) =
         (MARGIN_LEFT, MARGIN_RIGHT, MARGIN_TOP, MARGIN_BOTTOM);
     let plot_w = MODEL_W - margin_left - margin_right;
@@ -666,34 +957,23 @@ pub fn build_model(
     let fmt = |v: f64| format_axis_value(v, time_scale, value_as_time);
 
     let mut x_ticks: Vec<(i64, String)> = Vec::new();
-    if b.x_log {
-        let (lo, hi) = log_bounds(b.display_min, b.display_max);
-        let (log_lo, log_hi) = (lo.log10(), hi.log10());
-        let denom = py_max(1e-9, log_hi - log_lo);
-        'decades: for d in (log_lo.floor() as i64)..=(log_hi.ceil() as i64) {
-            for m in [1i64, 2, 5] {
-                let val = decade_value(m, d);
-                if val < lo * 0.999 || val > hi * 1.001 {
-                    continue;
-                }
-                let t = (val.log10() - log_lo) / denom;
-                x_ticks.push((region_left + (t * regular_w) as i64, fmt(val)));
-                if x_ticks.len() >= 7 {
-                    break 'decades;
-                }
-            }
-        }
-        if x_ticks.is_empty() {
-            for fi in 0..3 {
-                let log_val = log_lo + (log_hi - log_lo) * fi as f64 / 2.0;
-                let val = py_pow(10.0, log_val);
-                x_ticks.push((region_left + (fi as f64 / 2.0 * regular_w) as i64, fmt(val)));
-            }
-        }
+    let ends = (b.display_min, b.display_max);
+    let rounds = view.is_some() || (b.x_log && ends.0 < ends.1);
+    let ticks = if rounds { hist_view_ticks(view.unwrap_or(ends), b.x_log, limits.whole) } else { vec![] };
+    if view.is_some() || ticks.len() > 1 {
+        let decimals = value_as_time.then(|| hist_view_decimals(&ticks, time_scale));
+        let name = |v: f64| format_view_value(v, time_scale, value_as_time, decimals);
+        x_ticks.extend(ticks.iter().map(|&v| (scale_x(v), name(v))));
     } else {
         for fi in 0..3 {
-            let val = b.display_min + (b.display_max - b.display_min) * fi as f64 / 2.0;
-            x_ticks.push((region_left + (fi as f64 / 2.0 * regular_w) as i64, fmt(val)));
+            let part = fi as f64 / 2.0;
+            let val = if b.x_log {
+                let (lo, hi) = (ends.0.log10(), ends.1.log10());
+                py_pow(10.0, lo + (hi - lo) * fi as f64 / 2.0)
+            } else {
+                ends.0 + (ends.1 - ends.0) * fi as f64 / 2.0
+            };
+            x_ticks.push((region_left + (part * regular_w) as i64, fmt(val)));
         }
         if b.has_overflow_bin {
             x_ticks.push((
@@ -722,10 +1002,21 @@ pub fn build_model(
 
     let mut cdf_points: Vec<(i64, i64)> = Vec::new();
     if n >= 2 {
-        for (i, &val) in sorted_vals.iter().enumerate() {
-            let pct = (i + 1) as f64 / n as f64;
-            let gx = scale_x(val);
-            let gy = margin_top + plot_h - (pct * plot_h as f64) as i64;
+        let height = |count: usize| margin_top + plot_h - (count as f64 / n as f64 * plot_h as f64) as i64;
+        let sample = |i: usize| (scale_x(sorted_vals[i]), height(i + 1));
+        let raw: Vec<(i64, i64)> = match b.seen {
+            None => (0..n).map(sample).collect(),
+            // From edge to edge; of many samples as many as there is width for.
+            Some((first, end)) => {
+                let step = (end - first).div_ceil(plot_w as usize).max(1);
+                let last = (end > first && (end - 1 - first) % step != 0).then(|| end - 1);
+                std::iter::once((margin_left, height(first)))
+                    .chain((first..end).step_by(step).chain(last).map(sample))
+                    .chain([(margin_left + plot_w, height(end))])
+                    .collect()
+            }
+        };
+        for (gx, gy) in raw {
             match cdf_points.last_mut() {
                 Some(last) if (last.0 - gx).abs() < 1 => *last = (gx, gy),
                 Some(last) if gx < last.0 - 1 => {}
@@ -760,6 +1051,7 @@ pub fn build_model(
     ];
     let ref_lines = refs
         .iter()
+        .filter(|r| view.is_none_or(|v| v.0 <= r.0 && r.0 <= v.1))
         .filter_map(|&(val, lbl, color)| {
             let gx = scale_x(val);
             (margin_left <= gx && gx <= margin_left + plot_w).then_some((gx, lbl, color))
@@ -773,12 +1065,13 @@ pub fn build_model(
         let x0 = scale_x(sigma_lo);
         let x1 = scale_x(sigma_hi);
         let plot_right = margin_left + plot_w;
-        if x1 >= margin_left && x0 <= plot_right {
+        let beside = view.is_some_and(|v| sigma_hi < v.0 || sigma_lo > v.1);
+        if x1 >= margin_left && x0 <= plot_right && !beside {
             sigma_band = Some((margin_left.max(x0.min(x1)), plot_right.min(x0.max(x1))));
         }
     }
 
-    let caption = hist_build_caption(effective, &summary, &b, log_y, time_scale, value_as_time);
+    let caption = hist_build_caption(effective, &summary, &b, log_y, time_scale, value_as_time, bin_decimals, n);
     Some(HistModel {
         summary,
         effective_mode: effective,
@@ -799,6 +1092,16 @@ pub fn build_model(
         sigma_band,
         log_y,
         max_count,
+        zoom: ZoomAxis {
+            view,
+            limits,
+            axis: Axis { left: region_left, width: regular_w, lo: b.display_min, hi: b.display_max, log: b.x_log },
+            left: margin_left,
+            width: plot_w as f64,
+            beside: b.has_underflow_bin || b.has_overflow_bin,
+            apart: effective == "percentile",
+        },
+        bin_decimals,
     })
 }
 
@@ -916,6 +1219,54 @@ pub fn scatter_axis(
     }
 }
 
+/// The time axis of a view of `_ScatterWidget`.
+pub struct TimeAxis {
+    pub zoom: ZoomAxis,
+    /// The times to name; none in the usual view, which has those of
+    /// [`ScatterAxis`].
+    pub ticks: Vec<(f64, String)>,
+    /// `_ScatterWidget.caption`.
+    pub caption: String,
+}
+
+/// `_ScatterWidget._model`, `_x_ticks` and `caption` for samples at `xs`.
+pub fn time_axis(xs: impl Iterator<Item = i64> + Clone, time_scale: &str, view: Option<View>) -> Option<TimeAxis> {
+    let lo = xs.clone().min()? as f64;
+    let hi = (xs.clone().max()? as f64).max(lo + 1.0);
+    let (a, b) = view.unwrap_or((lo, hi));
+    let zoom = ZoomAxis {
+        view,
+        limits: Limits { lo, hi, narrowest: 10.0, whole: false },
+        axis: Axis { left: 0, width: 1.0, lo: a, hi: b, log: false },
+        left: 0,
+        width: 1.0,
+        beside: false,
+        apart: false,
+    };
+    let Some(v) = view else {
+        return Some(TimeAxis { zoom, ticks: vec![], caption: "Samples over time".into() });
+    };
+    let ticks = hist_view_ticks(v, false, true);
+    let decimals = hist_view_decimals(&ticks, time_scale);
+    let edge = hist_view_decimals(&[a, a + (b - a) / 100.0], time_scale);
+    let seen = xs.clone().filter(|x| zoom.shows(*x as f64)).count();
+    let caption = format!(
+        "zoomed to {}–{} · {seen} of {} samples",
+        format_time(a, time_scale, edge),
+        format_time(b, time_scale, edge),
+        xs.count()
+    );
+    Some(TimeAxis { zoom, ticks: ticks.iter().map(|t| (*t, format_time(*t, time_scale, decimals))).collect(), caption })
+}
+
+/// `_hist_format_axis_value` with the `decimals` of a view.
+fn format_view_value(v: f64, time_scale: &str, value_as_time: bool, decimals: Option<usize>) -> String {
+    match decimals {
+        Some(d) if value_as_time => format_time(v, time_scale, d),
+        _ => format_axis_value(v, time_scale, value_as_time),
+    }
+}
+
 /// `_hist_format_axis_value`: `_axis_time_value` + `_format_time(…,
 /// decimals=1)` for time axes, or `_format_tag_value` otherwise.
 pub fn format_axis_value(v: f64, time_scale: &str, value_as_time: bool) -> String {
@@ -949,12 +1300,12 @@ mod tests {
 
     #[test]
     fn empty_is_none() {
-        assert!(build_model(&[], "ns", "auto", true, true).is_none());
+        assert!(build_model(&[], "ns", "auto", true, true, None).is_none());
     }
 
     #[test]
     fn single_value() {
-        let m = build_model(&[5.0], "ns", "auto", true, true).unwrap();
+        let m = build_model(&[5.0], "ns", "auto", true, true, None).unwrap();
         assert_eq!(m.effective_mode, "linear");
         assert_eq!(m.caption, "linear scale · full range 5.0 ns–5.0 ns");
         assert_eq!(
@@ -987,7 +1338,7 @@ mod tests {
 
     #[test]
     fn all_equal_values() {
-        let m = build_model(&[3.0; 6], "us", "auto", true, true).unwrap();
+        let m = build_model(&[3.0; 6], "us", "auto", true, true, None).unwrap();
         assert_eq!(m.effective_mode, "linear");
         assert_eq!(m.caption, "linear scale · full range 3.0 µs–3.0 µs");
         assert_eq!(m.bars.len(), 12);
@@ -1011,7 +1362,7 @@ mod tests {
 
     #[test]
     fn all_zeros() {
-        let m = build_model(&[0.0; 5], "ns", "auto", true, true).unwrap();
+        let m = build_model(&[0.0; 5], "ns", "auto", true, true, None).unwrap();
         assert_eq!(m.effective_mode, "linear");
         assert_eq!(m.caption, "linear scale · full range 0.0 ns–0.0 ns");
         assert_eq!(m.bars.len(), 12);
@@ -1026,7 +1377,7 @@ mod tests {
         );
         assert_eq!(m.sigma_band, Some((56, 56)));
         // A zero minimum can't be log-scaled: falls back to the p5–p95 view.
-        let l = build_model(&[0.0; 5], "ns", "log", true, true).unwrap();
+        let l = build_model(&[0.0; 5], "ns", "log", true, true, None).unwrap();
         assert_eq!(l.effective_mode, "percentile");
     }
 
@@ -1034,7 +1385,7 @@ mod tests {
     fn negative_free_form_values() {
         let vals = [-5.0, -3.5, -1.0, 0.0, 2.0, 7.25];
         for mode in ["auto", "log", "percentile"] {
-            let m = build_model(&vals, "ns", mode, false, false).unwrap();
+            let m = build_model(&vals, "ns", mode, false, false, None).unwrap();
             assert_eq!(m.effective_mode, "percentile", "{mode}");
             assert_eq!(m.caption, "p5–p95 view · 1 above p95 · full range -5–7.25");
             assert_eq!(
@@ -1077,7 +1428,7 @@ mod tests {
     #[test]
     fn log_mode_with_zero_minimum_falls_back_to_percentile() {
         let vals = [0.0, 0.0, 0.0, 1.0, 2.0, 500.0, 1000.0];
-        let m = build_model(&vals, "us", "log", true, true).unwrap();
+        let m = build_model(&vals, "us", "log", true, true, None).unwrap();
         assert_eq!(m.effective_mode, "percentile");
         assert_eq!(
             m.caption,
@@ -1113,7 +1464,7 @@ mod tests {
         let vals = [
             10.0, 20.0, 40.0, 80.0, 160.0, 320.0, 640.0, 1280.0, 5000.0, 20000.0,
         ];
-        let m = build_model(&vals, "ns", "log", true, false).unwrap();
+        let m = build_model(&vals, "ns", "log", true, false, None).unwrap();
         assert_eq!(m.effective_mode, "log");
         assert_eq!(
             m.caption,
@@ -1127,12 +1478,9 @@ mod tests {
             m.x_ticks,
             ticks(&[
                 (56, "10.0 ns"),
-                (121, "20.0 ns"),
-                (208, "50.0 ns"),
                 (274, "100.0 ns"),
-                (339, "200.0 ns"),
-                (426, "500.0 ns"),
-                (492, "1.0 µs")
+                (492, "1.0 µs"),
+                (710, "10.0 µs")
             ])
         );
         assert_eq!(
@@ -1170,20 +1518,20 @@ mod tests {
         };
         let s = |a: &str, b: &str| (a.to_string(), b.to_string());
         assert_eq!(
-            bar_tip_lines(&mk("regular", 3, 1.5, 12.7), 7, "us", true),
+            bar_tip_lines(&mk("regular", 3, 1.5, 12.7), 7, "us", true, None),
             s("1.5 µs–12.0 µs", "3 of 7 (43%)")
         );
         // 12.5 % and 62.5 % round half to even.
         assert_eq!(
-            bar_tip_lines(&mk("underflow", 1, 0.0, 1.0), 8, "us", true),
+            bar_tip_lines(&mk("underflow", 1, 0.0, 1.0), 8, "us", true, None),
             s("< p5", "1 of 8 (12%)")
         );
         assert_eq!(
-            bar_tip_lines(&mk("overflow", 5, 0.0, 1.0), 8, "us", true),
+            bar_tip_lines(&mk("overflow", 5, 0.0, 1.0), 8, "us", true, None),
             s("> p95", "5 of 8 (62%)")
         );
         assert_eq!(
-            bar_tip_lines(&mk("regular", 0, 0.0, 1.0), 0, "ns", true),
+            bar_tip_lines(&mk("regular", 0, 0.0, 1.0), 0, "ns", true, None),
             s("0.0 ns–1.0 ns", "0 of 0 (0%)")
         );
     }
@@ -1227,5 +1575,79 @@ mod tests {
             ["0.0 ns", "250.0 ns", "500.0 ns", "750.0 ns", "1.0 µs"]
         );
         assert_eq!(ax.xlabels, ["-1000.0 ns", "0.0 ns", "0.0 ns"]);
+    }
+
+    /// What the Python and the web viewer show, too:
+    /// BTFViewer/tests/test_histogram_zoom.py.
+    #[test]
+    fn a_zoom_shows_what_the_other_viewers_do() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../BTFViewer/tests/fixtures/histogram-zoom-golden.json");
+        let golden: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let mut seen = 0;
+        for case in golden["cases"].as_array().unwrap() {
+            let mode = case["mode"].as_str().unwrap();
+            let mut values: Vec<f64> = case["values"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+            values.sort_by(f64::total_cmp);
+            let build = |view| build_model(&values, "ns", mode, false, false, view).unwrap();
+            let mut view = None;
+            for (step, want) in golden["steps"].as_array().unwrap().iter().zip(case["after"].as_array().unwrap()) {
+                let m = build(view);
+                let at = step[1].as_f64().unwrap();
+                view = match view {
+                    _ if step[0] == "zoom" => m.zoom.zoomed(at, step[2].as_f64().unwrap()),
+                    Some(v) => Some(m.zoom.panned(v, at)),
+                    None => None,
+                };
+                let m = build(view);
+                let what = format!("{} {mode} {step}", case["name"]);
+                let edges = |v: &serde_json::Value| v.as_array().map(|v| (v[0].as_f64().unwrap(), v[1].as_f64().unwrap()));
+                assert_eq!(view, edges(&want["view"]), "{what}");
+                assert_eq!(serde_json::json!(m.zoom.can_zoom()), want["can"], "{what}");
+                assert_eq!(serde_json::json!(m.bars.iter().map(|b| b.count).collect::<Vec<_>>()), want["counts"], "{what}");
+                assert_eq!(Some(m.bars[0].edge_lo), want["from"].as_f64(), "{what}");
+                assert_eq!(Some(m.bars.last().unwrap().edge_hi), want["to"].as_f64(), "{what}");
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 120);
+    }
+
+    #[test]
+    fn names_on_the_axis_of_a_view_differ() {
+        // Times around one second that are some nanoseconds apart.
+        let values: Vec<f64> = (0..200).map(|i| 1e9 + f64::from(i) * 7.0).collect();
+        let m = build_model(&values, "ns", "linear", true, false, Some((1e9 + 300.0, 1e9 + 420.0))).unwrap();
+        let names: Vec<&str> = m.x_ticks.iter().map(|t| t.1.as_str()).collect();
+        assert_eq!(names, ["1.00000030 s", "1.00000032 s", "1.00000034 s", "1.00000036 s", "1.00000038 s", "1.00000040 s", "1.00000042 s"]);
+        assert!(m.caption.starts_with("zoomed to 1.00000030"), "{}", m.caption);
+    }
+
+    /// The same as in BTFViewer/tests/test_histogram_zoom.py and
+    /// web/tests/plotTimeAxis.test.js.
+    #[test]
+    fn samples_over_time_zoom() {
+        let xs: Vec<i64> = (0..101).map(|i| 1_000_000_000 + i * 1_000_000).collect();
+        let all = time_axis(xs.iter().copied(), "ns", None).unwrap();
+        assert_eq!((all.caption.as_str(), all.ticks.len()), ("Samples over time", 0));
+        assert_eq!(all.zoom.can_zoom(), (true, false));
+        let view = all.zoom.zoomed(0.25, 5.0);
+        assert_eq!(view, Some((1_020_000_000.0, 1_040_000_000.0)));
+        let part = time_axis(xs.iter().copied(), "ns", view).unwrap();
+        assert_eq!(part.caption, "zoomed to 1.0200 s–1.0400 s · 21 of 101 samples");
+        let names: Vec<&str> = part.ticks.iter().map(|t| t.1.as_str()).collect();
+        assert_eq!(names, ["1.020 s", "1.025 s", "1.030 s", "1.035 s", "1.040 s"]);
+        assert_eq!(part.zoom.zoomed(0.25, 0.2), None);
+        assert!(time_axis([].into_iter(), "ns", None).is_none());
+        // One sample only: nothing to zoom.
+        assert_eq!(time_axis([5].into_iter(), "ns", None).unwrap().zoom.can_zoom(), (false, false));
+    }
+
+    #[test]
+    fn a_zoom_in_and_out_again_ends_the_view() {
+        let values = [20.0, 400.0, 90_000.0];
+        let build = |view| build_model(&values, "ns", "linear", true, false, view).unwrap();
+        let view = build(None).zoom.zoomed(0.5, ZOOM_CLICK);
+        assert!(view.is_some_and(|v| (v.1 - v.0 - 89_980.0 / ZOOM_CLICK).abs() < 1e-6));
+        assert_eq!(build(view).zoom.zoomed(0.5, 1.0 / ZOOM_CLICK), None);
     }
 }

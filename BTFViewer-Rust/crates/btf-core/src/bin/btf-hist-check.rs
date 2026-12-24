@@ -2,7 +2,7 @@
 //!
 //!   btf-hist-check TRACE PY.jsonl [PY2.jsonl ...] [--ts SCALE] [--tags] [--show N]
 //!
-//! For every record with points, recomputes `plot::hist::build_model(ys, …)`
+//! For every record with points, recomputes `plot::hist::build_model(ys, …, None)`
 //! in the four scale modes and `scatter_stats` / `scatter_axis` from the
 //! Python `xs` / `ys`, and compares them field by field with the Python
 //! `hist` / `scatter` values (numbers as f64 equality — Python ints compare
@@ -310,7 +310,7 @@ fn main() {
                     .and_then(|h| h.get(mode))
                     .cloned()
                     .unwrap_or(Value::Null);
-                let got = hist::build_model(&ys, &ts, mode, vat, show_var)
+                let got = hist::build_model(&ys, &ts, mode, vat, show_var, None)
                     .map(|m| model_json(&m))
                     .unwrap_or(Value::Null);
                 compare(

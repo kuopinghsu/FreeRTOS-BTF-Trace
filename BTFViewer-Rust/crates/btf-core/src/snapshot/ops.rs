@@ -26,7 +26,8 @@ pub fn key_of(name: &str) -> Key {
 
 #[derive(Default)]
 pub struct Run {
-    pub panning: bool,
+    /// Where the pan began, and whether it is a click so far.
+    pub pan: Option<(f64, f64, bool)>,
     pub shortcuts: bool,
     /// Escape closed the dialog (`reject()`): its child widgets are hidden.
     pub closed: bool,
@@ -36,27 +37,20 @@ pub fn run_op(ed: &mut Editor, r: &mut Run, op: &Value) {
     let f = |k: &str| op.get(k).and_then(Value::as_f64).unwrap_or(0.0);
     let b = |k: &str| op.get(k).and_then(Value::as_bool).unwrap_or(false);
     let s = |k: &str| op.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    ed.can_pan = b("can_pan");
+    let pan = |p: Press| (p != Press::Done).then(|| (f("x").round(), f("y").round(), p == Press::PanOrClick));
     match op["op"].as_str().unwrap_or("") {
         "tool" => ed.select_tool(Tool::from_name(&s("t")).expect("tool")),
-        "press" => {
-            if ed.mouse_press(f("x"), f("y"), b("ctrl")) == Press::Pan {
-                r.panning = true;
-            }
-        }
-        "move" => {
-            if !r.panning {
-                ed.mouse_move(f("x"), f("y"), b("shift"));
-            }
-        }
-        "release" => {
-            if r.panning {
-                r.panning = false;
-                ed.end_pan();
-            } else {
-                ed.mouse_release(f("x"), f("y"), b("shift"));
-            }
-        }
-        "dbl" => ed.double_click(f("x"), f("y")),
+        "press" => r.pan = pan(ed.mouse_press(f("x"), f("y"), b("ctrl"))),
+        "move" => match &mut r.pan {
+            Some((x, y, click)) => *click &= (f("x").round() - *x).hypot(f("y").round() - *y) < 3.0,
+            None => ed.mouse_move(f("x"), f("y"), b("shift")),
+        },
+        "release" => match r.pan.take() {
+            Some((_, _, click)) => ed.end_pan(click),
+            None => ed.mouse_release(f("x"), f("y"), b("shift")),
+        },
+        "dbl" => r.pan = pan(ed.double_click(f("x"), f("y"))),
         "ctx" => ed.context_click(f("x").trunc(), f("y").trunc()),
         "key" => {
             let o = ed.handle_key(key_of(&s("k")), b("shift"), b("ctrl"), b("alt"), b("repeat"), false, r.shortcuts);

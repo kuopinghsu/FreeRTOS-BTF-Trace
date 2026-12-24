@@ -153,7 +153,7 @@ fn main() {
             .clone();
         let mut ed = Editor::new(img, (4000.0, 4000.0));
         ed.set_fit_scale(case["fit"].as_f64().unwrap());
-        let mut r = Run { panning: false, shortcuts: false, closed: false };
+        let mut r = Run::default();
         let mut states = Vec::new();
         for op in case["ops"].as_array().unwrap() {
             run_op(&mut ed, &mut r, op);

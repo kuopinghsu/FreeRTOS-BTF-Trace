@@ -3795,18 +3795,28 @@
               >
                 <div class="plot-histogram-toolbar">
                   <label class="plot-scale-label">
-                    Histogram scale
+                    Scale
                     <DomSelect
                       v-model="distribScaleMode"
                       class="plot-scale-select"
                       :options="plotScaleOptions"
                     />
                   </label>
-                  <span class="plot-histogram-caption">{{ distribHistogramModel.caption }}</span>
+                  <PlotZoomButtons
+                    :zoom="distribZoom"
+                    name="histogram"
+                  />
+                  <span
+                    class="plot-histogram-caption"
+                    :title="distribHistogramModel.caption"
+                  >{{ distribHistogramModel.caption }}</span>
                 </div>
                 <svg
+                  :ref="el => { distribSvgEl = el }"
                   class="plot-svg distrib-hist-svg"
+                  :class="{ 'is-zoomed': distribZoom.view.value, 'is-dragging': distribZoom.dragging.value }"
                   :viewBox="`0 0 ${distribHistogramModel.width} ${distribHistogramModel.height}`"
+                  v-on="distribZoom.listeners"
                 >
                   <rect
                     x="0"
@@ -6172,228 +6182,241 @@
           >
             No data in selected range
           </div>
-          <svg
-            v-else-if="scatterModel"
-            ref="scatterSvgEl"
-            class="plot-svg"
-            :viewBox="`0 0 ${scatterModel.width} ${scatterModel.height}`"
-            @mousemove="onScatterMouseMove"
-            @mouseleave="onScatterMouseLeave"
-          >
-            <defs>
-              <linearGradient
-                id="plot-cross-v"
-                gradientUnits="userSpaceOnUse"
-                :x1="scatterCrosshair?.x ?? 0"
-                :y1="scatterModel.margin.top"
-                :x2="scatterCrosshair?.x ?? 0"
-                :y2="scatterModel.height - scatterModel.margin.bottom"
-              >
-                <stop
-                  offset="0%"
-                  stop-color="var(--plot-cross)"
-                  stop-opacity="0"
-                />
-                <stop
-                  offset="50%"
-                  stop-color="var(--plot-cross)"
-                  stop-opacity="0.85"
-                />
-                <stop
-                  offset="100%"
-                  stop-color="var(--plot-cross)"
-                  stop-opacity="0"
-                />
-              </linearGradient>
-              <linearGradient
-                id="plot-cross-h"
-                gradientUnits="userSpaceOnUse"
-                :x1="scatterModel.margin.left"
-                :y1="scatterCrosshair?.y ?? 0"
-                :x2="scatterModel.width - scatterModel.margin.right"
-                :y2="scatterCrosshair?.y ?? 0"
-              >
-                <stop
-                  offset="0%"
-                  stop-color="var(--plot-cross)"
-                  stop-opacity="0"
-                />
-                <stop
-                  offset="50%"
-                  stop-color="var(--plot-cross)"
-                  stop-opacity="0.85"
-                />
-                <stop
-                  offset="100%"
-                  stop-color="var(--plot-cross)"
-                  stop-opacity="0"
-                />
-              </linearGradient>
-            </defs>
-            <rect
-              x="0"
-              y="0"
-              :width="scatterModel.width"
-              :height="scatterModel.height"
-              fill="var(--bg)"
-            />
-            <rect
-              v-if="scatterModel.sigmaBand"
-              :x="scatterModel.margin.left"
-              :y="scatterModel.sigmaBand.y"
-              :width="scatterModel.width - scatterModel.margin.left - scatterModel.margin.right"
-              :height="scatterModel.sigmaBand.height"
-              fill="#CE93D8"
-              fill-opacity="0.14"
-            >
-              <title>Average ± one population standard deviation</title>
-            </rect>
-
-            <line
-              v-for="grid in scatterModel.yTicks"
-              :key="`scatter-grid-${grid.index}`"
-              :x1="scatterModel.margin.left"
-              :x2="scatterModel.width - scatterModel.margin.right"
-              :y1="grid.y"
-              :y2="grid.y"
-              stroke="var(--border)"
-              stroke-dasharray="3 4"
-            />
-
-            <line
-              :x1="scatterModel.margin.left"
-              :x2="scatterModel.margin.left"
-              :y1="scatterModel.margin.top"
-              :y2="scatterModel.height - scatterModel.margin.bottom"
-              stroke="var(--fg-dim)"
-            />
-            <line
-              :x1="scatterModel.margin.left"
-              :x2="scatterModel.width - scatterModel.margin.right"
-              :y1="scatterModel.height - scatterModel.margin.bottom"
-              :y2="scatterModel.height - scatterModel.margin.bottom"
-              stroke="var(--fg-dim)"
-            />
-
-            <g
-              v-for="tick in scatterModel.yTicks"
-              :key="`scatter-y-${tick.index}`"
-            >
-              <text
-                :x="scatterModel.margin.left - 8"
-                :y="tick.y + 4"
-                text-anchor="end"
-                fill="var(--fg-dim)"
-                class="plot-axis-text"
-              >
-                {{ tick.label }}
-              </text>
-            </g>
-
-            <g
-              v-for="tick in scatterModel.xTicks"
-              :key="`scatter-x-${tick.index}`"
-            >
-              <text
-                :x="tick.x"
-                :y="scatterModel.height - 10"
-                text-anchor="middle"
-                fill="var(--fg-dim)"
-                class="plot-axis-text"
-              >
-                {{ tick.label }}
-              </text>
-            </g>
-
-            <g
-              v-for="refLine in scatterModel.referenceLines"
-              :key="`scatter-ref-${refLine.label}`"
-            >
-              <line
-                :x1="scatterModel.margin.left"
-                :x2="scatterModel.width - scatterModel.margin.right"
-                :y1="refLine.y"
-                :y2="refLine.y"
-                :stroke="refLine.color"
-                stroke-dasharray="5 5"
+          <template v-else-if="scatterModel">
+            <div class="plot-histogram-toolbar">
+              <PlotZoomButtons
+                :zoom="scatterZoom"
+                name="samples over time"
               />
-              <text
-                :x="scatterModel.width - scatterModel.margin.right + 6"
-                :y="refLine.y + 4"
-                fill="var(--fg)"
-                class="plot-ref-text"
-              >
-                {{ refLine.label }}
-              </text>
-            </g>
-
-            <g v-if="scatterCrosshair">
-              <line
-                :x1="scatterCrosshair.x"
-                :x2="scatterCrosshair.x"
-                :y1="scatterCrosshair.plotTop"
-                :y2="scatterCrosshair.plotBottom"
-                class="plot-crosshair-line"
-                stroke="url(#plot-cross-v)"
-              />
-              <line
-                :x1="scatterCrosshair.plotLeft"
-                :x2="scatterCrosshair.plotRight"
-                :y1="scatterCrosshair.y"
-                :y2="scatterCrosshair.y"
-                class="plot-crosshair-line"
-                stroke="url(#plot-cross-h)"
-              />
-              <circle
-                :cx="scatterCrosshair.x"
-                :cy="scatterCrosshair.y"
-                r="4"
-                class="plot-crosshair-ring"
-              />
-            </g>
-
-            <g>
-              <circle
-                v-for="point in scatterModel.points"
-                :key="`scatter-point-${point.index}`"
-                :cx="point.x"
-                :cy="point.y"
-                :r="point.index === selectedPlotPoint ? 5 : 3"
-                :fill="point.index === selectedPlotPoint ? '#FFFFFF' : (point.fillColor || scatterModel.color)"
-                class="plot-point"
-                :style="{ cursor: point.payload ? 'pointer' : 'default' }"
-                @click="onPlotPointClick(point)"
-              >
-                <title>{{ point.label }}</title>
-              </circle>
-            </g>
-
-            <!-- Tooltip drawn last so it always renders above the scatter dots -->
-            <g v-if="scatterCrosshair && scatterCrosshair.tooltip">
+              <span
+                class="plot-histogram-caption"
+                :title="scatterModel.caption"
+              >{{ scatterModel.caption }}</span>
+            </div>
+            <svg
+              ref="scatterSvgEl"
+              class="plot-svg"
+              :class="{ 'is-zoomed': scatterZoom.view.value, 'is-dragging': scatterZoom.dragging.value }"
+              :viewBox="`0 0 ${scatterModel.width} ${scatterModel.height}`"
+              v-on="scatterZoom.listeners"
+              @mousemove="onScatterMouseMove"
+              @mouseleave="onScatterMouseLeave"
+            >
+              <defs>
+                <linearGradient
+                  id="plot-cross-v"
+                  gradientUnits="userSpaceOnUse"
+                  :x1="scatterCrosshair?.x ?? 0"
+                  :y1="scatterModel.margin.top"
+                  :x2="scatterCrosshair?.x ?? 0"
+                  :y2="scatterModel.height - scatterModel.margin.bottom"
+                >
+                  <stop
+                    offset="0%"
+                    stop-color="var(--plot-cross)"
+                    stop-opacity="0"
+                  />
+                  <stop
+                    offset="50%"
+                    stop-color="var(--plot-cross)"
+                    stop-opacity="0.85"
+                  />
+                  <stop
+                    offset="100%"
+                    stop-color="var(--plot-cross)"
+                    stop-opacity="0"
+                  />
+                </linearGradient>
+                <linearGradient
+                  id="plot-cross-h"
+                  gradientUnits="userSpaceOnUse"
+                  :x1="scatterModel.margin.left"
+                  :y1="scatterCrosshair?.y ?? 0"
+                  :x2="scatterModel.width - scatterModel.margin.right"
+                  :y2="scatterCrosshair?.y ?? 0"
+                >
+                  <stop
+                    offset="0%"
+                    stop-color="var(--plot-cross)"
+                    stop-opacity="0"
+                  />
+                  <stop
+                    offset="50%"
+                    stop-color="var(--plot-cross)"
+                    stop-opacity="0.85"
+                  />
+                  <stop
+                    offset="100%"
+                    stop-color="var(--plot-cross)"
+                    stop-opacity="0"
+                  />
+                </linearGradient>
+              </defs>
               <rect
-                :x="scatterCrosshair.tooltip.x"
-                :y="scatterCrosshair.tooltip.y"
-                :width="scatterCrosshair.tooltip.width"
-                :height="scatterCrosshair.tooltip.height"
-                rx="4"
-                class="plot-crosshair-tip-bg"
+                x="0"
+                y="0"
+                :width="scatterModel.width"
+                :height="scatterModel.height"
+                fill="var(--bg)"
               />
-              <text
-                :x="scatterCrosshair.tooltip.x + 6"
-                :y="scatterCrosshair.tooltip.y + 12"
-                class="plot-crosshair-tip-text"
+              <rect
+                v-if="scatterModel.sigmaBand"
+                :x="scatterModel.margin.left"
+                :y="scatterModel.sigmaBand.y"
+                :width="scatterModel.width - scatterModel.margin.left - scatterModel.margin.right"
+                :height="scatterModel.sigmaBand.height"
+                fill="#CE93D8"
+                fill-opacity="0.14"
               >
-                {{ scatterCrosshair.tooltip.line1 }}
-              </text>
-              <text
-                :x="scatterCrosshair.tooltip.x + 6"
-                :y="scatterCrosshair.tooltip.y + 24"
-                class="plot-crosshair-tip-sub"
+                <title>Average ± one population standard deviation</title>
+              </rect>
+
+              <line
+                v-for="grid in scatterModel.yTicks"
+                :key="`scatter-grid-${grid.index}`"
+                :x1="scatterModel.margin.left"
+                :x2="scatterModel.width - scatterModel.margin.right"
+                :y1="grid.y"
+                :y2="grid.y"
+                stroke="var(--border)"
+                stroke-dasharray="3 4"
+              />
+
+              <line
+                :x1="scatterModel.margin.left"
+                :x2="scatterModel.margin.left"
+                :y1="scatterModel.margin.top"
+                :y2="scatterModel.height - scatterModel.margin.bottom"
+                stroke="var(--fg-dim)"
+              />
+              <line
+                :x1="scatterModel.margin.left"
+                :x2="scatterModel.width - scatterModel.margin.right"
+                :y1="scatterModel.height - scatterModel.margin.bottom"
+                :y2="scatterModel.height - scatterModel.margin.bottom"
+                stroke="var(--fg-dim)"
+              />
+
+              <g
+                v-for="tick in scatterModel.yTicks"
+                :key="`scatter-y-${tick.index}`"
               >
-                {{ scatterCrosshair.tooltip.line2 }}
-              </text>
-            </g>
-          </svg>
+                <text
+                  :x="scatterModel.margin.left - 8"
+                  :y="tick.y + 4"
+                  text-anchor="end"
+                  fill="var(--fg-dim)"
+                  class="plot-axis-text"
+                >
+                  {{ tick.label }}
+                </text>
+              </g>
+
+              <g
+                v-for="tick in scatterModel.xTicks"
+                :key="`scatter-x-${tick.index}`"
+              >
+                <text
+                  :x="tick.x"
+                  :y="scatterModel.height - 10"
+                  text-anchor="middle"
+                  fill="var(--fg-dim)"
+                  class="plot-axis-text"
+                >
+                  {{ tick.label }}
+                </text>
+              </g>
+
+              <g
+                v-for="refLine in scatterModel.referenceLines"
+                :key="`scatter-ref-${refLine.label}`"
+              >
+                <line
+                  :x1="scatterModel.margin.left"
+                  :x2="scatterModel.width - scatterModel.margin.right"
+                  :y1="refLine.y"
+                  :y2="refLine.y"
+                  :stroke="refLine.color"
+                  stroke-dasharray="5 5"
+                />
+                <text
+                  :x="scatterModel.width - scatterModel.margin.right + 6"
+                  :y="refLine.y + 4"
+                  fill="var(--fg)"
+                  class="plot-ref-text"
+                >
+                  {{ refLine.label }}
+                </text>
+              </g>
+
+              <g v-if="scatterCrosshair">
+                <line
+                  :x1="scatterCrosshair.x"
+                  :x2="scatterCrosshair.x"
+                  :y1="scatterCrosshair.plotTop"
+                  :y2="scatterCrosshair.plotBottom"
+                  class="plot-crosshair-line"
+                  stroke="url(#plot-cross-v)"
+                />
+                <line
+                  :x1="scatterCrosshair.plotLeft"
+                  :x2="scatterCrosshair.plotRight"
+                  :y1="scatterCrosshair.y"
+                  :y2="scatterCrosshair.y"
+                  class="plot-crosshair-line"
+                  stroke="url(#plot-cross-h)"
+                />
+                <circle
+                  :cx="scatterCrosshair.x"
+                  :cy="scatterCrosshair.y"
+                  r="4"
+                  class="plot-crosshair-ring"
+                />
+              </g>
+
+              <g>
+                <circle
+                  v-for="point in scatterModel.points"
+                  :key="`scatter-point-${point.index}`"
+                  :cx="point.x"
+                  :cy="point.y"
+                  :r="point.index === selectedPlotPoint ? 5 : 3"
+                  :fill="point.index === selectedPlotPoint ? '#FFFFFF' : (point.fillColor || scatterModel.color)"
+                  class="plot-point"
+                  :style="{ cursor: point.payload ? 'pointer' : 'default' }"
+                  @click="onPlotPointClick(point)"
+                >
+                  <title>{{ point.label }}</title>
+                </circle>
+              </g>
+
+              <!-- Tooltip drawn last so it always renders above the scatter dots -->
+              <g v-if="scatterCrosshair && scatterCrosshair.tooltip">
+                <rect
+                  :x="scatterCrosshair.tooltip.x"
+                  :y="scatterCrosshair.tooltip.y"
+                  :width="scatterCrosshair.tooltip.width"
+                  :height="scatterCrosshair.tooltip.height"
+                  rx="4"
+                  class="plot-crosshair-tip-bg"
+                />
+                <text
+                  :x="scatterCrosshair.tooltip.x + 6"
+                  :y="scatterCrosshair.tooltip.y + scatterCrosshair.tooltip.line"
+                  class="plot-crosshair-tip-text"
+                >
+                  {{ scatterCrosshair.tooltip.line1 }}
+                </text>
+                <text
+                  :x="scatterCrosshair.tooltip.x + 6"
+                  :y="scatterCrosshair.tooltip.y + 2 * scatterCrosshair.tooltip.line"
+                  class="plot-crosshair-tip-sub"
+                >
+                  {{ scatterCrosshair.tooltip.line2 }}
+                </text>
+              </g>
+            </svg>
+          </template>
         </div>
 
         <div class="plot-card plot-card-histogram">
@@ -6413,12 +6436,21 @@
                   :options="histogramScaleOptions"
                 />
               </label>
-              <span class="plot-histogram-caption">{{ histogramModel.caption }}</span>
+              <PlotZoomButtons
+                :zoom="histogramZoom"
+                name="histogram"
+              />
+              <span
+                class="plot-histogram-caption"
+                :title="histogramModel.caption"
+              >{{ histogramModel.caption }}</span>
             </div>
             <svg
               ref="histogramSvgEl"
               class="plot-svg"
+              :class="{ 'is-zoomed': histogramZoom.view.value, 'is-dragging': histogramZoom.dragging.value }"
               :viewBox="`0 0 ${histogramModel.width} ${histogramModel.height}`"
+              v-on="histogramZoom.listeners"
               @mousemove="onHistogramMouseMove"
               @mouseleave="onHistogramMouseLeave"
             >
@@ -6577,14 +6609,14 @@
                 />
                 <text
                   :x="histogramHoverTip.x + 6"
-                  :y="histogramHoverTip.y + 12"
+                  :y="histogramHoverTip.y + histogramHoverTip.line"
                   class="plot-crosshair-tip-text"
                 >
                   {{ histogramHoverTip.line1 }}
                 </text>
                 <text
                   :x="histogramHoverTip.x + 6"
-                  :y="histogramHoverTip.y + 24"
+                  :y="histogramHoverTip.y + 2 * histogramHoverTip.line"
                   class="plot-crosshair-tip-sub"
                 >
                   {{ histogramHoverTip.line2 }}
@@ -6809,8 +6841,12 @@ import LoadBalanceGauge from './LoadBalanceGauge.vue'
 import StatsSectionHeader from './StatsSectionHeader.vue'
 import StatsSectionBlock from './StatsSectionBlock.vue'
 import StatsEmptyHint from './StatsEmptyHint.vue'
+import PlotZoomButtons from './PlotZoomButtons.vue'
 import { normalizeStatsPins, normalizeStatsSectionOrder, moveStatsSection, toggleStatsPin, isDefaultStatsSectionOrder, defaultStatsSectionOrder, mergeSectionCollapsed, STATS_SECTION_CATEGORIES, STATS_SECTION_CATEGORY, STATS_PINNABLE_SECTIONS, findStatsSections } from '../utils/statsPins.js'
 import { buildHistogramModel, histogramBarTooltip, percentile } from '../utils/histogramModel.js'
+import { usePlotSize } from '../composables/usePlotSize.js'
+import { usePlotZoom } from '../composables/usePlotZoom.js'
+import { buildPlotTimeAxis } from '../utils/plotTimeAxis.js'
 import { plotTabsForKind, resolvePlotTabSwitch } from '../utils/plotTabs.js'
 import { classifyLoadBalance, loadBalanceGaugeHtml, loadBalanceMetrics } from '../utils/loadBalanceGauge.js'
 import { btfHtmlReportDocument, htmlApplyCollapsibleToc, HTML_REPORT_TOC_CSS, HTML_REPORT_TOC_SCRIPT, HTML_REPORT_INTERACTIVE_SCRIPT, REPORT_THEME_CSS } from '../utils/htmlReport.js'
@@ -7622,10 +7658,19 @@ watch(plotDialogEl, (dialog, _, onCleanup) => {
 const plotContentRef = ref(null)
 const scatterSvgEl = ref(null)
 const histogramSvgEl = ref(null)
+const distribSvgEl = ref(null)
+const scatterSize = usePlotSize(scatterSvgEl, { width: 820, height: 320 })
+const histogramSize = usePlotSize(histogramSvgEl, { width: 820, height: 240 })
+const distribSize = usePlotSize(distribSvgEl, { width: 820, height: 200 })
 const selectedPlotPoint = ref(-1)
 const plotHoverPointIndex = ref(-1)
 const histogramHoverIndex = ref(-1)
 const histogramScaleMode = ref('auto')
+const scatterZoom = usePlotZoom(() => scatterModel.value, () => [plotData.value])
+const histogramZoom = usePlotZoom(
+  () => histogramModel.value,
+  () => [plotData.value, histogramScaleMode.value],
+)
 
 const tableSort = ref({
   migrations: defaultStatsTableSort(),
@@ -8250,19 +8295,28 @@ const distribSummary = computed(() => {
   return `n=${model.n || 0}  min=${formatTime(model.min_ns, scale)}  p50=${formatTime(model.p50_ns, scale)}  p99=${formatTime(model.p99_ns, scale)}  max=${formatTime(model.max_ns, scale)}  CV=${((model.cv || 0) * 100).toFixed(1)}%  ${model.spark || ''}`
 })
 
+const distribSamples = computed(() => (distribMk.value
+  ? distributionMetricSamples(
+    uxEvents.value, distribKind.value, distribMk.value, dispatchSampleMap.value)
+  : []))
+
+const distribZoom = usePlotZoom(
+  () => distribHistogramModel.value,
+  () => [distribSamples.value, distribScaleMode.value],
+)
+
 const distribHistogramModel = computed(() => {
-  const mk = distribMk.value
-  if (!mk) return null
-  const samples = distributionMetricSamples(
-    uxEvents.value, distribKind.value, mk, dispatchSampleMap.value)
-  if (!samples.length) return null
-  return buildHistogramModel(samples, {
+  if (!distribSamples.value.length) return null
+  return buildHistogramModel(distribSamples.value, {
     scaleMode: distribScaleMode.value,
-    formatValue: (value) => formatTime(value, timeScale.value),
+    formatValue: (value, decimals) => formatTime(value, timeScale.value, decimals),
     valueAsTime: true,
     color: '#5B9BD5',
     showVariability: true,
-    height: 200,
+    view: distribZoom.view.value,
+    ...distribSize.value,
+    // It has no numbers beside it.
+    margin: { left: 16, right: 16 },
   })
 })
 
@@ -9990,13 +10044,17 @@ function annotationNsForPlotPoint(point) {
 const scatterModel = computed(() => {
   const plot = plotData.value
   if (!plot || plot.points.length === 0) return null
-  const width = 820
-  const height = 320
-  const margin = { left: 96, right: 42, top: 16, bottom: 34 }
+  const { width, height, charW } = scatterSize.value
+  const margin = { left: Math.max(96, 11 * charW + 8), right: Math.max(42, 3 * charW + 12), top: 16, bottom: 34 }
   const xs = plot.points.map(point => point.xNs)
   const ys = plot.points.map(point => point.yValue)
-  const x0 = Math.min(...xs)
-  const x1 = Math.max(...xs)
+  const time = buildPlotTimeAxis(xs, {
+    view: scatterZoom.view.value,
+    width,
+    margin,
+    charW,
+    formatTime: (value, decimals) => formatTime(value, props.trace.timeScale, decimals),
+  })
   // Durations conventionally start at 0; a free-form value (e.g. a float32
   // tag payload) is auto-ranged to its own min/max so a narrow band far from
   // zero isn't squashed against the baseline.
@@ -10014,8 +10072,6 @@ const scatterModel = computed(() => {
     yMax = yPeak > 0 ? yPeak : 1
   }
   const ySpan = transform(yMax) - transform(yMin)
-  const xSpan = Math.max(1, x1 - x0)
-  const plotW = width - margin.left - margin.right
   const plotH = height - margin.top - margin.bottom
   const summary = _summarizeNumericSamples(ys)
   const showVariability = PLOT_VARIABILITY_KINDS.has(plot.kind)
@@ -10023,7 +10079,6 @@ const scatterModel = computed(() => {
     ? (v) => formatTagValue(v)
     : (v) => formatTime(yMax < 10 ? v : Math.round(v), props.trace.timeScale)
 
-  const scaleX = value => margin.left + ((value - x0) / xSpan) * plotW
   const scaleY = value => margin.top + plotH - ((transform(value) - transform(yMin)) / ySpan) * plotH
 
   const sigmaLo = summary
@@ -10040,14 +10095,9 @@ const scatterModel = computed(() => {
   ] : []
 
   return {
-    width,
+    ...time,
     height,
-    margin,
     color: plot.color,
-    xTicks: [0, 0.5, 1].map((ratio, index) => {
-      const value = Math.round(x0 + xSpan * ratio)
-      return { index, x: scaleX(value), label: formatTime(value, props.trace.timeScale) }
-    }),
     yTicks: Array.from({ length: 5 }, (_, index) => {
       const value = inverse(transform(yMin) + ySpan * (1 - index / 4))
       return { index, y: scaleY(value), label: yFormat(value) }
@@ -10060,10 +10110,10 @@ const scatterModel = computed(() => {
     points: plot.points.map((point, index) => ({
       ...point,
       index,
-      x: scaleX(point.xNs),
+      x: time.scaleX(point.xNs),
       y: scaleY(point.yValue),
       fillColor: point.fillColor || plot.color,
-    })),
+    })).filter(point => time.inView(point.xNs)),
   }
 })
 
@@ -10104,7 +10154,7 @@ function onScatterMouseMove(event) {
   const model = scatterModel.value
   if (!model) return
   const pt = _scatterSvgPoint(event)
-  if (!pt) return
+  if (!pt || scatterZoom.dragging.value) return
   plotHoverPointIndex.value = _nearestScatterPointIndex(pt.x, pt.y, model)
 }
 
@@ -10118,7 +10168,7 @@ const scatterCrosshair = computed(() => {
   const idx = plotHoverPointIndex.value
   if (!model || idx < 0) return null
   const point = model.points.find(p => p.index === idx)
-  if (!point) return null
+  if (!point || scatterZoom.dragging.value) return null
   const plotLeft = model.margin.left
   const plotRight = model.width - model.margin.right
   const plotTop = model.margin.top
@@ -10128,8 +10178,9 @@ const scatterCrosshair = computed(() => {
     : (v) => formatTime(v, props.trace.timeScale)
   const line1 = yFmt(point.yValue)
   const line2 = `@ ${formatTime(point.xNs, props.trace.timeScale)}`
-  const tipW = Math.max(line1.length, line2.length) * 6.2 + 12
-  const tipH = 30
+  const line = Math.round(scatterSize.value.charW * 1.5)
+  const tipW = Math.max(line1.length, line2.length) * scatterSize.value.charW * 0.92 + 12
+  const tipH = 2 * line + 6
   let tipX = point.x + 10
   let tipY = point.y - tipH / 2
   if (tipX + tipW > model.width - 4) tipX = point.x - tipW - 10
@@ -10142,7 +10193,7 @@ const scatterCrosshair = computed(() => {
     plotRight,
     plotTop,
     plotBottom,
-    tooltip: { x: tipX, y: tipY, width: tipW, height: tipH, line1, line2 },
+    tooltip: { x: tipX, y: tipY, width: tipW, height: tipH, line, line1, line2 },
   }
 })
 
@@ -10153,8 +10204,10 @@ const histogramModel = computed(() => {
   const isTagPlot = plot.kind === 'tag'
   const formatValue = isTagPlot
     ? (value) => formatTagValue(value)
-    : (value) => formatTime(value, props.trace.timeScale)
+    : (value, decimals) => formatTime(value, props.trace.timeScale, decimals)
   return buildHistogramModel(values, {
+    view: histogramZoom.view.value,
+    ...histogramSize.value,
     scaleMode: histogramScaleMode.value,
     formatValue,
     valueAsTime: !isTagPlot,
@@ -10190,7 +10243,7 @@ function onHistogramMouseMove(event) {
   const model = histogramModel.value
   if (!model) return
   const pt = _histogramSvgPoint(event)
-  if (!pt) return
+  if (!pt || histogramZoom.dragging.value) return
   histogramHoverIndex.value = _histogramBarAt(pt.x, pt.y, model)
 }
 
@@ -10200,24 +10253,21 @@ function onHistogramMouseLeave() {
 
 const histogramHoverTip = computed(() => {
   const model = histogramModel.value
-  const plot = plotData.value
   const idx = histogramHoverIndex.value
   if (!model || idx < 0) return null
   const bar = model.bars[idx]
   if (!bar) return null
-  const formatValue = plot?.kind === 'tag'
-    ? (v) => formatTagValue(v)
-    : (v) => formatTime(v, props.trace.timeScale)
-  const { line1, line2 } = histogramBarTooltip(bar, model.sampleCount, formatValue)
-  const tipW = Math.max(line1.length, line2.length) * 6.2 + 12
-  const tipH = 30
+  const { line1, line2 } = histogramBarTooltip(bar, model.sampleCount, model.formatEdge)
+  const line = Math.round(histogramSize.value.charW * 1.5)
+  const tipW = Math.max(line1.length, line2.length) * histogramSize.value.charW * 0.92 + 12
+  const tipH = 2 * line + 6
   const cx = bar.x + bar.width / 2
   let tipX = cx + 10
   let tipY = bar.y - tipH / 2
   if (tipX + tipW > model.width - 4) tipX = cx - tipW - 10
   if (tipY < 4) tipY = 4
   if (tipY + tipH > model.height - 4) tipY = model.height - tipH - 4
-  return { x: tipX, y: tipY, width: tipW, height: tipH, line1, line2 }
+  return { x: tipX, y: tipY, width: tipW, height: tipH, line, line1, line2 }
 })
 
 watch(histogramModel, () => {
@@ -12704,6 +12754,8 @@ defineExpose({
 
 .plot-scale-label {
   display: inline-flex;
+  flex: 0 0 auto;
+  white-space: nowrap;
   align-items: center;
   gap: var(--sp-1h);
   font-size: var(--type-meta);
@@ -12720,9 +12772,13 @@ defineExpose({
   padding: var(--sp-0h) var(--sp-1h);
 }
 
+/* One line: the chart keeps its place while its caption changes. */
 .plot-histogram-caption {
-  flex: 1 1 auto;
-  min-width: 180px;
+  flex: 1 1 0;
+  min-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: var(--type-meta, 11px);
   color: var(--fg-dim);
 }
@@ -12735,7 +12791,23 @@ defineExpose({
   display: block;
   width: 100%;
   height: auto;
+  font-size: var(--type-meta);
   cursor: crosshair;
+}
+
+.plot-svg.is-zoomed {
+  cursor: grab;
+  touch-action: pan-y;
+  user-select: none;
+}
+
+.plot-card-scatter .plot-svg.is-zoomed {
+  cursor: crosshair;
+}
+
+.plot-card .plot-svg.is-dragging,
+.distrib-hist .plot-svg.is-dragging {
+  cursor: grabbing;
 }
 
 .plot-crosshair-line {
@@ -12839,7 +12911,6 @@ defineExpose({
 .distrib-hist-svg {
   display: block;
   width: 100%;
-  min-height: 200px;
 }
 
 .spark-col {
@@ -12939,5 +13010,6 @@ defineExpose({
 <style scoped>
 .plot-card-scatter, .plot-card-histogram { display: flex; flex-direction: column; }
 .plot-card-scatter .plot-svg, .plot-card-histogram .plot-svg { flex: 1 1 0; min-height: 0; height: 100%; }
+.distrib-hist .distrib-hist-svg { flex: 0 0 200px; }
 .plot-scale-select.dom-select { padding: 0; border: 0; background: transparent; }
 </style>
