@@ -635,6 +635,22 @@ function buildCaption(scaleMode, summary, binSpec, logY, formatValue, valueAsTim
  * @param {number} [options.width=820]
  * @param {number} [options.height=240]
  */
+/** Where the names of upright lines go: names that would touch stand below each other. */
+function placeNames(lines, right, top, charW) {
+  const row = charW * 1.6
+  const names = []
+  for (const line of lines) {
+    const nameW = line.label.length * charW
+    // Before its line where there is no room behind it.
+    const nameX = line.x + 6 + nameW > right ? line.x - 6 - nameW : line.x + 6
+    let nameY = top + charW * 1.5
+    while (names.some(name => Math.abs(name.nameY - nameY) < row - 0.5
+      && nameX < name.nameX + name.nameW && name.nameX < nameX + nameW)) nameY += row
+    names.push({ ...line, nameX, nameY, nameW })
+  }
+  return names
+}
+
 export function buildHistogramModel(values, options = {}) {
   const {
     scaleMode = 'auto',
@@ -764,10 +780,11 @@ export function buildHistogramModel(values, options = {}) {
     yTicks,
     cdfPoints: cdf.points,
     cdfTicks: cdf.ticks,
-    referenceLines: refs
+    referenceLines: placeNames(refs
       .filter(ref => inView(ref.value))
       .map(ref => ({ label: ref.label, x: scaleX(ref.value), color: ref.color }))
       .filter(line => line.x >= margin.left && line.x <= width - margin.right),
+    width - margin.right, margin.top, charW),
     sigmaBand,
     caption: buildCaption(
       effectiveMode, summary, binSpec, logY, formatValue, valueAsTime, formatEdge, sorted.length),

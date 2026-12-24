@@ -66,6 +66,13 @@ class HistogramZoomModelTest(unittest.TestCase):
     def test_all_viewers_show_the_same(self) -> None:
         self.assertEqual(json.loads(json.dumps(_golden())), json.loads(GOLDEN.read_text("utf-8")))
 
+    def test_names_beside_the_samples_keep_apart(self):
+        # The same numbers are in web/tests/plotTimeAxis.test.js.
+        self.assertEqual(S._spread_names([20, 100, 60], 12, 200), [20, 100, 60])
+        self.assertEqual(S._spread_names([195, 200, 200, 90], 12, 200), [176, 188, 200, 90])
+        self.assertEqual(S._spread_names([50, 50, 55, 50], 12, 200), [50, 62, 86, 74])
+        self.assertEqual(S._spread_names([], 12, 200), [])
+
     def test_a_log_axis_has_names_up_to_its_end(self):
         values = [29_000 * 1.05 ** i for i in range(158)]   # to about 60 ms
         model = S._hist_build_model(values, "ns", "log")

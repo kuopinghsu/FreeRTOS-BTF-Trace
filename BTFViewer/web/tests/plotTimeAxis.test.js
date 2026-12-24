@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { histogramZoomStates, panHistogramView, zoomHistogramView } from '../src/utils/histogramModel.js'
-import { buildPlotTimeAxis } from '../src/utils/plotTimeAxis.js'
+import { buildPlotTimeAxis, spreadNames } from '../src/utils/plotTimeAxis.js'
 import { formatTime } from '../src/utils/timeFormat.js'
 
 const margin = { left: 100, right: 20, top: 10, bottom: 30 }
@@ -32,4 +32,12 @@ test('one sample has nothing to zoom', () => {
   const one = build([5])
   assert.deepEqual(histogramZoomStates(one), { canIn: false, canOut: false, canFit: false })
   assert.equal(one.scaleX(5), 100)
+})
+
+// The same numbers are in BTFViewer/tests/test_histogram_zoom.py.
+test('names beside the samples keep apart', () => {
+  assert.deepEqual(spreadNames([20, 100, 60], 12, 200), [20, 100, 60])
+  assert.deepEqual(spreadNames([195, 200, 200, 90], 12, 200), [176, 188, 200, 90])
+  assert.deepEqual(spreadNames([50, 50, 55, 50], 12, 200), [50, 62, 86, 74])
+  assert.deepEqual(spreadNames([], 12, 200), [])
 })

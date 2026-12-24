@@ -11,6 +11,7 @@ import { onBeforeUnmount, shallowRef, watch } from 'vue'
 export function usePlotSize(el, initial) {
   const size = shallowRef({ ...initial, charW: 8 })
   let observer = null
+  let textObserver = null
 
   function read(svg) {
     const { width, height } = svg.getBoundingClientRect()
@@ -23,15 +24,26 @@ export function usePlotSize(el, initial) {
     if (Object.keys(next).some(key => next[key] !== size.value[key])) size.value = next
   }
 
-  watch(el, svg => {
+  function stop() {
     observer?.disconnect()
-    observer = null
+    textObserver?.disconnect()
+    observer = textObserver = null
+  }
+
+  watch(el, svg => {
+    stop()
     if (!svg || typeof ResizeObserver === 'undefined') return
     observer = new ResizeObserver(() => read(svg))
     observer.observe(svg)
+    // Another text size is set at the root; the chart itself may keep its size.
+    textObserver = new MutationObserver(() => read(svg))
+    // A detached panel is in a window, and so a document, of its own.
+    for (const root of new Set([document.documentElement, svg.ownerDocument.documentElement])) {
+      textObserver.observe(root, { attributes: true, attributeFilter: ['style', 'class'] })
+    }
     read(svg)
   }, { flush: 'post' })
-  onBeforeUnmount(() => observer?.disconnect())
+  onBeforeUnmount(stop)
 
   return size
 }

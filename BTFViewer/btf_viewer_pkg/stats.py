@@ -1546,6 +1546,18 @@ def _labels_with_room(labels: list, gap: float) -> list:
     return shown
 
 
+def _spread_names(ys: list, gap: float, bottom: float) -> list:
+    """*ys* moved apart, so that each name has *gap* for itself and none is below *bottom*."""
+    ys = list(ys)
+    order = sorted(range(len(ys)), key=ys.__getitem__)
+    for above, i in zip(order, order[1:]):
+        ys[i] = max(ys[i], ys[above] + gap)
+    for i in reversed(order):
+        ys[i] = min(ys[i], bottom)
+        bottom = ys[i] - gap
+    return ys
+
+
 def _plot_ink(rgb: str, is_dark: bool) -> QColor:
     """The color of a line at a statistic, to be read on the plot."""
     return QColor(readable_on(str(skin_tokens(is_dark)["win_base"]), rgb, 3.6))
@@ -1912,18 +1924,20 @@ class _ScatterWidget(_ZoomPlot):
             )
 
         ref_lines = [
-            (avg_val, "avg", _plot_ink("#CE93D8", dark)),
-            (p5_val, "p5", _plot_ink("#29B6F6", dark)),
-            (p50_val, "p50", _plot_ink("#4CAF50", dark)),
             (p95_val, "p95", _plot_ink("#FF9800", dark)),
+            (p50_val, "p50", _plot_ink("#4CAF50", dark)),
+            (p5_val, "p5", _plot_ink("#29B6F6", dark)),
+            (avg_val, "avg", _plot_ink("#CE93D8", dark)),
         ]
-        for val, lbl_text, ref_color in ref_lines:
+        ref_lines.sort(key=lambda line: -line[0])   # of names at one height the larger is above
+        names = _spread_names([sy(line[0]) for line in ref_lines], fm.ascent() + 2, MT + ph)
+        for (val, lbl_text, ref_color), name_y in zip(ref_lines, names):
             gy = sy(val)
             p.setPen(QPen(ref_color, 1, Qt.PenStyle.DashLine))
             p.drawLine(ML, gy, ML + pw, gy)
             p.setPen(ref_color)
             p.setFont(sf)
-            p.drawText(ML + pw + 6, gy + 4, lbl_text)
+            p.drawText(ML + pw + 6, name_y + 4, lbl_text)
 
         # Crosshair guides to the nearest point under the cursor
         if self._crosshair_idx >= 0 and self._crosshair_idx < len(self._points):

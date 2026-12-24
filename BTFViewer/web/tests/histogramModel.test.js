@@ -112,6 +112,25 @@ describe('histogram size', () => {
     assert.equal(buildHistogramModel([7, 7, 7], { scaleMode: 'log', formatValue }).xTicks.length, 3)
   })
 
+  it('puts names of close lines below each other', () => {
+    // avg, p5 and p50 are close, p95 is at the right end.
+    const close = [...Array.from({ length: 90 }, (_, i) => 1000 + i), ...Array(10).fill(9000)]
+    for (const charW of [8, 12, 22 * 0.66]) {
+      const { referenceLines, width, margin } = buildHistogramModel(close, { scaleMode: 'linear', formatValue, width: 383, charW })
+      assert.equal(referenceLines.length, 4)
+      // No row is left out: avg, p5 and p50 stand in the first three.
+      const rows = referenceLines.map(a => Math.round((a.nameY - margin.top - charW * 1.5) / (charW * 1.6)))
+      assert.ok(Math.max(...rows) <= 2 && new Set(rows).size === Math.max(...rows) + 1, String(rows))
+      for (const [i, a] of referenceLines.entries()) {
+        assert.ok(a.nameX >= margin.left - 1 && a.nameX + a.nameW <= width - margin.right, a.label)
+        for (const b of referenceLines.slice(i + 1)) {
+          assert.ok(Math.abs(a.nameY - b.nameY) >= charW * 1.5
+            || a.nameX + a.nameW <= b.nameX || b.nameX + b.nameW <= a.nameX, `${a.label} ${b.label}`)
+        }
+      }
+    }
+  })
+
   it('keeps large names apart and in the picture', () => {
     for (const charW of [8, 12, 18]) {
       const { xTicks, width } = build({ width: 383, charW, margin: { left: 16, right: 16 } })

@@ -700,7 +700,9 @@ impl PlotDialog {
                 band,
             );
         }
-        let refs = [(st.avg, "avg", 0xCE93D8), (st.p5, "p5", 0x29B6F6), (st.p50, "p50", 0x4CAF50), (st.p95, "p95", 0xFF9800)];
+        let mut refs = [(st.p95, "p95", 0xFF9800), (st.p50, "p50", 0x4CAF50), (st.p5, "p5", 0x29B6F6), (st.avg, "avg", 0xCE93D8)];
+        // Of names at one height the larger is above.
+        refs.sort_by(|a, b| b.0.total_cmp(&a.0));
         let mut names = refs.map(|v| sy(v.0));
         spread(&mut names, sf + 2.0, t + mt + ph);
         for ((val, lbl, col), name) in refs.into_iter().zip(names) {

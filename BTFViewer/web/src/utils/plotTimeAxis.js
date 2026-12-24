@@ -1,5 +1,20 @@
 import { viewFormat, viewTicks } from './histogramModel.js'
 
+/** `ys` moved apart, so that each name has `gap` for itself and none is below `bottom`. */
+export function spreadNames(ys, gap, bottom) {
+  const moved = [...ys]
+  const order = ys.map((_, i) => i).sort((a, b) => ys[a] - ys[b])
+  for (let k = 1; k < order.length; k++) {
+    moved[order[k]] = Math.max(moved[order[k]], moved[order[k - 1]] + gap)
+  }
+  let room = bottom
+  for (const i of order.reverse()) {
+    moved[i] = Math.min(moved[i], room)
+    room = moved[i] - gap
+  }
+  return moved
+}
+
 /**
  * The time axis of a chart with samples at the times `xs`.
  *

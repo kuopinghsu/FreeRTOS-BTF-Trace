@@ -3865,8 +3865,8 @@
                       stroke-dasharray="5 5"
                     />
                     <text
-                      :x="Math.min(refLine.x + 6, distribHistogramModel.width - distribHistogramModel.margin.right - 2)"
-                      :y="distribHistogramModel.margin.top + 12"
+                      :x="refLine.nameX"
+                      :y="refLine.nameY"
                       fill="var(--fg)"
                       class="plot-ref-text"
                     >
@@ -6341,7 +6341,7 @@
                 />
                 <text
                   :x="scatterModel.width - scatterModel.margin.right + 6"
-                  :y="refLine.y + 4"
+                  :y="refLine.nameY + 4"
                   fill="var(--fg)"
                   class="plot-ref-text"
                 >
@@ -6574,8 +6574,8 @@
                   stroke-dasharray="5 5"
                 />
                 <text
-                  :x="Math.min(refLine.x + 6, histogramModel.width - histogramModel.margin.right - 2)"
-                  :y="histogramModel.margin.top + 12"
+                  :x="refLine.nameX"
+                  :y="refLine.nameY"
                   fill="var(--fg)"
                   class="plot-ref-text"
                 >
@@ -6846,7 +6846,7 @@ import { normalizeStatsPins, normalizeStatsSectionOrder, moveStatsSection, toggl
 import { buildHistogramModel, histogramBarTooltip, percentile } from '../utils/histogramModel.js'
 import { usePlotSize } from '../composables/usePlotSize.js'
 import { usePlotZoom } from '../composables/usePlotZoom.js'
-import { buildPlotTimeAxis } from '../utils/plotTimeAxis.js'
+import { buildPlotTimeAxis, spreadNames } from '../utils/plotTimeAxis.js'
 import { plotTabsForKind, resolvePlotTabSwitch } from '../utils/plotTabs.js'
 import { classifyLoadBalance, loadBalanceGaugeHtml, loadBalanceMetrics } from '../utils/loadBalanceGauge.js'
 import { btfHtmlReportDocument, htmlApplyCollapsibleToc, HTML_REPORT_TOC_CSS, HTML_REPORT_TOC_SCRIPT, HTML_REPORT_INTERACTIVE_SCRIPT, REPORT_THEME_CSS } from '../utils/htmlReport.js'
@@ -10088,11 +10088,12 @@ const scatterModel = computed(() => {
     ? Math.min(yMax, summary.avg + summary.stddev)
     : yMin
   const refs = summary ? [
-    { label: 'avg', y: scaleY(summary.avg), color: '#CE93D8' },
-    { label: 'p5', y: scaleY(summary.p5), color: '#29B6F6' },
-    { label: 'p50', y: scaleY(summary.p50), color: '#4CAF50' },
     { label: 'p95', y: scaleY(summary.p95), color: '#FF9800' },
+    { label: 'p50', y: scaleY(summary.p50), color: '#4CAF50' },
+    { label: 'p5', y: scaleY(summary.p5), color: '#29B6F6' },
+    { label: 'avg', y: scaleY(summary.avg), color: '#CE93D8' },
   ] : []
+  const names = spreadNames(refs.map(ref => ref.y), charW * 1.6, height - margin.bottom)
 
   return {
     ...time,
@@ -10106,7 +10107,7 @@ const scatterModel = computed(() => {
       y: scaleY(sigmaHi),
       height: Math.max(1, scaleY(sigmaLo) - scaleY(sigmaHi)),
     } : null,
-    referenceLines: refs,
+    referenceLines: refs.map((ref, i) => ({ ...ref, nameY: names[i] })),
     points: plot.points.map((point, index) => ({
       ...point,
       index,

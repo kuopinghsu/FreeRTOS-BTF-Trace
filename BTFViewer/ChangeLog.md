@@ -9,6 +9,7 @@ section into the GitHub release notes. Use `###` for any headings inside that
 section.
 - Distribution charts, all viewers: zoom in and out along the horizontal axis with Ctrl+wheel, a pinch, or the new magnifier icons. This works for both charts of the plot window, the samples over time and the histogram, and in **Statistics ▸ Distribution Explorer**. Drag to move along the axis, and double-click or use the frame icon to show all again. The histogram counts its bars anew for the range you see, so close values come apart.
 - Distribution charts, web: the charts fill their window, and their text has the size of the text around them. All viewers: the logarithmic axis has labels along all of its length; before, they ended after the seventh.
+- Distribution charts, desktop and web: the names **avg**, **p5**, **p50**, and **p95** no longer cover each other when their values are close.
 
 ## Unreleased
 
