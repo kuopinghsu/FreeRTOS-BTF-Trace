@@ -34,6 +34,32 @@ one step and is left alone when it cannot be read. A new file, or one that holds
 an API key, is readable only by you. An API key that the Python app encrypted
 cannot be read here: enter it again in Settings ▸ AI.
 
+## Packages
+
+[Releases](https://github.com/kuopinghsu/FreeRTOS-BTF-Trace/releases) after
+v1.0.2 have a package for every system, each for x86_64 and arm64. GitHub builds
+them when a release is published (`.github/workflows/rust-packages.yml`).
+
+To get them without a release, use Actions ▸ Rust app packages ▸ Run workflow.
+They are then at the bottom of the run's page under Artifacts, for about a month
+and for whoever is signed in to GitHub.
+
+| Package | To start it |
+|---|---|
+| `…-macos-….zip` | Unpack it and open BTFViewer (macOS 11 or newer). It is not notarized, so macOS refuses at first: allow it with System Settings ▸ Privacy & Security ▸ Open Anyway |
+| `…-windows-….zip` | Unpack it and start `btf-viewer.exe`. It is not signed, so Windows may ask: More info ▸ Run anyway |
+| `…-linux-….AppImage` | Make it executable and start it |
+| `…-linux-….tar.gz` | The same app as a folder: unpack it and start `btf-viewer` |
+
+The files the app looks for are in each: the Statistics Reference, a sample
+trace and the guided demo.
+
+`make package` makes the package for your computer in `target/package`. On Linux
+it starts only on systems at least as new as yours, because a program needs the
+glibc it was built with. `make package-linux-docker` makes the ones that GitHub
+does, in an old Linux with glibc 2.28 (`packaging/linux.Dockerfile`): it needs
+Docker only and works on a Mac as well.
+
 ## Look and themes
 
 Settings ▸ Appearance picks light, dark or the desktop's choice, the color theme

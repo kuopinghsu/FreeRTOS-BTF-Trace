@@ -1,24 +1,56 @@
+# Tests the viewers every day at 5 PM if something changed, not at every push, and
+# when a release is published, which gets its files here.
 name: BTF Viewer CI
 
 on:
-  push:
-    paths:
-      - 'BTFViewer/**'
-      - 'BTFViewer-Rust/**'
-      - 'tracedata/**'
-      - '.github/workflows/btf-viewer-ci.yml'
-  pull_request:
-    paths:
-      - 'BTFViewer/**'
-      - 'BTFViewer-Rust/**'
-      - 'tracedata/**'
-      - '.github/workflows/btf-viewer-ci.yml'
+  schedule:
+    - cron: '0 17 * * *'
+      timezone: 'Asia/Taipei'
   release:
     types: [published]
 
 jobs:
+  # This job runs for a release too: if it was skipped, GitHub would skip the
+  # release job as well.
+  changes:
+    name: Changes since the last daily run
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      found: ${{ github.event_name == 'release' || steps.compare.outputs.found }}
+    steps:
+      # The whole history, but without the contents of the files.
+      - uses: actions/checkout@v7
+        if: github.event_name == 'schedule'
+        with:
+          fetch-depth: 0
+          sparse-checkout: .github
+
+      # By commit, not by date: what is pushed after 5 PM counts the next day.
+      - name: Compare with the last daily run
+        id: compare
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Empty at the first run, and when GitHub gives no answer: then the tests run.
+          last=$(gh run list --workflow btf-viewer-ci.yml --event schedule --limit 100 \
+            --json number,headSha \
+            --jq "map(select(.number < $GITHUB_RUN_NUMBER))[0].headSha // empty" || true)
+          if [ -n "$last" ] && git diff --quiet "$last" HEAD -- \
+            BTFViewer BTFViewer-Rust tracedata .github/workflows/btf-viewer-ci.yml; then
+            echo "::notice::Nothing changed since the last daily run, so there are no tests today."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+
   desktop:
     name: Desktop tests + bundle freshness
+    needs: changes
+    if: needs.changes.outputs.found == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -49,6 +81,8 @@ jobs:
 
   web:
     name: Web tests + HTML freshness
+    needs: changes
+    if: needs.changes.outputs.found == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -79,6 +113,8 @@ jobs:
 
   rust:
     name: Rust app tests + release build
+    needs: changes
+    if: needs.changes.outputs.found == 'true'
     # The windows are tested without a screen, with the fonts of macOS.
     runs-on: macos-latest
     steps:
@@ -98,6 +134,8 @@ jobs:
 
   docs-gate:
     name: Docs links, parity, PDF freshness
+    needs: changes
+    if: needs.changes.outputs.found == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

@@ -1,1 +1,3 @@
 BTFViewer/builds/btf_viewer.py text eol=lf
+# Run by sh, or built into the Rust app: the same on Windows as elsewhere.
+BTFViewer-Rust/** text=auto eol=lf

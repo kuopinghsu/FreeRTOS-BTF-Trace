@@ -1,0 +1,163 @@
+# Builds the Rust app for macOS, Windows and Linux, each on x86_64 and arm64: when
+# a release is published, which gets the packages, and by hand, which leaves them
+# at the bottom of the run's page. The tests are in btf-viewer-ci.yml.
+name: Rust app packages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: ${{ matrix.package }}
+    # The releases of the viewer have tags such as v1.0.3.
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: macos-arm64
+            runner: macos-latest
+          - package: macos-x86_64
+            runner: macos-26-intel
+          - package: windows-x86_64
+            runner: windows-latest
+          - package: windows-arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: BTFViewer-Rust
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Update Rust
+        run: rustup update stable --no-self-update && rustup default stable
+
+      - name: Build and pack
+        run: packaging/package.sh
+
+      - name: Unpack and run
+        run: |
+          mkdir try
+          if [ "$RUNNER_OS" = Windows ]; then
+            "$SYSTEMROOT/System32/tar.exe" -xf target/package/*-${{ matrix.package }}.zip -C try
+          else
+            unzip -q target/package/*-${{ matrix.package }}.zip -d try
+            codesign --verify --deep --strict try/BTFViewer.app
+          fi
+          program=$(find try -name btf-viewer -o -name btf-viewer.exe)
+          "$program" info ../tracedata/example-2cores.btf.gz | tee info.txt
+          grep -q 'Cores (2)' info.txt
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: BTFViewer-Rust/target/package/*-${{ matrix.package }}.zip
+          archive: false
+          if-no-files-found: error
+
+  linux:
+    name: linux-${{ matrix.processor }}
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - processor: x86_64
+            runner: ubuntu-latest
+          - processor: arm64
+            runner: ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: BTFViewer-Rust
+    steps:
+      - uses: actions/checkout@v7
+
+      # Not with the tools of this machine: see packaging/linux.Dockerfile.
+      - name: Build and pack in an old Linux
+        run: make package-linux-docker
+
+      - name: Unpack and run
+        run: |
+          mkdir try
+          tar -xzf target/package/*-linux-${{ matrix.processor }}.tar.gz -C try --strip-components 1
+          try/btf-viewer info ../tracedata/example-2cores.btf.gz | tee info.txt
+          grep -q 'Cores (2)' info.txt
+
+      # Without libxkbcommon-x11, which the AppImage brings along.
+      - name: Install a virtual screen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb libegl1 libgl1 libgl1-mesa-dri libx11-xcb1 libxcursor1 libxi6
+
+      # The app saves a picture of its window and quits.
+      - name: Open a window with the AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+          BTF_VIEWER_SCREENSHOT: window.png
+        run: |
+          xvfb-run -a -s '-screen 0 1600x1000x24' timeout 120 \
+            target/package/*-linux-${{ matrix.processor }}.AppImage ../tracedata/example-2cores.btf.gz
+          test -s window.png
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: BTFViewer-Rust/target/package/*-linux-${{ matrix.processor }}.tar.gz
+          archive: false
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: BTFViewer-Rust/target/package/*-linux-${{ matrix.processor }}.AppImage
+          archive: false
+          if-no-files-found: error
+
+  # Only when every package was built.
+  release:
+    name: Attach the packages to the release
+    if: github.event_name == 'release'
+    needs: [desktop, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: packages
+          merge-multiple: true
+          # It would unpack the ZIP files.
+          skip-decompress: true
+
+      - name: Upload the packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_ID: ${{ github.event.release.id }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version=${RELEASE_TAG#v}
+          if ! ls packages/btf-viewer-"$version"-*; then
+            echo "::error::The version in BTFViewer-Rust/Cargo.toml is not the $version of the release."
+            exit 1
+          fi
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" \
+            --jq '.[] | "\(.digest) \(.name)"' > attached.txt
+          for package in packages/btf-viewer-"$version"-*; do
+            checksum=$(sha256sum "$package")
+            if grep -qxF "sha256:${checksum%% *} ${package##*/}" attached.txt; then
+              echo "${package##*/} is there from an earlier attempt."
+            else
+              # Fails when the release has another file with this name, and leaves it.
+              gh release upload "$RELEASE_TAG" "$package"
+            fi
+          done

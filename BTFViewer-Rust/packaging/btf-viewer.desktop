@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=BTFViewer
+Comment=View and analyze RTOS traces in BTF format
+Exec=btf-viewer %F
+Icon=btf-viewer
+Categories=Development;Profiling;
+Terminal=false

@@ -7,12 +7,12 @@ When preparing a release, rename `## Unreleased` to the exact tag (for example,
 `## v1.0.3`) and add a fresh `## Unreleased` above it. CI copies the matching
 section into the GitHub release notes. Use `###` for any headings inside that
 section.
-- Distribution charts, all viewers: zoom in and out along the horizontal axis with Ctrl+wheel, a pinch, or the new magnifier icons. This works for both charts of the plot window, the samples over time and the histogram, and in **Statistics ▸ Distribution Explorer**. Drag to move along the axis, and double-click or use the frame icon to show all again. The histogram counts its bars anew for the range you see, so close values come apart.
-- Distribution charts, web: the charts fill their window, and their text has the size of the text around them. All viewers: the logarithmic axis has labels along all of its length; before, they ended after the seventh.
-- Distribution charts, desktop and web: the names **avg**, **p5**, **p50**, and **p95** no longer cover each other when their values are close.
 
 ## Unreleased
 
+- Distribution charts, all viewers: zoom in and out along the horizontal axis with Ctrl+wheel, a pinch, or the new magnifier icons. This works for both charts of the plot window, the samples over time and the histogram, and in **Statistics ▸ Distribution Explorer**. Drag to move along the axis, and double-click or use the frame icon to show all again. The histogram counts its bars anew for the range you see, so close values come apart.
+- Distribution charts, web: the charts fill their window, and their text has the size of the text around them. All viewers: the logarithmic axis has labels along all of its length; before, they ended after the seventh.
+- Distribution charts, desktop and web: the names **avg**, **p5**, **p50**, and **p95** no longer cover each other when their values are close.
 - AI, all viewers: the API key of one provider is no longer sent to another. With only `OPENAI_API_KEY` set, **Refresh model list** for Gemini used to send the OpenAI key to Google.
 - Web: reloading the page no longer loses open traces. Tabs that were not back yet used to be deleted, and very large traces were never stored.
 - Web: two cursors on a trace with more than about 125,000 slices no longer empty the whole page. Worst Events, Timeline Anomalies, Core Utilization over time, and the Perfetto export of such traces work too.
@@ -151,6 +151,7 @@ section.
 - Web: buttons and text fields use the same font as the rest of the page. Many of them were in Arial.
 - Web: at large text sizes, the fields of **Settings ▸ AI** no longer run past the right edge.
 - Web: the CPU load row shows its whole name. In a narrow label column it was cut to "CP", although there was room.
+- Rust version (`btf-viewer`): the release now has ready-to-run packages for macOS, Windows, and Linux, each for x86_64 and arm64. For Linux there is also an AppImage.
 
 ## v1.0.2
 

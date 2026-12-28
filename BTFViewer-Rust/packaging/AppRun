@@ -1,0 +1,9 @@
+#!/bin/sh
+# Starts the program of the AppImage. On X11 it needs a keyboard library that
+# some desktops lack; one is included for those. The system's own goes first,
+# because it is newer.
+here=$(dirname "$(readlink -f "$0")")
+if [ -z "$WAYLAND_DISPLAY" ] && ! /sbin/ldconfig -p 2> /dev/null | grep -q 'libxkbcommon-x11\.so\.0'; then
+    export LD_LIBRARY_PATH="$here/usr/lib/x11${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+exec "$here/usr/bin/btf-viewer" "$@"

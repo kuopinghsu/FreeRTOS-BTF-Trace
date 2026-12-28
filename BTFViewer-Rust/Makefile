@@ -3,6 +3,8 @@
 #   make -C BTFViewer-Rust                    # release build → target/release/btf-viewer
 #   make -C BTFViewer-Rust run TRACE=my.btf   # build and open a trace
 #   make -C BTFViewer-Rust test               # unit tests
+#   make -C BTFViewer-Rust package            # package for this computer → target/package
+#   make -C BTFViewer-Rust package-linux-docker # Linux packages, tools from Docker
 #   make -C BTFViewer-Rust parity-stats       # one comparison with the Python app
 #   make -C BTFViewer-Rust -j4 parity         # all of them
 
@@ -13,6 +15,8 @@ SHELL := $(GIT_SH)
 endif
 
 CARGO ?= cargo
+DOCKER ?= docker
+LINUX_IMAGE ?= btfviewer-rust-linux
 # Trace opened by `make run`, relative to this folder.
 TRACE ?= ../tracedata/example-8cores.btf.gz
 # Traces for `make parity-…`; empty = all of ../tracedata. The parser, compare,
@@ -27,7 +31,7 @@ PARITY := parity-parser $(PARITY_SH) $(PARITY_AI) parity-demo-api
 
 .DEFAULT_GOAL := all
 
-.PHONY: all help build tools debug run check test parity $(PARITY) clean
+.PHONY: all help build tools debug run check test package package-linux-docker parity $(PARITY) clean
 
 help:
 	@echo "BTFViewer-Rust — make targets"
@@ -37,6 +41,8 @@ help:
 	@echo "  make run          Release build, then open TRACE"
 	@echo "  make check        Type-check everything, tests included, without building"
 	@echo "  make test         Unit tests"
+	@echo "  make package      The app and the files it needs → target/package (.zip or .tar.gz)"
+	@echo "  make package-linux-docker  Linux .tar.gz and .AppImage; needs Docker only"
 	@echo "  make parity       Compare every feature with the Python app (slow; try -j4)"
 	@echo "  make clean        Remove target/"
 	@echo "  make help         Show this help"
@@ -71,6 +77,17 @@ check:
 
 test:
 	$(CARGO) test --release --workspace
+
+package:
+	packaging/package.sh
+
+# Made in an old Linux (packaging/linux.Dockerfile), so that they start on any
+# newer one. DOCKER_DEFAULT_PLATFORM=linux/amd64 or linux/arm64 picks the
+# processor; without it, they are for the one of this computer.
+package-linux-docker:
+	$(DOCKER) build -t $(LINUX_IMAGE) -f packaging/linux.Dockerfile packaging
+	MSYS_NO_PATHCONV=1 $(DOCKER) run --rm --user "$$(id -u):$$(id -g)" \
+		--mount "type=bind,source=$(CURDIR)/..,target=/work" -w /work/BTFViewer-Rust $(LINUX_IMAGE)
 
 parity: $(PARITY)
 

@@ -1,15 +1,11 @@
+# Publishes the manuals as a website: every day at 5 PM if one of its files changed,
+# not at every push, and by hand.
 name: Deploy docs to Pages
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'BTFViewer/*.md'
-      - 'BTFViewer/_config.yml'
-      - 'BTFViewer/assets/**'
-      - 'BTFViewer/docs/**'
-      - 'images/**'
-      - '.github/workflows/pages.yml'
+  schedule:
+    - cron: '0 17 * * *'
+      timezone: 'Asia/Taipei'
   workflow_dispatch:
 
 permissions:
@@ -17,13 +13,52 @@ permissions:
   pages: write
   id-token: write
 
-# One concurrent deploy; let a newer push cancel an in-flight run.
+# One deploy at a time: a run waits for the one before it.
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
+  changes:
+    name: Changes since the last daily run
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      found: ${{ github.event_name == 'workflow_dispatch' || steps.compare.outputs.found }}
+    steps:
+      # The whole history, but without the contents of the files.
+      - uses: actions/checkout@v7
+        if: github.event_name == 'schedule'
+        with:
+          fetch-depth: 0
+          sparse-checkout: .github
+
+      # By commit, not by date: what is pushed after 5 PM counts the next day. A run
+      # that failed is left out, so the next one tries again.
+      - name: Compare with the last daily run
+        id: compare
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Empty at the first run, and when GitHub gives no answer: then it publishes.
+          last=$(gh run list --workflow pages.yml --event schedule --status success --limit 100 \
+            --json number,headSha \
+            --jq "map(select(.number < $GITHUB_RUN_NUMBER))[0].headSha // empty" || true)
+          if [ -n "$last" ] && git diff --quiet "$last" HEAD -- ':(glob)BTFViewer/*.md' \
+            BTFViewer/_config.yml BTFViewer/assets BTFViewer/docs images \
+            .github/workflows/pages.yml; then
+            echo "::notice::No page changed since the last daily run, so nothing is published today."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: changes
+    if: needs.changes.outputs.found == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
