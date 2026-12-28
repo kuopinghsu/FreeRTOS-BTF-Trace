@@ -9653,7 +9653,7 @@ function _buildPriorityPlot(trace, mk, range) {
       label: `${pt.payload.taskLabel}: pri ${pt.payload.basePri}→${pt.payload.peakPri} — ${formatTime(pt.yValue, scale)} [${formatTime(pt.payload.startNs, scale)} – ${formatTime(pt.payload.stopNs, scale)}]${pt.payload.inherited ? ' · inherit' : ''}${pt.payload.inversionSuspect && !pt.payload.inherited ? ' · L/M/H' : ''}`,
   }))
   const peakPri = points.length
-    ? Math.max(...points.map(p => p.payload.peakPri))
+    ? maxNs(points.map(p => p.payload.peakPri))
     : basePri
   return {
     kind: 'priority',
@@ -10068,7 +10068,7 @@ const scatterModel = computed(() => {
   else {
     // Floor only an all-zero series; sub-unit samples (e.g. interrupt latency
     // in a us-scale trace) keep their own range.
-    const yPeak = Math.max(...ys)
+    const yPeak = maxNs(ys)
     yMax = yPeak > 0 ? yPeak : 1
   }
   const ySpan = transform(yMax) - transform(yMin)

@@ -19,6 +19,7 @@ BTF_ROOT = Path(__file__).resolve().parents[1]
 if str(BTF_ROOT) not in sys.path:
     sys.path.insert(0, str(BTF_ROOT))
 
+import tests  # noqa: F401,E402 — keeps the settings of the user out
 from btf_viewer_pkg._bootstrap import install  # noqa: E402
 
 install()
@@ -171,7 +172,9 @@ class WebParityTests(unittest.TestCase):
 
     def test_web_exports_share_one_map(self):
         # A report numbered differently from the trace beside it would mislead.
-        self.assertEqual(APP.count("traceTaskAliasMap(trace.value)"), 3)
+        self.assertEqual(APP.count("traceTaskAliasMap(trace.value)"), 2)
+        # (The slice is of the trace it started with, also when the tab changes.)
+        self.assertEqual(APP.count("traceTaskAliasMap(tr)"), 1)
         self.assertIn("reportTextAnonymizer(traceTaskAliasMap(props.trace))", SP)
 
     def test_web_workspace_aliases_the_view_state(self):

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import unittest
 
+import tests  # noqa: F401,E402 — keeps the settings of the user out
 from btf_viewer_pkg.mvvm.app_settings import AppSettingsViewModel
 from btf_viewer_pkg.mvvm.find_logic import recompute_find_hits
 from btf_viewer_pkg.mvvm.models import PlotSessionState

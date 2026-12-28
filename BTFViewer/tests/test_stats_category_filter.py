@@ -18,6 +18,7 @@ if str(BTF_ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import tests  # noqa: F401,E402 — keeps the settings of the user out
 from btf_viewer_pkg._bootstrap import install  # noqa: E402
 
 install()

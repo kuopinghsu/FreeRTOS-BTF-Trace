@@ -195,8 +195,7 @@ pub fn collect_preemption_events(
                         _ => core_list.iter().map(|s| s.start).collect(),
                     }
                 });
-            let i0 = bisect_right(starts, gap_end - 1);
-            let i_start = i0.saturating_sub(1);
+            let i_start = bisect_right(starts, gap_start).saturating_sub(1);
             for cs in &core_list[i_start..] {
                 if cs.start >= gap_end {
                     break;
@@ -775,15 +774,16 @@ fn intervals_overlap_measure(a: &[(i64, i64)], b: &[(i64, i64)]) -> i64 {
     total
 }
 
-/// `_priority_inversion_time(trace, ep, med_mks, mk_cache)`.
+/// `_priority_inversion_time(trace, ep, med_mks, mk_cache, lo, hi)`, where
+/// `(lo, hi)` is the part of the episode that counts.
 fn priority_inversion_time<'a>(
     t: &'a BtfTrace,
     ep: &crate::model::PriorityEpisode,
+    (lo, hi): (i64, i64),
     med_mks: &HashSet<&str>,
     mk_cache: &mut MkCache<'a>,
     starts_cache: &mut HashMap<&'a str, Vec<i64>>,
 ) -> i64 {
-    let (lo, hi) = (ep.start_ns, ep.stop_ns);
     if med_mks.is_empty() || hi <= lo {
         return 0;
     }
@@ -881,7 +881,7 @@ pub fn priority_rows(cx: &StatsCtx) -> Vec<PriorityRow> {
                 .iter()
                 .filter_map(|n| base_by_name.get(n).copied())
                 .collect();
-            let inv = priority_inversion_time(t, ep, &med, &mut mk_cache, &mut starts_cache);
+            let inv = priority_inversion_time(t, ep, (clip_lo, clip_hi), &med, &mut mk_cache, &mut starts_cache);
             if inv > 0 {
                 inv_total += inv;
                 inv_worst = inv_worst.max(inv);
@@ -2105,5 +2105,18 @@ mod tests {
     fn round1_half_even() {
         assert_eq!(py_round1(0.25), 0.2);
         assert_eq!(py_round1(24.96), 25.0);
+    }
+
+    #[test]
+    fn inversion_within_the_cursors() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tracedata/example-2cores.btf.gz");
+        let t = crate::parser::parse_btf(path, None).unwrap();
+        let rows = |scope| priority_rows(&StatsCtx::new(&t, scope, 2));
+        assert!(rows(None).iter().any(|r| r.inv_total_ns > 100));
+        for ep in &t.priority_episodes {
+            for row in rows(Some((ep.start_ns, ep.start_ns + 10))) {
+                assert!(row.inv_total_ns <= 10 && row.inv_total_ns <= row.total_ns);
+            }
+        }
     }
 }

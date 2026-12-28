@@ -76,6 +76,7 @@
 <script setup>
 import { computed, ref } from 'vue'
 import { formatEvidenceCell } from '../utils/compareEvidence.js'
+import { csvGuard } from '../utils/csvGuard.js'
 const props = defineProps({ spec: { type: Object, required: true }, rows: { type: Array, default: () => [] } })
 const query = ref(''), limit = ref(10), sort = ref(-1), descending = ref(false), selected = ref(null)
 const cell = (value, i) => formatEvidenceCell(props.spec.key, value, i)
@@ -91,7 +92,7 @@ const filtered = computed(() => {
 const visible = computed(() => limit.value ? filtered.value.slice(0, limit.value) : filtered.value)
 function toggle(i) { descending.value = sort.value === i ? !descending.value : false; sort.value = i }
 function download() {
-  const quote = v => '"' + String(v).replace(/^[=+@\t\r-]/, "'$&").replaceAll('"', '""') + '"'
+  const quote = v => '"' + csvGuard(String(v)).replaceAll('"', '""') + '"'
   const csv = [props.spec.columns, ...filtered.value.map(r => r.map(cell))].map(r => r.map(quote).join(',')).join('\n')
   const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }))
   const a = document.createElement('a'); a.href = url; a.download = props.spec.key + '.csv'; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000)

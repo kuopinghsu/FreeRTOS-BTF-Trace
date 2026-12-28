@@ -267,7 +267,7 @@ class DemoInappSourceParityTests(unittest.TestCase):
         self.assertGreaterEqual(aidx, 0)
         abody = app[aidx:app.find("setCursors: async", aidx)]
         self.assertIn("timeOmitted || emptyTime", abody)
-        self.assertIn("Math.min(...segs.map(s => Number(s.start)))", abody)
+        self.assertIn("minNs(segs.map(s => Number(s.start)))", abody)
         self.assertIn("ns <= tr.timeMin", abody)
         self.assertIn("expandCore", abody)
         self.assertNotIn("expandCoresForMergeKeys", abody)

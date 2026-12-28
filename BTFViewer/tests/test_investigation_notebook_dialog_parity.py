@@ -9,6 +9,7 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
+import tests  # noqa: F401,E402 — keeps the settings of the user out
 from btf_viewer_pkg._bootstrap import install
 
 install()

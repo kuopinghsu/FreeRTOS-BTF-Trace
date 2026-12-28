@@ -353,9 +353,24 @@ def _sti_color(note: str) -> QColor:
 
 # Multipliers to convert a value in the trace's native time unit to nanoseconds.
 # Unknown units fall back to 1 (treated as ns).
-_NS_MULTIPLIERS: dict[str, int] = {
-    "ns": 1, "us": 1_000, "ms": 1_000_000, "s": 1_000_000_000,
+_NS_MULTIPLIERS: dict[str, float] = {
+    "ps": 0.001, "ns": 1, "us": 1_000, "ms": 1_000_000, "s": 1_000_000_000,
 }
+
+
+def _normalize_time_scale(text: str) -> str:
+    """The unit of a ``#timeScale`` line as the tables here name it: "µs" and
+    "US" are "us". An unknown one stays as it is; Trace Health reports it."""
+    unit = text.strip().lower().replace("\u00b5", "u").replace("\u03bc", "u")
+    return unit if unit in _NS_MULTIPLIERS else text
+
+
+def _common_time_scale(scale_a: str, scale_b: str) -> Tuple[str, int, int]:
+    """The finer unit of two traces, and what a time of each is multiplied by
+    to be in that unit."""
+    ma, mb = (_NS_MULTIPLIERS.get(s, 1) for s in (scale_a, scale_b))
+    low = min(ma, mb)
+    return scale_a if ma <= mb else scale_b, int(round(ma / low)), int(round(mb / low))
 
 # Fixed preset zoom levels expressed as percentage of fit-to-window.
 # 100% = entire trace visible (Fit); smaller % = more zoomed in.

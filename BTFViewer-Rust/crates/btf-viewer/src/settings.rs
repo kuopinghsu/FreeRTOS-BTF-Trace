@@ -5,9 +5,18 @@
 use indexmap::IndexMap;
 use std::path::{Path, PathBuf};
 
+/// Several windows of the app share the file: a save writes only what this one
+/// changed into the file as it is by then.
+#[derive(Default)]
 pub struct Rc {
     path: PathBuf,
     data: Sections,
+    /// The settings as this app last read or wrote them.
+    saved: Sections,
+    /// Entries to make the newest of their section at the next save.
+    newest: Vec<(String, String)>,
+    /// Sections that keep only their newest entries, and how many.
+    keep: IndexMap<String, usize>,
     dirty: bool,
     /// There is a file that could not be read: it is left as it is.
     unread: bool,
@@ -118,6 +127,13 @@ fn parse(text: &str) -> Sections {
     data
 }
 
+fn read(path: &Path) -> std::io::Result<Sections> {
+    let bytes = std::fs::read(path)?;
+    let text = String::from_utf8_lossy(&bytes);
+    // Some editors put a mark at the start.
+    Ok(parse(text.strip_prefix('\u{feff}').unwrap_or(&text)))
+}
+
 /// The file's text (`ConfigParser.write`).
 fn render(data: &Sections) -> String {
     let mut out = String::new();
@@ -138,6 +154,7 @@ fn rc_path() -> PathBuf {
     impl Drop for Temp {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
+            crate::staged_traces::leave_all(&self.0, &[]);
         }
     }
     thread_local!(static TEMP: Temp = Temp(std::env::temp_dir().join(format!("btf-viewer-test-{}-{:?}.rc", std::process::id(), std::thread::current().id()))));
@@ -160,10 +177,11 @@ fn rc_path() -> PathBuf {
 impl Rc {
     pub fn load() -> Self {
         let path = rc_path();
-        let file = std::fs::read(&path);
+        let file = read(&path);
         let unread = file.as_ref().is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound);
         let mut dirty = file.is_err();
-        let mut data = file.map(|b| parse(&String::from_utf8_lossy(&b))).unwrap_or_default();
+        let mut data = file.unwrap_or_default();
+        let saved = data.clone();
         for (s, k, v) in DEFAULTS {
             let e = data.entry(s.to_string()).or_default();
             if !e.contains_key(*k) {
@@ -171,12 +189,16 @@ impl Rc {
                 dirty = true;
             }
         }
-        let mut rc = Rc { path, data, dirty, unread };
-        rc.dirty |= rc.holds_key() && open_to_others(&rc.path);
+        let mut rc = Rc { path, data, saved, dirty, unread, ..Default::default() };
+        rc.dirty |= holds_key(&rc.data) && open_to_others(&rc.path);
         if rc.dirty {
             rc.flush();
         }
         rc
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
     }
 
     pub fn get(&self, s: &str, k: &str) -> String {
@@ -226,6 +248,7 @@ impl Rc {
         if self.data.get(s).and_then(|m| m.get(k)) != Some(&v) {
             self.remove(s, k);
             self.set(s, k, v);
+            self.mark_newest(s, k);
         }
     }
     /// Makes an entry, if there is one, the newest of its section.
@@ -236,14 +259,47 @@ impl Rc {
                 self.dirty = true;
             }
         }
+        self.mark_newest(s, k);
+    }
+    fn mark_newest(&mut self, s: &str, k: &str) {
+        self.newest.retain(|(a, b)| (a.as_str(), b.as_str()) != (s, k));
+        self.newest.push((s.to_string(), k.to_string()));
+    }
+    /// Takes over what another window has saved under `k` since.
+    pub fn refresh(&mut self, s: &str, k: &str) {
+        fn at<'a>(x: &'a Sections, s: &str, k: &str) -> Option<&'a String> {
+            x.get(s).and_then(|m| m.get(k))
+        }
+        if at(&self.data, s, k) != at(&self.saved, s, k) {
+            return; // changed here and not saved yet
+        }
+        let Ok(disk) = read(&self.path) else { return };
+        let now = at(&disk, s, k);
+        if now == at(&self.data, s, k) {
+            return;
+        }
+        for x in [&mut self.data, &mut self.saved] {
+            let m = x.entry(s.to_string()).or_default();
+            match now {
+                Some(v) => drop(m.insert(k.to_string(), v.clone())),
+                None => drop(m.shift_remove(k)),
+            }
+        }
     }
     pub fn remove(&mut self, s: &str, k: &str) {
         self.dirty |= self.data.get_mut(s).is_some_and(|m| m.shift_remove(k).is_some());
     }
     /// `prune_section`: the newest *keep* entries stay.
     pub fn prune_section(&mut self, s: &str, keep: usize) {
+        self.keep.insert(s.to_string(), keep);
         if let Some(m) = self.data.get_mut(s).filter(|m| m.len() > keep) {
-            m.drain(..m.len() - keep);
+            for (k, _) in m.drain(..m.len() - keep) {
+                // Not a change of this window: which ones are the oldest in
+                // the file is seen when it is written.
+                if let Some(old) = self.saved.get_mut(s) {
+                    old.shift_remove(&k);
+                }
+            }
             self.dirty = true;
         }
     }
@@ -262,14 +318,89 @@ impl Rc {
         if let Some(dir) = self.path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if replace_file(&self.path, render(&self.data).as_bytes(), self.holds_key()).is_ok() {
+        let _lock = Lock::take(&self.path);
+        let all = match read(&self.path) {
+            Ok(disk) => self.merged(disk),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.data.clone(),
+            Err(_) => return,
+        };
+        if replace_file(&self.path, render(&all).as_bytes(), holds_key(&all)).is_ok() {
+            self.saved = self.data.clone();
+            self.newest.clear();
             self.dirty = false;
         }
     }
 
-    /// An API key is among the settings, as plain text.
-    fn holds_key(&self) -> bool {
-        self.data.get("ai").is_some_and(|m| m.iter().any(|(k, v)| k.ends_with("api_key") && !v.is_empty()))
+    /// The file as it is now, with what this window changed.
+    fn merged(&self, mut disk: Sections) -> Sections {
+        for (s, old) in &self.saved {
+            let mine = self.data.get(s);
+            let Some(m) = disk.get_mut(s) else { continue };
+            m.retain(|k, _| !old.contains_key(k) || mine.is_some_and(|x| x.contains_key(k)));
+            if mine.is_none() && m.is_empty() {
+                disk.shift_remove(s);
+            }
+        }
+        for (s, mine) in &self.data {
+            let (old, m) = (self.saved.get(s), disk.entry(s.clone()).or_default());
+            for (k, v) in mine {
+                if old.and_then(|x| x.get(k)) != Some(v) {
+                    m.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        for (s, k) in &self.newest {
+            if let Some(m) = disk.get_mut(s) {
+                if let Some(v) = m.shift_remove(k) {
+                    m.insert(k.clone(), v);
+                }
+            }
+        }
+        for (s, keep) in &self.keep {
+            if let Some(m) = disk.get_mut(s).filter(|m| m.len() > *keep) {
+                m.drain(..m.len() - keep);
+            }
+        }
+        disk
+    }
+}
+
+/// An API key is among the settings, as plain text.
+fn holds_key(data: &Sections) -> bool {
+    data.get("ai").is_some_and(|m| m.iter().any(|(k, v)| k.ends_with("api_key") && !v.is_empty()))
+}
+
+/// Keeps other windows of the app, Python's too, from saving the file
+/// meanwhile. It goes on without the lock when it cannot be had.
+struct Lock(Option<PathBuf>);
+
+impl Lock {
+    fn take(path: &Path) -> Self {
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let lock = path.with_file_name(format!("{}.lock", path.file_name().unwrap_or_default().to_string_lossy()));
+        let from = std::time::Instant::now();
+        while from.elapsed().as_secs() < 2 {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
+                Ok(_) => return Lock(Some(lock)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => break,
+            }
+            let age = std::fs::metadata(&lock).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            if age.is_some_and(|a| a.as_secs() > 10) {
+                let _ = std::fs::remove_file(&lock); // left behind by a crash
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        Lock(None)
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        if let Some(p) = &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
 
@@ -397,7 +528,48 @@ mod tests {
     use super::*;
 
     fn rc(path: &Path) -> Rc {
-        Rc { path: path.to_path_buf(), data: Sections::new(), dirty: true, unread: false }
+        Rc { path: path.to_path_buf(), dirty: true, ..Default::default() }
+    }
+
+    /// Two windows, each with its own copy of the settings.
+    #[test]
+    fn windows_keep_each_others_changes() {
+        let (mut a, mut b) = (Rc::load(), Rc::load());
+        a.set_newest("trace_state", "one", "note");
+        a.prune_section("trace_state", 2);
+        a.flush();
+        b.set("view", "theme", "light");
+        b.set("ai", "extra", "1");
+        b.flush();
+        let now = Rc::load();
+        assert_eq!((now.get("trace_state", "one"), now.get("view", "theme")), ("note".into(), "light".into()));
+        // The first one still has the old theme, and does not put it back.
+        a.set("view", "theme", "dark");
+        a.set("view", "row_gap", "7");
+        a.flush();
+        assert_eq!((Rc::load().get("view", "theme"), Rc::load().get("view", "row_gap")), ("light".into(), "7".into()));
+        // What the other one saved is there when it is needed.
+        assert_eq!(b.get("trace_state", "one"), "");
+        b.refresh("trace_state", "one");
+        assert_eq!(b.get("trace_state", "one"), "note");
+        // Each adds one more: the two newest of all stay.
+        b.set_newest("trace_state", "two", "2");
+        b.flush();
+        a.set_newest("trace_state", "three", "3");
+        a.prune_section("trace_state", 2);
+        b.clear_section("ai");
+        a.flush();
+        b.flush();
+        assert_eq!(Rc::load().section("trace_state").keys().collect::<Vec<_>>(), ["two", "three"]);
+        assert!(Rc::load().section("ai").is_empty());
+        assert!(!Path::new(&format!("{}.lock", rc_path().display())).exists());
+    }
+
+    /// As Windows' Notepad saves it.
+    #[test]
+    fn a_mark_at_the_start_is_skipped() {
+        std::fs::write(rc_path(), "\u{feff}[view]\r\ntheme = light\r\n").unwrap();
+        assert_eq!(Rc::load().get("view", "theme"), "light");
     }
 
     /// A file that cannot be read keeps what is in it.

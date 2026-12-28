@@ -4942,6 +4942,8 @@ HTML_REPORT_INTERACTIVE_SCRIPT = """
     if (csvBtn) csvBtn.addEventListener('click', function () {
       function esc(v) {
         v = String(v == null ? '' : v).replace(/\\s+/g, ' ').trim();
+        // A spreadsheet would run this text as a formula; signed numbers are fine.
+        if (/^[=+\\-@]/.test(v) && !/^[+-][\\d.,]+ ?%?$/.test(v)) v = "'" + v;
         return /["\\r\\n,]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
       }
       var lines = [headTxt.map(esc).join(',')];
@@ -7198,12 +7200,11 @@ _SYNC_OBJECT_TARGETS = frozenset({"mutex", "sem", "queue"})
 #   give within 1 us of create counts, whatever the trace's time unit.
 # Web syncObjectAnalysis.js mirrors this.
 _POST_CREATE_GIVE_MAX_NS = 1000
-_SYNC_NS_PER_UNIT = {"ns": 1, "us": 1_000, "ms": 1_000_000, "s": 1_000_000_000}
 
 
 def _post_create_give_window(time_scale: Optional[str]) -> float:
     """Semaphore post-create window: 1 µs in trace-native units (an unknown unit counts as ns)."""
-    return _POST_CREATE_GIVE_MAX_NS / _SYNC_NS_PER_UNIT.get(time_scale or "ns", 1)
+    return _from_ns(_POST_CREATE_GIVE_MAX_NS, time_scale or "ns")
 
 _INTERVAL_START_CHANNELS = frozenset({"interval_start"})
 _INTERVAL_STOP_CHANNELS  = frozenset({"interval_stop"})
@@ -7344,7 +7345,7 @@ def _build_interval_marker_index(
         row = by_id.setdefault(iid, {"events": [], "times": []})
         row["events"].append((ev.time, is_start))
     for row in by_id.values():
-        row["events"].sort(key=lambda t: (t[0], not t[1]))
+        row["events"].sort(key=lambda t: t[0])
         row["times"] = [t[0] for t in row["events"]]
     return by_id
 
@@ -7549,7 +7550,7 @@ def _build_interval_data(
 
     ordered = sorted(
         [ev for ev in sti_events if _is_start(ev) or ev.target in _INTERVAL_STOP_CHANNELS],
-        key=lambda e: (e.time, 0 if _is_start(e) else 1),
+        key=lambda e: e.time,  # one tick: as in the file
     )
     for ev in ordered:
         pair_key = _interval_pairing_key(ev)
@@ -8262,7 +8263,7 @@ def _build_sti_derived(
     """
     sti_by_target: Dict[str, List[StiEvent]] = defaultdict(list)
     channel_set: set = set()
-    # (time, is_start_ord, is_start, ev, display_id, task_id, pair_key)
+    # (is_start, ev, display_id, task_id, pair_key)
     markers: list = []
     by_ch: Dict[str, List[TagSample]] = defaultdict(list)
     _is_tag = _is_tag_sti_channel
@@ -8285,11 +8286,11 @@ def _build_sti_derived(
         if tgt in _start_ch:
             iid, task_id, pair_key = _parse_note(ev.note)
             display_id = iid if task_id is not None else pair_key
-            markers.append((ev.time, 0, True, ev, display_id, task_id, pair_key))
+            markers.append((True, ev, display_id, task_id, pair_key))
         elif tgt in _stop_ch:
             iid, task_id, pair_key = _parse_note(ev.note)
             display_id = iid if task_id is not None else pair_key
-            markers.append((ev.time, 1, False, ev, display_id, task_id, pair_key))
+            markers.append((False, ev, display_id, task_id, pair_key))
         else:
             channel_set.add(tgt)
             if _is_tag(tgt):
@@ -8307,14 +8308,16 @@ def _build_sti_derived(
     sti_channels = sorted(channel_set, key=_sti_channel_sort_key)
 
     # --- Interval pairing + marker index from one sorted marker list ------
-    markers.sort(key=lambda m: (m[0], m[1]))
+    # Markers of one tick stay as in the file: a stop before the next start
+    # closes the earlier interval.
+    markers.sort(key=lambda m: m[1].time)
     open_stacks: Dict[str, list] = {}
     instances: List[IntervalInstance] = []
     unmatched = 0
     unmatched_stops = 0
     marker_by_id: Dict[str, dict] = {}
 
-    for _t, _ord, is_start, ev, display_id, task_id, pair_key in markers:
+    for is_start, ev, display_id, task_id, pair_key in markers:
         row = marker_by_id.get(display_id)
         if row is None:
             row = {"events": [], "times": []}
@@ -8342,8 +8345,8 @@ def _build_sti_derived(
     for stack in open_stacks.values():
         unmatched += len(stack)
 
-    # Markers were appended in global time order (starts before stops at equal
-    # time), so per-id event lists are already sorted — only build times[].
+    # Markers were appended in global time order, so per-id event lists are
+    # already sorted — only build times[].
     for row in marker_by_id.values():
         row["times"] = [t[0] for t in row["events"]]
 
@@ -9182,11 +9185,14 @@ def _intervals_overlap_measure(
 def _priority_inversion_time(
     trace: "BtfTrace", ep: "PriorityEpisode", med_mks: "set",
     mk_cache: "Dict[str, str]",
+    lo: Optional[int] = None, hi: Optional[int] = None,
 ) -> int:
     """Wall-clock time in ``ep`` where a medium-priority task actually runs while
     the boosted holder does not — the measured priority-inversion duration
-    (review item A6).  0 when the episode has no medium candidates."""
-    lo, hi = ep.start_ns, ep.stop_ns
+    (review item A6).  0 when the episode has no medium candidates.
+    With ``lo`` and ``hi``, only the time between them counts."""
+    lo = ep.start_ns if lo is None else max(lo, ep.start_ns)
+    hi = ep.stop_ns if hi is None else min(hi, ep.stop_ns)
     if not med_mks or hi <= lo:
         return 0
     med_iv: List[Tuple[int, int]] = []
@@ -9264,7 +9270,7 @@ def _priority_stats_rows(
             med_mks = {
                 base_by_name[n] for n in ep.medium_tasks if n in base_by_name
             }
-            ep_inv = _priority_inversion_time(trace, ep, med_mks, mk_cache)
+            ep_inv = _priority_inversion_time(trace, ep, med_mks, mk_cache, lo, hi)
             if ep_inv > 0:
                 inv_total_ns += ep_inv
                 inv_worst_ns = max(inv_worst_ns, ep_inv)
@@ -9394,7 +9400,7 @@ def _build_sync_object_data(
         parsed = _parse_sync_object_note(ev.note)
         if parsed:
             events.append((ev, parsed))
-    events.sort(key=lambda x: (x[0].time, x[1][0]))
+    events.sort(key=lambda x: x[0].time)  # one tick: as in the file
     if not events:
         return {}, [], False
 
@@ -10238,6 +10244,7 @@ _IDLE_RE = re.compile(
 )
 
 _MAX_SAFE_INT_DIGITS = 24  # headroom for 0x-prefixed hex tokens (timestamps, ptrs, ids)
+_MAX_TIME = 1 << 61  # a time beyond it is a damaged line (the same in Rust)
 _BTF_HEX_INT_RE = re.compile(r"^[-+]?0[xX][0-9a-fA-F]+$")
 _BTF_DEC_INT_RE = re.compile(r"^[-+]?\d+$")
 
@@ -11708,8 +11715,7 @@ def _collect_preemption_events(
             if not core_seg_list:
                 continue
             starts = core_starts[core]
-            i0 = bisect_right(starts, gap_end - 1)
-            i_start = max(0, i0 - 1)
+            i_start = max(0, bisect_right(starts, gap_start) - 1)
             for j in range(i_start, len(core_seg_list)):
                 cs = core_seg_list[j]
                 if cs.start >= gap_end:
@@ -11815,7 +11821,7 @@ def _classify_offcpu_gaps(
 
             non_idle_overlap = 0
             idle_overlap = 0
-            j = max(0, bisect_right(cstarts, g1 - 1) - 1)
+            j = max(0, bisect_right(cstarts, g0) - 1)
             while j < len(cslist):
                 cs = cslist[j]
                 j += 1
@@ -12738,7 +12744,7 @@ def _corridor_tree_cell(row: dict, key: str, kind: str = "corridor") -> str:
 
 
 def _corridor_short_dwell_threshold(time_scale: str) -> int:
-    ns_per = {"ns": 1e9, "us": 1e6, "ms": 1e3, "s": 1.0}.get(time_scale or "ns", 1e9)
+    ns_per = _TIME_UNITS_PER_SECOND.get(time_scale or "ns", 1e9)
     return max(1, int(round((ns_per / 1000.0) * _CORRIDOR_SHORT_DWELL_MS)))
 
 
@@ -13494,7 +13500,7 @@ def _build_corridor_inspector_model(
     t_hi = hi if hi is not None else trace.time_max
     span = max(t_hi - t_min, 1)
     bin_w = span / time_bins
-    ns_per = {"ns": 1e9, "us": 1e6, "ms": 1e3, "s": 1.0}.get(trace.time_scale, 1e9)
+    ns_per = _TIME_UNITS_PER_SECOND.get(trace.time_scale, 1e9)
     scope_sec = span / ns_per
 
     by_key: Dict[Tuple[str, str], dict] = {}
@@ -14129,16 +14135,19 @@ def _trace_summary_snapshot(trace: "BtfTrace",
 
 
 def cross_trace_trends(rows: Optional[Sequence[dict]] = None) -> List[dict]:
-    """Per-open-tab summary rows for Compare when 3+ traces are loaded."""
+    """Per-open-tab summary rows for Compare when 3+ traces are loaded.
+
+    The spans are in the finest unit of all rows."""
     out: List[dict] = []
-    for raw in rows or []:
-        if not isinstance(raw, dict):
-            continue
-        snap = raw.get("snap") if isinstance(raw.get("snap"), dict) else raw
+    pairs = [(raw, raw.get("snap") if isinstance(raw.get("snap"), dict) else raw)
+             for raw in rows or [] if isinstance(raw, dict)]
+    mults = [_NS_MULTIPLIERS.get(snap.get("time_scale") or "ns", 1) for _raw, snap in pairs]
+    for (raw, snap), mult in zip(pairs, mults):
         name = str(raw.get("name") or snap.get("name") or "").strip()
+        span = snap.get("span_ns", snap.get("spanNs"))
         out.append({
             "name": name,
-            "span_ns": snap.get("span_ns", snap.get("spanNs")),
+            "span_ns": None if span is None else span * int(round(mult / min(mults))),
             "migrations": snap.get("migrations"),
             "load_balance": snap.get(
                 "load_balance_score", snap.get("loadBalanceScore")),
@@ -14360,11 +14369,11 @@ def _fmt_p99_with_task(ns: int, task: str, scale: str) -> str:
     return f"{text} ({name})" if name else text
 
 
-def _per_second(count: float, span_ns: int) -> Optional[float]:
-    """Count / span as per-second rate; None when span is empty."""
-    if span_ns is None or int(span_ns) <= 0:
+def _per_second(count: float, span: int, scale: str) -> Optional[float]:
+    """Count / span (in *scale* units) as per-second rate; None when span is empty."""
+    if span is None or int(span) <= 0:
         return None
-    return float(count) / (float(span_ns) / 1_000_000_000.0)
+    return float(count) / (_to_ns(float(span), scale) / 1_000_000_000.0)
 
 
 def _fmt_rate_per_s(rate: Optional[float]) -> str:
@@ -14409,7 +14418,22 @@ def _build_trace_compare_rows(
     """
     a = _trace_summary_snapshot(trace_a, lo_a, hi_a)
     b = _trace_summary_snapshot(trace_b, lo_b, hi_b)
-    scale = a["time_scale"]
+    # Every time below is in one unit, also when those of the traces differ.
+    scale, ka, kb = _common_time_scale(a["time_scale"], b["time_scale"])
+    for snap, k in ((a, ka), (b, kb)):
+        for key in ("span_ns", "gap_avg_ns", "gap_max_ns"):
+            snap[key] *= k
+        snap["time_scale"] = scale
+
+    def _times(by_name: Dict[str, dict], k: int) -> Dict[str, dict]:
+        if k == 1:
+            return by_name
+        return {name: {f: v * k if f.endswith("_ns") else v for f, v in row.items()}
+                for name, row in by_name.items()}
+
+    def _samples(trace: "BtfTrace", sample_fn, lo, hi, k: int) -> Dict[str, List[int]]:
+        by_name = _task_samples_by_name(trace, sample_fn, lo, hi)
+        return by_name if k == 1 else {n: [v * k for v in vals] for n, vals in by_name.items()}
 
     def _lb_score(v) -> str:
         return f"{v:.1f}%" if v is not None else "—"
@@ -14420,24 +14444,25 @@ def _build_trace_compare_rows(
     def _tick_health_label(v: str) -> str:
         return (v or "unknown").upper() if v != "unknown" else "unknown"
 
-    cs_rate_a = _per_second(a["context_switches"], a["span_ns"])
-    cs_rate_b = _per_second(b["context_switches"], b["span_ns"])
-    mig_rate_a = _per_second(a["migrations"], a["span_ns"])
-    mig_rate_b = _per_second(b["migrations"], b["span_ns"])
-    block_ns_a = _blocking_total_ns(trace_a, lo_a, hi_a)
-    block_ns_b = _blocking_total_ns(trace_b, lo_b, hi_b)
+    cs_rate_a = _per_second(a["context_switches"], a["span_ns"], scale)
+    cs_rate_b = _per_second(b["context_switches"], b["span_ns"], scale)
+    mig_rate_a = _per_second(a["migrations"], a["span_ns"], scale)
+    mig_rate_b = _per_second(b["migrations"], b["span_ns"], scale)
+    block_ns_a = _blocking_total_ns(trace_a, lo_a, hi_a) * ka
+    block_ns_b = _blocking_total_ns(trace_b, lo_b, hi_b) * kb
+
+    def _blocked_per_s(block_ns: int, span_ns: int) -> int:
+        return int(round(_per_second(block_ns, span_ns, scale) or 0.0))
 
     def _fmt_blocking_per_s(block_ns: int, span_ns: int) -> str:
         if span_ns <= 0:
             return "—"
-        per_s = int(round(block_ns / (span_ns / 1_000_000_000.0)))
-        return f"{_format_time_trim(per_s, scale)}/s"
+        return f"{_format_time_trim(_blocked_per_s(block_ns, span_ns), scale)}/s"
 
     def _fmt_blocking_per_s_delta(ba: int, bb: int, sa: int, sb: int) -> str:
         if sa <= 0 or sb <= 0:
             return "—"
-        ra = int(round(ba / (sa / 1_000_000_000.0)))
-        rb = int(round(bb / (sb / 1_000_000_000.0)))
+        ra, rb = _blocked_per_s(ba, sa), _blocked_per_s(bb, sb)
         return _fmt_signed_time_delta(ra - rb, scale) + "/s" if (ra - rb) != 0 else "0"
 
     summary_rows = [
@@ -14556,8 +14581,9 @@ def _build_trace_compare_rows(
         rb_dwell = rb[13] if rb else "—"
         ra_rps = ra[12] if ra else -1.0
         rb_rps = rb[12] if rb else -1.0
-        ra_dtu = ra[14] if ra else -1
-        rb_dtu = rb[14] if rb else -1
+        # -1 (no dwell) stays below zero.
+        ra_dtu = ra[14] * ka if ra else -1
+        rb_dtu = rb[14] * kb if rb else -1
         pa = ra[7] if ra else 0
         pb = rb[7] if rb else 0
         cores_a = ra[3] if ra else "—"
@@ -14571,17 +14597,17 @@ def _build_trace_compare_rows(
             pa, pb, cores_a, cores_b, primary_a, primary_b,
         ])
 
-    exec_a = _task_metric_compare_by_name(
-        trace_a, _exec_slice_samples, lo_a, hi_a, include_cpu=True)
-    exec_b = _task_metric_compare_by_name(
-        trace_b, _exec_slice_samples, lo_b, hi_b, include_cpu=True)
+    exec_a = _times(_task_metric_compare_by_name(
+        trace_a, _exec_slice_samples, lo_a, hi_a, include_cpu=True), ka)
+    exec_b = _times(_task_metric_compare_by_name(
+        trace_b, _exec_slice_samples, lo_b, hi_b, include_cpu=True), kb)
     exec_names = _take_compare_limit(sorted(
         set(exec_a) | set(exec_b),
         key=lambda n: (-max(exec_a.get(n, {}).get("count", 0),
                             exec_b.get(n, {}).get("count", 0)), n.lower()),
     ), row_limit)
-    exec_samp_a = _task_samples_by_name(trace_a, _exec_slice_samples, lo_a, hi_a)
-    exec_samp_b = _task_samples_by_name(trace_b, _exec_slice_samples, lo_b, hi_b)
+    exec_samp_a = _samples(trace_a, _exec_slice_samples, lo_a, hi_a, ka)
+    exec_samp_b = _samples(trace_b, _exec_slice_samples, lo_b, hi_b, kb)
     exec_rows: List[List] = []
     for name in exec_names:
         ea = exec_a.get(name)
@@ -14600,15 +14626,15 @@ def _build_trace_compare_rows(
             _fmt_ks(exec_samp_a.get(name), exec_samp_b.get(name)),
         ])
 
-    block_a = _blocking_compare_by_name(trace_a, lo_a, hi_a)
-    block_b = _blocking_compare_by_name(trace_b, lo_b, hi_b)
+    block_a = _times(_blocking_compare_by_name(trace_a, lo_a, hi_a), ka)
+    block_b = _times(_blocking_compare_by_name(trace_b, lo_b, hi_b), kb)
     block_names = _take_compare_limit(sorted(
         set(block_a) | set(block_b),
         key=lambda n: (-max(block_a.get(n, {}).get("gaps", 0),
                             block_b.get(n, {}).get("gaps", 0)), n.lower()),
     ), row_limit)
-    block_samp_a = _task_samples_by_name(trace_a, _blocking_time_samples, lo_a, hi_a)
-    block_samp_b = _task_samples_by_name(trace_b, _blocking_time_samples, lo_b, hi_b)
+    block_samp_a = _samples(trace_a, _blocking_time_samples, lo_a, hi_a, ka)
+    block_samp_b = _samples(trace_b, _blocking_time_samples, lo_b, hi_b, kb)
     block_rows: List[List] = []
     for name in block_names:
         ba = block_a.get(name)
@@ -14627,17 +14653,17 @@ def _build_trace_compare_rows(
             _fmt_ks(block_samp_a.get(name), block_samp_b.get(name)),
         ])
 
-    ia_a = _task_metric_compare_by_name(
-        trace_a, _inter_arrival_samples, lo_a, hi_a)
-    ia_b = _task_metric_compare_by_name(
-        trace_b, _inter_arrival_samples, lo_b, hi_b)
+    ia_a = _times(_task_metric_compare_by_name(
+        trace_a, _inter_arrival_samples, lo_a, hi_a), ka)
+    ia_b = _times(_task_metric_compare_by_name(
+        trace_b, _inter_arrival_samples, lo_b, hi_b), kb)
     ia_names = _take_compare_limit(sorted(
         set(ia_a) | set(ia_b),
         key=lambda n: (-max(ia_a.get(n, {}).get("count", 0),
                             ia_b.get(n, {}).get("count", 0)), n.lower()),
     ), row_limit)
-    ia_samp_a = _task_samples_by_name(trace_a, _inter_arrival_samples, lo_a, hi_a)
-    ia_samp_b = _task_samples_by_name(trace_b, _inter_arrival_samples, lo_b, hi_b)
+    ia_samp_a = _samples(trace_a, _inter_arrival_samples, lo_a, hi_a, ka)
+    ia_samp_b = _samples(trace_b, _inter_arrival_samples, lo_b, hi_b, kb)
     inter_rows: List[List] = []
     for name in ia_names:
         xa = ia_a.get(name)
@@ -14656,8 +14682,8 @@ def _build_trace_compare_rows(
             _fmt_ks(ia_samp_a.get(name), ia_samp_b.get(name)),
         ])
 
-    pre_a = _preemption_totals_by_victim(trace_a, lo_a, hi_a)
-    pre_b = _preemption_totals_by_victim(trace_b, lo_b, hi_b)
+    pre_a = _times(_preemption_totals_by_victim(trace_a, lo_a, hi_a), ka)
+    pre_b = _times(_preemption_totals_by_victim(trace_b, lo_b, hi_b), kb)
     pre_names = _take_compare_limit(sorted(
         set(pre_a) | set(pre_b),
         key=lambda n: (-max(pre_a.get(n, {}).get("count", 0),
@@ -14757,7 +14783,8 @@ def _build_trace_compare_rows(
         trace_a, trace_b, lo_a, hi_a, lo_b, hi_b, deadlines, None)
     def evidence_side(trace, lo, hi, cpu, execution, blocking, suffix):
         cpu = _top_tasks_cpu_by_name(trace, None, lo, hi, include_system=True)
-        execution = _task_metric_compare_by_name(trace, _exec_slice_samples, lo, hi, include_system=True)
+        execution = _times(_task_metric_compare_by_name(
+            trace, _exec_slice_samples, lo, hi, include_system=True), ka if suffix == 'a' else kb)
         response = {r['name']: r.get('p99_' + suffix, 0) for r in full_extras.get('response', [])}
         result = {}
         for mk in trace.tasks:
@@ -14777,7 +14804,7 @@ def _build_trace_compare_rows(
     evidence_a = evidence_side(trace_a, lo_a, hi_a, map_a, exec_a, block_a, 'a')
     evidence_b = evidence_side(trace_b, lo_b, hi_b, map_b, exec_b, block_b, 'b')
     evidence = build_comparison_evidence(evidence_a, evidence_b, [
-        ('Trace span (ns)', a['span_ns'], b['span_ns']),
+        (f'Trace span ({scale})', a['span_ns'], b['span_ns']),
         ('Task count', len(evidence_a), len(evidence_b)),
         ('Core count', len(trace_a.core_names), len(trace_b.core_names)),
     ])
@@ -14832,6 +14859,11 @@ def _csv_sanitize_cell(v: object) -> object:
     if isinstance(v, str) and v.startswith(_CSV_FORMULA_LEAD_CHARS):
         return "'" + v
     return v
+
+
+def _csv_restore_cell(v: str) -> str:
+    """The text ``_csv_sanitize_cell`` got."""
+    return v[1:] if v[:1] == "'" and v[1:].startswith(_CSV_FORMULA_LEAD_CHARS) else v
 
 
 class _SafeCsvWriter:
@@ -15931,7 +15963,7 @@ def _parse_btf(filepath: str,
                         # FreeRTOS emitters use #timeScale — accept any case.
                         if key.lower() == "timescale":
                             meta["timeScale"] = value
-                            time_scale = value
+                            time_scale = _normalize_time_scale(value)
                         else:
                             meta[key] = value
                 continue
@@ -15946,7 +15978,7 @@ def _parse_btf(filepath: str,
                 continue
 
             t = _try_parse_btf_int(parts[0])
-            if t is None:
+            if t is None or not -_MAX_TIME <= t <= _MAX_TIME:
                 _skipped_lines += 1
                 continue
 
@@ -16440,21 +16472,46 @@ def _parse_btf(filepath: str,
 # btf_slice
 # ===========================================================================
 
-def filter_btf_text_to_range(text: str, lo: int, hi: int) -> Tuple[str, int]:
-    """Keep ``#`` meta, ``C`` (set_frequency) lines, and events in ``[lo, hi]``."""
+def filter_btf_text_to_range(text: str, lo: int, hi: int,
+                             trace: Optional[BtfTrace] = None) -> Tuple[str, int]:
+    """Keep ``#`` meta, ``C`` (set_frequency) lines, and events in ``[lo, hi]``.
+
+    With *trace*, the same trace parsed, the tasks that run across ``lo`` or
+    ``hi`` start or stop there."""
     if hi < lo:
         lo, hi = hi, lo
-    lines, n = _filter_btf_lines(str(text or "").splitlines(), lo, hi)
-    return "\n".join(lines) + ("\n" if lines else ""), n
+    return _slice_text(str(text or "").splitlines(), lo, hi, trace)
 
 
-def filter_btf_file_to_range(filepath: str, lo: int, hi: int) -> Tuple[str, int]:
-    """Re-read *filepath* and keep events whose timestamp is in ``[lo, hi]``."""
+def filter_btf_file_to_range(filepath: str, lo: int, hi: int,
+                             trace: Optional[BtfTrace] = None) -> Tuple[str, int]:
+    """``filter_btf_text_to_range`` of a file, which is read again."""
     if hi < lo:
         lo, hi = hi, lo
     with _open_btf_text(filepath) as fh:
-        lines, n = _filter_btf_lines(fh, lo, hi)
-    return "\n".join(lines) + ("\n" if lines else ""), n
+        return _slice_text(fh, lo, hi, trace)
+
+
+def _slice_text(src: Iterable[str], lo: int, hi: int,
+                trace: Optional[BtfTrace]) -> Tuple[str, int]:
+    before, lines, kept = _filter_btf_lines(src, lo, hi)
+    starts, stops = _edge_lines(trace, lo, hi)
+    lines = before + starts + lines + stops
+    return "\n".join(lines) + ("\n" if lines else ""), kept + len(starts) + len(stops)
+
+
+def _edge_lines(trace: Optional[BtfTrace], lo: int, hi: int) -> Tuple[List[str], List[str]]:
+    """Events for the tasks that run at the edges, which the lines between
+    ``lo`` and ``hi`` alone do not tell."""
+    starts: List[str] = []
+    stops: List[str] = []
+    if lo < hi:
+        for seg in getattr(trace, "segments", None) or []:
+            if seg.start < lo < seg.end:
+                starts.append(f"{lo},{seg.core},0,T,{seg.task},0,resume,")
+            if seg.start < hi < seg.end:
+                stops.append(f"{hi},{seg.core},0,T,{seg.task},0,preempt,")
+    return starts, stops
 
 
 def write_btf_text(text: str, dest_path: str) -> None:
@@ -16520,8 +16577,11 @@ def reconstruct_btf_slice(trace: BtfTrace, lo: int, hi: int) -> Tuple[str, int]:
     return "\n".join(lines) + ("\n" if lines else ""), len(events)
 
 
-def _filter_btf_lines(src: Iterable[str], lo: int, hi: int) -> Tuple[List[str], int]:
-    out: List[str] = [f"#sliced {lo}-{hi}"]
+def _filter_btf_lines(src: Iterable[str], lo: int, hi: int) -> Tuple[List[str], List[str], int]:
+    """The header with the earlier task creations (their times are not part of
+    what is drawn), the events in ``[lo, hi]``, and how many these are."""
+    head: List[str] = [f"#sliced {lo}-{hi}"]
+    out: List[str] = []
     kept = 0
     for raw in src:
         line = str(raw).rstrip("\r\n")
@@ -16529,14 +16589,14 @@ def _filter_btf_lines(src: Iterable[str], lo: int, hi: int) -> Tuple[List[str], 
         if not stripped:
             continue
         if stripped[0] == "#":
-            out.append(stripped)
+            head.append(stripped)
             continue
         parts = stripped.split(",", 8)
         if len(parts) < 4:
             continue
         ev_type = parts[3].strip()
         if ev_type == "C":
-            out.append(stripped)
+            head.append(stripped)
             continue
         t = _try_parse_btf_int(parts[0].strip())
         if t is None:
@@ -16544,7 +16604,10 @@ def _filter_btf_lines(src: Iterable[str], lo: int, hi: int) -> Tuple[List[str], 
         if lo <= t <= hi:
             out.append(stripped)
             kept += 1
-    return out, kept
+        elif (t < lo and ev_type == "T" and len(parts) > 7
+              and parts[7].strip()[:11].lower().startswith(("create", "task_create"))):
+            head.append(stripped)
+    return head, out, kept
 # ===========================================================================
 # Timeline Widget
 # ===========================================================================
@@ -16895,9 +16958,24 @@ def _sti_color(note: str) -> QColor:
 
 # Multipliers to convert a value in the trace's native time unit to nanoseconds.
 # Unknown units fall back to 1 (treated as ns).
-_NS_MULTIPLIERS: dict[str, int] = {
-    "ns": 1, "us": 1_000, "ms": 1_000_000, "s": 1_000_000_000,
+_NS_MULTIPLIERS: dict[str, float] = {
+    "ps": 0.001, "ns": 1, "us": 1_000, "ms": 1_000_000, "s": 1_000_000_000,
 }
+
+
+def _normalize_time_scale(text: str) -> str:
+    """The unit of a ``#timeScale`` line as the tables here name it: "µs" and
+    "US" are "us". An unknown one stays as it is; Trace Health reports it."""
+    unit = text.strip().lower().replace("\u00b5", "u").replace("\u03bc", "u")
+    return unit if unit in _NS_MULTIPLIERS else text
+
+
+def _common_time_scale(scale_a: str, scale_b: str) -> Tuple[str, int, int]:
+    """The finer unit of two traces, and what a time of each is multiplied by
+    to be in that unit."""
+    ma, mb = (_NS_MULTIPLIERS.get(s, 1) for s in (scale_a, scale_b))
+    low = min(ma, mb)
+    return scale_a if ma <= mb else scale_b, int(round(ma / low)), int(round(mb / low))
 
 # Fixed preset zoom levels expressed as percentage of fit-to-window.
 # 100% = entire trace visible (Fit); smaller % = more zoomed in.
@@ -35059,6 +35137,8 @@ def merge_evidence_panel_payload(
         prev.get("evidence")
     ):
         out["evidence"] = list(prev.get("evidence") or [])
+        if prev.get("trace_time_unit"):
+            out["trace_time_unit"] = prev["trace_time_unit"]
     if not str(out.get("evidence_chain") or "").strip() and str(
         prev.get("evidence_chain") or ""
     ).strip():
@@ -36241,34 +36321,38 @@ def conclusion_status_from_payload(data: Optional[Dict[str, Any]] = None) -> str
     return "insufficient"
 
 
-def _format_evidence_duration(start: Any, stop: Any) -> str:
-    try:
-        lo = float(start)
-        hi = float(stop)
-    except (TypeError, ValueError):
-        return ""
-    if not (hi > lo):
-        return ""
-    delta = hi - lo
-    # Prefer µs for sub-second spans; otherwise seconds.
-    if delta < 1.0:
-        return f"{delta * 1_000_000:.0f} µs"
-    if delta < 1000.0:
-        return f"{delta:.6g} s"
-    return f"{delta:.0f}"
+def format_evidence_duration(delta: Any, time_unit: str = "") -> str:
+    """A time span in the trace's own *time_unit*, ``""`` when there is none.
 
-
-def _format_evidence_duration_delta(delta: Any) -> str:
+    Evidence saved by earlier versions does not name its unit: the bare number.
+    """
+    _format_time_trim = globals().get("_format_time_trim")
     try:
         d = float(delta)
     except (TypeError, ValueError):
         return ""
-    if not (d > 0):
+    if not 0 < d < float("inf"):
         return ""
-    return _format_evidence_duration(0, d)
+    if time_unit:
+        return _format_time_trim(d, time_unit)
+    return f"{d:.0f}" if d >= 1000 else f"{d:.6g}"
 
 
-def _evidence_row_fields(ev: dict) -> Tuple[str, str, str, str, str]:
+def evidence_duration(ev: dict, label: str, time_unit: str = "") -> str:
+    """Duration column of an evidence row, or ``""``."""
+    try:
+        dur = format_evidence_duration(float(ev.get("stop")) - float(ev.get("start")), time_unit)
+    except (TypeError, ValueError):
+        dur = ""
+    dur = dur or format_evidence_duration(ev.get("duration", ev.get("gap")), time_unit)
+    if not dur:
+        m = _DUR_IN_LABEL_RE.search(label)
+        if m:
+            dur = format_evidence_duration(m.group(1), time_unit)
+    return dur
+
+
+def _evidence_row_fields(ev: dict, time_unit: str = "") -> Tuple[str, str, str, str, str]:
     label = str(ev.get("label") or "").strip() or "item"
     task = str(ev.get("task") or "").strip()
     core = str(ev.get("core") or "").strip()
@@ -36281,13 +36365,7 @@ def _evidence_row_fields(ev: dict) -> Tuple[str, str, str, str, str]:
         if m:
             core = f"Core {m.group(1) or m.group(2)}"
     start, stop, t = ev.get("start"), ev.get("stop"), ev.get("time")
-    dur = _format_evidence_duration(start, stop)
-    if not dur:
-        dur = _format_evidence_duration_delta(ev.get("duration", ev.get("gap")))
-    if not dur:
-        m = _DUR_IN_LABEL_RE.search(label)
-        if m:
-            dur = _format_evidence_duration_delta(m.group(1))
+    dur = evidence_duration(ev, label, time_unit)
     try:
         s_lo = float(start) if start is not None else None
         s_hi = float(stop) if stop is not None else None
@@ -36393,7 +36471,7 @@ class _DirectEvidenceTable(NamedTuple):
 
 
 def _format_direct_evidence_table(
-    evidence: Sequence[Any], labels: Dict[str, str],
+    evidence: Sequence[Any], labels: Dict[str, str], time_unit: str = "",
 ) -> _DirectEvidenceTable:
     """Format direct evidence as a markdown table.
 
@@ -36405,7 +36483,7 @@ def _format_direct_evidence_table(
         return _DirectEvidenceTable([], False, 0)
     fields: List[Tuple[str, str, str, str, str]] = []
     for ev in rows[:20]:
-        time_cell, label, task, core, dur = _evidence_row_fields(ev)
+        time_cell, label, task, core, dur = _evidence_row_fields(ev, time_unit)
         origin = str(
             ev.get("origin") or ev.get("source") or ev.get("result_kind") or ""
         ).strip().lower()
@@ -36780,7 +36858,8 @@ def format_evidence_panel_markdown(
 
     evidence = data.get("evidence") or []
     graph_src = str(data.get("graph_mermaid") or "").strip()
-    table_info = _format_direct_evidence_table(evidence, labels)
+    table_info = _format_direct_evidence_table(
+        evidence, labels, str(data.get("trace_time_unit") or ""))
     if table_info.lines:
         if table_info.timeline_only:
             title = (
@@ -44752,7 +44831,7 @@ def _csv_escape_rows(rows: Sequence[Sequence[Any]]) -> str:
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
     for row in rows:
-        writer.writerow(["" if c is None else str(c) for c in row])
+        writer.writerow(["" if c is None else _csv_sanitize_cell(str(c)) for c in row])
     return buf.getvalue()
 
 
@@ -44809,21 +44888,12 @@ def _html_escape(text: Any) -> str:
 
 _TASK_FINDING_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_.-]*\[\d+\])")
 _CORE_FINDING_RE = re.compile(r"\b(?:Core[_\s-]?(\d+)|C(\d+))\b", re.IGNORECASE)
-_DUR_FINDING_RE = re.compile(r"\bdur(?:ation)?\s*=\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
 # "1. [WARNING] id=blocking Title": how the findings text starts a finding.
 _FINDING_TITLE_RE = re.compile(r"\d+\. \[([A-Za-z]+)\](?: id=\S+)? ?(.*)")
 _REPORT_SEVERITY = {
     "CRITICAL": "High", "ERROR": "High", "HIGH": "High",
     "WARNING": "Medium", "WARN": "Medium", "MEDIUM": "Medium",
 }
-
-
-def _fmt_evidence_delta(delta: float) -> str:
-    if delta < 1:
-        return f"{delta * 1_000_000:.0f} µs"
-    if delta < 1000:
-        return f"{delta:.6g} s"
-    return f"{delta:.0f}"
 
 
 def filter_entries_for_ai_report(entries: Optional[Sequence[Any]] = None) -> List[Any]:
@@ -45100,6 +45170,7 @@ def build_ai_report_html(
     evidence = [e for e in (payload.get("evidence") or []) if isinstance(e, dict)]
     kept, rejected = _partition_report_evidence(evidence, lo, hi)
     ev_rows = []
+    time_unit = str(payload.get("trace_time_unit") or "")
     for ev in kept[:40]:
         label = str(ev.get("label") or "event")
         task_m = _TASK_FINDING_RE.search(label)
@@ -45109,30 +45180,7 @@ def build_ai_report_html(
             core_m = _CORE_FINDING_RE.search(label)
             core = f"Core {core_m.group(1) or core_m.group(2)}" if core_m else "—"
         t = ev.get("time", ev.get("start", ""))
-        dur = ""
-        if ev.get("start") is not None and ev.get("stop") is not None:
-            try:
-                delta = float(ev["stop"]) - float(ev["start"])
-                if delta > 0:
-                    dur = _fmt_evidence_delta(delta)
-            except (TypeError, ValueError):
-                dur = ""
-        if not dur:
-            try:
-                delta = float(ev.get("duration", ev.get("gap")))
-                if delta > 0:
-                    dur = _fmt_evidence_delta(delta)
-            except (TypeError, ValueError):
-                dur = ""
-        if not dur:
-            dur_m = _DUR_FINDING_RE.search(label)
-            if dur_m:
-                try:
-                    delta = float(dur_m.group(1))
-                    if delta > 0:
-                        dur = _fmt_evidence_delta(delta)
-                except (TypeError, ValueError):
-                    pass
+        dur = evidence_duration(ev, label, time_unit)
         ev_rows.append([
             _fmt_report_time(t), label, task,
             core or "—", dur or "—", "In scope",
@@ -49419,9 +49467,12 @@ def ai_request_headers(
     ``Authorization: Bearer`` — also sending ``x-goog-api-key`` causes HTTP 400
     ("Please pass a valid API key" / "Multiple authentication credentials").
     Local Ollama needs no key at all.
+
+    Uses only the key it is given (see ``resolve_ai_api_key``): a key found
+    here in the environment could be that of another provider.
     """
     headers = {"Content-Type": "application/json"}
-    key = resolve_ai_api_key(api_key)
+    key = normalize_api_key(api_key)
     if key:
         headers["Authorization"] = f"Bearer {key}"
     return headers
@@ -56382,12 +56433,23 @@ def create_ai_assistant_panel(
                 payload["conclusion"] = payload.get("conclusion") or ""
             self._evidence_payload = payload
 
+        def _trace_time_unit(self) -> str:
+            """The unit of the times in the active trace."""
+            try:
+                ctx = normalize_ai_context(dict(get_context() or {})) if get_context else {}
+            except Exception:
+                return ""
+            return str(ctx.get("trace_time_unit") or "")
+
         def _update_evidence_from_tool_result(
             self, name: str, res: Dict[str, Any],
         ) -> None:
             payload = extract_evidence_panel_payload(name, res)
             if not payload:
                 return
+            unit = self._trace_time_unit()
+            if unit:
+                payload["trace_time_unit"] = unit
             prev = dict(self._evidence_payload or {})
             # Keep timed evidence from earlier tools when planner/verdict tools
             # omit jump:TIME (otherwise Evidence Score collapses to 0%).
@@ -57465,6 +57527,7 @@ _DELTA_RE = re.compile(
     re.IGNORECASE,
 )
 _UNIT_NS = {
+    "ps": 0.001,
     "ns": 1.0,
     "us": 1000.0,
     "µs": 1000.0,
@@ -60901,9 +60964,13 @@ def compare_analysis_tables(
     response_rows = []
     worst_p99_a = worst_p99_b = 0
     worst_task_a = worst_task_b = ""
+    scale_a = getattr(trace_a, "time_scale", None) or "ns"
+    scale_b = getattr(trace_b, "time_scale", None) or "ns"
+    # The times of both sides are in the finer of the two units.
+    _scale, ka, kb = _common_time_scale(scale_a, scale_b)
     for name in names:
-        pa = int((by_a.get(name) or {}).get("p99_ns") or 0)
-        pb = int((by_b.get(name) or {}).get("p99_ns") or 0)
+        pa = int((by_a.get(name) or {}).get("p99_ns") or 0) * ka
+        pb = int((by_b.get(name) or {}).get("p99_ns") or 0) * kb
         if pa > worst_p99_a:
             worst_p99_a = pa
             worst_task_a = name
@@ -60922,16 +60989,14 @@ def compare_analysis_tables(
     mutex_rows = []
     mutex_ns_a = mutex_ns_b = 0
     for name in sorted(set(mutex_a) | set(mutex_b)):
-        ta = int((mutex_a.get(name) or {}).get("total_ns") or 0)
-        tb = int((mutex_b.get(name) or {}).get("total_ns") or 0)
+        ta = int((mutex_a.get(name) or {}).get("total_ns") or 0) * ka
+        tb = int((mutex_b.get(name) or {}).get("total_ns") or 0) * kb
         mutex_ns_a += ta
         mutex_ns_b += tb
         mutex_rows.append({
             "name": name, "total_a": ta, "total_b": tb, "delta_ns": ta - tb,
         })
     mutex_rows.sort(key=lambda r: -abs(int(r.get("delta_ns") or 0)))
-    scale_a = getattr(trace_a, "time_scale", None) or "ns"
-    scale_b = getattr(trace_b, "time_scale", None) or "ns"
 
     def _misses(evs: Sequence[dict], scale: str) -> int:
         if not deadlines:
@@ -65569,6 +65634,29 @@ def build_evidence_pack_zip(
 
 ANON_PREFIX = "Task-"
 
+# Words of the BTF format, which a task of the same name does not change.
+_FIXED_META = frozenset({
+    "version", "creator", "creationdate", "timescale", "sliced", "tickrate", "tick_rate",
+    "tickratehz", "tick_rate_hz", "configtick_rate_hz",
+})
+_FIXED_CHANNELS = frozenset({
+    "mutex", "sem", "queue", "task", "tick", "interval_start", "interval_stop",
+    "interrupt_latency",
+})
+_NOTE_VERB_RE = re.compile(
+    r"\s*(?:create|task_create|take|give|delete|send|recv|suspend|resume|set_priority|"
+    r"priority_inherit|priority_disinherit|affinity_set)(?![\w.\-])", re.IGNORECASE)
+_NOTE_NUMBER_RE = re.compile(
+    r"((?<![\w.\-])(?:pri|tid|irq|ticks|hz):(?:0[xX][0-9a-fA-F]+|\d+))", re.IGNORECASE)
+# Perfetto fields that hold a code, not a name.
+_FIXED_JSON_KEYS = frozenset({"ph", "cat"})
+# What a report page shows is the text between its tags, and these attributes.
+_HTML_MARKUP_RE = re.compile(
+    r"<!--.*?-->|<(script|style)\b.*?</\1\s*>|<[^>]*>", re.IGNORECASE | re.DOTALL)
+_HTML_SHOWN_ATTR_RE = re.compile(r"""(\s(?:title|aria-label|alt)=)("[^"]*"|'[^']*')""",
+                                 re.IGNORECASE)
+_HTML_ENTITY = r"&(?:#\d+|#[xX][0-9a-fA-F]+|\w+);"
+
 
 def build_task_alias_map(names: Iterable[str],
                          unscheduled: Iterable[str] = ()) -> Dict[str, str]:
@@ -65607,14 +65695,15 @@ def trace_task_alias_map(trace: Any) -> Dict[str, str]:
         _bare_names(_unscheduled_task_reprs(trace)))
 
 
-def _alias_regex(names: Iterable[str]):
+def _alias_regex(names: Iterable[str], first: str = ""):
     # Longest first so a longer name wins over a prefix of it.
     ordered = sorted((re.escape(str(n)) for n in names if str(n)), key=len,
                      reverse=True)
     if not ordered:
         return None
     # No word char / hyphen / dot on either side → whole-identifier match only.
-    return re.compile(r"(?<![\w.\-])(?:" + "|".join(ordered) + r")(?![\w.\-])")
+    rx = r"(?<![\w.\-])(?:" + "|".join(ordered) + r")(?![\w.\-])"
+    return re.compile(f"{rx}|{first}" if first else rx)
 
 
 def anonymize_with_map(text: str, alias_map: Dict[str, str]) -> str:
@@ -65627,8 +65716,92 @@ def anonymize_with_map(text: str, alias_map: Dict[str, str]) -> str:
     return rx.sub(lambda m: alias_map.get(m.group(0), m.group(0)), str(text))
 
 
-# Raw BTF text and Perfetto/JSON strings use the same whole-token substitution.
-anonymize_btf_text = anonymize_with_map
+def _alias_swapper(alias_map: Dict[str, str]) -> Callable[[str], str]:
+    """``anonymize_with_map`` for many short texts, most of them repeated."""
+    rx = _alias_regex(alias_map.keys())
+    seen: Dict[str, str] = {}
+
+    def swap(text: str) -> str:
+        out = seen.get(text)
+        if out is None:
+            out = rx.sub(lambda m: alias_map[m.group(0)], text) if rx else text
+            if len(seen) < 100_000:
+                seen[text] = out
+        return out
+    return swap
+
+
+def anonymize_btf_text(text: str, alias_map: Dict[str, str]) -> str:
+    """Rename the tasks of a BTF text: in the source and target columns of task
+    events, in notes, and in free header lines."""
+    if not text or not alias_map:
+        return text if text is not None else ""
+    swap = _alias_swapper(alias_map)
+    notes: Dict[str, str] = {}
+
+    def swap_note(note: str) -> str:
+        out = notes.get(note)
+        if out is None:
+            verb = _NOTE_VERB_RE.match(note)
+            head = verb.group(0) if verb else ""
+            parts = _NOTE_NUMBER_RE.split(note[len(head):])
+            parts[::2] = [swap(p) for p in parts[::2]]
+            out = head + "".join(parts)
+            if len(notes) < 100_000:
+                notes[note] = out
+        return out
+
+    out = []
+    for line in str(text).split("\n"):
+        if line.lstrip()[:1] == "#":
+            key = line.lstrip()[1:].split(None, 1)
+            if key and key[0].lower() not in _FIXED_META:
+                line = swap(line)
+        else:
+            cells = line.split(",", 7)
+            kind = cells[3].strip() if len(cells) > 4 else ""
+            if len(cells) < 7:
+                # No event, so no field of it can be damaged.
+                if kind != "C":
+                    line = swap(line)
+            elif kind != "C":
+                target = cells[4].strip().lower()
+                if kind != "STI":
+                    cells[1] = swap(cells[1])
+                    cells[4] = swap(cells[4])
+                elif target not in _FIXED_CHANNELS and not _is_tag_sti_channel(target):
+                    cells[4] = swap(cells[4])
+                if len(cells) > 7:
+                    cells[7] = swap_note(cells[7])
+                line = ",".join(cells)
+        out.append(line)
+    return "\n".join(out)
+
+
+def anonymize_report_html(page: str, alias_map: Dict[str, str]) -> str:
+    """Rename the tasks in the visible text of an HTML report; its tags, styles
+    and scripts stay as they are."""
+    if not page or not alias_map:
+        return page if page is not None else ""
+    escaped = {html.escape(name): alias for name, alias in alias_map.items()}
+    rx = _alias_regex(escaped, first=_HTML_ENTITY)
+
+    def swap(text: str) -> str:
+        return rx.sub(lambda m: escaped.get(m.group(0), m.group(0)), text)
+
+    def swap_attr(m) -> str:
+        return m.group(1) + swap(m.group(2))
+
+    out = []
+    pos = 0
+    for m in _HTML_MARKUP_RE.finditer(page):
+        out.append(swap(page[pos:m.start()]))
+        tag = m.group(0)
+        shown = "=" in tag and not m.group(1) and not tag.startswith("<!--")
+        out.append(_HTML_SHOWN_ATTR_RE.sub(swap_attr, tag) if shown else tag)
+        pos = m.end()
+    out.append(swap(page[pos:]))
+    return "".join(out)
 
 
 def anonymize_json_strings(obj: Any, alias_map: Dict[str, str]) -> Any:
@@ -65640,7 +65813,8 @@ def anonymize_json_strings(obj: Any, alias_map: Dict[str, str]) -> Any:
     if isinstance(obj, tuple):
         return tuple(anonymize_json_strings(v, alias_map) for v in obj)
     if isinstance(obj, dict):
-        return {k: anonymize_json_strings(v, alias_map) for k, v in obj.items()}
+        return {k: v if k in _FIXED_JSON_KEYS else anonymize_json_strings(v, alias_map)
+                for k, v in obj.items()}
     return obj
 WORKSPACE_SCHEMA_PREFIX = "btf-viewer-workspace/"
 WORKSPACE_VERSION = 1
@@ -65955,6 +66129,14 @@ def save_workspace(
     members.extend(demo_items)
     members.extend(att_items)
 
+    # open_workspace (of every app) refuses larger packages.
+    total = sum(len(data) for _, data in members)
+    if total > MAX_UNCOMPRESSED_BYTES:
+        raise ValueError(
+            f"The workspace would hold {math.ceil(total / 2 ** 20)} MB, and no more than "
+            f"{MAX_UNCOMPRESSED_BYTES // 2 ** 20} MB can be opened again. "
+            "Save it without the trace.")
+
     tmp = f"{path}.{os.getpid()}.tmp"
     try:
         with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -66194,6 +66376,124 @@ def extract_workspace(path: str, dest_dir: str, *, max_entries: int = MAX_ENTRIE
     return safe_extract_all(
         path, dest_dir, container_desc=_CONTAINER_DESC,
         max_entries=max_entries, max_uncompressed=max_uncompressed)
+# ===========================================================================
+# staged_traces
+# ===========================================================================
+
+_STAGE_PREFIX = "btfw_"
+_STAGE_OWNER = ".btfviewer.json"
+_STAGE_USE_PREFIX = ".use-"
+# A program that crashed never says that it is done with a folder.
+_STAGE_USE_LASTS_S = 7 * 24 * 3600
+_STAGE_USE_NAME = f"{_STAGE_USE_PREFIX}{os.getpid()}-{os.urandom(8).hex()}"
+_stages_in_use: Set[str] = set()
+
+
+def new_stage(settings_path: str, package: str) -> str:
+    """A new private folder for the trace of *package*."""
+    folder = tempfile.mkdtemp(prefix=_STAGE_PREFIX)
+    with open(os.path.join(folder, _STAGE_OWNER), "w", encoding="utf-8") as fh:
+        json.dump({"settings": os.path.abspath(settings_path),
+                   "package": os.path.abspath(package)}, fh)
+    use_stage(os.path.join(folder, "trace"))
+    return folder
+
+
+def _stage_of(path: str) -> str:
+    """The folder of a staged trace, or ``""``."""
+    if not path:
+        return ""
+    folder = os.path.dirname(os.path.abspath(_split_zip_member_path(path)[0] or path))
+    parent, name = os.path.split(folder)
+    if not name.startswith(_STAGE_PREFIX) or os.path.islink(folder):
+        return ""
+    return folder if os.path.realpath(parent) == os.path.realpath(tempfile.gettempdir()) else ""
+
+
+def _stage_owner(folder: str) -> Dict[str, str]:
+    try:
+        with open(os.path.join(folder, _STAGE_OWNER), encoding="utf-8") as fh:
+            owner = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return owner if isinstance(owner, dict) else {}
+
+
+def stage_package(path: str) -> Optional[str]:
+    """The package that the staged trace *path* came from, if it is still there."""
+    folder = _stage_of(path)
+    package = str(_stage_owner(folder).get("package") or "") if folder else ""
+    return package if package and os.path.isfile(package) else None
+
+
+def use_stage(path: str) -> None:
+    """This program shows the trace *path*: its folder has to stay."""
+    folder = _stage_of(path)
+    if not folder or not os.path.isfile(os.path.join(folder, _STAGE_OWNER)):
+        return
+    try:
+        with open(os.path.join(folder, _STAGE_USE_NAME), "w", encoding="utf-8"):
+            pass
+    except OSError:
+        return
+    _stages_in_use.add(folder)
+
+
+def _drop_stage(folder: str, settings_path: str) -> bool:
+    """Delete *folder* if it belongs to *settings_path* and nobody uses it."""
+    if _stage_owner(folder).get("settings") != os.path.abspath(settings_path):
+        return False
+    now = time.time()
+    try:
+        with os.scandir(folder) as entries:
+            if any(e.name.startswith(_STAGE_USE_PREFIX)
+                   and now - e.stat().st_mtime < _STAGE_USE_LASTS_S for e in entries):
+                return False
+    except OSError:
+        return False
+    shutil.rmtree(folder, ignore_errors=True)
+    return True
+
+
+def leave_stage(path: str, settings_path: str) -> None:
+    """This program is done with the trace *path*."""
+    folder = _stage_of(path)
+    if folder not in _stages_in_use:
+        return
+    _stages_in_use.discard(folder)
+    try:
+        os.unlink(os.path.join(folder, _STAGE_USE_NAME))
+    except OSError:
+        pass
+    _drop_stage(folder, settings_path)
+
+
+def leave_all_stages(settings_path: str, keep: Iterable[str]) -> None:
+    """The program ends. The traces *keep* are opened again at the next start."""
+    kept = {_stage_of(p) for p in keep}
+    for folder in list(_stages_in_use):
+        if folder in kept:
+            _stages_in_use.discard(folder)
+            try:
+                os.unlink(os.path.join(folder, _STAGE_USE_NAME))
+            except OSError:
+                pass
+        else:
+            leave_stage(os.path.join(folder, "trace"), settings_path)
+
+
+def clean_stages(settings_path: str, keep: Iterable[str]) -> List[str]:
+    """At the start: delete the folders that an earlier run left behind, except
+    those of the traces *keep*. Returns the deleted folders."""
+    kept = {_stage_of(p) for p in keep}
+    try:
+        with os.scandir(tempfile.gettempdir()) as entries:
+            folders = [e.path for e in entries
+                       if e.name.startswith(_STAGE_PREFIX) and e.is_dir(follow_symlinks=False)]
+    except OSError:
+        return []
+    return [f for f in map(os.path.abspath, folders)
+            if f not in kept and _drop_stage(f, settings_path)]
 # ===========================================================================
 # Statistics symptom shortcuts
 # ===========================================================================
@@ -85950,11 +86250,81 @@ class _WheelSpinBox(QSpinBox):
 # Persistent settings  (btf_viewer.rc)
 # ---------------------------------------------------------------------------
 
+def _parse_rc_leniently(text: str) -> Dict[str, Dict[str, str]]:
+    """What can be read of a settings file that ``configparser`` refuses.
+
+    Same rules, but a line it stops at is skipped and the last of two equal
+    keys counts. Keep in sync with ``parse`` in the Rust app's settings.rs.
+    """
+    data: Dict[str, Dict[str, str]] = {}
+    section = key = None
+    indent = 0
+    for line in text.splitlines():
+        value = line.strip()
+        if value.startswith(("#", ";")):
+            continue
+        if not value:
+            if key is not None:
+                data[section][key] += "\n"
+            continue
+        at = len(line) - len(line.lstrip())
+        if key is not None and at > indent:
+            data[section][key] += "\n" + value
+            continue
+        indent = at
+        if value.startswith("[") and value.endswith("]"):
+            section, key = value[1:-1].strip(), None
+            data.setdefault(section, {})
+        elif section is not None and "=" in value:
+            name, _, rest = value.partition("=")
+            if name.strip():
+                key = name.strip().lower()
+                data[section][key] = rest.strip()
+    return {s: {k: v.rstrip() for k, v in keys.items()} for s, keys in data.items()}
+
+
+@contextmanager
+def _rc_file_lock(path: str):
+    """Keeps other windows of the app from saving the settings file at *path*
+    meanwhile. Goes on without the lock when it cannot be had."""
+    lock = path + ".lock"
+    held = False
+    give_up = time.monotonic() + 2.0
+    while not held:
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            held = True
+        except FileExistsError:
+            try:
+                if time.time() - os.path.getmtime(lock) > 10:
+                    os.unlink(lock)  # left behind by a crash
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() > give_up:
+                break
+            time.sleep(0.02)
+        except OSError:
+            break
+    try:
+        yield
+    finally:
+        if held:
+            try:
+                os.unlink(lock)
+            except OSError:
+                pass
+
+
 class _RcSettings:
     """INI-style persistent settings store backed by *btf_viewer.rc*.
 
-    The file is written next to the script.  If it does not yet exist it is
-    created automatically with sensible default values on first run.
+    The file is written next to the script, or at ``$BTF_VIEWER_RC``.  If it
+    does not yet exist it is created automatically with sensible default values
+    on first run.
+
+    Several windows of the app share the file: a save writes only what this
+    one changed into the file as it is by then.
 
     Sections and keys
     -----------------
@@ -85967,7 +86337,8 @@ class _RcSettings:
     [tag_representations] per-trace format, scale, and includeZero settings
     """
 
-    RC_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "btf_viewer.rc")
+    RC_PATH = os.environ.get("BTF_VIEWER_RC") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "btf_viewer.rc")
 
     _DEFAULTS: Dict[str, Dict[str, str]] = {
         "window": {
@@ -86040,17 +86411,83 @@ class _RcSettings:
         self._cfg = configparser.ConfigParser(interpolation=None)
         self._dirty = False
         self._last_error: str = ""
+        self._notice: str = ""
+        # Sections that keep only their newest entries, and how many.
+        self._keep: Dict[str, int] = {}
+        # Entries to make the newest of their section at the next save.
+        self._newest: Dict[Tuple[str, str], None] = {}
         # Seed every section/key with the compiled defaults so callers always
         # get a valid value even when the rc file is absent or incomplete.
         for section, keys in self._DEFAULTS.items():
             self._cfg[section] = dict(keys)
         # Overlay with the user's saved file (absent keys keep their defaults).
-        self._cfg.read(self.RC_PATH, encoding="utf-8")
+        write = False
+        try:
+            saved, damaged = self._read_file()
+        except FileNotFoundError:
+            write = True  # so the user can inspect/edit it
+        except OSError:
+            self._last_error = "Unable to read settings file"
+        else:
+            self._cfg.read_dict(saved)
+            write = damaged
+        # The settings as this window last read or wrote them.
+        self._saved = self._snapshot()
         # Upgrade legacy plaintext AI API keys to enc1: blobs on first load.
         self._migrate_encrypt_ai_api_keys()
-        # Write the default file on first run so the user can inspect/edit it.
-        if not os.path.isfile(self.RC_PATH):
+        if write:
             self._flush()
+
+    def _snapshot(self) -> Dict[str, Dict[str, str]]:
+        return {s: dict(self._cfg.items(s)) for s in self._cfg.sections()}
+
+    def _read_file(self) -> Tuple[Dict[str, Dict[str, str]], bool]:
+        """The sections of the file as it is now, and whether part of it could
+        not be read; the file is then kept under another name."""
+        with open(self.RC_PATH, "rb") as fh:
+            raw = fh.read()
+        cfg = configparser.ConfigParser(interpolation=None)
+        try:
+            cfg.read_string(raw.decode("utf-8-sig"))
+            return {s: dict(cfg.items(s)) for s in cfg.sections()}, False
+        except (UnicodeDecodeError, configparser.Error):
+            pass
+        self._notice = "Part of btf_viewer.rc could not be read"
+        bad = os.path.realpath(self.RC_PATH) + ".bad"
+        try:
+            fd = os.open(bad, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw)
+            self._notice += f"; the old file is kept as {os.path.basename(bad)}"
+        except OSError:
+            pass
+        return _parse_rc_leniently(raw.decode("utf-8-sig", errors="replace")), True
+
+    def _merged(self) -> Dict[str, Dict[str, str]]:
+        """What to write: the file as it is now, with this window's changes."""
+        mine = self._snapshot()
+        try:
+            disk, _damaged = self._read_file()
+        except FileNotFoundError:
+            return mine
+        for section, keys in self._saved.items():
+            for key in keys:
+                if key not in mine.get(section, {}):
+                    disk.get(section, {}).pop(key, None)
+            if section not in mine and not disk.get(section):
+                disk.pop(section, None)
+        for section, keys in mine.items():
+            before, out = self._saved.get(section, {}), disk.setdefault(section, {})
+            for key, value in keys.items():
+                if before.get(key) != value:
+                    out[key] = value
+        for section, key in self._newest:
+            if key in disk.get(section, {}):
+                disk[section][key] = disk[section].pop(key)
+        for section, keep in self._keep.items():
+            for key in list(disk.get(section, {}))[:-keep]:
+                del disk[section][key]
+        return disk
 
     def _migrate_encrypt_ai_api_keys(self) -> None:
         """Migrate readable API keys to the current platform's storage format."""
@@ -86098,9 +86535,15 @@ class _RcSettings:
         Written to a sibling temp file and swapped in with ``os.replace`` so a
         crash or full disk mid-write never leaves a truncated rc file.
         """
+        with _rc_file_lock(os.path.realpath(self.RC_PATH)):
+            self._write_file()
+
+    def _write_file(self) -> None:
         tmp_path = None
         try:
             target = os.path.realpath(self.RC_PATH)
+            merged = configparser.ConfigParser(interpolation=None)
+            merged.read_dict(self._merged())
             fd, tmp_path = tempfile.mkstemp(
                 prefix=".btf_viewer.rc.", suffix=".tmp", dir=os.path.dirname(target))
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -86110,7 +86553,7 @@ class _RcSettings:
                     "# [ai] *_api_key values are stored encrypted for "
                     "this machine.\n\n"
                 )
-                self._cfg.write(fh)
+                merged.write(fh)
                 fh.flush()
                 os.fsync(fh.fileno())
             try:
@@ -86119,6 +86562,8 @@ class _RcSettings:
                 pass  # first write: keep mkstemp's owner-only mode
             os.replace(tmp_path, target)
             tmp_path = None
+            self._saved = self._snapshot()
+            self._newest.clear()
             self._dirty = False
             self._last_error = ""
         except (OSError, ValueError, configparser.Error):
@@ -86143,6 +86588,11 @@ class _RcSettings:
     def clear_error(self) -> None:
         """Clear stored settings write error after the UI has reported it."""
         self._last_error = ""
+
+    def take_notice(self) -> str:
+        """What the user should know about the file as it was read, once."""
+        text, self._notice = self._notice, ""
+        return text
 
     # ---------------------------------------------------------------- getters
     def section_keys(self, section: str) -> List[str]:
@@ -86199,14 +86649,62 @@ class _RcSettings:
             self._dirty = True
         return True
 
+    def refresh(self, section: str, key: str) -> None:
+        """Take over what another window has saved under *key* since."""
+        key = key.lower()
+        mine = self._cfg.get(section, key, fallback=None)
+        if mine != self._saved.get(section, {}).get(key):
+            return  # changed here and not saved yet
+        try:
+            value = self._read_file()[0].get(section, {}).get(key)
+        except OSError:
+            return
+        if value == mine:
+            return
+        if not self._cfg.has_section(section):
+            self._cfg.add_section(section)
+        kept = self._saved.setdefault(section, {})
+        if value is None:
+            self._cfg.remove_option(section, key)
+            kept.pop(key, None)
+        else:
+            self._cfg.set(section, key, value)
+            kept[key] = value
+
+    def touch(self, section: str, key: str) -> None:
+        """Make an entry, if there is one, the newest of its section."""
+        value = self._cfg.get(section, key, fallback=None)
+        if value is None:
+            return
+        self._cfg.remove_option(section, key)
+        self._cfg.set(section, key, value)
+        self._newest.pop((section, key.lower()), None)
+        self._newest[section, key.lower()] = None
+        self._dirty = True
+
+    def remember(self, section: str, key: str, value: Optional[str], keep: int) -> None:
+        """Store *value* as the newest entry of *section*, which keeps the
+        *keep* newest; ``None`` drops the entry. Saved with the next flush."""
+        if value is None:
+            if self._cfg.has_section(section) and self._cfg.remove_option(section, key):
+                self._dirty = True
+        elif self._cfg.get(section, key, fallback=None) != value:
+            self.set(section, key, value, flush=False)
+            self.touch(section, key)
+        self.prune_section(section, keep, flush=False)
+
     def prune_section(self, section: str, keep: int, *, flush: bool = True) -> None:
         """Remove the oldest entries from *section*, keeping at most *keep* entries."""
+        self._keep[section] = keep
         if not self._cfg.has_section(section):
             return
         keys = self._cfg.options(section)
         if len(keys) > keep:
             for k in keys[:-keep]:
                 self._cfg.remove_option(section, k)
+                # Not a change of this window: which ones are the oldest in the
+                # file is seen when it is written.
+                self._saved.get(section, {}).pop(k, None)
             if flush:
                 self._flush()
             else:
@@ -94631,7 +95129,7 @@ def build_perfetto_chrome_events(
             "args": {
                 "from_core": mig.from_core,
                 "to_core": mig.to_core,
-                "gap_ns": mig.gap_ns,
+                "gap_ns": int(round(_to_ns(mig.gap_ns, scale))),
             },
         })
 
@@ -102399,6 +102897,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._cpu_splitter_programmatic: bool = False
         self._cpu_splitter_handle_filters: List[QObject] = []
         self._pending_open_paths: List[str] = []
+        # The tab of the last session that is being opened now.
+        self._session_restore_path: str = ""
         self._cpu_splitter_drag_timer = QTimer(self)
         self._cpu_splitter_drag_timer.setSingleShot(True)
         self._cpu_splitter_drag_timer.setInterval(120)
@@ -103267,13 +103767,16 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         key = self._trace_state_key(tab.path)
         self._settings.set("tag_representations", key,
                            json.dumps(tab.trace.tag_representations), flush=False)
-        self._settings.set(
-            "tab_view", key, viewport_to_json(tab.vm.viewport), flush=False)
+        self._settings.remember(
+            "tab_view", key, viewport_to_json(tab.vm.viewport), 16)
 
     def _load_tab_view_state(self, tab: _TraceTab) -> None:
         """Restore zoom/cursors saved for *tab* in btf_viewer.rc."""
         view = tab.view
         sc = view._scene
+        for section in ("tag_representations", "tab_view"):
+            self._settings.refresh(section, self._trace_state_key(tab.path))
+        self._settings.touch("tab_view", self._trace_state_key(tab.path))
         try:
             saved = json.loads(self._settings.get(
                 "tag_representations", self._trace_state_key(tab.path), "{}"))
@@ -103303,6 +103806,12 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._persist_tab_view_state(tab)
         paths = [tab.path for tab in self._tabs]
         active_idx = self._tab_widget.currentIndex() if self._tabs else -1
+        if self._session_restore_active_idx >= 0:
+            # Closed while the last session is still being opened: the tabs
+            # that are not there yet stay in the list.
+            waiting = [self._session_restore_path, *self._session_restore_queue]
+            paths += [p for p in waiting if p and p not in paths]
+            active_idx = self._session_restore_active_idx
         if 0 <= active_idx < len(paths):
             last_file = paths[active_idx]
         elif paths:
@@ -103320,17 +103829,17 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         }, flush=False)
         self._settings.prune_section("tab_view", 16, flush=False)
 
+    def _saved_tab_paths(self) -> List[str]:
+        """The traces that the settings file lists as open."""
+        try:
+            loaded = json.loads(self._settings.get("files", "open_tabs_json", "") or "[]")
+        except (TypeError, ValueError):
+            return []
+        return [str(p) for p in loaded if str(p).strip()] if isinstance(loaded, list) else []
+
     def _restore_session_tabs(self) -> None:
         """Re-open tabs saved in the previous session (called at startup)."""
-        raw = self._settings.get("files", "open_tabs_json", "")
-        paths: List[str] = []
-        try:
-            if raw.strip():
-                loaded = json.loads(raw)
-                if isinstance(loaded, list):
-                    paths = [str(p) for p in loaded if str(p).strip()]
-        except (json.JSONDecodeError, TypeError, ValueError):
-            paths = []
+        paths = self._saved_tab_paths()
         if not paths:
             last = self._settings.get("files", "last_file", "")
             if last and not os.path.isabs(_split_zip_member_path(last)[0]):
@@ -103340,10 +103849,12 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 paths = [last]
         unique = _filter_existing_open_paths(paths)
         if not unique:
+            self._report_settings_io_failure()
             return
         saved_active = self._settings.get_int("files", "active_tab_index", 0)
         self._session_restore_active_idx = min(max(0, saved_active), len(unique) - 1)
         self._session_restore_queue = unique[1:]
+        self._session_restore_path = unique[0]
         self._open_file(unique[0])
 
     def _continue_session_restore(self) -> None:
@@ -103352,8 +103863,10 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             return
         if self._session_restore_queue:
             path = self._session_restore_queue.pop(0)
+            self._session_restore_path = path
             self._open_file(path)
             return
+        self._session_restore_path = ""
         if self._session_restore_active_idx >= 0 and self._tabs:
             idx = min(self._session_restore_active_idx, len(self._tabs) - 1)
             self._tab_switch_guard = True
@@ -104128,6 +104641,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             if not self._ai_tool_undo:
                 self._ai_panel.drop_undo()
         tab.cpu_splitter.deleteLater()
+        if self._demo_runner is None and all(t.path != tab.path for t in self._tabs):
+            leave_stage(tab.path, self._settings.RC_PATH)
         if not self._tabs:
             self._central_stack.setCurrentIndex(0)
             self._unbind_legend_from_scene()
@@ -104173,6 +104688,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         tab.cpu_splitter.setPalette(tab_pal)
         tab.cpu_splitter.setAutoFillBackground(True)
         self._tabs.append(tab)
+        use_stage(path)
         self._central_stack.setCurrentIndex(1)
         self._tab_switch_guard = True
         try:
@@ -104665,6 +105181,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         # visibilityChanged(False) and save show_legend=false incorrectly.
         self._persist_settings()
         self._report_settings_io_failure(prefix="Settings save warning")
+        leave_all_stages(self._settings.RC_PATH, self._saved_tab_paths())
 
         self.hide()
         app = QApplication.instance()
@@ -104698,6 +105215,9 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         """Surface any deferred settings I/O failure in the status area."""
         err = self._settings.last_error()
         if not err:
+            notice = self._settings.take_notice()
+            if notice:
+                self.statusBar().showMessage(notice, 15000)
             return
         self.statusBar().showMessage(f"{prefix}: {err}", 6000)
         self._settings.clear_error()
@@ -109999,7 +110519,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             text, kept = "", 0
             if src:
                 try:
-                    text, kept = filter_btf_file_to_range(src, lo, hi)
+                    text, kept = filter_btf_file_to_range(src, lo, hi, self._trace)
                 except Exception:
                     text, kept = "", 0
             if not str(text).strip():
@@ -111412,10 +111932,11 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 QMessageBox.warning(self, "Open Error", f"Cannot open package trace:\n{exc}")
                 return
         else:
-            if not hasattr(self, "_workspace_extract_dirs"):
-                self._workspace_extract_dirs = []
-            tmp = tempfile.mkdtemp(prefix="btfw_")
-            self._workspace_extract_dirs.append(tmp)
+            try:
+                tmp = new_stage(self._settings.RC_PATH, path)
+            except OSError as exc:
+                QMessageBox.warning(self, "Open Error", f"Cannot stage package trace:\n{exc}")
+                return
             raw_name = os.path.basename(
                 (ws.get("manifest") or {}).get("trace", {}).get("name")
                 or os.path.basename(path).replace(WORKSPACE_EXT, ".btf"))
@@ -111425,6 +111946,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 with open(btf_path, "wb") as fh:
                     fh.write(trace_bytes)
             except OSError as exc:
+                leave_stage(btf_path, self._settings.RC_PATH)
                 QMessageBox.warning(self, "Open Error", f"Cannot stage package trace:\n{exc}")
                 return
         for w in ws.get("warnings") or []:
@@ -111571,8 +112093,10 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self.statusBar().showMessage(msg, 6000)
 
     def _save_recent_files(self, path: str) -> None:
-        norm = _normalize_open_path(path)
+        # (The trace of a package is a temporary copy: list the package.)
+        norm = _normalize_open_path(stage_package(path) or path)
         # Load existing JSON list
+        self._settings.refresh("files", "recent_json")
         raw_json = self._settings.get("files", "recent_json", "")
         try:
             entries = json.loads(raw_json) if raw_json.strip() else []
@@ -111682,15 +112206,16 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                              mark_next_id: int) -> None:
         if not path:
             return
-        key = self._trace_state_key(path)
-        payload = {
-            "next_id": mark_next_id,
-            "bookmarks": [{"id": b.id, "ns": b.ns, "label": b.label} for b in bookmarks],
-            "annotations": [{"id": a.id, "ns": a.ns, "note": a.note} for a in annotations],
-            "measurements": [m.to_mark() for m in measurements],
-        }
-        self._settings.set("trace_state", key, json.dumps(payload, ensure_ascii=True), flush=False)
-        self._settings.prune_section("trace_state", 8, flush=False)
+        payload = None
+        if bookmarks or annotations or measurements:
+            payload = json.dumps({
+                "next_id": mark_next_id,
+                "bookmarks": [{"id": b.id, "ns": b.ns, "label": b.label} for b in bookmarks],
+                "annotations": [{"id": a.id, "ns": a.ns, "note": a.note} for a in annotations],
+                "measurements": [m.to_mark() for m in measurements],
+            }, ensure_ascii=True)
+        # A trace without marks takes no entry, so that it pushes out no other's.
+        self._settings.remember("trace_state", self._trace_state_key(path), payload, 8)
         self._settings.flush()
 
     def _load_trace_state(self, path: str) -> None:
@@ -111698,7 +112223,10 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._annotations = []
         self._measurements = []
         self._mark_next_id = 1
-        raw = self._settings.get("trace_state", self._trace_state_key(path), "")
+        key = self._trace_state_key(path)
+        self._settings.refresh("trace_state", key)
+        self._settings.touch("trace_state", key)  # in use again: the last to go
+        raw = self._settings.get("trace_state", key, "")
         if raw.strip():
             try:
                 payload = json.loads(raw)
@@ -112938,7 +113466,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                     # trace / findings / health, so every Task-N in the .btfw
                     # lines up (the stats panel's own anonymiser keys on the
                     # decorated "Name[id]" form and would number differently).
-                    report_html = anonymize_with_map(report_html, amap)
+                    report_html = anonymize_report_html(report_html, amap)
             except Exception:
                 report_html = None
             tab = self._active_tab
@@ -114403,14 +114931,11 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         if not path:
             return
         # Timescale conversion: value * from_mult / to_mult  (both relative to ns)
-        _ns_mult_table: dict[str, int] = {"ns": 1, "us": 1_000, "ms": 1_000_000, "s": 1_000_000_000}
         trace_scale = self._trace.time_scale if self._trace else "ns"
         def _convert_scale(value: float, from_scale: str, to_scale: str) -> int:
             if from_scale == to_scale:
                 return int(value)
-            from_mult = _ns_mult_table.get(from_scale, 1)
-            to_mult   = _ns_mult_table.get(to_scale, 1)
-            return int(value * from_mult / to_mult)
+            return int(_from_ns(_to_ns(value, from_scale), to_scale))
         _MAX_CSV_ROWS = 100_000   # guard against memory exhaustion from huge files
         try:
             imported = 0
@@ -114426,7 +114951,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             has_header = len(header) > 0 and header[0].strip().lower() == "type"
             if has_header:
                 csv_scale = header[2].strip().lower() if len(header) > 2 else trace_scale
-                if csv_scale not in _ns_mult_table:
+                if csv_scale not in _NS_MULTIPLIERS:
                     csv_scale = trace_scale
                 data_rows = rows[1:]
             else:
@@ -114443,7 +114968,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 except (ValueError, IndexError):
                     continue
                 ns = _convert_scale(raw, csv_scale, trace_scale)
-                label = cols[3].strip() if len(cols) > 3 else ""
+                label = _csv_restore_cell(cols[3].strip()) if len(cols) > 3 else ""
                 if kind == "bookmark":
                     if not any(b.ns == ns for b in self._bookmarks):
                         self._bookmarks.append(TraceBookmark(id=self._mark_next_id, ns=ns, label=label))
@@ -114461,7 +114986,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                         continue
                     if not math.isfinite(raw_end):
                         continue
-                    row = cols[6].strip() if len(cols) > 6 else ""
+                    row = _csv_restore_cell(cols[6].strip()) if len(cols) > 6 else ""
                     end = _convert_scale(raw_end, csv_scale, trace_scale)
                     ns, end = min(ns, end), max(ns, end)
                     if not any((m.ns, m.end, m.row) == (ns, end, row) for m in self._measurements):
@@ -116052,7 +116577,7 @@ def _cli_report_run(args: argparse.Namespace) -> int:
         _cfg = globals().get("config")
         anonymize_btf_text = globals().get("anonymize_btf_text")
         anonymize_json_strings = globals().get("anonymize_json_strings")
-        anonymize_with_map = globals().get("anonymize_with_map")
+        anonymize_report_html = globals().get("anonymize_report_html")
         trace_task_alias_map = globals().get("trace_task_alias_map")
         embed = bool(getattr(args, "embed_trace", True))
         # Same map for every member, so each Task-N in the .btfw lines up.
@@ -116073,7 +116598,7 @@ def _cli_report_run(args: argparse.Namespace) -> int:
                 # build this one with real names and the workspace's own map.
                 panel._export_anonymize = False
                 try:
-                    html_for_ws = anonymize_with_map(
+                    html_for_ws = anonymize_report_html(
                         panel.build_statistics_html(full_labels=True), amap)
                 finally:
                     panel._export_anonymize = True
@@ -117224,12 +117749,12 @@ def _cli_slice_run(args: argparse.Namespace) -> int:
         return 1
     out = os.path.abspath(args.output)
     try:
-        text, _kept = filter_btf_file_to_range(load_path, int(args.lo), int(args.hi))
+        trace, err_load = _cli_load_trace(path)
+        if err_load:
+            print(err_load, file=sys.stderr)
+            return 1
+        text, _kept = filter_btf_file_to_range(load_path, int(args.lo), int(args.hi), trace)
         if not str(text).strip():
-            trace, err_load = _cli_load_trace(path)
-            if err_load:
-                print(err_load, file=sys.stderr)
-                return 1
             text, _kept = reconstruct_btf_slice(trace, int(args.lo), int(args.hi))
         write_btf_text(text, out)
     except Exception as exc:  # also damaged .gz, .bz2 and .zip files
@@ -117554,6 +118079,7 @@ def main() -> None:
     app.setWindowIcon(app_icon())
 
     win = MainWindow()
+    clean_stages(win._settings.RC_PATH, win._saved_tab_paths())
     win.show()
     _process_ui_events_safely()  # ensure the window is painted before any file open
     if sys.platform == "win32":
@@ -117564,6 +118090,7 @@ def main() -> None:
     if cli_paths:
         win._session_restore_active_idx = 0
         win._session_restore_queue = cli_paths[1:]
+        win._session_restore_path = cli_paths[0]
         QTimer.singleShot(100, lambda: win._open_file(cli_paths[0]))
     elif argv:
         QTimer.singleShot(100, win._restore_session_tabs)

@@ -181,3 +181,63 @@ fn trend_and_pair_members() {
     assert_eq!(pair_members(&m(&["a.btf", "b.btf", "d/c.btf"])), Some(m(&["a.btf", "b.btf"])));
     assert_eq!(pair_members(&m(&["a.btf", "b.btf", "c.btf"])), None);
 }
+
+/// One second: A runs, is preempted by B, and moves to the other core.
+fn one_second(unit: &str, per_ms: i64) -> BtfTrace {
+    let mut text = format!("#version 2.2.0\n#timeScale {unit}\n");
+    for (at, core, task, event) in [
+        (0, 0, "A[1]", "resume"),
+        (10, 0, "A[1]", "preempt"),
+        (10, 0, "B[2]", "resume"),
+        (20, 0, "B[2]", "preempt"),
+        (20, 0, "A[1]", "resume"),
+        (30, 0, "A[1]", "preempt"),
+        (50, 1, "A[1]", "resume"),
+        (60, 1, "A[1]", "preempt"),
+        (60, 1, "IDLE1[3]", "resume"),
+        (1000, 1, "IDLE1[3]", "preempt"),
+    ] {
+        text += &format!("{},Core_{core},0,T,{task},0,{event},\n", at * per_ms);
+    }
+    crate::parser::parse_btf_text(&text, &mut |_, _| {}).unwrap()
+}
+
+fn all_tables(a: &BtfTrace, b: &BtfTrace) -> CompareTables {
+    build_trace_compare_rows(a, b, None, None, None, None, &IndexMap::new(), None, None)
+}
+
+#[test]
+fn rates_are_per_second() {
+    for (unit, per_ms) in [("ms", 1), ("us", 1000), ("ns", 1_000_000)] {
+        let t = one_second(unit, per_ms);
+        let rows = all_tables(&t, &t).summary;
+        let cell = |label: &str| rows.iter().find(|r| r[0] == s(label)).unwrap()[1].text();
+        assert_eq!(cell("Span"), "1 s");
+        assert_eq!(cell("Context switches /s"), format!("{}.00/s", cell("Context switches")));
+        assert_eq!(cell("Migrations /s"), "1.00/s");
+        // B for 10 ms, and 20 ms until A runs on the other core.
+        assert_eq!(cell("Blocking time /s"), "30 ms/s");
+    }
+}
+
+#[test]
+fn traces_of_two_units_as_one() {
+    let (us, ms) = (one_second("us", 1000), one_second("ms", 1));
+    let want = all_tables(&us, &us);
+    for (a, b) in [(&us, &ms), (&ms, &us)] {
+        let got = all_tables(a, b);
+        assert_eq!(got.summary, want.summary);
+        assert_eq!(got.execution, want.execution);
+        assert_eq!(got.blocking, want.blocking);
+        assert_eq!(got.inter_arrival, want.inter_arrival);
+        assert_eq!(got.preemption, want.preemption);
+        assert_eq!(got.response, want.response);
+        assert_eq!(got.mutex_block, want.mutex_block);
+        assert_eq!(got.trends, want.trends);
+        assert_eq!(got.evidence, want.evidence);
+        assert_eq!(got.shape.span_a_ns, got.shape.span_b_ns);
+        let tabs = [("a".to_string(), a, None, None), ("b".to_string(), b, None, None)];
+        let spans: Vec<Cell> = current_trend_rows(&tabs).iter().map(|r| r[5].clone()).collect();
+        assert_eq!(spans, [Cell::Int(1_000_000), Cell::Int(1_000_000)]);
+    }
+}

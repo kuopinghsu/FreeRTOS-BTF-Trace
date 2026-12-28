@@ -1702,6 +1702,8 @@ export const HTML_REPORT_INTERACTIVE_SCRIPT = `
     if (csvBtn) csvBtn.addEventListener('click', function () {
       function esc(v) {
         v = String(v == null ? '' : v).replace(/\\s+/g, ' ').trim()
+        // A spreadsheet would run this text as a formula; signed numbers are fine.
+        if (/^[=+\\-@]/.test(v) && !/^[+-][\\d.,]+ ?%?$/.test(v)) v = "'" + v
         return /["\\r\\n,]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v
       }
       var lines = [headTxt.map(esc).join(',')]

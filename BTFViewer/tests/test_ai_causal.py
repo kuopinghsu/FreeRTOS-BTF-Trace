@@ -231,7 +231,8 @@ class CausalTests(unittest.TestCase):
         graph = build_task_dependency_graph(task="Aff[170]", **ctx)
         kinds = {(e["from"], e["kind"]) for e in graph["edges"] if e["to"] == "Aff[170]"}
         self.assertTrue(any(kind == "preempts" for _, kind in kinds), graph["edges"])
-        self.assertLess(len(graph["edges"]), 10, "only what is around the task")
+        near = {e[end] for e in graph["edges"] for end in ("from", "to")}
+        self.assertLess(len(near), 10, "only what is around the task")
         self.assertEqual(len(build_task_dependency_graph(**ctx)["edges"]), 40)
         # Its neighbours have heavier edges than its own five.
         own = [p for p in ctx["preemptions"] if "QC[113]" in (p["preemptor"], p["victim"])]

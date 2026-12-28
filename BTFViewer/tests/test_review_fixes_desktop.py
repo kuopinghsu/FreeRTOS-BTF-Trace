@@ -20,6 +20,7 @@ if str(BTF_ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import tests  # noqa: F401,E402 — keeps the settings of the user out
 from btf_viewer_pkg._bootstrap import install  # noqa: E402
 
 install()
@@ -202,7 +203,8 @@ class RcSettingsFixTests(unittest.TestCase):
         cfg.set("view", "theme", "dark")
         with open(self.rc_path, encoding="utf-8") as fh:
             before = fh.read()
-        with mock.patch.object(cfg._cfg, "write", side_effect=OSError("disk full")):
+        with mock.patch.object(_stats.configparser.ConfigParser, "write",
+                               side_effect=OSError("disk full")):
             cfg.set("view", "theme", "light")
         self.assertEqual(cfg.last_error(), "Unable to write settings file")
         with open(self.rc_path, encoding="utf-8") as fh:

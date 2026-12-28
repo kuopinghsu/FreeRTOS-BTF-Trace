@@ -157,7 +157,7 @@ export function buildSyncObjectData(stiEvents, coreSegs, taskRepr, timeMax, core
     .filter(ev => SYNC_OBJECT_TARGETS.has(ev.target))
     .map(ev => ({ ev, parsed: parseSyncObjectNote(ev.note) }))
     .filter(x => x.parsed)
-    .sort((a, b) => a.ev.time - b.ev.time || a.parsed.action.localeCompare(b.parsed.action))
+    .sort((a, b) => a.ev.time - b.ev.time) // one tick: as in the file
 
   if (!events.length) {
     return {

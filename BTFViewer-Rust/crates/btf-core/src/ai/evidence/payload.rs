@@ -654,6 +654,9 @@ pub(crate) fn merge_evidence_panel_payload(prev: &Value, new: &Value) -> Value {
     let mut out = new.clone();
     if !evidence_items_have_times(out.get("evidence")) && evidence_items_have_times(prev.get("evidence")) {
         set(&mut out, "evidence", Value::Array(py_list(prev.get("evidence"))));
+        if t(prev, "trace_time_unit") {
+            set(&mut out, "trace_time_unit", raw(prev, "trace_time_unit"));
+        }
     }
     if strip(&s(&out, "evidence_chain")).is_empty() && !strip(&s(prev, "evidence_chain")).is_empty() {
         set(&mut out, "evidence_chain", raw(prev, "evidence_chain"));

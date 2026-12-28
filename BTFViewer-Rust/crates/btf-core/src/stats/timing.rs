@@ -1674,7 +1674,7 @@ pub fn classify_offcpu_gaps(
             let cslist = t.core_segs.get(core).unwrap_or(&empty_segs);
             let cstarts = core_starts.get(core).unwrap_or(&empty_starts);
             let (mut non_idle, mut idle) = (0i64, 0i64);
-            let mut j = py_bisect_right(cstarts, g1 - 1).saturating_sub(1);
+            let mut j = py_bisect_right(cstarts, g0).saturating_sub(1);
             while j < cslist.len() {
                 let cs = &cslist[j];
                 j += 1;
@@ -1879,5 +1879,29 @@ mod tests {
         assert_eq!(st.stddev, 1); // sqrt(2) -> 1
         assert_eq!(st.trim_avg, 3);
         assert!(SampleStats::from_samples(&[]).is_none());
+    }
+
+    /// One core: (task, start, end).
+    fn one_core(runs: &[(&str, i64, i64)]) -> BtfTrace {
+        let mut text = String::from("#timeScale us\n");
+        for (task, start, end) in runs {
+            text += &format!("{start},Core_0,0,T,{task},0,resume,\n{end},Core_0,0,T,{task},0,preempt,\n");
+        }
+        crate::parser::parse_btf_text(&text, &mut |_, _| {}).unwrap()
+    }
+
+    #[test]
+    fn every_task_of_a_gap_preempts() {
+        use crate::stats::syncs::collect_preemption_events;
+        let v = task_merge_key("V[1]");
+        let t = one_core(&[("V[1]", 0, 100), ("A[2]", 100, 200), ("B[3]", 200, 300), ("IDLE0[4]", 300, 1400), ("V[1]", 1400, 1500)]);
+        let events: Vec<_> =
+            collect_preemption_events(&t, None, None).into_iter().map(|e| (e.preemptor, e.time_ns, e.duration_ns)).collect();
+        assert_eq!(events, [("A[2]".to_string(), 100, 100), ("B[3]".to_string(), 200, 100)]);
+        assert!(matches!(classify_offcpu_gaps(&t, None, None)[&v][..], [(1300, GapKind::Preempted, 1400)]));
+
+        let t = one_core(&[("A[2]", 0, 100), ("V[1]", 100, 200), ("IDLE0[4]", 200, 900), ("V[1]", 900, 1000)]);
+        assert!(collect_preemption_events(&t, None, None).is_empty());
+        assert!(matches!(classify_offcpu_gaps(&t, None, None)[&v][..], [(700, GapKind::PeriodWait, 900)]));
     }
 }

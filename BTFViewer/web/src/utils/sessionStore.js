@@ -3,6 +3,7 @@
 import { tagPreferences } from './tagAnalysis.js'
 import { dumpInvestigation, loadInvestigation } from './investigationNotebook.js'
 import { sanitizeMark } from './marks.js'
+import { mergeChanged } from './storedMerge.js'
 
 export function sanitizeTagRepresentations(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
@@ -11,23 +12,83 @@ export function sanitizeTagRepresentations(value) {
 }
 
 const SESSION_KEY = 'btf-viewer-session-v2'
+/** Traces that keep their saved marks and view; the least recently used go. */
+const MAX_TAB_STATES = 64
 
 export function loadSession() {
   try {
     const raw = localStorage.getItem(SESSION_KEY)
       || localStorage.getItem('btf-viewer-session-v1')
-    return raw ? JSON.parse(raw) : null
+    const session = raw ? JSON.parse(raw) : null
+    if (session) {
+      session.tabStateByTraceName = mergeLegacyTabFilters(
+        session.tabStateByTraceName, session.tabFiltersByTraceName)
+      delete session.tabFiltersByTraceName
+    }
+    return session
   } catch {
     return null
   }
 }
 
-export function saveSession(session) {
+function writeSession(session) {
   try {
     localStorage.setItem(SESSION_KEY, JSON.stringify(session))
   } catch {
     /* quota / private mode */
   }
+}
+
+/**
+ * Save what this window changed since *last*, the session it loaded or saved
+ * before: other windows save into the same one. Returns the saved session.
+ */
+export function saveSession(session, last = null) {
+  const stored = loadSession() || {}
+  const out = { ...stored, ...session }
+  delete out.openTabNames           // of earlier versions, now openTabs
+  delete out.activeTabName
+  for (const part of ['timelineOptions', 'layout']) {
+    if (session[part]) out[part] = mergeChanged(stored[part], last?.[part], session[part])
+  }
+  for (const part of ['aiCase', 'findingsTriage']) {
+    if (last && JSON.stringify(last[part] ?? null) === JSON.stringify(session[part] ?? null)) {
+      out[part] = stored[part] ?? null
+    }
+  }
+  const states = { ...stored.tabStateByTraceName }
+  for (const [key, state] of Object.entries(session.tabStateByTraceName || {})) {
+    const merged = mergeChanged(states[key], last?.tabStateByTraceName?.[key], state)
+    delete states[key]
+    states[key] = merged            // the last one is the most recently used
+  }
+  const keys = Object.keys(states)
+  for (const key of keys.slice(0, Math.max(0, keys.length - MAX_TAB_STATES))) delete states[key]
+  out.tabStateByTraceName = states
+  writeSession(out)
+  return out
+}
+
+/**
+ * The saved state of a trace, or null. A state that an earlier version saved
+ * by the file name alone goes to the first trace of that name.
+ */
+export function takeTabState(key, name) {
+  const session = loadSession()
+  const states = session?.tabStateByTraceName
+  if (!states) return null
+  if (!states[key] && states[name] && key !== name) {
+    states[key] = states[name]
+    delete states[name]
+    writeSession(session)
+  }
+  return states[key] ?? null
+}
+
+/** The open traces of a saved session: `[{ key, name }]`. */
+export function sessionTabs(session) {
+  const tabs = session?.openTabs ?? session?.openTabNames?.map?.(name => ({ key: name, name }))
+  return Array.isArray(tabs) ? tabs.filter(t => t?.key && t.name) : []
 }
 
 /** Per-tab legend filter fields. Heatmap spotlight is never persisted. */
@@ -40,15 +101,6 @@ export function snapshotTabFilters(tab) {
     heatmapFilterLabel: null,
     coreFilterKeys: Array.isArray(tab.coreFilterKeys) ? tab.coreFilterKeys : null,
   }
-}
-
-export function buildTabFiltersByTraceName(tabs) {
-  const out = {}
-  for (const tab of tabs || []) {
-    if (!tab?.name) continue
-    out[tab.name] = snapshotTabFilters(tab)
-  }
-  return out
 }
 
 export function applyTabFilters(tab, filters) {
@@ -157,9 +209,9 @@ function sanitizeInvestigation(inv) {
 export function buildTabStateByTraceName(tabs) {
   const out = {}
   for (const tab of tabs || []) {
-    if (!tab?.name || !tab.trace) continue
+    if (!tab?.key || !tab.trace) continue
     const snap = snapshotTabState(tab)
-    if (snap) out[tab.name] = snap
+    if (snap) out[tab.key] = snap
   }
   return out
 }
@@ -190,7 +242,7 @@ export function applyTabState(tab, state) {
 }
 
 /** Merge legacy tabFiltersByTraceName into tabStateByTraceName on load. */
-export function mergeLegacyTabFilters(tabStateByTraceName, tabFiltersByTraceName) {
+function mergeLegacyTabFilters(tabStateByTraceName, tabFiltersByTraceName) {
   const out = { ...(tabStateByTraceName || {}) }
   if (!tabFiltersByTraceName) return out
   for (const [name, filters] of Object.entries(tabFiltersByTraceName)) {
@@ -217,10 +269,10 @@ export function buildSessionSnapshot({ timelineOptions, layout, tabs, activeTabI
       darkMode: timelineOptions.darkMode,
     },
     layout: layout ? { ...layout } : null,
-    openTabNames: loaded.map(t => t.name),
-    activeTabName: activeTab?.name ?? null,
+    openTabs: loaded.map(t => ({ key: t.key, name: t.name })),
+    activeTabKey: activeTab?.key ?? null,
+    // By trace key (utils/traceKey.js), not only by name.
     tabStateByTraceName,
-    tabFiltersByTraceName: buildTabFiltersByTraceName(loaded),
     aiCase: aiCase || null,
     findingsTriage: findingsTriage || null,
   }

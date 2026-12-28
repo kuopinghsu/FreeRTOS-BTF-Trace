@@ -348,9 +348,10 @@ fn cancelled(cancel: Option<&CancelFlag>) -> bool {
 }
 
 /// `ai_request_headers`: JSON plus `Authorization: Bearer` when a key is set.
+/// Only the given key: one found here could be that of another provider.
 fn with_auth<B>(mut req: ureq::RequestBuilder<B>, key: &str) -> ureq::RequestBuilder<B> {
     req = req.header("Content-Type", "application/json");
-    let k = resolve_api_key(key, "", "");
+    let k = settings::normalize_api_key(key);
     if !k.is_empty() {
         req = req.header("Authorization", format!("Bearer {k}"));
     }
@@ -906,6 +907,17 @@ pub fn test_connection(
 #[cfg(test)]
 mod name_tests {
     use super::*;
+
+    /// (Tells something when `OPENAI_API_KEY` is set.)
+    #[test]
+    fn no_key_of_another_provider_is_sent() {
+        let auth = |key: &str| {
+            let req = with_auth(agent(1.0, true).get("https://generativelanguage.googleapis.com/v1beta/openai/models"), key);
+            req.headers_ref().unwrap().get("Authorization").map(|v| v.to_str().unwrap().to_string())
+        };
+        assert_eq!(auth(""), None);
+        assert_eq!(auth(" Bearer abc ").as_deref(), Some("Bearer abc"));
+    }
 
     #[test]
     fn model_names_in_any_script() {

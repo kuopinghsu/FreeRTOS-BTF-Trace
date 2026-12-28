@@ -101,6 +101,11 @@ pub fn sanitize(s: &str) -> String {
     }
 }
 
+/// The text `sanitize` got.
+pub fn restore(s: &str) -> &str {
+    s.strip_prefix('\'').filter(|t| t.starts_with(FORMULA_LEAD)).unwrap_or(s)
+}
+
 #[derive(Default)]
 pub struct Csv {
     pub out: String,

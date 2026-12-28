@@ -215,7 +215,7 @@ impl BtfApp {
         self.refresh_plot();
         // A package's trace sits in a temporary folder that has another name
         // the next time.
-        if !crate::export_host::is_staged(&path) {
+        if !crate::staged_traces::is_staged(&path) {
             self.rc.set("tag_representations", &crate::settings::trace_key(&path), json);
             self.rc.flush();
         }

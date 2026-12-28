@@ -580,7 +580,7 @@ Open **Settings** from the toolbar or press `Ctrl+,`.
 | **Layout** | Label width, row height, zoom density, cursor limit, time precision, and chart sizes |
 | **AI** | Enablement, context level, privacy, provider, model, authentication, and reply language |
 
-Desktop stores settings in `btf_viewer.rc` next to the viewer. Web stores them in browser `localStorage`. Changes are previewed immediately; select **OK** to save or **Cancel** to restore the previous values. On the desktop, the search field above the list of pages finds an option on any of them.
+Desktop stores settings in `btf_viewer.rc` next to the viewer, or in the file named by the environment variable `BTF_VIEWER_RC`. A file that cannot be read is kept as `btf_viewer.rc.bad`, and the viewer says so. Web stores them in browser `localStorage`. Changes are previewed immediately; select **OK** to save or **Cancel** to restore the previous values. On the desktop, the search field above the list of pages finds an option on any of them.
 
 <a id="keyboard-and-mouse" name="keyboard-and-mouse">&#x200B;</a>
 
@@ -665,7 +665,7 @@ Each tag channel has a format chip in its timeline label, statistics row, and va
 - **Fit range:** all formats fit their minimum and maximum values by default. A constant value gets 5% padding (±0.5 for zero). **Include zero** expands the range to include zero.
 - **Apply these settings to all tag channels** copies the current channel's format, scale, and zero-baseline choice. **Reset to default** restores UInt32, Linear, and Fit range for the current channel.
 
-Settings are saved per trace in desktop `btf_viewer.rc` (trace path) and web local storage (trace name), and restored when reopening the trace. Older `log₂ uint32` settings migrate to UInt32 with Log₂ scale. Exported HTML reports preserve the selected interpretation and chart settings and include labeled value/time axes.
+Settings are saved per trace in desktop `btf_viewer.rc` (trace path) and web local storage (trace name and content), and restored when reopening the trace. Older `log₂ uint32` settings migrate to UInt32 with Log₂ scale. Exported HTML reports preserve the selected interpretation and chart settings and include labeled value/time axes.
 
 
 #### Tag name aliases

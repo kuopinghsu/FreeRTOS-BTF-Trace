@@ -7,20 +7,49 @@ and desktop agree on the numbering — then applied to every artifact the export
 writes:
 
 * the embedded / sliced raw BTF text (``anonymize_btf_text``);
+* the bundled HTML report (``anonymize_report_html``);
 * Perfetto ``thread_name`` / slice ``name`` fields, the bundled Trace Health,
   Investigation Findings and notebook JSON (``anonymize_json_strings``).
+
+A task may have the name of a word that these formats use themselves (``mutex``,
+``resume``, ``display``): only the places that can hold a task name are changed.
 
 Only whole-token task-name occurrences are replaced (``ControlTask`` does not
 match inside ``ControlTaskHelper``), so the alias is reversible by eye.
 """
 from __future__ import annotations
 
+import html
 import re
-from typing import Any, Dict, Iterable
+from typing import Any, Callable, Dict, Iterable
 
+from .config import _is_tag_sti_channel
 from .parser import _is_idle_task_name, _parse_task_name, _unscheduled_task_reprs
 
 ANON_PREFIX = "Task-"
+
+# Words of the BTF format, which a task of the same name does not change.
+_FIXED_META = frozenset({
+    "version", "creator", "creationdate", "timescale", "sliced", "tickrate", "tick_rate",
+    "tickratehz", "tick_rate_hz", "configtick_rate_hz",
+})
+_FIXED_CHANNELS = frozenset({
+    "mutex", "sem", "queue", "task", "tick", "interval_start", "interval_stop",
+    "interrupt_latency",
+})
+_NOTE_VERB_RE = re.compile(
+    r"\s*(?:create|task_create|take|give|delete|send|recv|suspend|resume|set_priority|"
+    r"priority_inherit|priority_disinherit|affinity_set)(?![\w.\-])", re.IGNORECASE)
+_NOTE_NUMBER_RE = re.compile(
+    r"((?<![\w.\-])(?:pri|tid|irq|ticks|hz):(?:0[xX][0-9a-fA-F]+|\d+))", re.IGNORECASE)
+# Perfetto fields that hold a code, not a name.
+_FIXED_JSON_KEYS = frozenset({"ph", "cat"})
+# What a report page shows is the text between its tags, and these attributes.
+_HTML_MARKUP_RE = re.compile(
+    r"<!--.*?-->|<(script|style)\b.*?</\1\s*>|<[^>]*>", re.IGNORECASE | re.DOTALL)
+_HTML_SHOWN_ATTR_RE = re.compile(r"""(\s(?:title|aria-label|alt)=)("[^"]*"|'[^']*')""",
+                                 re.IGNORECASE)
+_HTML_ENTITY = r"&(?:#\d+|#[xX][0-9a-fA-F]+|\w+);"
 
 
 def build_task_alias_map(names: Iterable[str],
@@ -60,14 +89,15 @@ def trace_task_alias_map(trace: Any) -> Dict[str, str]:
         _bare_names(_unscheduled_task_reprs(trace)))
 
 
-def _alias_regex(names: Iterable[str]):
+def _alias_regex(names: Iterable[str], first: str = ""):
     # Longest first so a longer name wins over a prefix of it.
     ordered = sorted((re.escape(str(n)) for n in names if str(n)), key=len,
                      reverse=True)
     if not ordered:
         return None
     # No word char / hyphen / dot on either side → whole-identifier match only.
-    return re.compile(r"(?<![\w.\-])(?:" + "|".join(ordered) + r")(?![\w.\-])")
+    rx = r"(?<![\w.\-])(?:" + "|".join(ordered) + r")(?![\w.\-])"
+    return re.compile(f"{rx}|{first}" if first else rx)
 
 
 def anonymize_with_map(text: str, alias_map: Dict[str, str]) -> str:
@@ -80,8 +110,92 @@ def anonymize_with_map(text: str, alias_map: Dict[str, str]) -> str:
     return rx.sub(lambda m: alias_map.get(m.group(0), m.group(0)), str(text))
 
 
-# Raw BTF text and Perfetto/JSON strings use the same whole-token substitution.
-anonymize_btf_text = anonymize_with_map
+def _alias_swapper(alias_map: Dict[str, str]) -> Callable[[str], str]:
+    """``anonymize_with_map`` for many short texts, most of them repeated."""
+    rx = _alias_regex(alias_map.keys())
+    seen: Dict[str, str] = {}
+
+    def swap(text: str) -> str:
+        out = seen.get(text)
+        if out is None:
+            out = rx.sub(lambda m: alias_map[m.group(0)], text) if rx else text
+            if len(seen) < 100_000:
+                seen[text] = out
+        return out
+    return swap
+
+
+def anonymize_btf_text(text: str, alias_map: Dict[str, str]) -> str:
+    """Rename the tasks of a BTF text: in the source and target columns of task
+    events, in notes, and in free header lines."""
+    if not text or not alias_map:
+        return text if text is not None else ""
+    swap = _alias_swapper(alias_map)
+    notes: Dict[str, str] = {}
+
+    def swap_note(note: str) -> str:
+        out = notes.get(note)
+        if out is None:
+            verb = _NOTE_VERB_RE.match(note)
+            head = verb.group(0) if verb else ""
+            parts = _NOTE_NUMBER_RE.split(note[len(head):])
+            parts[::2] = [swap(p) for p in parts[::2]]
+            out = head + "".join(parts)
+            if len(notes) < 100_000:
+                notes[note] = out
+        return out
+
+    out = []
+    for line in str(text).split("\n"):
+        if line.lstrip()[:1] == "#":
+            key = line.lstrip()[1:].split(None, 1)
+            if key and key[0].lower() not in _FIXED_META:
+                line = swap(line)
+        else:
+            cells = line.split(",", 7)
+            kind = cells[3].strip() if len(cells) > 4 else ""
+            if len(cells) < 7:
+                # No event, so no field of it can be damaged.
+                if kind != "C":
+                    line = swap(line)
+            elif kind != "C":
+                target = cells[4].strip().lower()
+                if kind != "STI":
+                    cells[1] = swap(cells[1])
+                    cells[4] = swap(cells[4])
+                elif target not in _FIXED_CHANNELS and not _is_tag_sti_channel(target):
+                    cells[4] = swap(cells[4])
+                if len(cells) > 7:
+                    cells[7] = swap_note(cells[7])
+                line = ",".join(cells)
+        out.append(line)
+    return "\n".join(out)
+
+
+def anonymize_report_html(page: str, alias_map: Dict[str, str]) -> str:
+    """Rename the tasks in the visible text of an HTML report; its tags, styles
+    and scripts stay as they are."""
+    if not page or not alias_map:
+        return page if page is not None else ""
+    escaped = {html.escape(name): alias for name, alias in alias_map.items()}
+    rx = _alias_regex(escaped, first=_HTML_ENTITY)
+
+    def swap(text: str) -> str:
+        return rx.sub(lambda m: escaped.get(m.group(0), m.group(0)), text)
+
+    def swap_attr(m) -> str:
+        return m.group(1) + swap(m.group(2))
+
+    out = []
+    pos = 0
+    for m in _HTML_MARKUP_RE.finditer(page):
+        out.append(swap(page[pos:m.start()]))
+        tag = m.group(0)
+        shown = "=" in tag and not m.group(1) and not tag.startswith("<!--")
+        out.append(_HTML_SHOWN_ATTR_RE.sub(swap_attr, tag) if shown else tag)
+        pos = m.end()
+    out.append(swap(page[pos:]))
+    return "".join(out)
 
 
 def anonymize_json_strings(obj: Any, alias_map: Dict[str, str]) -> Any:
@@ -93,5 +207,6 @@ def anonymize_json_strings(obj: Any, alias_map: Dict[str, str]) -> Any:
     if isinstance(obj, tuple):
         return tuple(anonymize_json_strings(v, alias_map) for v in obj)
     if isinstance(obj, dict):
-        return {k: anonymize_json_strings(v, alias_map) for k, v in obj.items()}
+        return {k: v if k in _FIXED_JSON_KEYS else anonymize_json_strings(v, alias_map)
+                for k, v in obj.items()}
     return obj

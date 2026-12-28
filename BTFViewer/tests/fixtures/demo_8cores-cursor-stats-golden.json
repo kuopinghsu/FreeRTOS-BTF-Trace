@@ -18,7 +18,7 @@
       "episodeCount": 2,
       "totalBoostNs": 193072,
       "invertWorstNs": 57921,
-      "invertTotalNs": 115762,
+      "invertTotalNs": 105754,
       "pattern": "Mutex inherit + L/M/H"
     },
     {

@@ -71,13 +71,13 @@ pub(super) fn report(a: &Args, host: &dyn Host, io: &mut Io) -> Run {
             // The report above numbers its aliases on `Name[id]`.
             input.anonymize = false;
             input.full_labels = true;
-            html = Some(names.text(&statistics_html(&input)));
+            html = Some(names.html(&statistics_html(&input)));
         }
         let unreadable = |e: String| format!("error: cannot read trace for workspace: {e}");
         let embed = a.flag("embed_trace");
         let hidden = embed && !names.is_empty();
         let trace = if hidden {
-            names.text(&crate::io::read_trace_text(&path).map_err(unreadable)?).into_bytes()
+            names.btf(&crate::io::read_trace_text(&path).map_err(unreadable)?).into_bytes()
         } else {
             std::fs::read(&path).map_err(|e| unreadable(os_error(&e, &path)))?
         };

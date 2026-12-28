@@ -8,7 +8,8 @@
 
 use crate::app::BtfApp;
 use crate::doc::{Doc, Mark};
-use crate::export_host::{as_int, is_staged, py_true};
+use crate::export_host::{as_int, py_true};
+use crate::staged_traces::is_staged;
 use crate::measure::Measurement;
 use crate::settings::{trace_key, Rc};
 use btf_core::ai::pyjson::{dumps, Opts};
@@ -128,6 +129,9 @@ fn store(rc: &mut Rc, section: &str, d: &Doc, json: Option<String>, keep: usize)
 /// Gives a trace that was just opened its marks and its view back.
 pub(crate) fn recall(d: &mut Doc, rc: &mut Rc, max_cursors: usize) {
     let key = trace_key(&d.path);
+    // Another window may have saved some since.
+    rc.refresh(MARKS, &key);
+    rc.refresh(VIEW, &key);
     let marks = read_marks(&rc.get(MARKS, &key), d.trace.time_max);
     d.marks_saved = marks.clone();
     (d.bookmarks, d.annotations, d.measurements, d.next_mark_id) = marks;

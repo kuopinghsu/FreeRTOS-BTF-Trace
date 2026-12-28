@@ -67,6 +67,7 @@ impl Out<'_> {
         self.key(k);
         match self.alias {
             None => write_str(&mut self.s, v, false),
+            Some(_) if super::anonymize::FIXED_JSON_KEYS.contains(&k) => write_str(&mut self.s, v, true),
             Some(m) => {
                 if !self.cache.contains_key(v) {
                     self.cache.insert(v.to_string(), m.text(v));
@@ -227,7 +228,7 @@ fn write_events(t: &BtfTrace, w: Window, o: &mut Out) {
             Some(&|o| {
                 o.str("from_core", &m.from_core);
                 o.str("to_core", &m.to_core);
-                o.int("gap_ns", m.gap_ns);
+                o.int("gap_ns", to_ns(m.gap_ns as f64, &t.time_scale).round() as i64);
             }),
         );
     }

@@ -6,10 +6,21 @@ function _emptyViewport() {
   return { timeStart: 0, timeEnd: 1, scrollY: 0, scrollX: 0, canvasW: 1, canvasH: 1 }
 }
 
-export function createTraceTab(name) {
+/** *name*, or `trace (2).btf` … when a tab has it already. */
+function freeTabName(name, tabs) {
+  const taken = new Set(tabs.map(t => t.name))
+  const [, base, ext] = /^(.*?)((?:\.btf)?(?:\.gz|\.zip)?)$/i.exec(name)
+  let out = name
+  for (let n = 2; taken.has(out); n++) out = `${base} (${n})${ext}`
+  return out
+}
+
+export function createTraceTab(name, key = name) {
   return {
     id: _nextTabId++,
     name: name || 'trace.btf',
+    /** Tells traces with the same file name apart (utils/traceKey.js). */
+    key,
     trace: null,
     cursors: [null, null, null, null],
     marks: [],
@@ -83,17 +94,16 @@ export function useTraceTabs() {
     },
   })
 
-  function findTabByName(name) {
-    return tabs.value.find(t => t.name === name) ?? null
-  }
-
-  function openTab(name) {
-    const existing = findTabByName(name)
+  /** The tab of a trace. Another trace with the same file name gets its own. */
+  function openTab(name, key = name) {
+    // (A tab that an earlier version saved has only its name as the key.)
+    const existing = tabs.value.find(t => t.key === key || t.key === name)
     if (existing) {
+      existing.key = key
       activeTabId.value = existing.id
       return existing
     }
-    const tab = createTraceTab(name)
+    const tab = createTraceTab(freeTabName(name, tabs.value), key)
     tabs.value.push(tab)
     activeTabId.value = tab.id
     return tab
@@ -122,6 +132,7 @@ export function useTraceTabs() {
 
   function resetTabForLoad(tab) {
     tab.trace = null
+    tab.sourceText = null
     tab.cursors = [null, null, null, null]
     tab.marks = []
     tab.markNextId = 1

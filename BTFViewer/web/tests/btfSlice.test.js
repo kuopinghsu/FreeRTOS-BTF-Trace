@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
+import { parseBtf } from '../src/parser/btfParser.js'
 import { filterBtfTextToRange, reconstructBtfSlice } from '../src/utils/btfSlice.js'
 
 const SRC = [
@@ -30,6 +31,30 @@ describe('btfSlice', () => {
     const { kept, text } = filterBtfTextToRange(SRC, 250, 200)
     assert.equal(kept, 2)
     assert.match(text, /#sliced 200-250/)
+  })
+
+  it('keeps the tasks that run at the edges', async () => {
+    const src = [
+      '#timeScale us',
+      '0,Core_0,0,T,A[1],0,preempt,create pri:3',
+      '0,Core_0,0,T,B[2],0,preempt,create pri:4',
+      '10,Core_0,0,T,A[1],0,resume,',
+      '1000,A[1],0,T,B[2],0,resume,',
+      '1100,B[2],0,T,A[1],0,resume,',
+      '2000,Core_0,0,T,A[1],0,preempt,',
+    ].join('\n')
+    const part = (t, lo, hi) => t.segments
+      .map((s) => [s.core, s.task, Math.max(s.start, lo), Math.min(s.end, hi)])
+      .filter(([, , start, end]) => start < end)
+      .sort((x, y) => x[2] - y[2])
+    const whole = await parseBtf(src)
+    for (const [lo, hi] of [[500, 1500], [1000, 1100], [200, 300], [1050, 2000], [10, 1050]]) {
+      const { text } = filterBtfTextToRange(src, lo, hi, whole)
+      const t = await parseBtf(text)
+      assert.deepEqual(part(t, lo, hi), part(whole, lo, hi), text)
+      assert.deepEqual([t.timeMin, t.timeMax], [lo, hi], text)
+      assert.deepEqual(t.taskBasePriority, whole.taskBasePriority)
+    }
   })
 
   it('reconstructs a slice from segments and STI', () => {

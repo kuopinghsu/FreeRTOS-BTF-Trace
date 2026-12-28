@@ -1043,7 +1043,7 @@ fn a_running_demo_takes_esc_and_space() {
     let mut t = T::with_demo(1, 0.2);
     t.start_demo(DEMO_PACKAGE);
     let trace = t.app.doc().unwrap().path.clone();
-    assert!(crate::export_host::is_staged(&trace), "{trace}");
+    assert!(crate::staged_traces::is_staged(&trace), "{trace}");
     let steps = |t: &T| t.app.demo.status().unwrap();
     t.until("the first step", |t| steps(t).contains("1/24"));
     t.until("the buttons", |t| t.app.demo.armed());
@@ -3292,6 +3292,29 @@ impl T {
 }
 
 #[test]
+fn the_copy_of_a_packages_trace_goes_with_its_tab() {
+    use btf_core::export::workspace;
+    let mut t = T::fresh();
+    let file = TempFile::new("case.btfw");
+    let trace = b"#version 2.2.0\n#timeScale us\n1,Core_0,0,T,A[1],0,resume,\n9,Core_0,0,T,A[1],0,preempt,\n";
+    let w = workspace::WorkspaceInput { trace_bytes: Some(trace), trace_name: "t.btf".into(), ..Default::default() };
+    workspace::save(&file.0, &w).unwrap();
+    let package = file.0.to_string_lossy().into_owned();
+    let mut folders = vec![];
+    for _ in 0..2 {
+        t.app.open_file(package.clone());
+        t.until("the package", |t| t.app.doc().is_some());
+        let copy = std::path::PathBuf::from(&t.app.doc().unwrap().path);
+        assert!(copy.is_file());
+        folders.push(copy.parent().unwrap().to_path_buf());
+        let recent: Vec<Recent> = serde_json::from_str(&t.app.rc.get("files", "recent_json")).unwrap();
+        assert_eq!(recent.iter().map(|r| &r.path).collect::<Vec<_>>(), [&package]);
+        t.app.close_tab(0);
+    }
+    assert!(folders.iter().all(|f| !f.exists()), "{folders:?}");
+}
+
+#[test]
 fn marks_are_exported_and_imported() {
     let mut t = T::new(1);
     let file = TempFile::new("marks.csv");
@@ -3335,7 +3358,8 @@ fn marks_are_exported_and_imported() {
     assert_eq!(t.status(), format!("Imported 4 mark(s) from {name}"));
     let (got, d) = (of(&t), t.app.doc().unwrap());
     assert_eq!(got.iter().map(|m| (m.0, m.1)).collect::<Vec<_>>(), before.iter().map(|m| (m.0, m.1)).collect::<Vec<_>>());
-    assert_eq!((got[0].2.as_str(), got[2].2.as_str()), ("start, \"quoted\"", "'=SUM(A1)"), "Excel must not run it");
+    assert!(text.contains("\"'=SUM(A1)\""), "Excel must not run it: {text}");
+    assert_eq!((got[0].2.as_str(), got[2].2.as_str()), ("start, \"quoted\"", "=SUM(A1)"));
     assert_eq!(d.measurements, [Measurement { id: d.measurements[0].id, ..span }]);
     let ids: std::collections::HashSet<_> = d.bookmarks.iter().chain(&d.annotations).map(|m| m.id).chain([d.measurements[0].id]).collect();
     assert_eq!(ids.len(), 5);

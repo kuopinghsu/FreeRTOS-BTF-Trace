@@ -1851,6 +1851,8 @@ def merge_evidence_panel_payload(
         prev.get("evidence")
     ):
         out["evidence"] = list(prev.get("evidence") or [])
+        if prev.get("trace_time_unit"):
+            out["trace_time_unit"] = prev["trace_time_unit"]
     if not str(out.get("evidence_chain") or "").strip() and str(
         prev.get("evidence_chain") or ""
     ).strip():
@@ -3033,34 +3035,38 @@ def conclusion_status_from_payload(data: Optional[Dict[str, Any]] = None) -> str
     return "insufficient"
 
 
-def _format_evidence_duration(start: Any, stop: Any) -> str:
-    try:
-        lo = float(start)
-        hi = float(stop)
-    except (TypeError, ValueError):
-        return ""
-    if not (hi > lo):
-        return ""
-    delta = hi - lo
-    # Prefer µs for sub-second spans; otherwise seconds.
-    if delta < 1.0:
-        return f"{delta * 1_000_000:.0f} µs"
-    if delta < 1000.0:
-        return f"{delta:.6g} s"
-    return f"{delta:.0f}"
+def format_evidence_duration(delta: Any, time_unit: str = "") -> str:
+    """A time span in the trace's own *time_unit*, ``""`` when there is none.
 
-
-def _format_evidence_duration_delta(delta: Any) -> str:
+    Evidence saved by earlier versions does not name its unit: the bare number.
+    """
+    from .timeline_util import _format_time_trim
     try:
         d = float(delta)
     except (TypeError, ValueError):
         return ""
-    if not (d > 0):
+    if not 0 < d < float("inf"):
         return ""
-    return _format_evidence_duration(0, d)
+    if time_unit:
+        return _format_time_trim(d, time_unit)
+    return f"{d:.0f}" if d >= 1000 else f"{d:.6g}"
 
 
-def _evidence_row_fields(ev: dict) -> Tuple[str, str, str, str, str]:
+def evidence_duration(ev: dict, label: str, time_unit: str = "") -> str:
+    """Duration column of an evidence row, or ``""``."""
+    try:
+        dur = format_evidence_duration(float(ev.get("stop")) - float(ev.get("start")), time_unit)
+    except (TypeError, ValueError):
+        dur = ""
+    dur = dur or format_evidence_duration(ev.get("duration", ev.get("gap")), time_unit)
+    if not dur:
+        m = _DUR_IN_LABEL_RE.search(label)
+        if m:
+            dur = format_evidence_duration(m.group(1), time_unit)
+    return dur
+
+
+def _evidence_row_fields(ev: dict, time_unit: str = "") -> Tuple[str, str, str, str, str]:
     label = str(ev.get("label") or "").strip() or "item"
     task = str(ev.get("task") or "").strip()
     core = str(ev.get("core") or "").strip()
@@ -3073,13 +3079,7 @@ def _evidence_row_fields(ev: dict) -> Tuple[str, str, str, str, str]:
         if m:
             core = f"Core {m.group(1) or m.group(2)}"
     start, stop, t = ev.get("start"), ev.get("stop"), ev.get("time")
-    dur = _format_evidence_duration(start, stop)
-    if not dur:
-        dur = _format_evidence_duration_delta(ev.get("duration", ev.get("gap")))
-    if not dur:
-        m = _DUR_IN_LABEL_RE.search(label)
-        if m:
-            dur = _format_evidence_duration_delta(m.group(1))
+    dur = evidence_duration(ev, label, time_unit)
     try:
         s_lo = float(start) if start is not None else None
         s_hi = float(stop) if stop is not None else None
@@ -3184,7 +3184,7 @@ class _DirectEvidenceTable(NamedTuple):
 
 
 def _format_direct_evidence_table(
-    evidence: Sequence[Any], labels: Dict[str, str],
+    evidence: Sequence[Any], labels: Dict[str, str], time_unit: str = "",
 ) -> _DirectEvidenceTable:
     """Format direct evidence as a markdown table.
 
@@ -3196,7 +3196,7 @@ def _format_direct_evidence_table(
         return _DirectEvidenceTable([], False, 0)
     fields: List[Tuple[str, str, str, str, str]] = []
     for ev in rows[:20]:
-        time_cell, label, task, core, dur = _evidence_row_fields(ev)
+        time_cell, label, task, core, dur = _evidence_row_fields(ev, time_unit)
         origin = str(
             ev.get("origin") or ev.get("source") or ev.get("result_kind") or ""
         ).strip().lower()
@@ -3571,7 +3571,8 @@ def format_evidence_panel_markdown(
 
     evidence = data.get("evidence") or []
     graph_src = str(data.get("graph_mermaid") or "").strip()
-    table_info = _format_direct_evidence_table(evidence, labels)
+    table_info = _format_direct_evidence_table(
+        evidence, labels, str(data.get("trace_time_unit") or ""))
     if table_info.lines:
         if table_info.timeline_only:
             title = (

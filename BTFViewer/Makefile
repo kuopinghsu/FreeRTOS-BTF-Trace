@@ -150,6 +150,7 @@ bundle:
 	QT_QPA_PLATFORM=offscreen $(PYTHON) $(OUT) info $(TRACE)
 
 test:
+	BTF_VIEWER_RC="$$(mktemp -d)/btf_viewer.rc" \
 	QT_QPA_PLATFORM=offscreen \
 	QT_LOGGING_RULES='qt.qpa.fonts.warning=false;qt.qpa.offscreen.warning=false' \
 	$(PYTHON) -m unittest discover -s tests -v

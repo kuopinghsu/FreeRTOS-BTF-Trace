@@ -11,6 +11,7 @@ BTF_ROOT = Path(__file__).resolve().parents[1]
 if str(BTF_ROOT) not in sys.path:
     sys.path.insert(0, str(BTF_ROOT))
 
+import tests  # noqa: F401,E402 — keeps the settings of the user out
 from btf_viewer_pkg.empty_state import EMPTY_STATES  # noqa: E402
 from btf_viewer_pkg.ui_theme import (  # noqa: E402
     BUTTON_ROLES,

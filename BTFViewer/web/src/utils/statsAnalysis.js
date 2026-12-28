@@ -456,8 +456,7 @@ export function collectPreemptionEvents(trace, lo, hi) {
       const coreSegList = coreSegs.get(core)
       if (!coreSegList) continue
       const starts = coreStarts.get(core)
-      const i0 = bisectRight(starts, gapEnd - 1)
-      const iStart = Math.max(0, i0 - 1)
+      const iStart = Math.max(0, bisectRight(starts, gapStart) - 1)
       for (let j = iStart; j < coreSegList.length; j++) {
         const cs = coreSegList[j]
         if (cs.start >= gapEnd) break
@@ -629,7 +628,7 @@ export function classifyOffCpuGaps(trace, lo, hi) {
       const cstarts = coreStarts.get(core) || []
       let nonIdle = 0
       let idle = 0
-      let j = Math.max(0, bisectRight(cstarts, g1 - 1) - 1)
+      let j = Math.max(0, bisectRight(cstarts, g0) - 1)
       for (; j < cslist.length; j++) {
         const cs = cslist[j]
         if (cs.start >= g1) break

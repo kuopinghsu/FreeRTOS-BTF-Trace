@@ -2,12 +2,35 @@
 
 /// Multipliers from native unit to ns (`_NS_MULTIPLIERS`); unknown → 1.
 pub fn ns_multiplier(time_scale: &str) -> f64 {
-    match time_scale {
+    known_multiplier(time_scale).unwrap_or(1.0)
+}
+
+/// What one of a known unit is in ns.
+pub fn known_multiplier(unit: &str) -> Option<f64> {
+    Some(match unit {
+        "ps" => 0.001,
+        "ns" => 1.0,
         "us" => 1_000.0,
         "ms" => 1_000_000.0,
         "s" => 1_000_000_000.0,
-        _ => 1.0,
-    }
+        _ => return None,
+    })
+}
+
+/// `_normalize_time_scale`: the unit of a `#timeScale` line as the table here
+/// names it: "µs" and "US" are "us". An unknown one stays as it is; Trace
+/// Health reports it.
+pub fn normalize_time_scale(text: &str) -> String {
+    let unit = text.trim().to_lowercase().replace(['\u{b5}', '\u{3bc}'], "u");
+    if known_multiplier(&unit).is_some() { unit } else { text.to_string() }
+}
+
+/// `_common_time_scale`: the finer unit of two traces, and what a time of each
+/// is multiplied by to be in that unit.
+pub fn common_time_scale<'a>(a: &'a str, b: &'a str) -> (&'a str, i64, i64) {
+    let (ma, mb) = (ns_multiplier(a), ns_multiplier(b));
+    let low = ma.min(mb);
+    (if ma <= mb { a } else { b }, (ma / low).round() as i64, (mb / low).round() as i64)
 }
 
 pub fn to_ns(value: f64, ts: &str) -> f64 {
@@ -130,6 +153,19 @@ pub fn format_timescale_per_px(v: f64, ts: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn units_as_written_in_traces() {
+        for text in ["us", "US", "\u{b5}s", "\u{3bc}s", " Us "] {
+            assert_eq!(normalize_time_scale(text), "us", "{text}");
+        }
+        assert_eq!(normalize_time_scale("ps"), "ps");
+        assert_eq!(normalize_time_scale("ticks"), "ticks");
+        assert_eq!(format_time(1500.0, "ps", 3), "1.500 ns");
+        assert_eq!(common_time_scale("us", "us"), ("us", 1, 1));
+        assert_eq!(common_time_scale("ms", "us"), ("us", 1000, 1));
+        assert_eq!(common_time_scale("ps", "ns"), ("ps", 1, 1000));
+    }
+
     #[test]
     fn fmt() {
         assert_eq!(round_half_up(0.125, 2), "0.13");

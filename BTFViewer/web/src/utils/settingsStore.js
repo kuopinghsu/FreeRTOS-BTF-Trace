@@ -28,6 +28,7 @@ import {
   UI_FONT_SIZE,
   VIEW_MODE,
 } from '../config.js'
+import { mergeChanged } from './storedMerge.js'
 import { syncTimelineLayoutFromSettings } from './timelineLayout.js'
 import { normalizeStatsPins, normalizeStatsSectionOrder, mergeSectionCollapsed, defaultSectionCollapsed } from './statsPins.js'
 import {
@@ -273,18 +274,33 @@ function normalizeInspectorTreeCols(v) {
   return v.map((n, i) => clampInt(n, CI_TREE_COL_MIN, 800, fb[i] || CI_TREE_NUM_W))
 }
 
+/** The settings as this window last read or wrote them (a copy). */
+let _lastSettings = null
+
 export function loadSettings() {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY)
-    return normalizeSettings(raw ? JSON.parse(raw) : null)
+    const settings = normalizeSettings(raw ? JSON.parse(raw) : null)
+    _lastSettings = JSON.parse(JSON.stringify(settings))
+    return settings
   } catch {
     return { ...DEFAULT_SETTINGS }
   }
 }
 
+/** Save what this window changed; another window may have changed the rest. */
 export function saveSettings(settings) {
   try {
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify(normalizeSettings(settings)))
+    const now = normalizeSettings(settings)
+    let stored = {}
+    try {
+      const raw = _lastSettings && localStorage.getItem(SETTINGS_KEY)
+      if (raw) stored = normalizeSettings(JSON.parse(raw))
+    } catch {
+      /* damaged: written anew */
+    }
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(mergeChanged(stored, _lastSettings, now)))
+    _lastSettings = JSON.parse(JSON.stringify(now))
   } catch {
     /* quota / private mode */
   }

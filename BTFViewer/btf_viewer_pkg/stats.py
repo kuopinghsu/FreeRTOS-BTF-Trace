@@ -19932,11 +19932,81 @@ class _WheelSpinBox(QSpinBox):
 # Persistent settings  (btf_viewer.rc)
 # ---------------------------------------------------------------------------
 
+def _parse_rc_leniently(text: str) -> Dict[str, Dict[str, str]]:
+    """What can be read of a settings file that ``configparser`` refuses.
+
+    Same rules, but a line it stops at is skipped and the last of two equal
+    keys counts. Keep in sync with ``parse`` in the Rust app's settings.rs.
+    """
+    data: Dict[str, Dict[str, str]] = {}
+    section = key = None
+    indent = 0
+    for line in text.splitlines():
+        value = line.strip()
+        if value.startswith(("#", ";")):
+            continue
+        if not value:
+            if key is not None:
+                data[section][key] += "\n"
+            continue
+        at = len(line) - len(line.lstrip())
+        if key is not None and at > indent:
+            data[section][key] += "\n" + value
+            continue
+        indent = at
+        if value.startswith("[") and value.endswith("]"):
+            section, key = value[1:-1].strip(), None
+            data.setdefault(section, {})
+        elif section is not None and "=" in value:
+            name, _, rest = value.partition("=")
+            if name.strip():
+                key = name.strip().lower()
+                data[section][key] = rest.strip()
+    return {s: {k: v.rstrip() for k, v in keys.items()} for s, keys in data.items()}
+
+
+@contextmanager
+def _rc_file_lock(path: str):
+    """Keeps other windows of the app from saving the settings file at *path*
+    meanwhile. Goes on without the lock when it cannot be had."""
+    lock = path + ".lock"
+    held = False
+    give_up = time.monotonic() + 2.0
+    while not held:
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            held = True
+        except FileExistsError:
+            try:
+                if time.time() - os.path.getmtime(lock) > 10:
+                    os.unlink(lock)  # left behind by a crash
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() > give_up:
+                break
+            time.sleep(0.02)
+        except OSError:
+            break
+    try:
+        yield
+    finally:
+        if held:
+            try:
+                os.unlink(lock)
+            except OSError:
+                pass
+
+
 class _RcSettings:
     """INI-style persistent settings store backed by *btf_viewer.rc*.
 
-    The file is written next to the script.  If it does not yet exist it is
-    created automatically with sensible default values on first run.
+    The file is written next to the script, or at ``$BTF_VIEWER_RC``.  If it
+    does not yet exist it is created automatically with sensible default values
+    on first run.
+
+    Several windows of the app share the file: a save writes only what this
+    one changed into the file as it is by then.
 
     Sections and keys
     -----------------
@@ -19949,7 +20019,8 @@ class _RcSettings:
     [tag_representations] per-trace format, scale, and includeZero settings
     """
 
-    RC_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "btf_viewer.rc")
+    RC_PATH = os.environ.get("BTF_VIEWER_RC") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "btf_viewer.rc")
 
     _DEFAULTS: Dict[str, Dict[str, str]] = {
         "window": {
@@ -20022,17 +20093,83 @@ class _RcSettings:
         self._cfg = configparser.ConfigParser(interpolation=None)
         self._dirty = False
         self._last_error: str = ""
+        self._notice: str = ""
+        # Sections that keep only their newest entries, and how many.
+        self._keep: Dict[str, int] = {}
+        # Entries to make the newest of their section at the next save.
+        self._newest: Dict[Tuple[str, str], None] = {}
         # Seed every section/key with the compiled defaults so callers always
         # get a valid value even when the rc file is absent or incomplete.
         for section, keys in self._DEFAULTS.items():
             self._cfg[section] = dict(keys)
         # Overlay with the user's saved file (absent keys keep their defaults).
-        self._cfg.read(self.RC_PATH, encoding="utf-8")
+        write = False
+        try:
+            saved, damaged = self._read_file()
+        except FileNotFoundError:
+            write = True  # so the user can inspect/edit it
+        except OSError:
+            self._last_error = "Unable to read settings file"
+        else:
+            self._cfg.read_dict(saved)
+            write = damaged
+        # The settings as this window last read or wrote them.
+        self._saved = self._snapshot()
         # Upgrade legacy plaintext AI API keys to enc1: blobs on first load.
         self._migrate_encrypt_ai_api_keys()
-        # Write the default file on first run so the user can inspect/edit it.
-        if not os.path.isfile(self.RC_PATH):
+        if write:
             self._flush()
+
+    def _snapshot(self) -> Dict[str, Dict[str, str]]:
+        return {s: dict(self._cfg.items(s)) for s in self._cfg.sections()}
+
+    def _read_file(self) -> Tuple[Dict[str, Dict[str, str]], bool]:
+        """The sections of the file as it is now, and whether part of it could
+        not be read; the file is then kept under another name."""
+        with open(self.RC_PATH, "rb") as fh:
+            raw = fh.read()
+        cfg = configparser.ConfigParser(interpolation=None)
+        try:
+            cfg.read_string(raw.decode("utf-8-sig"))
+            return {s: dict(cfg.items(s)) for s in cfg.sections()}, False
+        except (UnicodeDecodeError, configparser.Error):
+            pass
+        self._notice = "Part of btf_viewer.rc could not be read"
+        bad = os.path.realpath(self.RC_PATH) + ".bad"
+        try:
+            fd = os.open(bad, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw)
+            self._notice += f"; the old file is kept as {os.path.basename(bad)}"
+        except OSError:
+            pass
+        return _parse_rc_leniently(raw.decode("utf-8-sig", errors="replace")), True
+
+    def _merged(self) -> Dict[str, Dict[str, str]]:
+        """What to write: the file as it is now, with this window's changes."""
+        mine = self._snapshot()
+        try:
+            disk, _damaged = self._read_file()
+        except FileNotFoundError:
+            return mine
+        for section, keys in self._saved.items():
+            for key in keys:
+                if key not in mine.get(section, {}):
+                    disk.get(section, {}).pop(key, None)
+            if section not in mine and not disk.get(section):
+                disk.pop(section, None)
+        for section, keys in mine.items():
+            before, out = self._saved.get(section, {}), disk.setdefault(section, {})
+            for key, value in keys.items():
+                if before.get(key) != value:
+                    out[key] = value
+        for section, key in self._newest:
+            if key in disk.get(section, {}):
+                disk[section][key] = disk[section].pop(key)
+        for section, keep in self._keep.items():
+            for key in list(disk.get(section, {}))[:-keep]:
+                del disk[section][key]
+        return disk
 
     def _migrate_encrypt_ai_api_keys(self) -> None:
         """Migrate readable API keys to the current platform's storage format."""
@@ -20080,9 +20217,15 @@ class _RcSettings:
         Written to a sibling temp file and swapped in with ``os.replace`` so a
         crash or full disk mid-write never leaves a truncated rc file.
         """
+        with _rc_file_lock(os.path.realpath(self.RC_PATH)):
+            self._write_file()
+
+    def _write_file(self) -> None:
         tmp_path = None
         try:
             target = os.path.realpath(self.RC_PATH)
+            merged = configparser.ConfigParser(interpolation=None)
+            merged.read_dict(self._merged())
             fd, tmp_path = tempfile.mkstemp(
                 prefix=".btf_viewer.rc.", suffix=".tmp", dir=os.path.dirname(target))
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -20092,7 +20235,7 @@ class _RcSettings:
                     "# [ai] *_api_key values are stored encrypted for "
                     "this machine.\n\n"
                 )
-                self._cfg.write(fh)
+                merged.write(fh)
                 fh.flush()
                 os.fsync(fh.fileno())
             try:
@@ -20101,6 +20244,8 @@ class _RcSettings:
                 pass  # first write: keep mkstemp's owner-only mode
             os.replace(tmp_path, target)
             tmp_path = None
+            self._saved = self._snapshot()
+            self._newest.clear()
             self._dirty = False
             self._last_error = ""
         except (OSError, ValueError, configparser.Error):
@@ -20125,6 +20270,11 @@ class _RcSettings:
     def clear_error(self) -> None:
         """Clear stored settings write error after the UI has reported it."""
         self._last_error = ""
+
+    def take_notice(self) -> str:
+        """What the user should know about the file as it was read, once."""
+        text, self._notice = self._notice, ""
+        return text
 
     # ---------------------------------------------------------------- getters
     def section_keys(self, section: str) -> List[str]:
@@ -20181,14 +20331,62 @@ class _RcSettings:
             self._dirty = True
         return True
 
+    def refresh(self, section: str, key: str) -> None:
+        """Take over what another window has saved under *key* since."""
+        key = key.lower()
+        mine = self._cfg.get(section, key, fallback=None)
+        if mine != self._saved.get(section, {}).get(key):
+            return  # changed here and not saved yet
+        try:
+            value = self._read_file()[0].get(section, {}).get(key)
+        except OSError:
+            return
+        if value == mine:
+            return
+        if not self._cfg.has_section(section):
+            self._cfg.add_section(section)
+        kept = self._saved.setdefault(section, {})
+        if value is None:
+            self._cfg.remove_option(section, key)
+            kept.pop(key, None)
+        else:
+            self._cfg.set(section, key, value)
+            kept[key] = value
+
+    def touch(self, section: str, key: str) -> None:
+        """Make an entry, if there is one, the newest of its section."""
+        value = self._cfg.get(section, key, fallback=None)
+        if value is None:
+            return
+        self._cfg.remove_option(section, key)
+        self._cfg.set(section, key, value)
+        self._newest.pop((section, key.lower()), None)
+        self._newest[section, key.lower()] = None
+        self._dirty = True
+
+    def remember(self, section: str, key: str, value: Optional[str], keep: int) -> None:
+        """Store *value* as the newest entry of *section*, which keeps the
+        *keep* newest; ``None`` drops the entry. Saved with the next flush."""
+        if value is None:
+            if self._cfg.has_section(section) and self._cfg.remove_option(section, key):
+                self._dirty = True
+        elif self._cfg.get(section, key, fallback=None) != value:
+            self.set(section, key, value, flush=False)
+            self.touch(section, key)
+        self.prune_section(section, keep, flush=False)
+
     def prune_section(self, section: str, keep: int, *, flush: bool = True) -> None:
         """Remove the oldest entries from *section*, keeping at most *keep* entries."""
+        self._keep[section] = keep
         if not self._cfg.has_section(section):
             return
         keys = self._cfg.options(section)
         if len(keys) > keep:
             for k in keys[:-keep]:
                 self._cfg.remove_option(section, k)
+                # Not a change of this window: which ones are the oldest in the
+                # file is seen when it is written.
+                self._saved.get(section, {}).pop(k, None)
             if flush:
                 self._flush()
             else:

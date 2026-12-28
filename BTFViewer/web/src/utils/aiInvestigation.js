@@ -4,6 +4,7 @@
  */
 
 import { roundHalfEven } from './numericFormat.js'
+import { formatTimeTrim } from './timeFormat.js'
 import {
   INVESTIGATION_SCOPE_OPTIONS,
   buildEvidenceGraph,
@@ -1005,6 +1006,7 @@ export function mergeEvidencePanelPayload(prev, next) {
   const out = { ...next }
   if (!evidenceItemsHaveTimes(out.evidence) && evidenceItemsHaveTimes(prev.evidence)) {
     out.evidence = [...(prev.evidence || [])]
+    if (prev.trace_time_unit) out.trace_time_unit = prev.trace_time_unit
   }
   if (!String(out.evidence_chain || '').trim() && String(prev.evidence_chain || '').trim()) {
     out.evidence_chain = prev.evidence_chain
@@ -1876,23 +1878,26 @@ export function conclusionStatusFromPayload(data = null) {
   return 'insufficient'
 }
 
-function formatEvidenceDuration(start, stop) {
-  const lo = Number(start)
-  const hi = Number(stop)
-  if (!Number.isFinite(lo) || !Number.isFinite(hi) || !(hi > lo)) return ''
-  const delta = hi - lo
-  if (delta < 1.0) return `${roundHalfEven(delta * 1_000_000)} µs`
-  if (delta < 1000.0) return `${delta} s`
-  return `${Math.round(delta)}`
-}
-
-function formatEvidenceDurationDelta(delta) {
+/**
+ * A time span in the trace's own *timeUnit*, '' when there is none. Evidence
+ * saved by earlier versions does not name its unit: the bare number.
+ */
+export function formatEvidenceDuration(delta, timeUnit = '') {
   const d = Number(delta)
   if (!Number.isFinite(d) || !(d > 0)) return ''
-  return formatEvidenceDuration(0, d)
+  if (timeUnit) return formatTimeTrim(d, timeUnit)
+  return String(d >= 1000 ? roundHalfEven(d) : Number(d.toPrecision(6)))
 }
 
-function evidenceRowFields(ev) {
+/** Duration column of an evidence row, or ''. */
+export function evidenceDuration(ev, label, timeUnit = '') {
+  const span = ev.start == null || ev.stop == null ? NaN : Number(ev.stop) - Number(ev.start)
+  return formatEvidenceDuration(span, timeUnit)
+    || formatEvidenceDuration(ev.duration ?? ev.gap, timeUnit)
+    || formatEvidenceDuration(DUR_IN_LABEL_RE.exec(label)?.[1], timeUnit)
+}
+
+function evidenceRowFields(ev, timeUnit = '') {
   const label = String(ev.label || '').trim() || 'item'
   let task = String(ev.task || '').trim()
   let core = String(ev.core || '').trim()
@@ -1907,12 +1912,7 @@ function evidenceRowFields(ev) {
   const slo = Number(ev.start)
   const shi = Number(ev.stop)
   let timeCell = '—'
-  let dur = formatEvidenceDuration(ev.start, ev.stop)
-  if (!dur) dur = formatEvidenceDurationDelta(ev.duration ?? ev.gap)
-  if (!dur) {
-    const m = DUR_IN_LABEL_RE.exec(label)
-    if (m) dur = formatEvidenceDurationDelta(m[1])
-  }
+  const dur = evidenceDuration(ev, label, timeUnit)
   if (Number.isFinite(slo) && Number.isFinite(shi) && shi > slo) {
     timeCell = `jump:${evidenceJumpToken(slo)}–jump:${evidenceJumpToken(shi)}`
   } else if (ev.time != null && Number.isFinite(Number(ev.time))) {
@@ -2001,12 +2001,12 @@ function annotateEvidenceLabel(ev, label) {
  * Empty columns are omitted when every row lacks that field.
  * @returns {{ lines: string[], timelineOnly: boolean, count: number }}
  */
-function formatDirectEvidenceTable(evidence, labels) {
+function formatDirectEvidenceTable(evidence, labels, timeUnit = '') {
   const rows = (evidence || []).filter(e => e && typeof e === 'object')
   if (!rows.length) return { lines: [], timelineOnly: false, count: 0 }
   const sliced = rows.slice(0, 20)
   const fields = sliced.map(ev => {
-    const [timeCell, label, task, core, dur] = evidenceRowFields(ev)
+    const [timeCell, label, task, core, dur] = evidenceRowFields(ev, timeUnit)
     return [timeCell, annotateEvidenceLabel(ev, label), task, core, dur]
   })
   const hasTask = fields.some(r => r[2] !== '—')
@@ -2252,7 +2252,7 @@ export function formatEvidencePanelMarkdown(data, responseLanguage = 'English') 
   }
 
   const graphSrc = String(data.graph_mermaid || '').trim()
-  const tableInfo = formatDirectEvidenceTable(data.evidence || [], labels)
+  const tableInfo = formatDirectEvidenceTable(data.evidence || [], labels, String(data.trace_time_unit || ''))
   if (tableInfo.lines.length) {
     const title = tableInfo.timelineOnly
       ? `${labels.timeline_evidence || 'Timeline evidence'} · ${tableInfo.count}`

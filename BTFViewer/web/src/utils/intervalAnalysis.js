@@ -113,7 +113,7 @@ export function buildIntervalData(stiEvents) {
 
   const sorted = (stiEvents || [])
     .filter(ev => isStart(ev) || isStop(ev))
-    .sort((a, b) => a.time - b.time || (isStart(a) ? 0 : 1))
+    .sort((a, b) => a.time - b.time) // one tick: as in the file
 
   for (const ev of sorted) {
     const { intervalId: displayId, taskId, pairingKey: pairKey } = readNote(ev.note)
@@ -178,7 +178,7 @@ export function buildIntervalMarkerIndex(stiEvents) {
     byId.get(id).push({ timeNs: ev.time, isStart: isStart(ev) })
   }
   for (const events of byId.values()) {
-    events.sort((a, b) => a.timeNs - b.timeNs || (a.isStart ? 0 : 1))
+    events.sort((a, b) => a.timeNs - b.timeNs)
   }
   return byId
 }

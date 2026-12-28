@@ -254,10 +254,11 @@ function intervalsOverlapMeasure(a, b) {
 }
 
 /** Wall-clock time in `ep` where a medium-priority task runs while the boosted
- * holder does not — parity with `_priority_inversion_time` (A6). */
-export function priorityInversionTime(trace, ep) {
-  const lo = ep.startNs
-  const hi = ep.stopNs
+ * holder does not — parity with `_priority_inversion_time` (A6). With `from`
+ * and `to`, only the time between them counts. */
+export function priorityInversionTime(trace, ep, from = null, to = null) {
+  const lo = from != null ? Math.max(from, ep.startNs) : ep.startNs
+  const hi = to != null ? Math.min(to, ep.stopNs) : ep.stopNs
   const medMks = new Set((ep.mediumTasks || []).map(t => t.mk))
   if (!medMks.size || hi <= lo) return 0
   const medIv = []
@@ -315,7 +316,7 @@ export function priorityStatsRows(trace, lo, hi) {
       if ((ep.mediumTasks && ep.mediumTasks.length) || String(ep.pattern || '').includes('L/M/H')) {
         lmhCount++
       }
-      const epInv = priorityInversionTime(trace, ep)
+      const epInv = priorityInversionTime(trace, ep, lo, hi)
       if (epInv > 0) {
         invertTotalNs += epInv
         invertWorstNs = Math.max(invertWorstNs, epInv)

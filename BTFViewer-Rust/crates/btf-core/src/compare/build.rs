@@ -137,6 +137,18 @@ pub(crate) fn trace_summary_snapshot(t: &BtfTrace, lo: Option<i64>, hi: Option<i
     }
 }
 
+impl Snapshot {
+    /// The same with its times multiplied by `k`.
+    fn scaled(self, k: i64) -> Snapshot {
+        Snapshot {
+            span_ns: self.span_ns * k,
+            gap_avg_ns: self.gap_avg_ns * k,
+            gap_max_ns: self.gap_max_ns * k,
+            ..self
+        }
+    }
+}
+
 /// `_compare_trend_table_rows(cross_trace_trends([{name, snap}, ...]))`.
 pub(crate) fn trend_rows(items: &[(String, Snapshot)]) -> Rows {
     items
@@ -223,11 +235,12 @@ fn fmt_p99_with_task(ns: i64, task: &str, ts: &str) -> String {
     }
 }
 
-fn per_second(count: f64, span_ns: i64) -> Option<f64> {
-    if span_ns <= 0 {
+/// `_per_second`: count / span (in `ts` units) as a rate per second.
+fn per_second(count: f64, span: i64, ts: &str) -> Option<f64> {
+    if span <= 0 {
         None
     } else {
-        Some(count / (span_ns as f64 / 1_000_000_000.0))
+        Some(count / (crate::timefmt::to_ns(span as f64, ts) / 1_000_000_000.0))
     }
 }
 
@@ -239,22 +252,22 @@ fn fmt_rate_per_s(rate: Option<f64>) -> String {
     }
 }
 
-fn per_s_int(block_ns: i64, span_ns: i64) -> i64 {
-    py_round(block_ns as f64 / (span_ns as f64 / 1_000_000_000.0))
+fn per_s_int(block_ns: i64, span_ns: i64, ts: &str) -> i64 {
+    py_round(per_second(block_ns as f64, span_ns, ts).unwrap_or(0.0))
 }
 
 fn fmt_blocking_per_s(block_ns: i64, span_ns: i64, ts: &str) -> String {
     if span_ns <= 0 {
         return "—".into();
     }
-    format!("{}/s", ftt(per_s_int(block_ns, span_ns), ts))
+    format!("{}/s", ftt(per_s_int(block_ns, span_ns, ts), ts))
 }
 
 fn fmt_blocking_per_s_delta(ba: i64, bb: i64, sa: i64, sb: i64, ts: &str) -> String {
     if sa <= 0 || sb <= 0 {
         return "—".into();
     }
-    let d = per_s_int(ba, sa) - per_s_int(bb, sb);
+    let d = per_s_int(ba, sa, ts) - per_s_int(bb, sb, ts);
     if d != 0 {
         format!("{}/s", fmt_signed_time_delta(d, ts))
     } else {
@@ -374,12 +387,15 @@ fn samples_of(t: &BtfTrace, kind: SampleKind, segs: &[crate::model::TaskSegment]
 }
 
 /// `_task_metric_compare_by_name` / `_blocking_compare_by_name`.
+///
+/// The numbers are multiplied by `k`; the texts are of the trace's own unit.
 fn task_metric_by_name(
     t: &BtfTrace,
     kind: SampleKind,
     lo: Option<i64>,
     hi: Option<i64>,
     include_system: bool,
+    k: i64,
 ) -> IndexMap<String, TimeSummary> {
     let ts = t.time_scale.as_str();
     let mut out = IndexMap::new();
@@ -389,20 +405,20 @@ fn task_metric_by_name(
         }
         let samples = samples_of(t, kind, segs, lo, hi);
         if let Some(s) = summarize_time_samples(&samples, ts) {
-            out.insert(label(t, mk), s);
+            out.insert(label(t, mk), TimeSummary { avg_ns: s.avg_ns * k, max_ns: s.max_ns * k, ..s });
         }
     }
     out
 }
 
-/// `_task_samples_by_name` (IDLE/TICK excluded).
-fn task_samples_by_name(t: &BtfTrace, kind: SampleKind, lo: Option<i64>, hi: Option<i64>) -> HashMap<String, Vec<i64>> {
+/// `_task_samples_by_name` (IDLE/TICK excluded), multiplied by `k`.
+fn task_samples_by_name(t: &BtfTrace, kind: SampleKind, lo: Option<i64>, hi: Option<i64>, k: i64) -> HashMap<String, Vec<i64>> {
     let mut out = HashMap::new();
     for (mk, segs) in &t.seg_map_by_merge_key {
         if is_system(t, mk) {
             continue;
         }
-        out.insert(label(t, mk), samples_of(t, kind, segs, lo, hi));
+        out.insert(label(t, mk), samples_of(t, kind, segs, lo, hi).into_iter().map(|v| v * k).collect());
     }
     out
 }
@@ -595,9 +611,11 @@ pub(crate) fn compare_analysis_tables(
     };
     let mut m = Metrics::default();
     let mut response = Vec::new();
+    // The times of both sides are in the finer of the two units.
+    let (_, ka, kb) = crate::timefmt::common_time_scale(&a.time_scale, &b.time_scale);
     for name in &names {
-        let pa = by_a.get(name).copied().unwrap_or(0);
-        let pb = by_b.get(name).copied().unwrap_or(0);
+        let pa = by_a.get(name).copied().unwrap_or(0) * ka;
+        let pb = by_b.get(name).copied().unwrap_or(0) * kb;
         if pa > m.response_p99_a {
             m.response_p99_a = pa;
             m.response_p99_task_a = name.clone();
@@ -626,8 +644,8 @@ pub(crate) fn compare_analysis_tables(
     mnames.sort();
     let mut mutex_block = Vec::new();
     for name in mnames {
-        let ta = mutex_a.get(&name).copied().unwrap_or(0);
-        let tb = mutex_b.get(&name).copied().unwrap_or(0);
+        let ta = mutex_a.get(&name).copied().unwrap_or(0) * ka;
+        let tb = mutex_b.get(&name).copied().unwrap_or(0) * kb;
         m.mutex_ns_a += ta;
         m.mutex_ns_b += tb;
         mutex_block.push(MutexRow { name, total_a: ta, total_b: tb, delta_ns: ta - tb });
@@ -726,9 +744,10 @@ fn evidence_side(
     blocking: &IndexMap<String, TimeSummary>,
     response: &[RespRow],
     side_a: bool,
+    k: i64,
 ) -> IndexMap<String, EvSide> {
     let cpu = top_tasks_cpu_by_name(t, None, lo, hi, true);
-    let execution = task_metric_by_name(t, SampleKind::Exec, lo, hi, true);
+    let execution = task_metric_by_name(t, SampleKind::Exec, lo, hi, true, k);
     let mut resp: HashMap<&str, i64> = HashMap::new();
     for r in response {
         resp.insert(&r.name, if side_a { r.p99_a } else { r.p99_b });
@@ -1018,9 +1037,10 @@ pub(crate) fn build(
     row_limit: Option<usize>,
     top_limit: Option<usize>,
 ) -> CompareTables {
-    let a = trace_summary_snapshot(ta, lo_a, hi_a);
-    let b = trace_summary_snapshot(tb, lo_b, hi_b);
-    let ts = ta.time_scale.as_str();
+    // Every time below is in one unit, also when those of the traces differ.
+    let (ts, ka, kb) = crate::timefmt::common_time_scale(&ta.time_scale, &tb.time_scale);
+    let a = trace_summary_snapshot(ta, lo_a, hi_a).scaled(ka);
+    let b = trace_summary_snapshot(tb, lo_b, hi_b).scaled(kb);
     let lb_text = |v: Option<f64>| match v {
         Some(x) => format!("{}%", fixed(x, 1)),
         None => "—".into(),
@@ -1034,12 +1054,12 @@ pub(crate) fn build(
             v.to_uppercase()
         }
     };
-    let cs_rate_a = per_second(a.context_switches as f64, a.span_ns);
-    let cs_rate_b = per_second(b.context_switches as f64, b.span_ns);
-    let mig_rate_a = per_second(a.migrations as f64, a.span_ns);
-    let mig_rate_b = per_second(b.migrations as f64, b.span_ns);
-    let block_a = blocking_total_ns(ta, lo_a, hi_a);
-    let block_b = blocking_total_ns(tb, lo_b, hi_b);
+    let cs_rate_a = per_second(a.context_switches as f64, a.span_ns, ts);
+    let cs_rate_b = per_second(b.context_switches as f64, b.span_ns, ts);
+    let mig_rate_a = per_second(a.migrations as f64, a.span_ns, ts);
+    let mig_rate_b = per_second(b.migrations as f64, b.span_ns, ts);
+    let block_a = blocking_total_ns(ta, lo_a, hi_a) * ka;
+    let block_b = blocking_total_ns(tb, lo_b, hi_b) * kb;
     let int_row = |lab: &str, x: i64, y: i64| vec![s(lab), Cell::Int(x), Cell::Int(y), s(fmt_signed_int_delta(x - y))];
     let time_row = |lab: &str, x: i64, y: i64| {
         vec![s(lab), s(ftt(x, ts)), s(ftt(y, ts)), s(fmt_signed_time_delta(x - y, ts))]
@@ -1190,7 +1210,8 @@ pub(crate) fn build(
                 s(fmt_signed_rate_delta(rps(ra), rps(rb))),
                 s(dwell(ra)),
                 s(dwell(rb)),
-                s(fmt_signed_dwell_delta(dtu(ra), dtu(rb), ts)),
+                // -1 (no dwell) stays below zero.
+                s(fmt_signed_dwell_delta(dtu(ra) * ka, dtu(rb) * kb, ts)),
                 Cell::Int(ping(ra)),
                 Cell::Int(ping(rb)),
                 cores(ra),
@@ -1202,12 +1223,12 @@ pub(crate) fn build(
         .collect();
 
     // Execution / blocking / inter-arrival
-    let exec_a = task_metric_by_name(ta, SampleKind::Exec, lo_a, hi_a, false);
-    let exec_b = task_metric_by_name(tb, SampleKind::Exec, lo_b, hi_b, false);
-    let block_ma = task_metric_by_name(ta, SampleKind::Block, lo_a, hi_a, false);
-    let block_mb = task_metric_by_name(tb, SampleKind::Block, lo_b, hi_b, false);
-    let ia_a = task_metric_by_name(ta, SampleKind::Inter, lo_a, hi_a, false);
-    let ia_b = task_metric_by_name(tb, SampleKind::Inter, lo_b, hi_b, false);
+    let exec_a = task_metric_by_name(ta, SampleKind::Exec, lo_a, hi_a, false, ka);
+    let exec_b = task_metric_by_name(tb, SampleKind::Exec, lo_b, hi_b, false, kb);
+    let block_ma = task_metric_by_name(ta, SampleKind::Block, lo_a, hi_a, false, ka);
+    let block_mb = task_metric_by_name(tb, SampleKind::Block, lo_b, hi_b, false, kb);
+    let ia_a = task_metric_by_name(ta, SampleKind::Inter, lo_a, hi_a, false, ka);
+    let ia_b = task_metric_by_name(tb, SampleKind::Inter, lo_b, hi_b, false, kb);
     let metric_rows = |ma: &IndexMap<String, TimeSummary>,
                        mb: &IndexMap<String, TimeSummary>,
                        kind: SampleKind,
@@ -1247,22 +1268,22 @@ pub(crate) fn build(
         &exec_a,
         &exec_b,
         SampleKind::Exec,
-        &task_samples_by_name(ta, SampleKind::Exec, lo_a, hi_a),
-        &task_samples_by_name(tb, SampleKind::Exec, lo_b, hi_b),
+        &task_samples_by_name(ta, SampleKind::Exec, lo_a, hi_a, ka),
+        &task_samples_by_name(tb, SampleKind::Exec, lo_b, hi_b, kb),
     );
     let blocking = metric_rows(
         &block_ma,
         &block_mb,
         SampleKind::Block,
-        &task_samples_by_name(ta, SampleKind::Block, lo_a, hi_a),
-        &task_samples_by_name(tb, SampleKind::Block, lo_b, hi_b),
+        &task_samples_by_name(ta, SampleKind::Block, lo_a, hi_a, ka),
+        &task_samples_by_name(tb, SampleKind::Block, lo_b, hi_b, kb),
     );
     let inter_arrival = metric_rows(
         &ia_a,
         &ia_b,
         SampleKind::Inter,
-        &task_samples_by_name(ta, SampleKind::Inter, lo_a, hi_a),
-        &task_samples_by_name(tb, SampleKind::Inter, lo_b, hi_b),
+        &task_samples_by_name(ta, SampleKind::Inter, lo_a, hi_a, ka),
+        &task_samples_by_name(tb, SampleKind::Inter, lo_b, hi_b, kb),
     );
 
     // Preemption
@@ -1284,8 +1305,8 @@ pub(crate) fn build(
                 Cell::Int(ca),
                 Cell::Int(cb),
                 s(fmt_signed_int_delta(ca - cb)),
-                s(x.map(|e| ft(e.1, ts)).unwrap_or_else(|| "—".into())),
-                s(y.map(|e| ft(e.1, ts)).unwrap_or_else(|| "—".into())),
+                s(x.map(|e| ft(e.1 * ka, ts)).unwrap_or_else(|| "—".into())),
+                s(y.map(|e| ft(e.1 * kb, ts)).unwrap_or_else(|| "—".into())),
             ]
         })
         .collect();
@@ -1352,13 +1373,13 @@ pub(crate) fn build(
     let trends = trend_rows(&[("Trace A".to_string(), a.clone()), ("Trace B".to_string(), b.clone())]);
 
     // Evidence
-    let ev_a = evidence_side(ta, lo_a, hi_a, &block_ma, &full.response, true);
-    let ev_b = evidence_side(tb, lo_b, hi_b, &block_mb, &full.response, false);
+    let ev_a = evidence_side(ta, lo_a, hi_a, &block_ma, &full.response, true, ka);
+    let ev_b = evidence_side(tb, lo_b, hi_b, &block_mb, &full.response, false, kb);
     let evidence = build_comparison_evidence(
         &ev_a,
         &ev_b,
         &[
-            ("Trace span (ns)", a.span_ns, b.span_ns),
+            (&format!("Trace span ({ts})"), a.span_ns, b.span_ns),
             ("Task count", ev_a.len() as i64, ev_b.len() as i64),
             ("Core count", ta.core_names.len() as i64, tb.core_names.len() as i64),
         ],
@@ -1443,11 +1464,16 @@ pub(crate) fn build(
     }
 }
 
-/// `_current_trend_rows`: one row per open tab.
+/// `_current_trend_rows`: one row per open tab, the spans in the finest unit
+/// of all.
 pub(crate) fn current_trend_rows(tabs: &[(String, &BtfTrace, Option<i64>, Option<i64>)]) -> Rows {
+    let mult = |t: &BtfTrace| crate::timefmt::ns_multiplier(&t.time_scale);
+    let low = tabs.iter().map(|x| mult(x.1)).fold(f64::INFINITY, f64::min);
     let items: Vec<(String, Snapshot)> = tabs
         .iter()
-        .map(|(name, t, lo, hi)| (name.clone(), trace_summary_snapshot(t, *lo, *hi)))
+        .map(|(name, t, lo, hi)| {
+            (name.clone(), trace_summary_snapshot(t, *lo, *hi).scaled((mult(t) / low).round() as i64))
+        })
         .collect();
     trend_rows(&items)
 }

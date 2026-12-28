@@ -19,7 +19,7 @@ from .parser import (
     _seg_fully_in_range,
     _task_display_name,
 )
-from .timeline_util import _format_time, _from_ns
+from .timeline_util import _common_time_scale, _format_time, _from_ns
 
 KIND_SECTION = {
     "exec": "exec",
@@ -109,6 +109,7 @@ _DELTA_RE = re.compile(
     re.IGNORECASE,
 )
 _UNIT_NS = {
+    "ps": 0.001,
     "ns": 1.0,
     "us": 1000.0,
     "µs": 1000.0,
@@ -3545,9 +3546,13 @@ def compare_analysis_tables(
     response_rows = []
     worst_p99_a = worst_p99_b = 0
     worst_task_a = worst_task_b = ""
+    scale_a = getattr(trace_a, "time_scale", None) or "ns"
+    scale_b = getattr(trace_b, "time_scale", None) or "ns"
+    # The times of both sides are in the finer of the two units.
+    _scale, ka, kb = _common_time_scale(scale_a, scale_b)
     for name in names:
-        pa = int((by_a.get(name) or {}).get("p99_ns") or 0)
-        pb = int((by_b.get(name) or {}).get("p99_ns") or 0)
+        pa = int((by_a.get(name) or {}).get("p99_ns") or 0) * ka
+        pb = int((by_b.get(name) or {}).get("p99_ns") or 0) * kb
         if pa > worst_p99_a:
             worst_p99_a = pa
             worst_task_a = name
@@ -3566,16 +3571,14 @@ def compare_analysis_tables(
     mutex_rows = []
     mutex_ns_a = mutex_ns_b = 0
     for name in sorted(set(mutex_a) | set(mutex_b)):
-        ta = int((mutex_a.get(name) or {}).get("total_ns") or 0)
-        tb = int((mutex_b.get(name) or {}).get("total_ns") or 0)
+        ta = int((mutex_a.get(name) or {}).get("total_ns") or 0) * ka
+        tb = int((mutex_b.get(name) or {}).get("total_ns") or 0) * kb
         mutex_ns_a += ta
         mutex_ns_b += tb
         mutex_rows.append({
             "name": name, "total_a": ta, "total_b": tb, "delta_ns": ta - tb,
         })
     mutex_rows.sort(key=lambda r: -abs(int(r.get("delta_ns") or 0)))
-    scale_a = getattr(trace_a, "time_scale", None) or "ns"
-    scale_b = getattr(trace_b, "time_scale", None) or "ns"
 
     def _misses(evs: Sequence[dict], scale: str) -> int:
         if not deadlines:

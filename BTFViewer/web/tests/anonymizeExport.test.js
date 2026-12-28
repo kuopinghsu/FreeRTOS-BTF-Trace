@@ -97,6 +97,46 @@ describe('anonymizeWithMap', () => {
   })
 })
 
+// Tasks named like words of the formats. Same data in Python and Rust.
+describe('names that are also words of the formats', () => {
+  it('leaves the BTF fields alone', () => {
+    const m = buildTaskAliasMap(['Worker', 'display', 'mutex', 'resume', 'us'])
+    const src = [
+      '#timeScale us',
+      '#note Worker is late',
+      '0,Core_0,0,C,Core_0,0,set_frequency,20',
+      '0,Core_0,0,T,[0/1]mutex,0,preempt,create pri:4',
+      '10,Core_0,0,T,[0/1]mutex,0,resume,',
+      '20,[0/1]mutex,0,T,[0/2]resume,0,resume,',
+      '25,Core_0,0,STI,mutex,0,trigger,take 0x10',
+      '30,Core_0,0,STI,task,0,trigger,resume [0/2]resume',
+      '40,Core_0,0,STI,task,0,trigger,set_priority Worker pri:5',
+      '50,Core_0,0,STI,interval_start,0,trigger,display tid:1',
+      '60,Core_0,0,STI,Worker,0,trigger,us, display',
+      'bad line Worker',
+    ]
+    const want = [
+      '#timeScale us',
+      '#note Task-1 is late',
+      '0,Core_0,0,C,Core_0,0,set_frequency,20',
+      '0,Core_0,0,T,[0/1]Task-3,0,preempt,create pri:4',
+      '10,Core_0,0,T,[0/1]Task-3,0,resume,',
+      '20,[0/1]Task-3,0,T,[0/2]Task-4,0,resume,',
+      '25,Core_0,0,STI,mutex,0,trigger,take 0x10',
+      '30,Core_0,0,STI,task,0,trigger,resume [0/2]Task-4',
+      '40,Core_0,0,STI,task,0,trigger,set_priority Task-1 pri:5',
+      '50,Core_0,0,STI,interval_start,0,trigger,Task-2 tid:1',
+      '60,Core_0,0,STI,Task-1,0,trigger,Task-5, Task-2',
+      'bad line Task-1',
+    ]
+    assert.deepEqual(anonymizeBtfText(src.join('\n'), m).split('\n'), want)
+  })
+  it('leaves the Perfetto codes alone', () => {
+    const m = new Map([['X', 'A'], ['task', 'B']])
+    assert.deepEqual(anonymizeJsonStrings({ ph: 'X', cat: 'task', name: 'X' }, m), { ph: 'X', cat: 'task', name: 'A' })
+  })
+})
+
 describe('anonymizeJsonStrings', () => {
   const m = buildTaskAliasMap(NAMES)
   it('rewrites strings recursively, leaves other values', () => {

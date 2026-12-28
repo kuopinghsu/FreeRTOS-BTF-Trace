@@ -186,7 +186,7 @@ def build_perfetto_chrome_events(
             "args": {
                 "from_core": mig.from_core,
                 "to_core": mig.to_core,
-                "gap_ns": mig.gap_ns,
+                "gap_ns": int(round(_to_ns(mig.gap_ns, scale))),
             },
         })
 

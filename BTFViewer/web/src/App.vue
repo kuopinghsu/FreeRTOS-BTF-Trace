@@ -2175,11 +2175,14 @@ import {
 } from './utils/cpuLoadHelpers.js'
 import { selectedTaskFromHighlight } from './utils/highlightLock.js'
 import { useTraceTabs } from './composables/useTraceTabs.js'
-import { loadSession, saveSession, buildSessionSnapshot, isRestorableViewport, applySavedLayout, applyTabState, mergeLegacyTabFilters } from './utils/sessionStore.js'
+import { loadSession, saveSession, sessionTabs, takeTabState, buildSessionSnapshot, isRestorableViewport, applySavedLayout, applyTabState } from './utils/sessionStore.js'
 import { saveSessionOpfs, loadSessionOpfs } from './utils/sessionOpfs.js'
 import { buildEvidencePackZip, downloadBlob } from './utils/evidencePack.js'
 import { defaultTriageState, normalizeTriageState } from './utils/findingsTriage.js'
-import { putTrace, getTrace, pruneTraces } from './utils/traceCache.js'
+import { putTrace, getTrace, getTraceSource, pruneTraces } from './utils/traceCache.js'
+import { traceKey } from './utils/traceKey.js'
+import { saveWindowSession, takeWindowSession, tracesInUse } from './utils/windowSession.js'
+import { minNs } from './utils/statsAnalysis.js'
 import { computeCursorRangeStats, formatStatusRangeLine } from './utils/rangeStats.js'
 import { cursorSortedPlaced } from './utils/cursorAnalysis.js'
 import { createUndoStack } from './utils/undoStack.js'
@@ -3176,7 +3179,7 @@ function demoHost() {
         if (mk) {
           const segs = tr.segByMergeKey?.get(mk) || []
           if (segs.length) {
-            ns = Math.min(...segs.map(s => Number(s.start)))
+            ns = minNs(segs.map(s => Number(s.start)))
           } else {
             alignLeft = true
           }
@@ -3586,13 +3589,6 @@ function onTagRepresentationChange(channel, representation) {
   }
   timelineOptions.tagRepresentations = settings
   if (activeTab.value?.findQuery) recomputeFind()
-  if (activeTab.value?.name) {
-    const name = activeTab.value.name
-    _savedTabStateByTraceName[name] = {
-      ..._savedTabStateByTraceName[name],
-      tagRepresentations: { ...timelineOptions.tagRepresentations },
-    }
-  }
   saveFiltersToActiveTab()
   scheduleSessionSave()
 }
@@ -3701,7 +3697,6 @@ function syncFiltersFromTab(tab) {
 }
 
 /** Saved per-trace state from localStorage (restored when trace opens / session reload). */
-let _savedTabStateByTraceName = {}
 
 // ---- Segment navigation cache (built lazily per trace) -------------------
 let _navCache = null   // mirrored to active tab via getNavCache/setNavCache
@@ -4554,20 +4549,26 @@ function paintLoadingProgress(pct, msg) {
 }
 
 async function attachParsedTrace(name, packedOrTrace, {
-  savedState = null, fromSession = false, sourceText = null, signal,
+  savedKey = '', sourceText = null, signal,
 } = {}) {
+  const fromSession = !!savedKey
   paintLoadingProgress(100, LOADING_STAGES.opening)
   loadingPhase.value = 'open'
   try {
     const { unpackTrace } = await import('./parser/tracePack.js')
     signal?.throwIfAborted()
     const trace = packedOrTrace?.segStore ? packedOrTrace : unpackTrace(packedOrTrace)
-    const tab = openTab(name || 'trace.btf')
+    const fileName = name || 'trace.btf'
+    const key = savedKey || traceKey(fileName, sourceText || `${trace.timeMin}-${trace.timeMax}`)
+    const tab = openTab(fileName, key)
     resizeTabCursors(tabs.value, appSettings.maxCursors)
     resetTabForLoad(tab)
     tab._undoStack = null
-    const restored = savedState ?? _savedTabStateByTraceName[name]
-    if (restored) applyTabState(tab, restored)
+    const restored = takeTabState(key, fileName)
+    if (restored) {
+      applyTabState(tab, restored)
+      if (_lastSession) _lastSession.tabStateByTraceName = { ..._lastSession.tabStateByTraceName, [key]: restored }
+    }
     if (tab.investigation) {
       tab.notebookHistory = pushNotebookState(emptyNotebookHistory(), tab.investigation)
     }
@@ -4609,7 +4610,7 @@ async function attachParsedTrace(name, packedOrTrace, {
     scheduleRender()
     autofitCpuLoadPaneHeight()
 
-    putTrace(name, packedOrTrace).catch(() => {})
+    if (!fromSession) putTrace(key, packedOrTrace, sourceText).catch(() => {})
     scheduleSessionSave()
     notifyViewerHost('traceLoaded', {
       name,
@@ -4624,7 +4625,7 @@ async function attachParsedTrace(name, packedOrTrace, {
   }
 }
 
-async function parseTraceOnMainThread(text, name, signal) {
+async function parseTraceOnMainThread(text, name, { savedKey, signal }) {
   const { initWasmAccel } = await import('./renderer/wasmAccel.js')
   await initWasmAccel()
   const { parseBtf } = await import('./parser/btfParser.js')
@@ -4635,7 +4636,7 @@ async function parseTraceOnMainThread(text, name, signal) {
     paintLoadingProgress(pct, msg)
   })
   signal.throwIfAborted()
-  await attachParsedTrace(name, finalizeAndEnrich(trace), { sourceText: text, signal })
+  await attachParsedTrace(name, finalizeAndEnrich(trace), { savedKey, sourceText: text, signal })
 }
 
 async function loadTraceFile(file) {
@@ -4723,7 +4724,7 @@ async function drainPendingTraceLoads() {
   return _drainPromise
 }
 
-async function loadOneTrace({ text, name, packed }) {
+async function loadOneTrace({ text, name, packed, savedKey = '' }) {
   // Guard against exhausting tab memory on a huge/adversarial file; real
   // traces are typically tens of MB, this leaves generous headroom.
   const MAX_TRACE_FILE_BYTES = BTF_MAX_EXPANDED_BYTES
@@ -4759,9 +4760,9 @@ async function loadOneTrace({ text, name, packed }) {
     }
     signal.throwIfAborted()
     if (packed) {
-      await attachParsedTrace(name, packed, { sourceText: text, signal })
+      await attachParsedTrace(name, packed, { savedKey, sourceText: text, signal })
     } else {
-      await parseTraceOnMainThread(text, name, signal)
+      await parseTraceOnMainThread(text, name, { savedKey, signal })
     }
     return true
   } catch (error) {
@@ -6529,7 +6530,13 @@ async function onExportSvg() {
   URL.revokeObjectURL(url)
 }
 
-function onExportBtfSlice({ anonymize = false } = {}) {
+/** The text of the tab's file; after a reload it comes from the trace cache. */
+async function tabSourceText(tab) {
+  if (tab && !tab.sourceText) tab.sourceText = await getTraceSource(tab.key)
+  return tab?.sourceText || ''
+}
+
+async function onExportBtfSlice({ anonymize = false } = {}) {
   if (!trace.value) {
     showToast('Open a trace before exporting a BTF slice.', 'error')
     return
@@ -6547,24 +6554,26 @@ function onExportBtfSlice({ anonymize = false } = {}) {
   }
   let text = ''
   let kept = 0
-  const src = activeTab.value?.sourceText
+  const tab = activeTab.value
+  const tr = trace.value
+  const src = await tabSourceText(tab)
   if (src) {
     try {
-      const out = filterBtfTextToRange(src, lo, hi)
+      const out = filterBtfTextToRange(src, lo, hi, tr)
       text = out.text
       kept = out.kept
     } catch { /* reconstruct */ }
   }
   if (!String(text).trim()) {
-    const out = reconstructBtfSlice(trace.value, lo, hi)
+    const out = reconstructBtfSlice(tr, lo, hi)
     text = out.text
     kept = out.kept
   }
   if (anonymize) {
-    const amap = traceTaskAliasMap(trace.value)
+    const amap = traceTaskAliasMap(tr)
     if (amap.size) text = anonymizeBtfText(text, amap)
   }
-  const base = (activeTab.value?.name || 'selection').replace(/\.btf(\.gz)?$/i, '')
+  const base = (tab?.name || 'selection').replace(/\.btf(\.gz)?$/i, '')
   const blob = new Blob([text], { type: 'text/plain' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
@@ -6652,9 +6661,17 @@ function workspaceAiCase({ anonymize = false } = {}) {
   return (snap && Array.isArray(snap.messages) && snap.messages.length) ? snap : null
 }
 
-function onExportWorkspace({ embedTrace = true, anonymize = false } = {}) {
+async function onExportWorkspace({ embedTrace = true, anonymize = false } = {}) {
   if (!trace.value || !activeTab.value) {
     showToast('Open a trace before saving a workspace.', 'error')
+    return
+  }
+  const tab = activeTab.value
+  let srcText = await tabSourceText(tab)
+  if (activeTab.value !== tab) return
+  if (embedTrace && !srcText) {
+    showToast('The workspace was not saved: the text of this trace is no longer stored. '
+      + 'Open the trace file again, or save the workspace without the trace.', 'error')
     return
   }
   try {
@@ -6690,7 +6707,6 @@ function onExportWorkspace({ embedTrace = true, anonymize = false } = {}) {
     } catch (err) {
       console.error('workspace report render failed:', err)
     }
-    let srcText = activeTab.value.sourceText || ''
     if (amap && amap.size && srcText) srcText = anonymizeBtfText(srcText, amap)
     const traceBytes = embedTrace && srcText ? new TextEncoder().encode(srcText) : null
     const investigationDump = investigation.value ? dumpInvestigation(investigation.value) : null
@@ -6720,7 +6736,7 @@ function onExportWorkspace({ embedTrace = true, anonymize = false } = {}) {
     )
   } catch (err) {
     console.error('Workspace export failed:', err)
-    showToast('Workspace export failed \u2014 see console for details.', 'error')
+    showToast(`Workspace export failed: ${err?.message || err}`, 'error')
   }
 }
 
@@ -7772,25 +7788,30 @@ function onLoadDemo() {
   })
 }
 
+/** Reopen the tabs of *saved*: the shared session, or this browser tab's own. */
 async function restoreSessionTabs(saved) {
-  const names = saved?.openTabNames
-  if (!Array.isArray(names) || !names.length) return
+  const open = sessionTabs(saved)
+  if (!open.length) return
 
   loading.value = true
   loadingPhase.value = 'open'
   loadingMsg.value = LOADING_STAGES.restoring
   try {
-    for (const name of names) {
-      const packed = await getTrace(name)
-      if (!packed) continue
-      const state = _savedTabStateByTraceName[name] ?? null
-      await attachParsedTrace(name, packed, { savedState: state, fromSession: true })
+    for (const { key, name } of open) {
+      const packed = await getTrace(key)
+      try {
+        if (packed) {
+          await attachParsedTrace(name, packed, { savedKey: key })
+          continue
+        }
+      } catch (err) {
+        console.warn(`Cannot restore ${name}:`, err)
+      }
+      const text = await getTraceSource(key)
+      if (text) await loadOneTrace({ text, name, savedKey: key })
     }
-    const activeName = saved.activeTabName
-    if (activeName) {
-      const tab = tabs.value.find(t => t.name === activeName)
-      if (tab) activeTabId.value = tab.id
-    }
+    const active = tabs.value.find(t => t.key === (saved.activeTabKey ?? saved.activeTabName))
+    if (active) activeTabId.value = active.id
   } catch (err) {
     console.warn('Session restore failed:', err)
   } finally {
@@ -7805,15 +7826,16 @@ let uninstallViewerHost = null
 onMounted(async () => {
   applyAppSettings(loadSettings(), { silent: true })
   applyUiThemeVars()
+  _restoringSession = true
+  const own = takeWindowSession()
   let saved = loadSession()
-  if (!saved?.openTabNames?.length) {
+  if (!own && !sessionTabs(saved).length) {
     const fromOpfs = await loadSessionOpfs()
-    if (fromOpfs?.openTabNames?.length) saved = fromOpfs
+    if (sessionTabs(fromOpfs).length) saved = saveSession(fromOpfs)
   }
-  _savedTabStateByTraceName = mergeLegacyTabFilters(
-    saved?.tabStateByTraceName,
-    saved?.tabFiltersByTraceName,
-  )
+  _lastSession = saved
+  // (A reload before all tabs are back finds the whole list too.)
+  if (!own) saveWindowSession({ openTabs: sessionTabs(saved), activeTabKey: saved?.activeTabKey ?? null })
   if (saved?.timelineOptions) {
     Object.assign(timelineOptions, saved.timelineOptions)
     syncTimelineOptionsFromSettings()
@@ -7849,7 +7871,7 @@ onMounted(async () => {
   })
   eclipseHost.value = window.BTFViewerHost.type === 'eclipse'
   if (eclipseHost.value) focusMode.value = false
-  await restoreSessionTabs(saved)
+  await restoreSessionTabs(own ?? saved)
   if (saved?.aiCase) {
     await nextTick()
     aiPanelRef.value?.restoreInvestigation?.(saved.aiCase)
@@ -7857,6 +7879,8 @@ onMounted(async () => {
   if (saved?.findingsTriage) {
     findingsTriageState.value = normalizeTriageState(saved.findingsTriage)
   }
+  _restoringSession = false
+  scheduleSessionSave()
   // Auto-load the demo trace only when explicitly requested via ?demo in the URL.
   if (new URLSearchParams(window.location.search).has('demo')) {
     onLoadDemo()
@@ -8006,12 +8030,15 @@ function onJumpToMark(ns) {
 }
 
 let _sessionSaveTimer = null
+/** Set until every tab is back: a save would drop the ones still waiting. */
+let _restoringSession = false
+/** The session as this window last loaded or saved it. */
+let _lastSession = null
 function scheduleSessionSave() {
   clearTimeout(_sessionSaveTimer)
+  if (_restoringSession) return
   _sessionSaveTimer = setTimeout(() => {
     saveFiltersToActiveTab()
-    const loadedNames = tabs.value.filter(t => t.trace).map(t => t.name)
-    pruneTraces(loadedNames).catch(() => {})
     const snapshot = buildSessionSnapshot({
       timelineOptions,
       layout: {
@@ -8024,10 +8051,11 @@ function scheduleSessionSave() {
       aiCase: aiPanelRef.value?.investigationSnapshot?.() || null,
       findingsTriage: findingsTriageState.value,
     })
-    snapshot.tabStateByTraceName = { ..._savedTabStateByTraceName, ...snapshot.tabStateByTraceName }
-    _savedTabStateByTraceName = snapshot.tabStateByTraceName
-    saveSession(snapshot)
-    saveSessionOpfs(snapshot).catch(() => {})
+    const merged = saveSession(snapshot, _lastSession)
+    _lastSession = snapshot
+    saveSessionOpfs(merged).catch(() => {})
+    saveWindowSession(snapshot)
+    pruneTraces(tracesInUse()).catch(() => {})
   }, 400)
 }
 
@@ -8171,6 +8199,7 @@ async function onImportSession(file) {
 
 watch(
   () => ({
+    openTabs: tabs.value.map(t => t.key),
     activeTabId: activeTabId.value,
     cursors: cursors.value,
     marks: marks.value,

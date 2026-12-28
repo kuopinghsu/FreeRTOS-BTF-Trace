@@ -26,7 +26,7 @@ from btf_viewer_pkg.btf_slice import (  # noqa: E402
     write_btf_text,
 )
 from btf_viewer_pkg.cli import _cli_slice_run  # noqa: E402
-from btf_viewer_pkg.parser import BtfTrace, StiEvent, TaskSegment  # noqa: E402
+from btf_viewer_pkg.parser import BtfTrace, StiEvent, TaskSegment, _parse_btf  # noqa: E402
 
 _SRC = """\
 #version 1.0.0
@@ -56,6 +56,34 @@ class BtfSliceTests(unittest.TestCase):
         text, kept = filter_btf_text_to_range(_SRC, 250, 200)
         self.assertEqual(kept, 2)
         self.assertIn("#sliced 200-250", text)
+
+    def test_tasks_running_at_the_edges_stay(self) -> None:
+        src = (
+            "#timeScale us\n"
+            "0,Core_0,0,T,A[1],0,preempt,create pri:3\n"
+            "0,Core_0,0,T,B[2],0,preempt,create pri:4\n"
+            "10,Core_0,0,T,A[1],0,resume,\n"
+            "1000,A[1],0,T,B[2],0,resume,\n"
+            "1100,B[2],0,T,A[1],0,resume,\n"
+            "2000,Core_0,0,T,A[1],0,preempt,\n")
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "t.btf")
+
+            def parse(text):
+                Path(path).write_text(text, encoding="utf-8")
+                return _parse_btf(path)
+
+            def part(trace, lo, hi):
+                return sorted((s.core, s.task, max(s.start, lo), min(s.end, hi))
+                              for s in trace.segments if max(s.start, lo) < min(s.end, hi))
+
+            whole = parse(src)
+            for lo, hi in ((500, 1500), (1000, 1100), (200, 300), (1050, 2000), (10, 1050)):
+                text, _ = filter_btf_text_to_range(src, lo, hi, whole)
+                t = parse(text)
+                self.assertEqual(part(t, lo, hi), part(whole, lo, hi), text)
+                self.assertEqual((t.time_min, t.time_max), (lo, hi), text)
+                self.assertEqual(t.task_base_priority, whole.task_base_priority)
 
     def test_write_gz_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -40,6 +40,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
+import math
 import os
 import zipfile
 from typing import Any, Dict, List, Optional, Tuple
@@ -366,6 +367,14 @@ def save_workspace(
         members.append((REPORT_HTML, report_html.encode("utf-8")))
     members.extend(demo_items)
     members.extend(att_items)
+
+    # open_workspace (of every app) refuses larger packages.
+    total = sum(len(data) for _, data in members)
+    if total > MAX_UNCOMPRESSED_BYTES:
+        raise ValueError(
+            f"The workspace would hold {math.ceil(total / 2 ** 20)} MB, and no more than "
+            f"{MAX_UNCOMPRESSED_BYTES // 2 ** 20} MB can be opened again. "
+            "Save it without the trace.")
 
     tmp = f"{path}.{os.getpid()}.tmp"
     try:

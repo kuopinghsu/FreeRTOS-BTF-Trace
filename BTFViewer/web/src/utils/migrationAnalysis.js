@@ -932,7 +932,7 @@ export function summarizeMigrations(trace, lo = null, hi = null) {
   const dwell = []
   for (const r of rows) {
     const segs = trace.segByMergeKey?.get(r.mk) || []
-    dwell.push(...coreDwellSamples(segs, lo, hi))
+    for (const v of coreDwellSamples(segs, lo, hi)) dwell.push(v)
   }
   let medianDwellNs = 0
   if (dwell.length) {

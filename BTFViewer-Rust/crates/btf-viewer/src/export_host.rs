@@ -6,6 +6,7 @@ use crate::measure::Measurement;
 use crate::app::{BtfApp, APP_VERSION};
 use crate::doc::{Doc, Mark};
 use crate::fonts;
+use crate::staged_traces::{self, is_staged};
 use crate::svg_export::{self, Area};
 use crate::notebook_dialog::{label_h, paint_wrapped, qcheck_text, qradio, qt_scroll, qwrap, reg, semi, text_at, wrap_galley};
 use crate::theme::{Tokens, R_LG};
@@ -39,8 +40,6 @@ const WIDTH: f32 = 540.0;
 const FIND_MODES: [&str; 8] = ["contains", "exact", "regex", "migrations", "sti", "intervals", "lifecycle", "pointers"];
 /// `_MAX_CURSORS`
 const MAX_CURSORS: usize = 8;
-/// `tempfile.mkdtemp(prefix=…)` of an opened package's trace.
-const STAGE_PREFIX: &str = "btfw_";
 /// The tour of a demo package, below its `demo/` folder.
 const DEMO_SCRIPT: &str = "script.xml";
 
@@ -145,12 +144,6 @@ pub(crate) fn as_int(v: Option<&Value>) -> Option<i64> {
     let max = btf_core::names::MAX_TIME;
     let n = v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)).or_else(|| v.as_str()?.trim().parse().ok());
     n.map(|n| n.clamp(-max, max))
-}
-
-/// The trace came out of a package: its folder is temporary.
-pub(crate) fn is_staged(path: &str) -> bool {
-    let (dir, _) = dir_and_name(btf_core::io::split_zip_member_path(path).0);
-    dir.is_some_and(|d| d.parent() == Some(&std::env::temp_dir().components().collect::<PathBuf>()) && file_name(&d).starts_with(STAGE_PREFIX))
 }
 
 /// Default path for a save dialog: next to the trace, but only a file name
@@ -417,12 +410,12 @@ impl BtfApp {
         let default = format!("{stem}_{lo}-{hi}.btf");
         let Some(path) = path.or_else(|| ask_save(TITLE, &default, ("BTF files", &["btf", "gz"]))) else { return };
         let Some(d) = self.doc() else { return };
-        let (mut text, mut kept) = slice::filter_file(&d.path, lo, hi).unwrap_or_default();
+        let (mut text, mut kept) = slice::filter_file(&d.path, lo, hi, Some(&d.trace)).unwrap_or_default();
         if text.trim().is_empty() {
             (text, kept) = slice::reconstruct(&d.trace, lo, hi);
         }
         if anonymize {
-            text = AliasMap::for_trace(&d.trace).text(&text);
+            text = AliasMap::for_trace(&d.trace).btf(&text);
         }
         match slice::write_text(&text, &path) {
             Ok(()) => self.status(format!("Saved {kept} event(s) {lo}–{hi} → {}", file_name(&path)), 4000),
@@ -468,7 +461,7 @@ impl BtfApp {
             raw = match &amap {
                 Some(m) => {
                     trace_name = "trace.btf".into();
-                    m.text(&btf_core::io::read_trace_text(&d.path)?).into_bytes()
+                    m.btf(&btf_core::io::read_trace_text(&d.path)?).into_bytes()
                 }
                 None => export::trace_file_bytes(&d.path)?,
             };
@@ -503,7 +496,7 @@ impl BtfApp {
                 findings: Some(findings),
                 investigation,
                 ai_case: self.ai.session.as_ref().and_then(|s| s.workspace_ai_case(amap.is_some(), &ai_lang)).map(anon),
-                report_html: report.map(|h| amap.as_ref().map_or_else(|| h.clone(), |m| m.text(&h))),
+                report_html: report.map(|h| amap.as_ref().map_or_else(|| h.clone(), |m| m.html(&h))),
                 anonymized: amap.is_some(),
                 btfviewer_version: APP_VERSION.into(),
                 stamp: workspace::now_iso(),
@@ -624,7 +617,7 @@ impl BtfApp {
             return self.open_demo_package(pkg, ws);
         }
         let trace = match &ws.trace_bytes {
-            Some(b) if !b.is_empty() => match stage_trace(b, &workspace::staged_trace_name(&ws, pkg)) {
+            Some(b) if !b.is_empty() => match staged_traces::create(b, &workspace::staged_trace_name(&ws, pkg), pkg, self.rc.path()) {
                 Ok(p) => p,
                 Err(e) => return self.show_info("Open Error", format!("Cannot stage package trace:\n{e}")),
             },
@@ -652,7 +645,7 @@ impl BtfApp {
         if !ws.demo.iter().any(|(n, _)| n == DEMO_SCRIPT) {
             return self.show_info("Open Error", "Demo package has no demo/script.xml.");
         }
-        let staged = stage_trace(bytes, &workspace::staged_trace_name(&ws, pkg)).and_then(|trace| {
+        let staged = staged_traces::create(bytes, &workspace::staged_trace_name(&ws, pkg), pkg, self.rc.path()).and_then(|trace| {
             let dir = Path::new(&trace).parent().unwrap_or(Path::new("")).join("demo");
             for (name, data) in ws.demo.iter().filter(|(n, _)| export::zip_container::is_safe_member(n)) {
                 let to = dir.join(name);
@@ -909,26 +902,6 @@ pub(crate) fn visible_ns_range(d: &Doc) -> (i64, i64) {
     (lo, if hi <= lo { tmax.min(lo + 1) } else { hi })
 }
 
-/// Writes a package's trace into a new private temporary folder.
-fn stage_trace(bytes: &[u8], name: &str) -> std::io::Result<String> {
-    let mut n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()) ^ u128::from(std::process::id());
-    let dir = loop {
-        let dir = std::env::temp_dir().join(format!("{STAGE_PREFIX}{:012x}", n & 0xffff_ffff_ffff));
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut b = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-        match b.create(&dir) {
-            Ok(()) => break dir,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
-            Err(e) => return Err(e),
-        }
-    };
-    let p = dir.join(name);
-    std::fs::write(&p, bytes)?;
-    Ok(p.to_string_lossy().into_owned())
-}
-
 // ---------------------------------------------------------------- dialog
 
 /// One of the things to export: a card with a radio button.
@@ -1165,7 +1138,8 @@ mod tests {
 
     #[test]
     fn staged_traces() {
-        let p = stage_trace(b"#version 2.2.0\n", "a.btf").unwrap();
+        let rc = std::env::temp_dir().join("btf-viewer-none.rc");
+        let p = staged_traces::create(b"#version 2.2.0\n", "a.btf", Path::new("a.btfw"), &rc).unwrap();
         assert!(is_staged(&p));
         assert!(!is_staged("/data/btfw_x/a.btf"));
         assert_eq!(save_base(&p, "workspace"), "a");
@@ -1176,7 +1150,7 @@ mod tests {
             let mode = std::fs::metadata(Path::new(&p).parent().unwrap()).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
         }
-        std::fs::remove_file(&p).unwrap();
-        std::fs::remove_dir(Path::new(&p).parent().unwrap()).unwrap();
+        staged_traces::leave(&p, &rc);
+        assert!(!Path::new(&p).parent().unwrap().exists());
     }
 }

@@ -69,6 +69,7 @@ BUNDLE_MODULES: list[str] = [
     "evidence_pack",
     "anonymize_export",
     "workspace",
+    "staged_traces",
     "stats_symptom_landing",
     "stats",
     "stats_reference",

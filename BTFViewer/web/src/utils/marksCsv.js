@@ -1,5 +1,6 @@
 /** Export / import of the marks as CSV (same columns as the desktop apps). */
-import { formatTime } from './timeFormat.js'
+import { csvGuard, csvUnguard } from './csvGuard.js'
+import { formatTime, nsToTraceUnits, traceUnitsToNs } from './timeFormat.js'
 import { markKind } from './marks.js'
 
 const MAX_MARKS_CSV_ROWS = 100_000
@@ -37,14 +38,10 @@ function parseCSVRow(line) {
   return fields
 }
 
-/** Convert a value from one timescale to another (both in { 'ns','us','ms','s' }). */
+/** Convert a value from one timescale to another. */
 function convertTimeScale(value, fromScale, toScale) {
   if (fromScale === toScale) return value
-  // Convert to nanoseconds first, then to target
-  const toNs = { ns: 1, us: 1e3, ms: 1e6, s: 1e9 }
-  const fromNs = toNs[fromScale] ?? 1
-  const destNs = toNs[toScale]  ?? 1
-  return value * fromNs / destNs
+  return nsToTraceUnits(traceUnitsToNs(value, fromScale), toScale)
 }
 
 export function marksToCsv(marks, timeScale, timeDecimals) {
@@ -57,7 +54,7 @@ export function marksToCsv(marks, timeScale, timeDecimals) {
       ...(m.type === 'measurement' ? [m.end, fmt(m.end - m.ns), m.row || ''] : ['', '', '']),
     ])
   }
-  return rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n')
+  return rows.map(r => r.map(v => `"${String(csvGuard(v)).replace(/"/g, '""')}"`).join(',')).join('\n')
 }
 
 /** The marks of a CSV file, without ids, their times in *timeScale*. */
@@ -80,13 +77,13 @@ export function marksFromCsv(text, timeScale) {
     const raw = parseFloat(cols[2])
     if (isNaN(raw)) continue
     const ns = convertTimeScale(raw, csvScale, timeScale)
-    const mark = { ns, label: cols[3] || '', type }
+    const mark = { ns, label: csvUnguard(cols[3] || ''), type }
     if (type === 'measurement') {
       const rawEnd = parseFloat(cols[4])
       if (isNaN(rawEnd)) continue
       const end = convertTimeScale(rawEnd, csvScale, timeScale)
       Object.assign(mark, {
-        ns: Math.min(ns, end), end: Math.max(ns, end), row: (cols[6] || '').trim(),
+        ns: Math.min(ns, end), end: Math.max(ns, end), row: csvUnguard((cols[6] || '').trim()),
       })
     }
     imported.push(mark)

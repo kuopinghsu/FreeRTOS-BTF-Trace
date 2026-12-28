@@ -36,10 +36,10 @@ fn main() {
             let (mut text, kept) = if flag("--reconstruct") {
                 slice::reconstruct(&trace, lo, hi)
             } else {
-                slice::filter_file(&args[1], lo, hi).unwrap_or_else(|_| slice::reconstruct(&trace, lo, hi))
+                slice::filter_file(&args[1], lo, hi, Some(&trace)).unwrap_or_else(|_| slice::reconstruct(&trace, lo, hi))
             };
             if let Some(a) = &alias {
-                text = a.text(&text);
+                text = a.btf(&text);
             }
             slice::write_text(&text, out.as_ref()).unwrap_or_else(|e| fail(&e.to_string()));
             println!("{kept}");

@@ -125,13 +125,27 @@ pub fn build_members(w: &WorkspaceInput) -> Vec<(String, Vec<u8>)> {
 
 /// `save_workspace`: written next to the target, then renamed over it.
 pub fn save(path: &Path, w: &WorkspaceInput) -> Result<(), String> {
+    save_up_to(path, w, zip_container::MAX_UNCOMPRESSED_BYTES)
+}
+
+/// `open` (of every app) refuses packages that hold more than `max` bytes.
+fn save_up_to(path: &Path, w: &WorkspaceInput, max: u64) -> Result<(), String> {
+    let members = build_members(w);
+    let total: u64 = members.iter().map(|(_, data)| data.len() as u64).sum();
+    if total > max {
+        return Err(format!(
+            "The workspace would hold {} MB, and no more than {} MB can be opened again. Save it without the trace.",
+            total.div_ceil(1 << 20),
+            max >> 20
+        ));
+    }
     let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
     // The default modification time is 1980-01-01, so saves are reproducible.
     let opts = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
         .last_modified_time(zip::DateTime::default())
         .unix_permissions(0o644);
-    for (name, data) in build_members(w) {
+    for (name, data) in members {
         z.start_file(name, opts).map_err(|e| e.to_string())?;
         z.write_all(&data).map_err(|e| e.to_string())?;
     }
@@ -375,6 +389,20 @@ mod tests {
         assert!(w.warnings.is_empty() && !w.read_only && !w.has_demo);
         assert_eq!(w.manifest["contents"], json!(["analysis/findings.json", "reports/report.html", "state/view.json", "trace/source.btf"]));
         assert_eq!(staged_trace_name(&w, &p), "t.btf");
+    }
+
+    #[test]
+    fn a_package_too_large_to_open_is_not_saved() {
+        let dir = std::env::temp_dir().join(format!("btfw-size-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.btfw");
+        let trace = vec![b'x'; (4 << 20) + 1];
+        let e = save_up_to(&p, &sample(Some(&trace)), 3 << 20).unwrap_err();
+        assert_eq!(e, "The workspace would hold 5 MB, and no more than 3 MB can be opened again. Save it without the trace.");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        save_up_to(&p, &sample(Some(&trace)), 5 << 20).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]

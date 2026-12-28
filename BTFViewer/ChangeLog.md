@@ -13,6 +13,28 @@ section.
 
 ## Unreleased
 
+- AI, all viewers: the API key of one provider is no longer sent to another. With only `OPENAI_API_KEY` set, **Refresh model list** for Gemini used to send the OpenAI key to Google.
+- Web: reloading the page no longer loses open traces. Tabs that were not back yet used to be deleted, and very large traces were never stored.
+- Web: two cursors on a trace with more than about 125,000 slices no longer empty the whole page. Worst Events, Timeline Anomalies, Core Utilization over time, and the Perfetto export of such traces work too.
+- Web: two traces with the same file name now open in two tabs, each with its own marks. The second one used to replace the first.
+- Web: **Save workspace** works in time zones west of UTC, and after a reload it still contains the trace.
+- All viewers: two open windows no longer erase each other's marks and settings.
+- Desktop: marks of a trace in regular use are no longer deleted after eight other traces were opened.
+- Desktop: a mistake in `btf_viewer.rc` no longer stops the viewer from starting. The old file is kept as `btf_viewer.rc.bad`.
+- Desktop: the settings file can be set with the environment variable `BTF_VIEWER_RC`.
+- Opened packages, desktop: the copy of the trace in the temporary folder is deleted when its tab closes. **Open Recent** lists the package instead of that copy.
+- Workspaces of more than 512 MB, which no viewer can open again, are no longer saved. A message says so.
+- **Save selection as BTF**, all viewers: tasks that were already running at the start of the range, or still running at its end, are now in the file.
+- Anonymized workspaces and reports, all viewers: a task named like a word of the file format, such as `mutex` or `display`, no longer damages the trace or the layout of the report.
+- Statistics, all viewers: Preemption Chain, Switch Reason, Ready-Gap, and the preemption totals of Trace Compare now count every preemption. They used to look only at the last slice before a task ran again, so expect higher numbers than in earlier reports.
+- Statistics, all viewers: with a cursor range, the inversion time of the priority table now counts only the time in the range.
+- Desktop: intervals that follow each other without a gap now have the right durations, and one damaged timestamp no longer ruins a whole trace.
+- Statistics, all viewers: a mutex taken and given within one tick is no longer reported as a sync error.
+- Trace Compare, all viewers: rates per second were 1000 times too high for traces in microseconds, and two traces with different time units now compare correctly.
+- Traces timed in `ps` or `µs` are now read in that unit, not as nanoseconds. An unknown unit gives a warning.
+- AI, all viewers: the Duration column of the evidence table and of the saved report now shows the right unit. 500 µs used to read "500 s".
+- CSV files, all viewers: names and notes that start with `=`, `+`, `-`, or `@` can no longer run as formulas in a spreadsheet. Importing marks takes the added quote mark off again.
+- Perfetto export, all viewers: `gap_ns` of a migration is now in nanoseconds.
 - Desktop: fixed **Export… → Perfetto → Current timeline viewport only**, which failed with an error instead of saving a file.
 - Desktop: anonymized Statistics reports and workspaces no longer show real task names in shortened chart labels, interval labels, or rows for tasks that never ran. Check any anonymized report you shared earlier.
 - Web: anonymized Statistics reports and workspaces no longer show real task names in charts, KPI cards, findings, or Notebook text. Tasks that never ran are now aliased too, in the report, the embedded trace, and Perfetto files. Check any anonymized file you shared earlier.

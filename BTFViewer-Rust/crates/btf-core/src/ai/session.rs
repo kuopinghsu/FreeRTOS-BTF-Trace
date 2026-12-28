@@ -607,6 +607,7 @@ impl Session {
                 (None, None)
             };
             let findings = self.analysis_findings(ctx);
+            self.evidence.time_unit = ctx.trace_time_unit.clone();
             let prompt = self.evidence.interpret_and_prompt(&query, &ctx.findings, lo, hi, &findings, &host.knowledge(), host.loaded_tabs, &host.language());
             self.sync_evidence_entry();
             return self.use_template("investigate", &prompt, false, host, ctx);
@@ -773,6 +774,7 @@ impl Session {
         }
         let mode = host.context_mode();
         let lang = host.language();
+        self.evidence.time_unit = ctx.trace_time_unit.clone();
         for (t, res) in tools.iter().zip(&results) {
             let compact = prompt::compact_tool_result_payload(res, mode, &[]);
             let content = tools::format_tool_result_content(&compact);

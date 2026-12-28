@@ -931,9 +931,10 @@ class AiToolsTests(unittest.TestCase):
             evidence_payload={
                 "conclusion": "Med[267] off-CPU",
                 "evidence": [
-                    {"label": "off-CPU Med[267]", "time": 15},
+                    {"label": "off-CPU Med[267]", "time": 15, "start": 12, "stop": 15.5},
                     {"label": "outside", "time": 99},
                 ],
+                "trace_time_unit": "us",
                 "evidence_quality": {
                     "band": "medium",
                     "flags": {"direct_evidence": True},
@@ -943,6 +944,7 @@ class AiToolsTests(unittest.TestCase):
             analysis_complete=True,
         )
         self.assertIn("AI Diagnostic Report", html)
+        self.assertIn("<td>3.5 µs</td>", html)
         self.assertIn("BTFViewer", html)
         self.assertIn('class="report-head"', html)
         self.assertIn('fill="#1C3A6E"', html)

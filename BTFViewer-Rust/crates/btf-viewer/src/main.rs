@@ -41,6 +41,7 @@ mod notebook_host;
 mod outside;
 mod snapshot_canvas;
 mod snapshot_editor;
+mod staged_traces;
 mod palette;
 mod panels;
 mod plot_dialog;

@@ -20,13 +20,7 @@ const POST_CREATE_GIVE_MAX_NS: i64 = 1000;
 
 /// `_post_create_give_window`: 1 µs in trace-native units (unknown unit = ns).
 fn post_create_give_window(time_scale: &str) -> f64 {
-    let per_unit = match time_scale {
-        "us" => 1_000.0,
-        "ms" => 1_000_000.0,
-        "s" => 1_000_000_000.0,
-        _ => 1.0,
-    };
-    POST_CREATE_GIVE_MAX_NS as f64 / per_unit
+    crate::timefmt::from_ns(POST_CREATE_GIVE_MAX_NS as f64, time_scale)
 }
 
 static META_KEY_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[\w.-]+$").unwrap());
@@ -248,7 +242,7 @@ pub fn parse_btf_text(text: &str, progress: Progress) -> Result<BtfTrace, String
                     let value = value.trim().to_string();
                     if key.to_lowercase() == "timescale" {
                         meta.insert("timeScale".into(), value.clone());
-                        time_scale = value;
+                        time_scale = crate::timefmt::normalize_time_scale(&value);
                     } else {
                         meta.insert(key.to_string(), value);
                     }
@@ -726,7 +720,6 @@ pub fn build_sti_derived(sti_events: &[StiEvent]) -> StiDerived {
     let mut channel_set: HashSet<String> = HashSet::new();
     struct Marker {
         time: i64,
-        ord: u8,
         is_start: bool,
         ev_idx: usize,
         display_id: String,
@@ -751,7 +744,6 @@ pub fn build_sti_derived(sti_events: &[StiEvent]) -> StiDerived {
             let is_start = tgt == "interval_start";
             markers.push(Marker {
                 time: ev.time,
-                ord: if is_start { 0 } else { 1 },
                 is_start,
                 ev_idx: i,
                 display_id,
@@ -780,7 +772,9 @@ pub fn build_sti_derived(sti_events: &[StiEvent]) -> StiDerived {
     let mut channels: Vec<String> = channel_set.into_iter().collect();
     channels.sort_by_cached_key(|c| sti_channel_sort_key(c));
 
-    markers.sort_by_key(|m| (m.time, m.ord));
+    // Markers of one tick stay as in the file: a stop before the next start
+    // closes the earlier interval.
+    markers.sort_by_key(|m| m.time);
     let mut open_stacks: IndexMap<String, Vec<usize>> = IndexMap::new();
     let mut instances = Vec::new();
     let mut unmatched_stops = 0;
@@ -1084,7 +1078,7 @@ pub fn build_sync_object_data(
         .filter(|e| matches!(&*e.target, "mutex" | "sem" | "queue"))
         .filter_map(|e| parse_sync_object_note(&e.note).map(|(a, p)| (e, a, p)))
         .collect();
-    events.sort_by(|a, b| a.0.time.cmp(&b.0.time).then_with(|| a.1.cmp(&b.1)));
+    events.sort_by_key(|e| e.0.time); // one tick: as in the file
     if events.is_empty() {
         return (IndexMap::new(), vec![], false);
     }
@@ -1455,5 +1449,39 @@ mod tests {
         let t = parse_btf_text(&text, &mut |_, _| {}).unwrap();
         assert_eq!((t.time_min, t.time_max), (1, 1_700_000_000_000_000_000));
         assert_eq!(t.meta["_skipped_lines"], "2");
+    }
+
+    fn trace(lines: &[String]) -> BtfTrace {
+        let mut text = String::from("#timeScale us\n0,Core_0,0,T,A[1],0,resume,\n400,Core_0,0,T,A[1],0,preempt,\n");
+        lines.iter().for_each(|l| text += l);
+        parse_btf_text(&text, &mut |_, _| {}).unwrap()
+    }
+
+    fn sti(at: i64, target: &str, note: &str) -> String {
+        format!("{at},Core_0,0,STI,{target},0,trigger,{note}\n")
+    }
+
+    /// Events of one tick stay as in the file.
+    #[test]
+    fn intervals_without_a_gap() {
+        let mut lines = vec![];
+        for i in 0..3 {
+            lines.push(sti(i * 100, "interval_start", "1 tid:1"));
+            lines.push(sti((i + 1) * 100, "interval_stop", "1 tid:1"));
+        }
+        // Within one tick.
+        lines.push(sti(350, "interval_start", "1 tid:1"));
+        lines.push(sti(350, "interval_stop", "1 tid:1"));
+        let spans: Vec<_> = trace(&lines).interval_instances.iter().map(|i| (i.start_ns, i.stop_ns)).collect();
+        assert_eq!(spans, [(0, 100), (100, 200), (200, 300), (350, 350)]);
+    }
+
+    #[test]
+    fn take_and_give_of_one_tick() {
+        let events = [(10, "create"), (10, "give"), (50, "take"), (50, "give"), (60, "take"), (90, "give")];
+        let t = trace(&events.map(|(at, what)| sti(at, "mutex", &format!("{what} 0x10"))));
+        assert!(t.sync_issues.is_empty(), "{:?}", t.sync_issues);
+        let holds: Vec<i64> = t.sync_objects[0].holds.iter().map(|h| h.stop_ns - h.start_ns).collect();
+        assert_eq!(holds, [0, 30]);
     }
 }

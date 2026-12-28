@@ -543,6 +543,21 @@ describe('AI endpoint helpers', () => {
     assert.equal(h['x-goog-api-key'], undefined)
   })
 
+  it('sends no key of another provider', async () => {
+    const { aiRequestHeaders } = await import('../src/utils/aiClient.js')
+    const { window: before } = globalThis
+    globalThis.window = { __BTF_AI_ENV__: { OPENAI_API_KEY: 'sk-openai' } }
+    try {
+      assert.deepEqual(
+        aiRequestHeaders('', 'https://generativelanguage.googleapis.com/v1beta/openai'),
+        { 'Content-Type': 'application/json' },
+      )
+    } finally {
+      if (before === undefined) delete globalThis.window
+      else globalThis.window = before
+    }
+  })
+
   it('Analysis Findings template is available for Query with AI', () => {
     const findings = AI_TEMPLATE_QUESTIONS.find(t => t.id === 'findings')
     assert.ok(findings)

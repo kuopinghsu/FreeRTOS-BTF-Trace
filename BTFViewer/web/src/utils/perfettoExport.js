@@ -7,6 +7,7 @@ import { taskDisplayName, taskLabelForMergeKey, taskMergeKey, taskReprGet } from
 import { isIntervalMarkerChannel } from './intervalAnalysis.js'
 import { isTagChannel, tagChannelLabel } from './tagAnalysis.js'
 import { SYNC_OBJECT_TARGETS } from './syncObjectAnalysis.js'
+import { traceUnitsToNs } from './timeFormat.js'
 
 const PID_CORES = 1
 const PID_TASKS = 2
@@ -15,12 +16,9 @@ const PID_INTERVALS = 4
 const PID_TAGS = 5
 const PID_SYNC = 6
 
-const NS_MULT = { ns: 1, us: 1e3, ms: 1e6, s: 1e9 }
-
 /** Convert a native-scale timestamp to Chrome Trace microseconds. */
 export function toTraceUs(value, timeScale) {
-  const mult = NS_MULT[timeScale] ?? 1
-  return (Number(value) * mult) / 1000
+  return traceUnitsToNs(value, timeScale) / 1000
 }
 
 function metaProcess(pid, name) {
@@ -170,7 +168,7 @@ export function buildPerfettoChromeEvents(trace, range = {}) {
       args: {
         from_core: mig.fromCore,
         to_core: mig.toCore,
-        gap_ns: mig.gapNs,
+        gap_ns: Math.round(traceUnitsToNs(mig.gapNs, scale)),
       },
     })
   }
@@ -259,7 +257,7 @@ export function buildPerfettoChromeEvents(trace, range = {}) {
     for (const [iid, tid] of [...idTid.entries()].sort((a, b) => a[1] - b[1])) {
       events.push(metaThread(PID_INTERVALS, tid, iid))
     }
-    events.push(...intervalEvents)
+    for (const e of intervalEvents) events.push(e)
   }
 
   // --- Tag counters -----------------------------------------------------
@@ -290,7 +288,7 @@ export function buildPerfettoChromeEvents(trace, range = {}) {
     for (const [ch, tid] of [...tagTid.entries()].sort((a, b) => a[1] - b[1])) {
       events.push(metaThread(PID_TAGS, tid, tagChannelLabel(ch)))
     }
-    events.push(...tagEvents)
+    for (const e of tagEvents) events.push(e)
   }
 
   // --- Sync hold slices -------------------------------------------------
@@ -354,7 +352,7 @@ export function buildPerfettoChromeEvents(trace, range = {}) {
       for (const tid of [...nameByTid.keys()].sort((a, b) => a - b)) {
         events.push(metaThread(PID_SYNC, tid, nameByTid.get(tid)))
       }
-      events.push(...syncEvents)
+      for (const e of syncEvents) events.push(e)
     }
   }
 

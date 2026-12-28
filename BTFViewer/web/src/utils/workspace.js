@@ -61,7 +61,8 @@ const CONTAINER_DESC = '.btfw / ZIP'
 
 export { isSafeMember }
 
-const FIXED_MTIME = new Date(Date.UTC(1980, 0, 1))
+// The zip library writes the local time, and 1980 is its first year.
+const FIXED_MTIME = new Date(1980, 0, 1)
 
 // ---------------------------------------------------------------------------
 // Synchronous SHA-256 so trace/attachment hashes match workspace.py exactly
@@ -211,6 +212,14 @@ export function migrateManifest(manifest) {
 }
 
 // --- save ----------------------------------------------------------------
+/** openWorkspaceBlob (of every app) refuses larger packages. */
+function checkSize(bytes) {
+  if (bytes <= MAX_UNCOMPRESSED_BYTES) return
+  const mb = n => `${Math.ceil(n / (1024 * 1024))} MB`
+  throw new Error(`The workspace would hold ${mb(bytes)}, and no more than `
+    + `${mb(MAX_UNCOMPRESSED_BYTES)} can be opened again. Save it without the trace.`)
+}
+
 export function buildWorkspaceBlob({
   kind = KIND_WORKSPACE,
   traceBytes = null, traceRef = '', traceName = '', traceSha256 = '',
@@ -228,6 +237,7 @@ export function buildWorkspaceBlob({
   let sha = traceSha256
   let size = traceSize
   if (embedded) {
+    checkSize(traceBytes.length)
     size = traceBytes.length
     if (!sha) sha = workspaceSha256Hex(traceBytes)
   } else {
@@ -328,6 +338,7 @@ export function buildWorkspaceBlob({
   if (reportHtml != null) files[REPORT_HTML] = [strToU8(reportHtml), { mtime: FIXED_MTIME }]
   for (const [nm, data] of demoItems) files[nm] = [data, { mtime: FIXED_MTIME }]
   for (const [nm, data] of attItems) files[nm] = [data, { mtime: FIXED_MTIME }]
+  checkSize(Object.values(files).reduce((sum, [data]) => sum + data.length, 0))
 
   return { blob: zipSync(files, { level: 6 }), manifest }
 }

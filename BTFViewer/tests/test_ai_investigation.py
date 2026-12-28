@@ -1018,6 +1018,23 @@ class AiInvestigationTests(unittest.TestCase):
             "confidence": "Medium",
         }, "English")
         self.assertIn("jump:1000", ranged)
+        self.assertIn("| 800 |", ranged)  # evidence without a time unit
+        from btf_viewer_pkg.ai_investigation import evidence_duration, merge_evidence_panel_payload
+        ev = {"label": "gap", "time": 1013196, "start": 1013196, "stop": 1013696}
+        for args, want in (
+            ((ev, "", "us"), "500 µs"),
+            ((ev, "", "ns"), "500 ns"),
+            (({"gap": 42000}, "", "us"), "42 ms"),
+            (({}, "exec dur=12.5", "ms"), "12.5 ms"),
+            (({"start": 5, "stop": 5}, "", "us"), ""),
+            (({"duration": 2500.4}, ""), "2500"),
+        ):
+            self.assertEqual(evidence_duration(*args), want)
+        payload = {"conclusion": "x", "evidence": [ev], "trace_time_unit": "us"}
+        self.assertIn("| 500 µs |", format_evidence_panel_markdown(payload, "English"))
+        # Evidence that is carried over keeps its unit.
+        merged = merge_evidence_panel_payload(payload, {"conclusion": "y", "trace_time_unit": "ns"})
+        self.assertEqual(merged["trace_time_unit"], "us")
         # start/stop yield a Duration column (not timeline-only).
         self.assertIn("Direct evidence", ranged)
         self.assertIn("| Duration |", ranged)

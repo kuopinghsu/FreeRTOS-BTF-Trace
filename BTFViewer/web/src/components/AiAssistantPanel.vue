@@ -1098,9 +1098,20 @@ function toggleEvidenceSubfolds() {
   nextTick(() => syncEvidenceSubfolds(logRef.value, evidenceSubfoldsExpanded.value))
 }
 
+/** The unit of the times in the active trace. */
+function traceTimeUnit() {
+  try {
+    return normalizeAiContext(props.getContext?.() || {}).traceTimeUnit || ''
+  } catch {
+    return ''
+  }
+}
+
 function updateEvidenceFromToolResult(name, res) {
   const payload = extractEvidencePanelPayload(name, res)
   if (!payload) return
+  const unit = traceTimeUnit()
+  if (unit) payload.trace_time_unit = unit
   const prev = evidencePayload || {}
   // Keep timed evidence from earlier tools when planner/verdict tools omit
   // jump:TIME (otherwise Evidence Score collapses to 0%).

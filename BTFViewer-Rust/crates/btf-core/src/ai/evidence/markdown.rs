@@ -344,28 +344,30 @@ pub(crate) fn conclusion_status(payload: &Value) -> &'static str {
     "insufficient"
 }
 
-/// `_format_evidence_duration(start, stop)`.
-fn format_duration(start: &Value, stop: &Value) -> String {
-    let (Some(lo), Some(hi)) = (py_float(start), py_float(stop)) else { return String::new() };
-    if !(hi > lo) {
-        return String::new();
+/// `format_evidence_duration(delta, time_unit)`: a time span in the trace's
+/// own unit. Evidence saved by earlier versions does not name its unit: the
+/// bare number.
+fn format_duration(delta: f64, time_unit: &str) -> Option<String> {
+    if !(delta > 0.0 && delta.is_finite()) {
+        return None;
     }
-    let delta = hi - lo;
-    if delta < 1.0 {
-        format!("{} µs", fixed(delta * 1_000_000.0, 0))
-    } else if delta < 1000.0 {
-        format!("{} s", g(delta))
-    } else {
-        fixed(delta, 0)
-    }
+    Some(match time_unit {
+        "" if delta >= 1000.0 => fixed(delta, 0),
+        "" => g(delta),
+        unit => crate::timefmt::format_time_trim(delta, unit),
+    })
 }
 
-/// `_format_evidence_duration_delta(delta)`.
-fn format_duration_delta(delta: &Value) -> String {
-    match py_float(delta) {
-        Some(d) if d > 0.0 => format_duration(&json!(0), &json!(d)),
-        _ => String::new(),
-    }
+/// `evidence_duration(ev, label, time_unit)`: the Duration column of an
+/// evidence row.
+pub(crate) fn evidence_duration(ev: &Value, label: &str, time_unit: &str) -> Option<String> {
+    let num = |k: &str| py_float(&raw(ev, k));
+    let given = if contains(ev, "duration") { "duration" } else { "gap" };
+    let in_label = || DUR_IN_LABEL_RE.captures(label)?[1].parse().ok();
+    let format = |d| format_duration(d, time_unit);
+    num("stop").zip(num("start")).and_then(|(b, a)| format(b - a))
+        .or_else(|| num(given).and_then(format))
+        .or_else(|| in_label().and_then(format))
 }
 
 /// `_evidence_jump_token(value)`.
@@ -383,7 +385,7 @@ pub(crate) fn evidence_jump_token(v: &Value) -> String {
 }
 
 /// `_evidence_row_fields(ev)` → `(time, label, task, core, duration)`.
-fn evidence_row_fields(ev: &Value) -> [String; 5] {
+fn evidence_row_fields(ev: &Value, time_unit: &str) -> [String; 5] {
     let label = {
         let l = strip(&s(ev, "label")).to_string();
         if l.is_empty() { "item".to_string() } else { l }
@@ -402,16 +404,7 @@ fn evidence_row_fields(ev: &Value) -> [String; 5] {
         }
     }
     let (start, stop, tm) = (raw(ev, "start"), raw(ev, "stop"), raw(ev, "time"));
-    let mut dur = format_duration(&start, &stop);
-    if dur.is_empty() {
-        let d = if contains(ev, "duration") { raw(ev, "duration") } else { raw(ev, "gap") };
-        dur = format_duration_delta(&d);
-    }
-    if dur.is_empty() {
-        if let Some(c) = DUR_IN_LABEL_RE.captures(&label) {
-            dur = format_duration_delta(&json!(c[1].to_string()));
-        }
-    }
+    let dur = evidence_duration(ev, &label, time_unit).unwrap_or_default();
     let lo = if start.is_null() { Some(None) } else { py_float(&start).map(Some) };
     let hi = if stop.is_null() { Some(None) } else { py_float(&stop).map(Some) };
     let (s_lo, s_hi) = match (lo, hi) {
@@ -433,14 +426,14 @@ fn evidence_row_fields(ev: &Value) -> [String; 5] {
 }
 
 /// `_format_direct_evidence_table(evidence, labels)` → `(lines, timeline_only, count)`.
-fn direct_evidence_table(evidence: &Value, labels: &Value) -> (Vec<String>, bool, usize) {
+fn direct_evidence_table(evidence: &Value, labels: &Value, time_unit: &str) -> (Vec<String>, bool, usize) {
     let rows = dicts(Some(evidence));
     if rows.is_empty() {
         return (Vec::new(), false, 0);
     }
     let mut fields: Vec<[String; 5]> = Vec::new();
     for ev in rows.iter().take(20) {
-        let mut f = evidence_row_fields(ev);
+        let mut f = evidence_row_fields(ev, time_unit);
         let origin = lower(strip(&s_or(ev, &["origin", "source", "result_kind"], "")));
         let tag = match origin.as_str() {
             "measured" | "observed" | "direct" => "[measured] ",
@@ -796,7 +789,7 @@ pub fn format_evidence_panel_markdown(data: &Value, language: &str) -> String {
     }
     let evidence = if t(data, "evidence") { raw(data, "evidence") } else { json!([]) };
     let graph_src = strip(&s(data, "graph_mermaid")).to_string();
-    let (tlines, timeline_only, count) = direct_evidence_table(&evidence, labels);
+    let (tlines, timeline_only, count) = direct_evidence_table(&evidence, labels, &s(data, "trace_time_unit"));
     if !tlines.is_empty() {
         let title = if timeline_only {
             format!("{} · {count}", lab(labels, "timeline_evidence", "Timeline evidence"))

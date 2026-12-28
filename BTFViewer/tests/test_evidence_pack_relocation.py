@@ -29,6 +29,7 @@ from pathlib import Path
 
 BTF_ROOT = Path(__file__).resolve().parents[1]
 
+import tests  # noqa: F401,E402 — keeps the settings of the user out
 from btf_viewer_pkg.evidence_pack import build_evidence_pack_zip  # noqa: E402
 
 MAINWINDOW = (BTF_ROOT / "btf_viewer_pkg" / "mainwindow.py").read_text(encoding="utf-8")

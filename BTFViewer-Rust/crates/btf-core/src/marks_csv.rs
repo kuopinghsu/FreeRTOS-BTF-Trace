@@ -1,7 +1,7 @@
 //! The Marks CSV: `MainWindow._export_marks_csv` / `_import_marks_csv`.
 use crate::ai::investigation::py::py_float_str;
 use crate::compare::pyfmt::strip;
-use crate::stats::csv::sanitize;
+use crate::stats::csv::{restore, sanitize};
 use crate::timefmt::format_time_web;
 
 /// `_MAX_CSV_ROWS`, the header included.
@@ -71,13 +71,7 @@ pub fn export(rows: &[Row], time_scale: &str, decimals: usize) -> String {
 /// The marks in a file, in the unit of a trace with `time_scale`. Rows that
 /// are not a mark with a time are left out.
 pub fn import(text: &str, time_scale: &str) -> Vec<Row> {
-    let mult = |unit: &str| match unit {
-        "ns" => Some(1.0),
-        "us" => Some(1e3),
-        "ms" => Some(1e6),
-        "s" => Some(1e9),
-        _ => None,
-    };
+    let mult = crate::timefmt::known_multiplier;
     let rows = parse(text.strip_prefix('\u{feff}').unwrap_or(text), MAX_ROWS);
     // `"type","time",<unit>,"label","end","duration","row"`
     let header = rows.first().filter(|r| r.first().is_some_and(|c| strip(c).to_lowercase() == "type"));
@@ -91,7 +85,7 @@ pub fn import(text: &str, time_scale: &str) -> Vec<Row> {
     let mut out = vec![];
     for cols in &rows[header.is_some() as usize..] {
         let (Some(kind), Some(mut ns)) = (cols.first(), time(cols.get(2))) else { continue };
-        let text = |i: usize| cols.get(i).map(|c| strip(c).to_string()).unwrap_or_default();
+        let text = |i: usize| cols.get(i).map(|c| restore(strip(c)).to_string()).unwrap_or_default();
         let kind = match strip(kind).to_lowercase().as_str() {
             "bookmark" => Kind::Bookmark,
             "annotation" => Kind::Annotation,
@@ -192,7 +186,12 @@ bookmark,,nan,c
 
     #[test]
     fn formulas_are_written_as_text() {
-        assert!(export(&[row(true, 1, "=1+1")], "ns", 3).contains("\"'=1+1\""));
+        for label in ["=1+1", "@x", "-5", "'quoted'", "it's"] {
+            let marks = [row(true, 1, label)];
+            let text = export(&marks, "ns", 3);
+            assert_eq!(text.contains(&format!("\"'{label}\"")), label.starts_with(['=', '@', '-']), "{text}");
+            assert_eq!(import(&text, "ns"), marks);
+        }
     }
 
     #[test]

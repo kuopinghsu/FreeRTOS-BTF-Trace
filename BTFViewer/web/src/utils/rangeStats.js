@@ -3,6 +3,7 @@
  */
 
 import { taskDisplayName, taskMergeKey } from './colors.js'
+import { maxNs, minNs } from './statsAnalysis.js'
 import { formatTime } from './timeFormat.js'
 
 export function computeCursorRangeStats(trace, cursors, decimals = 3) {
@@ -50,8 +51,8 @@ export function computeCursorRangeStats(trace, cursors, decimals = 3) {
   }
 
   if (durations.length > 0) {
-    const minD = Math.min(...durations)
-    const maxD = Math.max(...durations)
+    const minD = minNs(durations)
+    const maxD = maxNs(durations)
     const avgD = Math.round(durations.reduce((a, b) => a + b, 0) / durations.length)
     result.dMin = formatTime(minD, scale, decimals)
     result.dMax = formatTime(maxD, scale, decimals)

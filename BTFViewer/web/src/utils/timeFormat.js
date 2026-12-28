@@ -3,7 +3,29 @@
  */
 
 /** Nanoseconds per one unit of the given trace timeScale. */
-export const NS_PER_UNIT = Object.freeze({ ns: 1, us: 1e3, ms: 1e6, s: 1e9 })
+export const NS_PER_UNIT = Object.freeze({ ps: 1e-3, ns: 1, us: 1e3, ms: 1e6, s: 1e9 })
+
+/**
+ * The unit of a `#timeScale` line as the tables here name it: "µs" and "US"
+ * are "us". An unknown one stays as it is; Trace Health reports it.
+ */
+export function normalizeTimeScale(text) {
+  const unit = text.trim().toLowerCase().replace(/[\u00b5\u03bc]/g, 'u')
+  return Object.hasOwn(NS_PER_UNIT, unit) ? unit : text
+}
+
+/**
+ * The finer unit of two traces, and what a time of each is multiplied by to be
+ * in that unit.
+ */
+export function commonTimeScale(scaleA, scaleB) {
+  const a = scaleA || scaleB || 'ns'
+  const b = scaleB || a
+  const na = NS_PER_UNIT[a] ?? 1
+  const nb = NS_PER_UNIT[b] ?? 1
+  const low = Math.min(na, nb)
+  return { scale: na <= nb ? a : b, ka: Math.round(na / low), kb: Math.round(nb / low) }
+}
 
 /** Desktop `_TIME_TIERS`: (threshold_ns, divisor, unit label). */
 const TIME_TIERS = [

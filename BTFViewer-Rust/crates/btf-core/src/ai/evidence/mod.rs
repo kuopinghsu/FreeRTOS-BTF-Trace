@@ -23,7 +23,7 @@ pub use case::{
     should_confirm_interpreted_query,
 };
 pub use markdown::{evidence_fold_id, evidence_panel_default_closed_fold_ids, evidence_panel_inner_fold_ids, format_evidence_panel_markdown};
-pub(crate) use markdown::conclusion_status;
+pub(crate) use markdown::{conclusion_status, evidence_duration};
 
 /// `EVIDENCE_SUBFOLDS_ALL`: the "expand every Evidence fold" marker.
 pub const EVIDENCE_SUBFOLDS_ALL: &str = "ev-subfolds-all";
@@ -90,6 +90,8 @@ pub struct EvidenceTracker {
     pub payload: Option<Value>,
     /// `self._interpreted_query`.
     pub interpreted: Option<Value>,
+    /// `_trace_time_unit()`: of the times in the active trace.
+    pub time_unit: String,
     /// Text of the current "evidence" log entry (`None` until the first sync).
     pub evidence_md: Option<String>,
     /// +1 on every `_sync_evidence_log_entry` that appends an entry.
@@ -212,9 +214,12 @@ impl EvidenceTracker {
     /// [`is_evidence_panel_tool`] names; `res` is the full tool result, `known`
     /// the user's saved knowledge).
     pub fn update_from_tool_result(&mut self, name: &str, res: &Value, findings: &[Value], known: &[Value], loaded_tabs: usize, lang: &str) {
-        let Some(new) = payload::extract_evidence_panel_payload(name, res) else { return };
+        let Some(mut new) = payload::extract_evidence_panel_payload(name, res) else { return };
         if !truthy(&new) {
             return;
+        }
+        if !self.time_unit.is_empty() {
+            set(&mut new, "trace_time_unit", json!(self.time_unit));
         }
         let prev = self.payload_copy();
         let merged = payload::merge_evidence_panel_payload(&prev, &new);
@@ -391,6 +396,29 @@ mod tests {
             tr.sns_fallback_reply("Japanese (日本語)"),
             "次の手順は Evidence & Validation にあります。[Run] で続行してください。"
         );
+    }
+
+    #[test]
+    fn durations_are_in_the_unit_of_the_trace() {
+        let ev = json!({"start": 1013196, "stop": 1013696});
+        let of = |ev: &Value, label: &str, unit: &str| evidence_duration(ev, label, unit);
+        assert_eq!(of(&ev, "", "us").as_deref(), Some("500 µs"));
+        assert_eq!(of(&ev, "", "ns").as_deref(), Some("500 ns"));
+        assert_eq!(of(&json!({"gap": 42000}), "", "us").as_deref(), Some("42 ms"));
+        assert_eq!(of(&json!({}), "exec dur=12.5", "ms").as_deref(), Some("12.5 ms"));
+        assert_eq!(of(&json!({"start": 5, "stop": 5}), "", "us"), None);
+        // Saved by an earlier version: the unit is not known.
+        assert_eq!(of(&ev, "", "").as_deref(), Some("500"));
+        assert_eq!(of(&json!({"duration": 2500.4}), "", "").as_deref(), Some("2500"));
+
+        let mut tr = EvidenceTracker { time_unit: "us".into(), ..Default::default() };
+        let res = json!({"ok": true, "data": {"task": "CS[22]", "path": [{"detail": "exec", "time": 100, "duration": 1500}]}});
+        tr.update_from_tool_result("find_critical_path", &res, &[], &[], 1, "English");
+        assert!(tr.evidence_md.as_ref().unwrap().contains("| 1.5 ms |"), "{:?}", tr.evidence_md);
+        // Evidence that is carried over keeps its unit.
+        tr.time_unit = "ns".into();
+        tr.update_from_tool_result("challenge_conclusion", &json!({"ok": true, "data": {"verdict": "holds"}}), &[], &[], 1, "English");
+        assert!(tr.evidence_md.as_ref().unwrap().contains("| 1.5 ms |"), "{:?}", tr.evidence_md);
     }
 
     #[test]

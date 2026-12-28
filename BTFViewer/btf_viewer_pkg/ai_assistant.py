@@ -1831,9 +1831,12 @@ def ai_request_headers(
     ``Authorization: Bearer`` — also sending ``x-goog-api-key`` causes HTTP 400
     ("Please pass a valid API key" / "Multiple authentication credentials").
     Local Ollama needs no key at all.
+
+    Uses only the key it is given (see ``resolve_ai_api_key``): a key found
+    here in the environment could be that of another provider.
     """
     headers = {"Content-Type": "application/json"}
-    key = resolve_ai_api_key(api_key)
+    key = normalize_api_key(api_key)
     if key:
         headers["Authorization"] = f"Bearer {key}"
     return headers
@@ -8794,12 +8797,23 @@ def create_ai_assistant_panel(
                 payload["conclusion"] = payload.get("conclusion") or ""
             self._evidence_payload = payload
 
+        def _trace_time_unit(self) -> str:
+            """The unit of the times in the active trace."""
+            try:
+                ctx = normalize_ai_context(dict(get_context() or {})) if get_context else {}
+            except Exception:
+                return ""
+            return str(ctx.get("trace_time_unit") or "")
+
         def _update_evidence_from_tool_result(
             self, name: str, res: Dict[str, Any],
         ) -> None:
             payload = extract_evidence_panel_payload(name, res)
             if not payload:
                 return
+            unit = self._trace_time_unit()
+            if unit:
+                payload["trace_time_unit"] = unit
             prev = dict(self._evidence_payload or {})
             # Keep timed evidence from earlier tools when planner/verdict tools
             # omit jump:TIME (otherwise Evidence Score collapses to 0%).

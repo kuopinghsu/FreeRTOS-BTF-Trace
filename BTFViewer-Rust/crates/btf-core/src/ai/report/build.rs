@@ -1,14 +1,15 @@
 //! The report builders of `ai_tools.py` / `ai_investigation.py`:
 //! `build_ai_report_csv`, `build_ai_report_html`, and the JSON investigation
 //! package (`build_investigation_package` over `build_investigation_replay`).
-use super::pyx::{py_float, slice, word_boundary, CI_I, WS};
-use crate::ai::evidence::conclusion_status;
+use super::pyx::{py_float, slice, word_boundary, WS};
+use crate::ai::evidence::{conclusion_status, evidence_duration};
 use crate::ai::evidence::pyv::{dicts, pystr, splitlines};
 use crate::ai::investigation::findings::{default_investigation_plan, tool_steps};
 use crate::ai::pyjson;
 use crate::ai::truthy;
 use crate::compare::export::{btf_html_report_document, html_section_slug, html_toc_nav, replace_report_cards, TOC_SCRIPT};
 use crate::compare::pyfmt::{fixed, g, lower, strip, upper};
+use crate::stats::csv::sanitize;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -22,9 +23,6 @@ fn re(p: String) -> Regex {
 static TASK_FINDING_RE: Lazy<Regex> = Lazy::new(|| re(r"([A-Za-z][A-Za-z0-9_.-]*\[\d+\])".into()));
 /// `_CORE_FINDING_RE` without its `\b`s.
 static CORE_FINDING_RE: Lazy<Regex> = Lazy::new(|| re(format!(r"(?i)(?:core(?:{WS}|[_-])?(\d+)|c(\d+))")));
-/// `_DUR_FINDING_RE` without its leading `\b`.
-static DUR_FINDING_RE: Lazy<Regex> =
-    Lazy::new(|| re(format!(r"(?i)dur(?:at{CI_I}on)?{WS}*={WS}*([0-9]+(?:\.[0-9]+)?)")));
 /// `_FINDING_TITLE_RE`: "1. [WARNING] id=blocking Title".
 static FINDING_TITLE_RE: Lazy<Regex> = Lazy::new(|| re(r"^\d+\. \[([A-Za-z]+)\](?: id=\S+)? ?(.*)".into()));
 static H2_RE: Lazy<Regex> = Lazy::new(|| re(r"(?s)<h2[^>]*>.*?</h2>".into()));
@@ -84,12 +82,13 @@ fn csv_row(out: &mut String, cells: &[&str]) {
         if i > 0 {
             out.push(',');
         }
+        let cell = sanitize(cell);
         if cell.contains([',', '"', '\n', '\r']) {
             out.push('"');
             out.push_str(&cell.replace('"', "\"\""));
             out.push('"');
         } else {
-            out.push_str(cell);
+            out.push_str(&cell);
         }
     }
     out.push('\n');
@@ -168,17 +167,6 @@ fn fmt_report_time(t: Option<&Value>) -> String {
     match t.and_then(py_float) {
         Some(v) => fmt_time_f(v),
         None => t.filter(|x| truthy(x)).map_or_else(String::new, pystr),
-    }
-}
-
-/// `_fmt_evidence_delta(delta)`.
-fn fmt_evidence_delta(delta: f64) -> String {
-    if delta < 1.0 {
-        format!("{} µs", fixed0(delta * 1_000_000.0))
-    } else if delta < 1000.0 {
-        format!("{} s", g(delta))
-    } else {
-        fixed0(delta)
     }
 }
 
@@ -451,6 +439,7 @@ pub fn build_ai_report_html(r: &HtmlReport) -> String {
     // `ev.get("time", ev.get("start", ""))`
     let time_of = |ev: &Value| fmt_report_time(ev.get("time").or_else(|| ev.get("start")));
     let mut ev_rows: Vec<[String; 6]> = Vec::new();
+    let time_unit = sget(payload, "trace_time_unit", "");
     for ev in kept.iter().take(40) {
         let label = sget(ev, "label", "event");
         let task = match tget(ev, "task") {
@@ -465,18 +454,7 @@ pub fn build_ai_report_html(r: &HtmlReport) -> String {
                 None => "—".to_string(),
             };
         }
-        let positive = |d: Option<f64>| d.filter(|&d| d > 0.0).map(fmt_evidence_delta);
-        let mut dur = None;
-        if let (Some(start), Some(stop)) = (present(ev, "start"), present(ev, "stop")) {
-            dur = positive(py_float(stop).zip(py_float(start)).map(|(b, a)| b - a));
-        }
-        if dur.is_none() {
-            // `float(ev.get("duration", ev.get("gap")))`
-            dur = positive(ev.get("duration").or_else(|| ev.get("gap")).and_then(py_float));
-        }
-        if dur.is_none() {
-            dur = positive(search_bounded(&DUR_FINDING_RE, &label, false).and_then(|m| m[1].parse::<f64>().ok()));
-        }
+        let dur = evidence_duration(ev, &label, &time_unit);
         ev_rows.push([time_of(ev), label, task, core, dur.unwrap_or_else(|| "—".to_string()), "In scope".to_string()]);
     }
     let evidence_html = if ev_rows.is_empty() {
@@ -753,11 +731,11 @@ mod tests {
             &json!({"cursors": [1200, 1.5, "x"], "view_mode": "task", "annotations": [{"time": 5, "note": "say \"hi\""}]}),
             "first\n\nthird",
             &[],
-            "line",
+            "line\n=1+1",
         );
         assert_eq!(
             csv,
-            "section,key,value\nmeta,file,\"a,b.btf\"\nmeta,cores,4\ngui,cursors,1200;1.5;x\ngui,view_mode,task\nannotation,5,\"say \"\"hi\"\"\"\nfinding,1,first\nfinding,3,third\nconversation,1,line\n"
+            "section,key,value\nmeta,file,\"a,b.btf\"\nmeta,cores,4\ngui,cursors,1200;1.5;x\ngui,view_mode,task\nannotation,5,\"say \"\"hi\"\"\"\nfinding,1,first\nfinding,3,third\nconversation,1,line\nconversation,2,'=1+1\n"
         );
     }
 
@@ -767,9 +745,6 @@ mod tests {
         assert_eq!(fmt_report_time(Some(&json!(12.5))), "12.5");
         assert_eq!(fmt_report_time(Some(&json!("abc"))), "abc");
         assert_eq!(fmt_report_time(None), "");
-        assert_eq!(fmt_evidence_delta(0.00025), "250 µs");
-        assert_eq!(fmt_evidence_delta(12.5), "12.5 s");
-        assert_eq!(fmt_evidence_delta(2500.4), "2500");
         assert_eq!(cursor_bounds(&json!({"cursors": [30, "10", 20.5]})), Some((10.0, 30.0)));
         assert_eq!(cursor_bounds(&json!({"cursors": [30]})), None);
     }
@@ -825,7 +800,6 @@ mod tests {
         assert_eq!(search_bounded(&CORE_FINDING_RE, "on Core_2 and c7", true).map(|m| m[1].to_string()).as_deref(), Some("2"));
         assert!(search_bounded(&CORE_FINDING_RE, "score2 abc3 Core 5x", true).is_none());
         assert_eq!(search_bounded(&CORE_FINDING_RE, "xc1 C12.", true).map(|m| m[2].to_string()).as_deref(), Some("12"));
-        assert_eq!(search_bounded(&DUR_FINDING_RE, "endur=1 Duration = 2.5", false).map(|m| m[1].to_string()).as_deref(), Some("2.5"));
     }
 
     #[test]

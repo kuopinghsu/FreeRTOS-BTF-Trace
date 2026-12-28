@@ -364,12 +364,11 @@ _SYNC_OBJECT_TARGETS = frozenset({"mutex", "sem", "queue"})
 #   give within 1 us of create counts, whatever the trace's time unit.
 # Web syncObjectAnalysis.js mirrors this.
 _POST_CREATE_GIVE_MAX_NS = 1000
-_SYNC_NS_PER_UNIT = {"ns": 1, "us": 1_000, "ms": 1_000_000, "s": 1_000_000_000}
 
 
 def _post_create_give_window(time_scale: Optional[str]) -> float:
     """Semaphore post-create window: 1 µs in trace-native units (an unknown unit counts as ns)."""
-    return _POST_CREATE_GIVE_MAX_NS / _SYNC_NS_PER_UNIT.get(time_scale or "ns", 1)
+    return _from_ns(_POST_CREATE_GIVE_MAX_NS, time_scale or "ns")
 
 _INTERVAL_START_CHANNELS = frozenset({"interval_start"})
 _INTERVAL_STOP_CHANNELS  = frozenset({"interval_stop"})
@@ -510,7 +509,7 @@ def _build_interval_marker_index(
         row = by_id.setdefault(iid, {"events": [], "times": []})
         row["events"].append((ev.time, is_start))
     for row in by_id.values():
-        row["events"].sort(key=lambda t: (t[0], not t[1]))
+        row["events"].sort(key=lambda t: t[0])
         row["times"] = [t[0] for t in row["events"]]
     return by_id
 
@@ -715,7 +714,7 @@ def _build_interval_data(
 
     ordered = sorted(
         [ev for ev in sti_events if _is_start(ev) or ev.target in _INTERVAL_STOP_CHANNELS],
-        key=lambda e: (e.time, 0 if _is_start(e) else 1),
+        key=lambda e: e.time,  # one tick: as in the file
     )
     for ev in ordered:
         pair_key = _interval_pairing_key(ev)
@@ -1428,7 +1427,7 @@ def _build_sti_derived(
     """
     sti_by_target: Dict[str, List[StiEvent]] = defaultdict(list)
     channel_set: set = set()
-    # (time, is_start_ord, is_start, ev, display_id, task_id, pair_key)
+    # (is_start, ev, display_id, task_id, pair_key)
     markers: list = []
     by_ch: Dict[str, List[TagSample]] = defaultdict(list)
     _is_tag = _is_tag_sti_channel
@@ -1451,11 +1450,11 @@ def _build_sti_derived(
         if tgt in _start_ch:
             iid, task_id, pair_key = _parse_note(ev.note)
             display_id = iid if task_id is not None else pair_key
-            markers.append((ev.time, 0, True, ev, display_id, task_id, pair_key))
+            markers.append((True, ev, display_id, task_id, pair_key))
         elif tgt in _stop_ch:
             iid, task_id, pair_key = _parse_note(ev.note)
             display_id = iid if task_id is not None else pair_key
-            markers.append((ev.time, 1, False, ev, display_id, task_id, pair_key))
+            markers.append((False, ev, display_id, task_id, pair_key))
         else:
             channel_set.add(tgt)
             if _is_tag(tgt):
@@ -1473,14 +1472,16 @@ def _build_sti_derived(
     sti_channels = sorted(channel_set, key=_sti_channel_sort_key)
 
     # --- Interval pairing + marker index from one sorted marker list ------
-    markers.sort(key=lambda m: (m[0], m[1]))
+    # Markers of one tick stay as in the file: a stop before the next start
+    # closes the earlier interval.
+    markers.sort(key=lambda m: m[1].time)
     open_stacks: Dict[str, list] = {}
     instances: List[IntervalInstance] = []
     unmatched = 0
     unmatched_stops = 0
     marker_by_id: Dict[str, dict] = {}
 
-    for _t, _ord, is_start, ev, display_id, task_id, pair_key in markers:
+    for is_start, ev, display_id, task_id, pair_key in markers:
         row = marker_by_id.get(display_id)
         if row is None:
             row = {"events": [], "times": []}
@@ -1508,8 +1509,8 @@ def _build_sti_derived(
     for stack in open_stacks.values():
         unmatched += len(stack)
 
-    # Markers were appended in global time order (starts before stops at equal
-    # time), so per-id event lists are already sorted — only build times[].
+    # Markers were appended in global time order, so per-id event lists are
+    # already sorted — only build times[].
     for row in marker_by_id.values():
         row["times"] = [t[0] for t in row["events"]]
 
@@ -2347,11 +2348,14 @@ def _intervals_overlap_measure(
 def _priority_inversion_time(
     trace: "BtfTrace", ep: "PriorityEpisode", med_mks: "set",
     mk_cache: "Dict[str, str]",
+    lo: Optional[int] = None, hi: Optional[int] = None,
 ) -> int:
     """Wall-clock time in ``ep`` where a medium-priority task actually runs while
     the boosted holder does not — the measured priority-inversion duration
-    (review item A6).  0 when the episode has no medium candidates."""
-    lo, hi = ep.start_ns, ep.stop_ns
+    (review item A6).  0 when the episode has no medium candidates.
+    With ``lo`` and ``hi``, only the time between them counts."""
+    lo = ep.start_ns if lo is None else max(lo, ep.start_ns)
+    hi = ep.stop_ns if hi is None else min(hi, ep.stop_ns)
     if not med_mks or hi <= lo:
         return 0
     med_iv: List[Tuple[int, int]] = []
@@ -2429,7 +2433,7 @@ def _priority_stats_rows(
             med_mks = {
                 base_by_name[n] for n in ep.medium_tasks if n in base_by_name
             }
-            ep_inv = _priority_inversion_time(trace, ep, med_mks, mk_cache)
+            ep_inv = _priority_inversion_time(trace, ep, med_mks, mk_cache, lo, hi)
             if ep_inv > 0:
                 inv_total_ns += ep_inv
                 inv_worst_ns = max(inv_worst_ns, ep_inv)
@@ -2559,7 +2563,7 @@ def _build_sync_object_data(
         parsed = _parse_sync_object_note(ev.note)
         if parsed:
             events.append((ev, parsed))
-    events.sort(key=lambda x: (x[0].time, x[1][0]))
+    events.sort(key=lambda x: x[0].time)  # one tick: as in the file
     if not events:
         return {}, [], False
 
@@ -3403,6 +3407,7 @@ _IDLE_RE = re.compile(
 )
 
 _MAX_SAFE_INT_DIGITS = 24  # headroom for 0x-prefixed hex tokens (timestamps, ptrs, ids)
+_MAX_TIME = 1 << 61  # a time beyond it is a damaged line (the same in Rust)
 _BTF_HEX_INT_RE = re.compile(r"^[-+]?0[xX][0-9a-fA-F]+$")
 _BTF_DEC_INT_RE = re.compile(r"^[-+]?\d+$")
 
@@ -4873,8 +4878,7 @@ def _collect_preemption_events(
             if not core_seg_list:
                 continue
             starts = core_starts[core]
-            i0 = bisect_right(starts, gap_end - 1)
-            i_start = max(0, i0 - 1)
+            i_start = max(0, bisect_right(starts, gap_start) - 1)
             for j in range(i_start, len(core_seg_list)):
                 cs = core_seg_list[j]
                 if cs.start >= gap_end:
@@ -4980,7 +4984,7 @@ def _classify_offcpu_gaps(
 
             non_idle_overlap = 0
             idle_overlap = 0
-            j = max(0, bisect_right(cstarts, g1 - 1) - 1)
+            j = max(0, bisect_right(cstarts, g0) - 1)
             while j < len(cslist):
                 cs = cslist[j]
                 j += 1
@@ -5903,7 +5907,7 @@ def _corridor_tree_cell(row: dict, key: str, kind: str = "corridor") -> str:
 
 
 def _corridor_short_dwell_threshold(time_scale: str) -> int:
-    ns_per = {"ns": 1e9, "us": 1e6, "ms": 1e3, "s": 1.0}.get(time_scale or "ns", 1e9)
+    ns_per = _TIME_UNITS_PER_SECOND.get(time_scale or "ns", 1e9)
     return max(1, int(round((ns_per / 1000.0) * _CORRIDOR_SHORT_DWELL_MS)))
 
 
@@ -6659,7 +6663,7 @@ def _build_corridor_inspector_model(
     t_hi = hi if hi is not None else trace.time_max
     span = max(t_hi - t_min, 1)
     bin_w = span / time_bins
-    ns_per = {"ns": 1e9, "us": 1e6, "ms": 1e3, "s": 1.0}.get(trace.time_scale, 1e9)
+    ns_per = _TIME_UNITS_PER_SECOND.get(trace.time_scale, 1e9)
     scope_sec = span / ns_per
 
     by_key: Dict[Tuple[str, str], dict] = {}
@@ -7294,16 +7298,19 @@ def _trace_summary_snapshot(trace: "BtfTrace",
 
 
 def cross_trace_trends(rows: Optional[Sequence[dict]] = None) -> List[dict]:
-    """Per-open-tab summary rows for Compare when 3+ traces are loaded."""
+    """Per-open-tab summary rows for Compare when 3+ traces are loaded.
+
+    The spans are in the finest unit of all rows."""
     out: List[dict] = []
-    for raw in rows or []:
-        if not isinstance(raw, dict):
-            continue
-        snap = raw.get("snap") if isinstance(raw.get("snap"), dict) else raw
+    pairs = [(raw, raw.get("snap") if isinstance(raw.get("snap"), dict) else raw)
+             for raw in rows or [] if isinstance(raw, dict)]
+    mults = [_NS_MULTIPLIERS.get(snap.get("time_scale") or "ns", 1) for _raw, snap in pairs]
+    for (raw, snap), mult in zip(pairs, mults):
         name = str(raw.get("name") or snap.get("name") or "").strip()
+        span = snap.get("span_ns", snap.get("spanNs"))
         out.append({
             "name": name,
-            "span_ns": snap.get("span_ns", snap.get("spanNs")),
+            "span_ns": None if span is None else span * int(round(mult / min(mults))),
             "migrations": snap.get("migrations"),
             "load_balance": snap.get(
                 "load_balance_score", snap.get("loadBalanceScore")),
@@ -7525,11 +7532,11 @@ def _fmt_p99_with_task(ns: int, task: str, scale: str) -> str:
     return f"{text} ({name})" if name else text
 
 
-def _per_second(count: float, span_ns: int) -> Optional[float]:
-    """Count / span as per-second rate; None when span is empty."""
-    if span_ns is None or int(span_ns) <= 0:
+def _per_second(count: float, span: int, scale: str) -> Optional[float]:
+    """Count / span (in *scale* units) as per-second rate; None when span is empty."""
+    if span is None or int(span) <= 0:
         return None
-    return float(count) / (float(span_ns) / 1_000_000_000.0)
+    return float(count) / (_to_ns(float(span), scale) / 1_000_000_000.0)
 
 
 def _fmt_rate_per_s(rate: Optional[float]) -> str:
@@ -7574,7 +7581,22 @@ def _build_trace_compare_rows(
     """
     a = _trace_summary_snapshot(trace_a, lo_a, hi_a)
     b = _trace_summary_snapshot(trace_b, lo_b, hi_b)
-    scale = a["time_scale"]
+    # Every time below is in one unit, also when those of the traces differ.
+    scale, ka, kb = _common_time_scale(a["time_scale"], b["time_scale"])
+    for snap, k in ((a, ka), (b, kb)):
+        for key in ("span_ns", "gap_avg_ns", "gap_max_ns"):
+            snap[key] *= k
+        snap["time_scale"] = scale
+
+    def _times(by_name: Dict[str, dict], k: int) -> Dict[str, dict]:
+        if k == 1:
+            return by_name
+        return {name: {f: v * k if f.endswith("_ns") else v for f, v in row.items()}
+                for name, row in by_name.items()}
+
+    def _samples(trace: "BtfTrace", sample_fn, lo, hi, k: int) -> Dict[str, List[int]]:
+        by_name = _task_samples_by_name(trace, sample_fn, lo, hi)
+        return by_name if k == 1 else {n: [v * k for v in vals] for n, vals in by_name.items()}
 
     def _lb_score(v) -> str:
         return f"{v:.1f}%" if v is not None else "—"
@@ -7585,24 +7607,25 @@ def _build_trace_compare_rows(
     def _tick_health_label(v: str) -> str:
         return (v or "unknown").upper() if v != "unknown" else "unknown"
 
-    cs_rate_a = _per_second(a["context_switches"], a["span_ns"])
-    cs_rate_b = _per_second(b["context_switches"], b["span_ns"])
-    mig_rate_a = _per_second(a["migrations"], a["span_ns"])
-    mig_rate_b = _per_second(b["migrations"], b["span_ns"])
-    block_ns_a = _blocking_total_ns(trace_a, lo_a, hi_a)
-    block_ns_b = _blocking_total_ns(trace_b, lo_b, hi_b)
+    cs_rate_a = _per_second(a["context_switches"], a["span_ns"], scale)
+    cs_rate_b = _per_second(b["context_switches"], b["span_ns"], scale)
+    mig_rate_a = _per_second(a["migrations"], a["span_ns"], scale)
+    mig_rate_b = _per_second(b["migrations"], b["span_ns"], scale)
+    block_ns_a = _blocking_total_ns(trace_a, lo_a, hi_a) * ka
+    block_ns_b = _blocking_total_ns(trace_b, lo_b, hi_b) * kb
+
+    def _blocked_per_s(block_ns: int, span_ns: int) -> int:
+        return int(round(_per_second(block_ns, span_ns, scale) or 0.0))
 
     def _fmt_blocking_per_s(block_ns: int, span_ns: int) -> str:
         if span_ns <= 0:
             return "—"
-        per_s = int(round(block_ns / (span_ns / 1_000_000_000.0)))
-        return f"{_format_time_trim(per_s, scale)}/s"
+        return f"{_format_time_trim(_blocked_per_s(block_ns, span_ns), scale)}/s"
 
     def _fmt_blocking_per_s_delta(ba: int, bb: int, sa: int, sb: int) -> str:
         if sa <= 0 or sb <= 0:
             return "—"
-        ra = int(round(ba / (sa / 1_000_000_000.0)))
-        rb = int(round(bb / (sb / 1_000_000_000.0)))
+        ra, rb = _blocked_per_s(ba, sa), _blocked_per_s(bb, sb)
         return _fmt_signed_time_delta(ra - rb, scale) + "/s" if (ra - rb) != 0 else "0"
 
     summary_rows = [
@@ -7721,8 +7744,9 @@ def _build_trace_compare_rows(
         rb_dwell = rb[13] if rb else "—"
         ra_rps = ra[12] if ra else -1.0
         rb_rps = rb[12] if rb else -1.0
-        ra_dtu = ra[14] if ra else -1
-        rb_dtu = rb[14] if rb else -1
+        # -1 (no dwell) stays below zero.
+        ra_dtu = ra[14] * ka if ra else -1
+        rb_dtu = rb[14] * kb if rb else -1
         pa = ra[7] if ra else 0
         pb = rb[7] if rb else 0
         cores_a = ra[3] if ra else "—"
@@ -7736,17 +7760,17 @@ def _build_trace_compare_rows(
             pa, pb, cores_a, cores_b, primary_a, primary_b,
         ])
 
-    exec_a = _task_metric_compare_by_name(
-        trace_a, _exec_slice_samples, lo_a, hi_a, include_cpu=True)
-    exec_b = _task_metric_compare_by_name(
-        trace_b, _exec_slice_samples, lo_b, hi_b, include_cpu=True)
+    exec_a = _times(_task_metric_compare_by_name(
+        trace_a, _exec_slice_samples, lo_a, hi_a, include_cpu=True), ka)
+    exec_b = _times(_task_metric_compare_by_name(
+        trace_b, _exec_slice_samples, lo_b, hi_b, include_cpu=True), kb)
     exec_names = _take_compare_limit(sorted(
         set(exec_a) | set(exec_b),
         key=lambda n: (-max(exec_a.get(n, {}).get("count", 0),
                             exec_b.get(n, {}).get("count", 0)), n.lower()),
     ), row_limit)
-    exec_samp_a = _task_samples_by_name(trace_a, _exec_slice_samples, lo_a, hi_a)
-    exec_samp_b = _task_samples_by_name(trace_b, _exec_slice_samples, lo_b, hi_b)
+    exec_samp_a = _samples(trace_a, _exec_slice_samples, lo_a, hi_a, ka)
+    exec_samp_b = _samples(trace_b, _exec_slice_samples, lo_b, hi_b, kb)
     exec_rows: List[List] = []
     for name in exec_names:
         ea = exec_a.get(name)
@@ -7765,15 +7789,15 @@ def _build_trace_compare_rows(
             _fmt_ks(exec_samp_a.get(name), exec_samp_b.get(name)),
         ])
 
-    block_a = _blocking_compare_by_name(trace_a, lo_a, hi_a)
-    block_b = _blocking_compare_by_name(trace_b, lo_b, hi_b)
+    block_a = _times(_blocking_compare_by_name(trace_a, lo_a, hi_a), ka)
+    block_b = _times(_blocking_compare_by_name(trace_b, lo_b, hi_b), kb)
     block_names = _take_compare_limit(sorted(
         set(block_a) | set(block_b),
         key=lambda n: (-max(block_a.get(n, {}).get("gaps", 0),
                             block_b.get(n, {}).get("gaps", 0)), n.lower()),
     ), row_limit)
-    block_samp_a = _task_samples_by_name(trace_a, _blocking_time_samples, lo_a, hi_a)
-    block_samp_b = _task_samples_by_name(trace_b, _blocking_time_samples, lo_b, hi_b)
+    block_samp_a = _samples(trace_a, _blocking_time_samples, lo_a, hi_a, ka)
+    block_samp_b = _samples(trace_b, _blocking_time_samples, lo_b, hi_b, kb)
     block_rows: List[List] = []
     for name in block_names:
         ba = block_a.get(name)
@@ -7792,17 +7816,17 @@ def _build_trace_compare_rows(
             _fmt_ks(block_samp_a.get(name), block_samp_b.get(name)),
         ])
 
-    ia_a = _task_metric_compare_by_name(
-        trace_a, _inter_arrival_samples, lo_a, hi_a)
-    ia_b = _task_metric_compare_by_name(
-        trace_b, _inter_arrival_samples, lo_b, hi_b)
+    ia_a = _times(_task_metric_compare_by_name(
+        trace_a, _inter_arrival_samples, lo_a, hi_a), ka)
+    ia_b = _times(_task_metric_compare_by_name(
+        trace_b, _inter_arrival_samples, lo_b, hi_b), kb)
     ia_names = _take_compare_limit(sorted(
         set(ia_a) | set(ia_b),
         key=lambda n: (-max(ia_a.get(n, {}).get("count", 0),
                             ia_b.get(n, {}).get("count", 0)), n.lower()),
     ), row_limit)
-    ia_samp_a = _task_samples_by_name(trace_a, _inter_arrival_samples, lo_a, hi_a)
-    ia_samp_b = _task_samples_by_name(trace_b, _inter_arrival_samples, lo_b, hi_b)
+    ia_samp_a = _samples(trace_a, _inter_arrival_samples, lo_a, hi_a, ka)
+    ia_samp_b = _samples(trace_b, _inter_arrival_samples, lo_b, hi_b, kb)
     inter_rows: List[List] = []
     for name in ia_names:
         xa = ia_a.get(name)
@@ -7821,8 +7845,8 @@ def _build_trace_compare_rows(
             _fmt_ks(ia_samp_a.get(name), ia_samp_b.get(name)),
         ])
 
-    pre_a = _preemption_totals_by_victim(trace_a, lo_a, hi_a)
-    pre_b = _preemption_totals_by_victim(trace_b, lo_b, hi_b)
+    pre_a = _times(_preemption_totals_by_victim(trace_a, lo_a, hi_a), ka)
+    pre_b = _times(_preemption_totals_by_victim(trace_b, lo_b, hi_b), kb)
     pre_names = _take_compare_limit(sorted(
         set(pre_a) | set(pre_b),
         key=lambda n: (-max(pre_a.get(n, {}).get("count", 0),
@@ -7922,7 +7946,8 @@ def _build_trace_compare_rows(
         trace_a, trace_b, lo_a, hi_a, lo_b, hi_b, deadlines, None)
     def evidence_side(trace, lo, hi, cpu, execution, blocking, suffix):
         cpu = _top_tasks_cpu_by_name(trace, None, lo, hi, include_system=True)
-        execution = _task_metric_compare_by_name(trace, _exec_slice_samples, lo, hi, include_system=True)
+        execution = _times(_task_metric_compare_by_name(
+            trace, _exec_slice_samples, lo, hi, include_system=True), ka if suffix == 'a' else kb)
         response = {r['name']: r.get('p99_' + suffix, 0) for r in full_extras.get('response', [])}
         result = {}
         for mk in trace.tasks:
@@ -7942,7 +7967,7 @@ def _build_trace_compare_rows(
     evidence_a = evidence_side(trace_a, lo_a, hi_a, map_a, exec_a, block_a, 'a')
     evidence_b = evidence_side(trace_b, lo_b, hi_b, map_b, exec_b, block_b, 'b')
     evidence = build_comparison_evidence(evidence_a, evidence_b, [
-        ('Trace span (ns)', a['span_ns'], b['span_ns']),
+        (f'Trace span ({scale})', a['span_ns'], b['span_ns']),
         ('Task count', len(evidence_a), len(evidence_b)),
         ('Core count', len(trace_a.core_names), len(trace_b.core_names)),
     ])
@@ -7997,6 +8022,11 @@ def _csv_sanitize_cell(v: object) -> object:
     if isinstance(v, str) and v.startswith(_CSV_FORMULA_LEAD_CHARS):
         return "'" + v
     return v
+
+
+def _csv_restore_cell(v: str) -> str:
+    """The text ``_csv_sanitize_cell`` got."""
+    return v[1:] if v[:1] == "'" and v[1:].startswith(_CSV_FORMULA_LEAD_CHARS) else v
 
 
 class _SafeCsvWriter:
@@ -9100,7 +9130,7 @@ def _parse_btf(filepath: str,
                         # FreeRTOS emitters use #timeScale — accept any case.
                         if key.lower() == "timescale":
                             meta["timeScale"] = value
-                            time_scale = value
+                            time_scale = _normalize_time_scale(value)
                         else:
                             meta[key] = value
                 continue
@@ -9115,7 +9145,7 @@ def _parse_btf(filepath: str,
                 continue
 
             t = _try_parse_btf_int(parts[0])
-            if t is None:
+            if t is None or not -_MAX_TIME <= t <= _MAX_TIME:
                 _skipped_lines += 1
                 continue
 

@@ -216,6 +216,7 @@ from .workspace import (
     open_workspace,
     save_workspace,
 )
+from .staged_traces import leave_all_stages, leave_stage, new_stage, stage_package, use_stage
 from .investigation_findings import (
     build_investigation_findings,
     investigation_finding_export,
@@ -224,7 +225,7 @@ from .ai_evidence_package import build_evidence_package, estimate_tokens
 from .anonymize_export import (
     anonymize_btf_text,
     anonymize_json_strings,
-    anonymize_with_map,
+    anonymize_report_html,
     trace_task_alias_map,
 )
 from .investigation_notebook import (
@@ -5884,6 +5885,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._cpu_splitter_programmatic: bool = False
         self._cpu_splitter_handle_filters: List[QObject] = []
         self._pending_open_paths: List[str] = []
+        # The tab of the last session that is being opened now.
+        self._session_restore_path: str = ""
         self._cpu_splitter_drag_timer = QTimer(self)
         self._cpu_splitter_drag_timer.setSingleShot(True)
         self._cpu_splitter_drag_timer.setInterval(120)
@@ -6752,13 +6755,16 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         key = self._trace_state_key(tab.path)
         self._settings.set("tag_representations", key,
                            json.dumps(tab.trace.tag_representations), flush=False)
-        self._settings.set(
-            "tab_view", key, viewport_to_json(tab.vm.viewport), flush=False)
+        self._settings.remember(
+            "tab_view", key, viewport_to_json(tab.vm.viewport), 16)
 
     def _load_tab_view_state(self, tab: _TraceTab) -> None:
         """Restore zoom/cursors saved for *tab* in btf_viewer.rc."""
         view = tab.view
         sc = view._scene
+        for section in ("tag_representations", "tab_view"):
+            self._settings.refresh(section, self._trace_state_key(tab.path))
+        self._settings.touch("tab_view", self._trace_state_key(tab.path))
         try:
             saved = json.loads(self._settings.get(
                 "tag_representations", self._trace_state_key(tab.path), "{}"))
@@ -6788,6 +6794,12 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._persist_tab_view_state(tab)
         paths = [tab.path for tab in self._tabs]
         active_idx = self._tab_widget.currentIndex() if self._tabs else -1
+        if self._session_restore_active_idx >= 0:
+            # Closed while the last session is still being opened: the tabs
+            # that are not there yet stay in the list.
+            waiting = [self._session_restore_path, *self._session_restore_queue]
+            paths += [p for p in waiting if p and p not in paths]
+            active_idx = self._session_restore_active_idx
         if 0 <= active_idx < len(paths):
             last_file = paths[active_idx]
         elif paths:
@@ -6805,17 +6817,17 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         }, flush=False)
         self._settings.prune_section("tab_view", 16, flush=False)
 
+    def _saved_tab_paths(self) -> List[str]:
+        """The traces that the settings file lists as open."""
+        try:
+            loaded = json.loads(self._settings.get("files", "open_tabs_json", "") or "[]")
+        except (TypeError, ValueError):
+            return []
+        return [str(p) for p in loaded if str(p).strip()] if isinstance(loaded, list) else []
+
     def _restore_session_tabs(self) -> None:
         """Re-open tabs saved in the previous session (called at startup)."""
-        raw = self._settings.get("files", "open_tabs_json", "")
-        paths: List[str] = []
-        try:
-            if raw.strip():
-                loaded = json.loads(raw)
-                if isinstance(loaded, list):
-                    paths = [str(p) for p in loaded if str(p).strip()]
-        except (json.JSONDecodeError, TypeError, ValueError):
-            paths = []
+        paths = self._saved_tab_paths()
         if not paths:
             last = self._settings.get("files", "last_file", "")
             if last and not os.path.isabs(_split_zip_member_path(last)[0]):
@@ -6825,10 +6837,12 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 paths = [last]
         unique = _filter_existing_open_paths(paths)
         if not unique:
+            self._report_settings_io_failure()
             return
         saved_active = self._settings.get_int("files", "active_tab_index", 0)
         self._session_restore_active_idx = min(max(0, saved_active), len(unique) - 1)
         self._session_restore_queue = unique[1:]
+        self._session_restore_path = unique[0]
         self._open_file(unique[0])
 
     def _continue_session_restore(self) -> None:
@@ -6837,8 +6851,10 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             return
         if self._session_restore_queue:
             path = self._session_restore_queue.pop(0)
+            self._session_restore_path = path
             self._open_file(path)
             return
+        self._session_restore_path = ""
         if self._session_restore_active_idx >= 0 and self._tabs:
             idx = min(self._session_restore_active_idx, len(self._tabs) - 1)
             self._tab_switch_guard = True
@@ -7613,6 +7629,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             if not self._ai_tool_undo:
                 self._ai_panel.drop_undo()
         tab.cpu_splitter.deleteLater()
+        if self._demo_runner is None and all(t.path != tab.path for t in self._tabs):
+            leave_stage(tab.path, self._settings.RC_PATH)
         if not self._tabs:
             self._central_stack.setCurrentIndex(0)
             self._unbind_legend_from_scene()
@@ -7658,6 +7676,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         tab.cpu_splitter.setPalette(tab_pal)
         tab.cpu_splitter.setAutoFillBackground(True)
         self._tabs.append(tab)
+        use_stage(path)
         self._central_stack.setCurrentIndex(1)
         self._tab_switch_guard = True
         try:
@@ -8150,6 +8169,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         # visibilityChanged(False) and save show_legend=false incorrectly.
         self._persist_settings()
         self._report_settings_io_failure(prefix="Settings save warning")
+        leave_all_stages(self._settings.RC_PATH, self._saved_tab_paths())
 
         self.hide()
         app = QApplication.instance()
@@ -8183,6 +8203,9 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         """Surface any deferred settings I/O failure in the status area."""
         err = self._settings.last_error()
         if not err:
+            notice = self._settings.take_notice()
+            if notice:
+                self.statusBar().showMessage(notice, 15000)
             return
         self.statusBar().showMessage(f"{prefix}: {err}", 6000)
         self._settings.clear_error()
@@ -13482,7 +13505,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             text, kept = "", 0
             if src:
                 try:
-                    text, kept = filter_btf_file_to_range(src, lo, hi)
+                    text, kept = filter_btf_file_to_range(src, lo, hi, self._trace)
                 except Exception:
                     text, kept = "", 0
             if not str(text).strip():
@@ -14895,10 +14918,11 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 QMessageBox.warning(self, "Open Error", f"Cannot open package trace:\n{exc}")
                 return
         else:
-            if not hasattr(self, "_workspace_extract_dirs"):
-                self._workspace_extract_dirs = []
-            tmp = tempfile.mkdtemp(prefix="btfw_")
-            self._workspace_extract_dirs.append(tmp)
+            try:
+                tmp = new_stage(self._settings.RC_PATH, path)
+            except OSError as exc:
+                QMessageBox.warning(self, "Open Error", f"Cannot stage package trace:\n{exc}")
+                return
             raw_name = os.path.basename(
                 (ws.get("manifest") or {}).get("trace", {}).get("name")
                 or os.path.basename(path).replace(WORKSPACE_EXT, ".btf"))
@@ -14908,6 +14932,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 with open(btf_path, "wb") as fh:
                     fh.write(trace_bytes)
             except OSError as exc:
+                leave_stage(btf_path, self._settings.RC_PATH)
                 QMessageBox.warning(self, "Open Error", f"Cannot stage package trace:\n{exc}")
                 return
         for w in ws.get("warnings") or []:
@@ -15054,8 +15079,10 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self.statusBar().showMessage(msg, 6000)
 
     def _save_recent_files(self, path: str) -> None:
-        norm = _normalize_open_path(path)
+        # (The trace of a package is a temporary copy: list the package.)
+        norm = _normalize_open_path(stage_package(path) or path)
         # Load existing JSON list
+        self._settings.refresh("files", "recent_json")
         raw_json = self._settings.get("files", "recent_json", "")
         try:
             entries = json.loads(raw_json) if raw_json.strip() else []
@@ -15165,15 +15192,16 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                              mark_next_id: int) -> None:
         if not path:
             return
-        key = self._trace_state_key(path)
-        payload = {
-            "next_id": mark_next_id,
-            "bookmarks": [{"id": b.id, "ns": b.ns, "label": b.label} for b in bookmarks],
-            "annotations": [{"id": a.id, "ns": a.ns, "note": a.note} for a in annotations],
-            "measurements": [m.to_mark() for m in measurements],
-        }
-        self._settings.set("trace_state", key, json.dumps(payload, ensure_ascii=True), flush=False)
-        self._settings.prune_section("trace_state", 8, flush=False)
+        payload = None
+        if bookmarks or annotations or measurements:
+            payload = json.dumps({
+                "next_id": mark_next_id,
+                "bookmarks": [{"id": b.id, "ns": b.ns, "label": b.label} for b in bookmarks],
+                "annotations": [{"id": a.id, "ns": a.ns, "note": a.note} for a in annotations],
+                "measurements": [m.to_mark() for m in measurements],
+            }, ensure_ascii=True)
+        # A trace without marks takes no entry, so that it pushes out no other's.
+        self._settings.remember("trace_state", self._trace_state_key(path), payload, 8)
         self._settings.flush()
 
     def _load_trace_state(self, path: str) -> None:
@@ -15181,7 +15209,10 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._annotations = []
         self._measurements = []
         self._mark_next_id = 1
-        raw = self._settings.get("trace_state", self._trace_state_key(path), "")
+        key = self._trace_state_key(path)
+        self._settings.refresh("trace_state", key)
+        self._settings.touch("trace_state", key)  # in use again: the last to go
+        raw = self._settings.get("trace_state", key, "")
         if raw.strip():
             try:
                 payload = json.loads(raw)
@@ -16421,7 +16452,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                     # trace / findings / health, so every Task-N in the .btfw
                     # lines up (the stats panel's own anonymiser keys on the
                     # decorated "Name[id]" form and would number differently).
-                    report_html = anonymize_with_map(report_html, amap)
+                    report_html = anonymize_report_html(report_html, amap)
             except Exception:
                 report_html = None
             tab = self._active_tab
@@ -17886,14 +17917,11 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         if not path:
             return
         # Timescale conversion: value * from_mult / to_mult  (both relative to ns)
-        _ns_mult_table: dict[str, int] = {"ns": 1, "us": 1_000, "ms": 1_000_000, "s": 1_000_000_000}
         trace_scale = self._trace.time_scale if self._trace else "ns"
         def _convert_scale(value: float, from_scale: str, to_scale: str) -> int:
             if from_scale == to_scale:
                 return int(value)
-            from_mult = _ns_mult_table.get(from_scale, 1)
-            to_mult   = _ns_mult_table.get(to_scale, 1)
-            return int(value * from_mult / to_mult)
+            return int(_from_ns(_to_ns(value, from_scale), to_scale))
         _MAX_CSV_ROWS = 100_000   # guard against memory exhaustion from huge files
         try:
             imported = 0
@@ -17909,7 +17937,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             has_header = len(header) > 0 and header[0].strip().lower() == "type"
             if has_header:
                 csv_scale = header[2].strip().lower() if len(header) > 2 else trace_scale
-                if csv_scale not in _ns_mult_table:
+                if csv_scale not in _NS_MULTIPLIERS:
                     csv_scale = trace_scale
                 data_rows = rows[1:]
             else:
@@ -17926,7 +17954,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 except (ValueError, IndexError):
                     continue
                 ns = _convert_scale(raw, csv_scale, trace_scale)
-                label = cols[3].strip() if len(cols) > 3 else ""
+                label = _csv_restore_cell(cols[3].strip()) if len(cols) > 3 else ""
                 if kind == "bookmark":
                     if not any(b.ns == ns for b in self._bookmarks):
                         self._bookmarks.append(TraceBookmark(id=self._mark_next_id, ns=ns, label=label))
@@ -17944,7 +17972,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                         continue
                     if not math.isfinite(raw_end):
                         continue
-                    row = cols[6].strip() if len(cols) > 6 else ""
+                    row = _csv_restore_cell(cols[6].strip()) if len(cols) > 6 else ""
                     end = _convert_scale(raw_end, csv_scale, trace_scale)
                     ns, end = min(ns, end), max(ns, end)
                     if not any((m.ns, m.end, m.row) == (ns, end, row) for m in self._measurements):

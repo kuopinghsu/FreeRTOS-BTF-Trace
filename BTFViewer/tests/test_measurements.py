@@ -21,6 +21,7 @@ if str(BTF_ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import tests  # noqa: F401,E402 — keeps the settings of the user out
 from btf_viewer_pkg._bootstrap import install  # noqa: E402
 
 install()
@@ -451,6 +452,21 @@ class MeasurementTests(unittest.TestCase):
                 self.assertEqual((got.ns, got.end, got.label, got.row),
                                  (m.ns, m.end, m.label, m.row))
                 self.assertEqual(len(win._bookmarks), 1)
+
+    def test_marks_csv_keeps_labels_like_formulas(self) -> None:
+        win, m = self.win, self._measure()
+        m.label = "=1+1"
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "marks.csv")
+            with mock.patch("btf_viewer_pkg.mainwindow.QFileDialog.getSaveFileName",
+                            return_value=(path, "")):
+                win._export_marks_csv()
+            self.assertIn("\"'=1+1\"", Path(path).read_text(encoding="utf-8-sig"))
+            win._clear_all_marks()
+            with mock.patch("btf_viewer_pkg.mainwindow.QFileDialog.getOpenFileName",
+                            return_value=(path, "")):
+                win._import_marks_csv()
+            self.assertEqual([x.label for x in win._measurements], ["=1+1"])
 
     def test_session_round_trip(self) -> None:
         win, m = self.win, self._measure()

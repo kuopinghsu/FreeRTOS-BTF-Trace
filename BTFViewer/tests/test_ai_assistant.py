@@ -655,6 +655,13 @@ class AiAssistantHelpersTests(unittest.TestCase):
         self.assertEqual(headers["Authorization"], "Bearer AIzaSyAbc")
         self.assertNotIn("x-goog-api-key", headers)
 
+    def test_no_key_of_another_provider_is_sent(self) -> None:
+        from btf_viewer_pkg.ai_assistant import ai_request_headers
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-openai"}):
+            headers = ai_request_headers(
+                "", base_url="https://generativelanguage.googleapis.com/v1beta/openai")
+        self.assertEqual(headers, {"Content-Type": "application/json"})
+
     def test_normalize_ai_auth_mode_and_status(self) -> None:
         from btf_viewer_pkg.ai_assistant import (
             ai_auth_status,

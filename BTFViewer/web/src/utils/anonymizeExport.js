@@ -9,12 +9,24 @@
  *
  * Only whole-token task-name occurrences are replaced (`ControlTask` does not
  * match inside `ControlTaskHelper`), so the alias is reversible by eye.
+ *
+ * A task may have the name of a word that these formats use themselves
+ * (`mutex`, `resume`): only the places that can hold a task name are changed.
  */
 
 import { isIdleTaskName, parseTaskName } from './colors.js'
 import { parseTaskLifecycleNote } from './lifecycleAnalysis.js'
 
 export const ANON_PREFIX = 'Task-'
+
+// Words of the BTF format, which a task of the same name does not change.
+const FIXED_META = new Set(['version', 'creator', 'creationdate', 'timescale', 'sliced', 'tickrate',
+  'tick_rate', 'tickratehz', 'tick_rate_hz', 'configtick_rate_hz'])
+const FIXED_CHANNEL_RE = /^(mutex|sem|queue|task|tick|interval_start|interval_stop|interrupt_latency|tag[0-7]?_event)$/i
+const NOTE_VERB_RE = /^\s*(?:create|task_create|take|give|delete|send|recv|suspend|resume|set_priority|priority_inherit|priority_disinherit|affinity_set)(?![\w.-])/i
+const NOTE_NUMBER_RE = /(?<![\w.-])(?:pri|tid|irq|ticks|hz):(?:0[xX][0-9a-fA-F]+|\d+)/gi
+// Perfetto fields that hold a code, not a name.
+const FIXED_JSON_KEYS = new Set(['ph', 'cat'])
 
 /**
  * `Map<real_name, "Task-N">` for the unique, sorted, non-empty names.
@@ -93,8 +105,56 @@ export function anonymizeWithMap(text, aliasMap) {
   return rx ? replaceNames(text, rx, aliasMap) : text
 }
 
-// Raw BTF text and Perfetto/JSON strings use the same whole-token substitution.
-export const anonymizeBtfText = anonymizeWithMap
+/** `text => text` that keeps its answers: most cells of a trace repeat. */
+function cachedAnswers(fn) {
+  const seen = new Map()
+  return (text) => {
+    let out = seen.get(text)
+    if (out === undefined) {
+      out = fn(text)
+      if (seen.size < 100_000) seen.set(text, out)
+    }
+    return out
+  }
+}
+
+/**
+ * Rename the tasks of a BTF text: in the source and target columns of task
+ * events, in notes, and in free header lines.
+ */
+export function anonymizeBtfText(text, aliasMap) {
+  if (text == null || text === '') return text == null ? '' : text
+  if (!aliasMap || !aliasMap.size) return text
+  const swap = cachedAnswers((s) => anonymizeWithMap(s, aliasMap))
+  const swapNote = cachedAnswers((note) => {
+    const head = NOTE_VERB_RE.exec(note)?.[0] || ''
+    let out = head
+    let at = head.length
+    NOTE_NUMBER_RE.lastIndex = at
+    for (let m; (m = NOTE_NUMBER_RE.exec(note));) {
+      out += swap(note.slice(at, m.index)) + m[0]
+      at = NOTE_NUMBER_RE.lastIndex
+    }
+    return out + swap(note.slice(at))
+  })
+  return String(text).split('\n').map((line) => {
+    const header = /^\s*#\s*(\S*)/.exec(line)
+    if (header) return FIXED_META.has(header[1].toLowerCase()) ? line : swap(line)
+    const cells = line.split(',')
+    const kind = cells.length > 4 ? cells[3].trim() : ''
+    if (kind === 'C') return line
+    // No event, so no field of it can be damaged.
+    if (cells.length < 7) return swap(line)
+    if (kind !== 'STI') {
+      cells[1] = swap(cells[1])
+      cells[4] = swap(cells[4])
+    } else if (!FIXED_CHANNEL_RE.test(cells[4].trim())) {
+      cells[4] = swap(cells[4])
+    }
+    const note = cells.length > 7 ? [swapNote(cells.slice(7).join(','))] : []
+    return [...cells.slice(0, 7), ...note].join(',')
+  }).join('\n')
+}
 
 /**
  * `text => text` replacer for the many short texts of an HTML report. Unlike
@@ -113,7 +173,9 @@ export function anonymizeJsonStrings(obj, aliasMap) {
   if (Array.isArray(obj)) return obj.map((v) => anonymizeJsonStrings(v, aliasMap))
   if (obj && typeof obj === 'object') {
     const out = {}
-    for (const k of Object.keys(obj)) out[k] = anonymizeJsonStrings(obj[k], aliasMap)
+    for (const k of Object.keys(obj)) {
+      out[k] = FIXED_JSON_KEYS.has(k) ? obj[k] : anonymizeJsonStrings(obj[k], aliasMap)
+    }
     return out
   }
   return obj

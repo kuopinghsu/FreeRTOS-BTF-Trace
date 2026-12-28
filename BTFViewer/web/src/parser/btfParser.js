@@ -16,6 +16,7 @@ import { bisectLeft, bisectRight } from '../utils/bisect.js'
 import { applyBtfVersionWarning } from '../utils/btfMeta.js'
 import { makeLodSummary, segmentStartsF64, LOD_SUMMARY_BINS, LOD_SUMMARY_BINS_ULTRA } from '../utils/lod.js'
 import { parseTaskName, taskMergeKey, taskSortKey, resetStiColors, tryParseBtfInt, isUnsafeBtfInt } from '../utils/colors.js'
+import { normalizeTimeScale } from '../utils/timeFormat.js'
 import { buildMigrationIndex, prepareFullTraceStats } from '../utils/migrationAnalysis.js'
 import { analyzeTickHealth, tickExpectedPeriod } from '../utils/tickHealth.js'
 import {
@@ -182,7 +183,7 @@ export async function parseBtf(text, progressCallback, { includeUxEvents = true 
             // emitters use #timeScale — accept any case.
             if (key.toLowerCase() === 'timescale') {
               meta.timeScale = value
-              timeScale = value
+              timeScale = normalizeTimeScale(value)
             } else {
               meta[key] = value
             }

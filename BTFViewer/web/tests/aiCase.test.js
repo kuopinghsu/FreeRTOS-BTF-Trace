@@ -53,10 +53,29 @@ import {
 import {
   buildInvestigateContext,
   extractEvidencePanelPayload,
+  evidenceDuration,
   formatEvidencePanelMarkdown,
+  mergeEvidencePanelPayload,
 } from '../src/utils/aiInvestigation.js'
 
 describe('aiCase investigation lifecycle', () => {
+  it('shows durations in the unit of the trace', () => {
+    const ev = { time: 1013196, start: 1013196, stop: 1013696 }
+    assert.equal(evidenceDuration(ev, '', 'us'), '500 µs')
+    assert.equal(evidenceDuration(ev, '', 'ns'), '500 ns')
+    assert.equal(evidenceDuration({ gap: 42000 }, '', 'us'), '42 ms')
+    assert.equal(evidenceDuration({}, 'exec dur=12.5', 'ms'), '12.5 ms')
+    assert.equal(evidenceDuration({ start: 5, stop: 5 }, '', 'us'), '')
+    // Saved by an earlier version: the unit is not known.
+    assert.equal(evidenceDuration(ev, '', ''), '500')
+    assert.equal(evidenceDuration({ duration: 2500.4 }, '', ''), '2500')
+    const md = formatEvidencePanelMarkdown({ evidence: [{ label: 'gap', ...ev }], trace_time_unit: 'us' }, 'English')
+    assert.match(md, /\| 500 µs \|/)
+    // Evidence that is carried over keeps its unit.
+    const prev = { conclusion: 'x', evidence: [{ label: 'gap', ...ev }], trace_time_unit: 'us' }
+    assert.equal(mergeEvidencePanelPayload(prev, { conclusion: 'y', trace_time_unit: 'ns' }).trace_time_unit, 'us')
+  })
+
   it('builds a case with quality band and falsify checks', () => {
     const ctx = buildInvestigateContext([
       {

@@ -5,8 +5,8 @@
 import { parseTaskName, isIdleTaskName, taskDisplayName } from './colors.js'
 import { deadlineLimitNs } from './deadlineAnalysis.js'
 import { segFullyInRange } from './statsRange.js'
-import { segOpenAtEnd } from './statsAnalysis.js'
-import { formatTimeFixed, nsToTraceUnits } from './timeFormat.js'
+import { maxNs, minNs, segOpenAtEnd } from './statsAnalysis.js'
+import { commonTimeScale, formatTimeFixed, nsToTraceUnits } from './timeFormat.js'
 
 export const KIND_SECTION = Object.freeze({
   exec: 'exec',
@@ -86,6 +86,7 @@ export const JUMP_RE = /jump:([0-9]+(?:\.[0-9]+)?)/gi
 export const TASK_RE = /\b([A-Za-z_][\w.-]*\[\d+\])/
 const DELTA_RE = /^([+\-−])?\s*([\d.]+)\s*(?:(ns|µs|us|μs|ms|s|\/s|%|pp)(\/s)?)?$/i
 const UNIT_NS = {
+  ps: 0.001,
   ns: 1,
   us: 1000,
   µs: 1000,
@@ -151,7 +152,7 @@ export function collectWorstEvents(events, limit = 12) {
   const ranked = []
   const rows = (events || []).filter(e => e && ['exec', 'block', 'inter', 'response'].includes(e.kind))
   if (!rows.some(e => e.kind === 'response')) {
-    rows.push(...(analyzeResponseTimes(events).events || []))
+    for (const e of analyzeResponseTimes(events).events || []) rows.push(e)
   }
   rows.sort((a, b) => Number(b.duration || 0) - Number(a.duration || 0)
     || Number(a.start || 0) - Number(b.start || 0))
@@ -269,7 +270,7 @@ export function detectTimelineAnomalies(events, limit = 12, mutexWaits = null, d
     if (Number(bestR.duration || 0) > 0) add(bestR, 'longest response in scope')
   }
   const waits = [...(mutexWaits || []).filter(w => w && typeof w === 'object')]
-  waits.push(...rows.filter(e => e.kind === 'mutex_block'))
+  for (const e of rows) if (e.kind === 'mutex_block') waits.push(e)
   if (waits.length >= 4) {
     const vals = waits.map(w => Number(w.duration || 0)).sort((a, b) => a - b)
     const n = vals.length
@@ -2202,7 +2203,7 @@ function sampleCvRatio(samples) {
   const mean = vals.reduce((s, v) => s + v, 0) / n
   const variance = vals.reduce((s, v) => s + (v - mean) ** 2, 0) / n
   const cv = mean ? Math.sqrt(variance) / mean : 0
-  const ratio = mean ? Math.max(...vals) / mean : 0
+  const ratio = mean ? maxNs(vals) / mean : 0
   return [cv, ratio, n]
 }
 
@@ -2678,8 +2679,8 @@ export function mutexBlockingTable(waits, limit = 24) {
 export function coreUtilOverTime(events, cores = [], lo = null, hi = null, bins = CORE_TIME_BINS) {
   const execs = (events || []).filter(e => e && e.kind === 'exec')
   if (!execs.length) return { cores: [...(cores || [])], bins: [], bin_ns: 0, lo: 0, hi: 0 }
-  const t0 = lo != null ? Math.trunc(lo) : Math.min(...execs.map(e => Math.trunc(e.start || 0)))
-  const t1raw = hi != null ? Math.trunc(hi) : Math.max(...execs.map(e => Math.trunc(e.stop || 0)))
+  const t0 = lo != null ? Math.trunc(lo) : minNs(execs.map(e => Math.trunc(e.start || 0)))
+  const t1raw = hi != null ? Math.trunc(hi) : maxNs(execs.map(e => Math.trunc(e.stop || 0)))
   const t1 = t1raw > t0 ? t1raw : t0 + 1
   const n = Math.max(4, Math.min(32, Number(bins) || CORE_TIME_BINS))
   const width = Math.max(1, (t1 - t0) / n)
@@ -2763,7 +2764,7 @@ export function idleGapAnomalies(events) {
     const vals = gaps.map(g => g[0])
     const mean = vals.reduce((s, v) => s + v, 0) / vals.length
     const sigma = Math.sqrt(vals.reduce((s, v) => s + (v - mean) ** 2, 0) / vals.length)
-    const thresh = sigma > 0 ? mean + 3 * sigma : Math.max(...vals)
+    const thresh = sigma > 0 ? mean + 3 * sigma : maxNs(vals)
     for (const [gap, start, stop] of gaps) {
       if (gap > thresh && gap >= mean) {
         out.push({
@@ -2859,7 +2860,10 @@ export function unifiedJitter(events, dispatchByMk = null) {
   }
   for (const [mk, samples] of Object.entries(dispatchByMk || {})) {
     const rec = ensure(String(mk), String(mk))
-    rec.dispatch.push(...(samples || []).map(s => Math.trunc(s || 0)).filter(v => v > 0))
+    for (const s of samples || []) {
+      const v = Math.trunc(s || 0)
+      if (v > 0) rec.dispatch.push(v)
+    }
   }
   const rows = []
   const keys = ['exec', 'block', 'inter', 'response', 'dispatch', 'wakeup']
@@ -3042,9 +3046,13 @@ export function compareAnalysisTables(traceA, traceB, loA = null, hiA = null, lo
   let worstP99B = 0
   let worstTaskA = ''
   let worstTaskB = ''
+  const scaleA = traceA?.timeScale || 'ns'
+  const scaleB = traceB?.timeScale || 'ns'
+  // The times of both sides are in the finer of the two units.
+  const { ka, kb } = commonTimeScale(scaleA, scaleB)
   for (const name of names) {
-    const pa = Math.trunc(byA.get(name)?.p99_ns || 0)
-    const pb = Math.trunc(byB.get(name)?.p99_ns || 0)
+    const pa = Math.trunc(byA.get(name)?.p99_ns || 0) * ka
+    const pb = Math.trunc(byB.get(name)?.p99_ns || 0) * kb
     if (pa > worstP99A) {
       worstP99A = pa
       worstTaskA = name
@@ -3064,15 +3072,13 @@ export function compareAnalysisTables(traceA, traceB, loA = null, hiA = null, lo
   let mutexNsA = 0
   let mutexNsB = 0
   for (const name of [...new Set([...mutexA.keys(), ...mutexB.keys()])].sort()) {
-    const ta = Math.trunc(mutexA.get(name)?.total_ns || 0)
-    const tb = Math.trunc(mutexB.get(name)?.total_ns || 0)
+    const ta = Math.trunc(mutexA.get(name)?.total_ns || 0) * ka
+    const tb = Math.trunc(mutexB.get(name)?.total_ns || 0) * kb
     mutexNsA += ta
     mutexNsB += tb
     mutexRows.push({ name, total_a: ta, total_b: tb, delta_ns: ta - tb })
   }
   mutexRows.sort((a, b) => Math.abs(b.delta_ns) - Math.abs(a.delta_ns))
-  const scaleA = traceA?.timeScale || 'ns'
-  const scaleB = traceB?.timeScale || 'ns'
   const countMisses = (evs, scale) => (Object.keys(deadlines || {}).length
     ? deadlineMisses(analyzeResponseTimes(evs).events, deadlines, scale).length
     : 0)

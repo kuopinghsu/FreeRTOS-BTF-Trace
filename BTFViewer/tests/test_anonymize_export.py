@@ -16,6 +16,7 @@ from btf_viewer_pkg.anonymize_export import (  # noqa: E402
     ANON_PREFIX,
     anonymize_btf_text,
     anonymize_json_strings,
+    anonymize_report_html,
     anonymize_with_map,
     build_task_alias_map,
 )
@@ -80,6 +81,55 @@ class SubstitutionTests(unittest.TestCase):
         self.assertEqual(anonymize_with_map(None, self.m), "")
 
 
+class FormatWordTests(unittest.TestCase):
+    """Tasks named like words of the formats. Same data in web and Rust."""
+
+    def setUp(self):
+        self.m = build_task_alias_map(['Worker', 'display', 'mutex', 'resume', 'us'])
+
+    def test_btf_fields_stay(self):
+        src = [
+            "#timeScale us",
+            "#note Worker is late",
+            "0,Core_0,0,C,Core_0,0,set_frequency,20",
+            "0,Core_0,0,T,[0/1]mutex,0,preempt,create pri:4",
+            "10,Core_0,0,T,[0/1]mutex,0,resume,",
+            "20,[0/1]mutex,0,T,[0/2]resume,0,resume,",
+            "25,Core_0,0,STI,mutex,0,trigger,take 0x10",
+            "30,Core_0,0,STI,task,0,trigger,resume [0/2]resume",
+            "40,Core_0,0,STI,task,0,trigger,set_priority Worker pri:5",
+            "50,Core_0,0,STI,interval_start,0,trigger,display tid:1",
+            "60,Core_0,0,STI,Worker,0,trigger,us, display",
+            "bad line Worker",
+        ]
+        want = [
+            "#timeScale us",
+            "#note Task-1 is late",
+            "0,Core_0,0,C,Core_0,0,set_frequency,20",
+            "0,Core_0,0,T,[0/1]Task-3,0,preempt,create pri:4",
+            "10,Core_0,0,T,[0/1]Task-3,0,resume,",
+            "20,[0/1]Task-3,0,T,[0/2]Task-4,0,resume,",
+            "25,Core_0,0,STI,mutex,0,trigger,take 0x10",
+            "30,Core_0,0,STI,task,0,trigger,resume [0/2]Task-4",
+            "40,Core_0,0,STI,task,0,trigger,set_priority Task-1 pri:5",
+            "50,Core_0,0,STI,interval_start,0,trigger,Task-2 tid:1",
+            "60,Core_0,0,STI,Task-1,0,trigger,Task-5, Task-2",
+            "bad line Task-1",
+        ]
+        self.assertEqual(anonymize_btf_text("\n".join(src), self.m).split("\n"), want)
+
+    def test_report_markup_stays(self):
+        page = ('<style>.a{display:none}</style><p class="display" title="display &amp; x">display &lt;mutex&gt; us&amp;</p><script>var display=1</script><!-- display --><img alt=\'mutex\' src="mutex.png">')
+        want = ('<style>.a{display:none}</style><p class="display" title="Task-2 &amp; x">Task-2 &lt;Task-3&gt; Task-5&amp;</p><script>var display=1</script><!-- display --><img alt=\'Task-3\' src="mutex.png">')
+        self.assertEqual(anonymize_report_html(page, self.m), want)
+        self.assertEqual(anonymize_report_html("a &amp; amp", {"amp": "Task-1"}), "a &amp; Task-1")
+        self.assertEqual(anonymize_report_html("<b>R&amp;D</b>", {"R&D": "Task-1"}), "<b>Task-1</b>")
+
+    def test_perfetto_codes_stay(self):
+        self.assertEqual(anonymize_json_strings({"ph": "X", "cat": "task", "name": "X"}, {"X": "A", "task": "B"}),
+                         {"ph": "X", "cat": "task", "name": "A"})
+
+
 class ParityTests(unittest.TestCase):
     def test_module_and_js_in_step(self):
         py = (BTF_ROOT / "btf_viewer_pkg" / "anonymize_export.py").read_text("utf-8")
@@ -89,8 +139,7 @@ class ParityTests(unittest.TestCase):
             ("def trace_task_alias_map", "export function traceTaskAliasMap"),
             ("def anonymize_with_map", "export function anonymizeWithMap"),
             ("def anonymize_json_strings", "export function anonymizeJsonStrings"),
-            ("anonymize_btf_text = anonymize_with_map",
-             "export const anonymizeBtfText = anonymizeWithMap"),
+            ("def anonymize_btf_text", "export function anonymizeBtfText"),
             ('ANON_PREFIX = "Task-"', "export const ANON_PREFIX = 'Task-'"),
         ):
             self.assertIn(py_name, py, py_name)

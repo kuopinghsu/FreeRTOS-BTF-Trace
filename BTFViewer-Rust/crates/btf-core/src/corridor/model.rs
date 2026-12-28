@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 /// `{"ns": 1e9, "us": 1e6, "ms": 1e3, "s": 1.0}.get(ts, 1e9)`.
 fn ns_per_second(ts: &str) -> f64 {
     match ts {
+        "ps" => 1e12,
         "us" => 1e6,
         "ms" => 1e3,
         "s" => 1.0,

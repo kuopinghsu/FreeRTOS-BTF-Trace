@@ -531,6 +531,6 @@ mod tests {
         // A workspace replaces the names itself, with its own numbering.
         (input.anonymize, input.full_labels) = (false, true);
         let map = crate::export::anonymize::AliasMap::for_trace(&t);
-        assert!(!map.text(&statistics_html(&input)).contains("Confidential"));
+        assert!(!map.html(&statistics_html(&input)).contains("Confidential"));
     }
 }

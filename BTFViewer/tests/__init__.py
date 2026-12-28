@@ -3,6 +3,14 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
+
+# No test reads or writes the settings of the person who runs it. "make test"
+# sets the variable too, for modules that are loaded before this one.
+os.environ["BTF_VIEWER_RC"] = os.path.join(
+    tempfile.mkdtemp(prefix="btf_viewer_tests_"), "btf_viewer.rc")
+if "btf_viewer_pkg.stats" in sys.modules:
+    sys.modules["btf_viewer_pkg.stats"]._RcSettings.RC_PATH = os.environ["BTF_VIEWER_RC"]
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 # Offscreen QPA emits harmless font-alias and propagateSizeHints noise.

@@ -5,7 +5,7 @@ with ``web/src/utils/aiTools.js``.
 """
 from __future__ import annotations
 
-from .parser import _matching_tag_channels, _tag_channel_label, _tag_stats_rows
+from .parser import _csv_sanitize_cell, _matching_tag_channels, _tag_channel_label, _tag_stats_rows
 
 import csv
 import io
@@ -30,6 +30,7 @@ from .ai_investigation import (
     detect_priority_inversion,
     enrich_findings_with_ids,
     estimate_what_if,
+    evidence_duration,
     explain_regression,
     find_related_findings,
     conclusion_status_from_payload,
@@ -3840,7 +3841,7 @@ def _csv_escape_rows(rows: Sequence[Sequence[Any]]) -> str:
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
     for row in rows:
-        writer.writerow(["" if c is None else str(c) for c in row])
+        writer.writerow(["" if c is None else _csv_sanitize_cell(str(c)) for c in row])
     return buf.getvalue()
 
 
@@ -3897,21 +3898,12 @@ def _html_escape(text: Any) -> str:
 
 _TASK_FINDING_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_.-]*\[\d+\])")
 _CORE_FINDING_RE = re.compile(r"\b(?:Core[_\s-]?(\d+)|C(\d+))\b", re.IGNORECASE)
-_DUR_FINDING_RE = re.compile(r"\bdur(?:ation)?\s*=\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
 # "1. [WARNING] id=blocking Title": how the findings text starts a finding.
 _FINDING_TITLE_RE = re.compile(r"\d+\. \[([A-Za-z]+)\](?: id=\S+)? ?(.*)")
 _REPORT_SEVERITY = {
     "CRITICAL": "High", "ERROR": "High", "HIGH": "High",
     "WARNING": "Medium", "WARN": "Medium", "MEDIUM": "Medium",
 }
-
-
-def _fmt_evidence_delta(delta: float) -> str:
-    if delta < 1:
-        return f"{delta * 1_000_000:.0f} µs"
-    if delta < 1000:
-        return f"{delta:.6g} s"
-    return f"{delta:.0f}"
 
 
 def filter_entries_for_ai_report(entries: Optional[Sequence[Any]] = None) -> List[Any]:
@@ -4188,6 +4180,7 @@ def build_ai_report_html(
     evidence = [e for e in (payload.get("evidence") or []) if isinstance(e, dict)]
     kept, rejected = _partition_report_evidence(evidence, lo, hi)
     ev_rows = []
+    time_unit = str(payload.get("trace_time_unit") or "")
     for ev in kept[:40]:
         label = str(ev.get("label") or "event")
         task_m = _TASK_FINDING_RE.search(label)
@@ -4197,30 +4190,7 @@ def build_ai_report_html(
             core_m = _CORE_FINDING_RE.search(label)
             core = f"Core {core_m.group(1) or core_m.group(2)}" if core_m else "—"
         t = ev.get("time", ev.get("start", ""))
-        dur = ""
-        if ev.get("start") is not None and ev.get("stop") is not None:
-            try:
-                delta = float(ev["stop"]) - float(ev["start"])
-                if delta > 0:
-                    dur = _fmt_evidence_delta(delta)
-            except (TypeError, ValueError):
-                dur = ""
-        if not dur:
-            try:
-                delta = float(ev.get("duration", ev.get("gap")))
-                if delta > 0:
-                    dur = _fmt_evidence_delta(delta)
-            except (TypeError, ValueError):
-                dur = ""
-        if not dur:
-            dur_m = _DUR_FINDING_RE.search(label)
-            if dur_m:
-                try:
-                    delta = float(dur_m.group(1))
-                    if delta > 0:
-                        dur = _fmt_evidence_delta(delta)
-                except (TypeError, ValueError):
-                    pass
+        dur = evidence_duration(ev, label, time_unit)
         ev_rows.append([
             _fmt_report_time(t), label, task,
             core or "—", dur or "—", "In scope",

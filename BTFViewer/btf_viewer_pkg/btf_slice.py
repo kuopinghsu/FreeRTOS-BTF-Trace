@@ -3,26 +3,51 @@ from __future__ import annotations
 
 import gzip
 import os
-from typing import Iterable, List, Tuple
+from typing import Iterable, List, Optional, Tuple
 
 from .parser import BtfTrace, _open_btf_text, _task_display_name, _try_parse_btf_int
 
 
-def filter_btf_text_to_range(text: str, lo: int, hi: int) -> Tuple[str, int]:
-    """Keep ``#`` meta, ``C`` (set_frequency) lines, and events in ``[lo, hi]``."""
+def filter_btf_text_to_range(text: str, lo: int, hi: int,
+                             trace: Optional[BtfTrace] = None) -> Tuple[str, int]:
+    """Keep ``#`` meta, ``C`` (set_frequency) lines, and events in ``[lo, hi]``.
+
+    With *trace*, the same trace parsed, the tasks that run across ``lo`` or
+    ``hi`` start or stop there."""
     if hi < lo:
         lo, hi = hi, lo
-    lines, n = _filter_btf_lines(str(text or "").splitlines(), lo, hi)
-    return "\n".join(lines) + ("\n" if lines else ""), n
+    return _slice_text(str(text or "").splitlines(), lo, hi, trace)
 
 
-def filter_btf_file_to_range(filepath: str, lo: int, hi: int) -> Tuple[str, int]:
-    """Re-read *filepath* and keep events whose timestamp is in ``[lo, hi]``."""
+def filter_btf_file_to_range(filepath: str, lo: int, hi: int,
+                             trace: Optional[BtfTrace] = None) -> Tuple[str, int]:
+    """``filter_btf_text_to_range`` of a file, which is read again."""
     if hi < lo:
         lo, hi = hi, lo
     with _open_btf_text(filepath) as fh:
-        lines, n = _filter_btf_lines(fh, lo, hi)
-    return "\n".join(lines) + ("\n" if lines else ""), n
+        return _slice_text(fh, lo, hi, trace)
+
+
+def _slice_text(src: Iterable[str], lo: int, hi: int,
+                trace: Optional[BtfTrace]) -> Tuple[str, int]:
+    before, lines, kept = _filter_btf_lines(src, lo, hi)
+    starts, stops = _edge_lines(trace, lo, hi)
+    lines = before + starts + lines + stops
+    return "\n".join(lines) + ("\n" if lines else ""), kept + len(starts) + len(stops)
+
+
+def _edge_lines(trace: Optional[BtfTrace], lo: int, hi: int) -> Tuple[List[str], List[str]]:
+    """Events for the tasks that run at the edges, which the lines between
+    ``lo`` and ``hi`` alone do not tell."""
+    starts: List[str] = []
+    stops: List[str] = []
+    if lo < hi:
+        for seg in getattr(trace, "segments", None) or []:
+            if seg.start < lo < seg.end:
+                starts.append(f"{lo},{seg.core},0,T,{seg.task},0,resume,")
+            if seg.start < hi < seg.end:
+                stops.append(f"{hi},{seg.core},0,T,{seg.task},0,preempt,")
+    return starts, stops
 
 
 def write_btf_text(text: str, dest_path: str) -> None:
@@ -88,8 +113,11 @@ def reconstruct_btf_slice(trace: BtfTrace, lo: int, hi: int) -> Tuple[str, int]:
     return "\n".join(lines) + ("\n" if lines else ""), len(events)
 
 
-def _filter_btf_lines(src: Iterable[str], lo: int, hi: int) -> Tuple[List[str], int]:
-    out: List[str] = [f"#sliced {lo}-{hi}"]
+def _filter_btf_lines(src: Iterable[str], lo: int, hi: int) -> Tuple[List[str], List[str], int]:
+    """The header with the earlier task creations (their times are not part of
+    what is drawn), the events in ``[lo, hi]``, and how many these are."""
+    head: List[str] = [f"#sliced {lo}-{hi}"]
+    out: List[str] = []
     kept = 0
     for raw in src:
         line = str(raw).rstrip("\r\n")
@@ -97,14 +125,14 @@ def _filter_btf_lines(src: Iterable[str], lo: int, hi: int) -> Tuple[List[str], 
         if not stripped:
             continue
         if stripped[0] == "#":
-            out.append(stripped)
+            head.append(stripped)
             continue
         parts = stripped.split(",", 8)
         if len(parts) < 4:
             continue
         ev_type = parts[3].strip()
         if ev_type == "C":
-            out.append(stripped)
+            head.append(stripped)
             continue
         t = _try_parse_btf_int(parts[0].strip())
         if t is None:
@@ -112,4 +140,7 @@ def _filter_btf_lines(src: Iterable[str], lo: int, hi: int) -> Tuple[List[str], 
         if lo <= t <= hi:
             out.append(stripped)
             kept += 1
-    return out, kept
+        elif (t < lo and ev_type == "T" and len(parts) > 7
+              and parts[7].strip()[:11].lower().startswith(("create", "task_create"))):
+            head.append(stripped)
+    return head, out, kept

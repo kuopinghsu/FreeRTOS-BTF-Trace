@@ -4,6 +4,7 @@ import { matchingTagChannels, tagChannelLabel, tagStatsRows } from './tagAnalysi
  * Keep in sync with btf_viewer_pkg/ai_tools.py.
  */
 import { taskDisplayName, taskMergeKey, taskReprGet } from './colors.js'
+import { csvGuard } from './csvGuard.js'
 import { resolveStatsSectionId, statsSectionTitle } from './statsPins.js'
 import { migrationsInRange } from './migrationAnalysis.js'
 import { collectPreemptionEvents } from './statsAnalysis.js'
@@ -32,6 +33,7 @@ import {
   detectAnomalies,
   detectPriorityInversion,
   estimateWhatIf,
+  evidenceDuration,
   explainRegression,
   findRelatedFindings,
   formatBookmarkLabel,
@@ -3451,7 +3453,7 @@ export function toolBatchAutoRuns(tools) {
 }
 
 function csvEscape(value) {
-  const s = value == null ? '' : String(value)
+  const s = value == null ? '' : csvGuard(String(value))
   if (/[",\n\r]/.test(s)) return `"${s.replace(/"/g, '""')}"`
   return s
 }
@@ -3714,6 +3716,7 @@ export function buildAiReportHtml({
   const evidence = (payload.evidence || []).filter(e => e && typeof e === 'object')
   const [kept, rejected] = partitionReportEvidence(evidence, lo, hi)
   const evRows = []
+  const timeUnit = String(payload.trace_time_unit || '')
   for (const ev of kept.slice(0, 40)) {
     const label = String(ev.label || 'event')
     const taskM = TASK_FINDING_RE.exec(label)
@@ -3724,28 +3727,7 @@ export function buildAiReportHtml({
       core = coreM ? `Core ${coreM[1] || coreM[2]}` : '—'
     }
     const t = ev.time ?? ev.start ?? ''
-    let dur = '—'
-    const fmtDelta = (delta) => {
-      if (!(delta > 0) || !Number.isFinite(delta)) return ''
-      if (delta < 1) return `${Math.round(delta * 1_000_000)} µs`
-      if (delta < 1000) return `${delta} s`
-      return `${Math.round(delta)}`
-    }
-    if (ev.start != null && ev.stop != null) {
-      const formatted = fmtDelta(Number(ev.stop) - Number(ev.start))
-      if (formatted) dur = formatted
-    }
-    if (dur === '—') {
-      const formatted = fmtDelta(Number(ev.duration ?? ev.gap))
-      if (formatted) dur = formatted
-    }
-    if (dur === '—') {
-      const durM = /\bdur(?:ation)?\s*=\s*([0-9]+(?:\.[0-9]+)?)/i.exec(label)
-      if (durM) {
-        const formatted = fmtDelta(Number(durM[1]))
-        if (formatted) dur = formatted
-      }
-    }
+    const dur = evidenceDuration(ev, label, timeUnit) || '—'
     evRows.push([fmtReportTime(t), label, task, core || '—', dur, 'In scope'])
   }
   const evidenceHtml = evRows.length

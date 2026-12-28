@@ -14,6 +14,7 @@ from .mainwindow import *  # noqa: F403,F401
 from .mainwindow import _app_palette, _app_stylesheet
 from .perfetto_export import export_perfetto
 from .btf_slice import filter_btf_file_to_range, reconstruct_btf_slice, write_btf_text
+from .staged_traces import clean_stages
 from .platform import *  # noqa: F403,F401
 from .ai_case import (
     format_benchmark_markdown,
@@ -1157,7 +1158,7 @@ def _cli_report_run(args: argparse.Namespace) -> int:
         from .workspace import save_workspace
         from . import config as _cfg
         from .anonymize_export import (
-            anonymize_btf_text, anonymize_json_strings, anonymize_with_map,
+            anonymize_btf_text, anonymize_json_strings, anonymize_report_html,
             trace_task_alias_map,
         )
         embed = bool(getattr(args, "embed_trace", True))
@@ -1179,7 +1180,7 @@ def _cli_report_run(args: argparse.Namespace) -> int:
                 # build this one with real names and the workspace's own map.
                 panel._export_anonymize = False
                 try:
-                    html_for_ws = anonymize_with_map(
+                    html_for_ws = anonymize_report_html(
                         panel.build_statistics_html(full_labels=True), amap)
                 finally:
                     panel._export_anonymize = True
@@ -2327,12 +2328,12 @@ def _cli_slice_run(args: argparse.Namespace) -> int:
         return 1
     out = os.path.abspath(args.output)
     try:
-        text, _kept = filter_btf_file_to_range(load_path, int(args.lo), int(args.hi))
+        trace, err_load = _cli_load_trace(path)
+        if err_load:
+            print(err_load, file=sys.stderr)
+            return 1
+        text, _kept = filter_btf_file_to_range(load_path, int(args.lo), int(args.hi), trace)
         if not str(text).strip():
-            trace, err_load = _cli_load_trace(path)
-            if err_load:
-                print(err_load, file=sys.stderr)
-                return 1
             text, _kept = reconstruct_btf_slice(trace, int(args.lo), int(args.hi))
         write_btf_text(text, out)
     except Exception as exc:  # also damaged .gz, .bz2 and .zip files
@@ -2661,6 +2662,7 @@ def main() -> None:
     app.setWindowIcon(app_icon())
 
     win = MainWindow()
+    clean_stages(win._settings.RC_PATH, win._saved_tab_paths())
     win.show()
     _process_ui_events_safely()  # ensure the window is painted before any file open
     if sys.platform == "win32":
@@ -2671,6 +2673,7 @@ def main() -> None:
     if cli_paths:
         win._session_restore_active_idx = 0
         win._session_restore_queue = cli_paths[1:]
+        win._session_restore_path = cli_paths[0]
         QTimer.singleShot(100, lambda: win._open_file(cli_paths[0]))
     elif argv:
         QTimer.singleShot(100, win._restore_session_tabs)

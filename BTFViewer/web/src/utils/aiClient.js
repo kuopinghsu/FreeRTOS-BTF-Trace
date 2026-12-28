@@ -1394,7 +1394,8 @@ export function aiRequestHeaders(apiKey = '', baseUrl = '') {
   // (also sending x-goog-api-key causes HTTP 400). Local Ollama needs no key.
   void baseUrl
   const headers = { 'Content-Type': 'application/json' }
-  const key = resolveAiApiKey(apiKey)
+  // Only the given key: one found here could be that of another provider.
+  const key = normalizeApiKey(apiKey)
   if (key) {
     headers.Authorization = `Bearer ${key}`
   }

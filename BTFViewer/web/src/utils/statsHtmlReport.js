@@ -4,6 +4,7 @@ import { tagAxisBounds, tagTransform, tagInverse, formatTagValue } from './tagAn
  * Keep in sync with btf_viewer_pkg/stats_html.py.
  */
 import { htmlSectionSlug } from './htmlReport.js'
+import { maxNs, minNs } from './statsAnalysis.js'
 import { METRIC_DEFINITIONS } from './latencyMetrics.js'
 import { investigationSections, loadInvestigation } from './investigationNotebook.js'
 
@@ -1210,8 +1211,8 @@ export function htmlTagOverview(samples, { timeOf = (s) => s.time, maxRows = 12 
     }
     plateau = Math.max(plateau, run)
     const unique = new Set(vals).size
-    const mn = Math.min(...vals)
-    const mx = Math.max(...vals)
+    const mn = minNs(vals)
+    const mx = maxNs(vals)
     const extrema = [...group].sort((a, b) => Number(String(a.value).replace(/,/g, '')) - Number(String(b.value).replace(/,/g, '')))
     const shown = []
     if (extrema[0]) shown.push(extrema[0])

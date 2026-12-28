@@ -6,6 +6,7 @@ use crate::icons::{self, ic, rg};
 use crate::loader::LoadJob;
 use crate::panels;
 use crate::settings::{recent_label, Rc, Recent};
+use crate::staged_traces;
 use crate::theme::*;
 use crate::themes::{Look, Mode};
 use crate::timeline::{self, ColorCache, Interact, TlAction};
@@ -384,6 +385,7 @@ impl BtfApp {
             rc,
         };
         app.apply_theme(&cc.egui_ctx);
+        staged_traces::clean(app.rc.path(), &app.saved_tab_paths());
         if !args.is_empty() {
             app.restored = true;
             for a in args {
@@ -765,6 +767,7 @@ impl BtfApp {
                         doc,
                         ix: Interact::default(),
                     });
+                    staged_traces::keep_using(&path);
                     self.active = self.tabs.len() - 1;
                     self.right_tab = RightTab::Stats;
                     self.save_recent(&path);
@@ -772,7 +775,7 @@ impl BtfApp {
                     // place to start the next Open dialog in.
                     if let Some(parent) = std::path::Path::new(btf_core::io::split_zip_member_path(&path).0)
                         .parent()
-                        .filter(|_| !crate::export_host::is_staged(&path))
+                        .filter(|_| !crate::staged_traces::is_staged(&path))
                     {
                         self.rc.set("files", "last_dir", parent.to_string_lossy());
                     }
@@ -794,6 +797,10 @@ impl BtfApp {
     }
 
     fn save_recent(&mut self, path: &str) {
+        // (The trace of a package is a temporary copy: list the package.)
+        let package = staged_traces::package_of(path);
+        let path = package.as_deref().unwrap_or(path);
+        self.rc.refresh("files", "recent_json");
         let mut list: Vec<Recent> =
             serde_json::from_str(&self.rc.get("files", "recent_json")).unwrap_or_default();
         list.retain(|r| r.path != path);
@@ -825,7 +832,10 @@ impl BtfApp {
         if i < self.tabs.len() {
             self.remember_tabs();
             self.rc.flush();
-            self.tabs.remove(i);
+            let path = self.tabs.remove(i).doc.path;
+            if !self.demo.running() && self.tabs.iter().all(|t| t.doc.path != path) {
+                staged_traces::leave(&path, self.rc.path());
+            }
             if self.tabs.is_empty() {
                 self.active = 0;
             } else {
@@ -881,13 +891,17 @@ impl BtfApp {
         self.rc.flush();
     }
 
+    /// The traces that the settings file lists as open.
+    fn saved_tab_paths(&self) -> Vec<String> {
+        serde_json::from_str(&self.rc.get("files", "open_tabs_json")).unwrap_or_default()
+    }
+
     fn restore_session(&mut self) {
         if self.restored {
             return;
         }
         self.restored = true;
-        let paths: Vec<String> =
-            serde_json::from_str(&self.rc.get("files", "open_tabs_json")).unwrap_or_default();
+        let paths = self.saved_tab_paths();
         let at = self.rc.get_int("files", "active_tab_index", 0).max(0) as usize;
         let active = paths.get(at).cloned();
         for p in paths {
@@ -2569,6 +2583,7 @@ impl eframe::App for BtfApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.stop_demo();
         self.persist();
+        staged_traces::leave_all(self.rc.path(), &self.saved_tab_paths());
     }
 
     fn save(&mut self, _storage: &mut dyn eframe::Storage) {

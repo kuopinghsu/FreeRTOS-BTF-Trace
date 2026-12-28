@@ -350,9 +350,10 @@ fn cut(a: &Args, io: &mut Io) -> Run {
         return Err(Fail(1, "error: --hi must be greater than --lo".into()));
     }
     let out = abspath(a.str("output"));
-    let (mut text, _) = slice::filter_file(&path, lo, hi).map_err(|e| format!("error: {e}"))?;
+    let trace = load_trace(&path)?;
+    let (mut text, _) = slice::filter_file(&path, lo, hi, Some(&trace)).map_err(|e| format!("error: {e}"))?;
     if text.trim().is_empty() {
-        text = slice::reconstruct(&load_trace(&path)?, lo, hi).0;
+        text = slice::reconstruct(&trace, lo, hi).0;
     }
     slice::write_text(&text, Path::new(&out)).map_err(|e| format!("error: {}", os_error(&e, &out)))?;
     io.say(out);

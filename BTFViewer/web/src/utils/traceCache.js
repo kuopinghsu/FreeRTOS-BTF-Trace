@@ -1,16 +1,19 @@
-/** IndexedDB cache of parsed trace payloads for session tab restore. */
+/** IndexedDB cache of the open traces, for the tabs of a restored session. */
 
 const DB_NAME = 'btf-viewer-traces-v1'
+/** Parsed traces, by trace key (`name`, as earlier versions called it). */
 const STORE = 'traces'
-const MAX_ENTRIES = 8
+/** The text of the files (gzip): saving a workspace or a slice needs it. */
+const SOURCES = 'sources'
 
 function openDb() {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1)
+    const req = indexedDB.open(DB_NAME, 2)
     req.onupgradeneeded = () => {
-      const db = req.result
-      if (!db.objectStoreNames.contains(STORE)) {
-        db.createObjectStore(STORE, { keyPath: 'name' })
+      for (const store of [STORE, SOURCES]) {
+        if (!req.result.objectStoreNames.contains(store)) {
+          req.result.createObjectStore(store, { keyPath: 'name' })
+        }
       }
     }
     req.onsuccess = () => resolve(req.result)
@@ -18,68 +21,81 @@ function openDb() {
   })
 }
 
-/** Store packed trace (from parser/worker) keyed by file name. */
-export async function putTrace(name, packed) {
-  if (!name || !packed) return
+/** Run *work* on the store; resolves with the result of the request it returns. */
+async function withStore(store, mode, work) {
+  const db = await openDb()
   try {
-    const db = await openDb()
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE, 'readwrite')
-      tx.objectStore(STORE).put({ name, packed, updatedAt: Date.now() })
-      tx.oncomplete = () => resolve()
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(store, mode)
+      const req = work(tx.objectStore(store))
+      tx.oncomplete = () => resolve(req?.result)
       tx.onerror = () => reject(tx.error)
+      tx.onabort = () => reject(tx.error)
     })
+  } finally {
     db.close()
-  } catch {
-    /* quota / private mode */
   }
 }
 
-export async function getTrace(name) {
-  if (!name) return null
+function packText(text) {
+  const blob = new Blob([text])
+  if (typeof CompressionStream === 'undefined') return { blob, gzip: false }
+  return new Response(blob.stream().pipeThrough(new CompressionStream('gzip'))).blob()
+    .then(packed => ({ blob: packed, gzip: true }))
+}
+
+/** Store a parsed trace (from parser/worker) and the text of its file. */
+export async function putTrace(key, packed, sourceText = null) {
+  if (!key || !packed) return
+  // The text first: Chrome refuses a parsed trace above 127 MB, and the text
+  // is then read again.
   try {
-    const db = await openDb()
-    const row = await new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE, 'readonly')
-      const req = tx.objectStore(STORE).get(name)
-      req.onsuccess = () => resolve(req.result ?? null)
-      req.onerror = () => reject(req.error)
-    })
-    db.close()
-    return row?.packed ?? null
+    if (sourceText) {
+      const source = await packText(sourceText)
+      await withStore(SOURCES, 'readwrite', s => s.put({ name: key, ...source }))
+    }
+  } catch {
+    /* quota / private mode */
+  }
+  try {
+    await withStore(STORE, 'readwrite', s => s.put({ name: key, packed, updatedAt: Date.now() }))
+  } catch {
+    /* too large / quota / private mode */
+  }
+}
+
+export async function getTrace(key) {
+  if (!key) return null
+  try {
+    return (await withStore(STORE, 'readonly', s => s.get(key)))?.packed ?? null
   } catch {
     return null
   }
 }
 
-/** Drop cached traces not in *keepNames*; cap total entries. */
-export async function pruneTraces(keepNames) {
-  const keep = new Set(keepNames || [])
+/** The text of the trace's file, or null when it is not stored. */
+export async function getTraceSource(key) {
+  if (!key) return null
   try {
-    const db = await openDb()
-    const all = await new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE, 'readonly')
-      const req = tx.objectStore(STORE).getAll()
-      req.onsuccess = () => resolve(req.result || [])
-      req.onerror = () => reject(req.error)
-    })
-    const sorted = all.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
-    const toDelete = sorted.filter(r => !keep.has(r.name)).map(r => r.name)
-    if (sorted.length > MAX_ENTRIES) {
-      for (const r of sorted.slice(MAX_ENTRIES)) {
-        if (!toDelete.includes(r.name)) toDelete.push(r.name)
+    const row = await withStore(SOURCES, 'readonly', s => s.get(key))
+    if (!row?.blob) return null
+    const stream = row.gzip ? row.blob.stream().pipeThrough(new DecompressionStream('gzip')) : row.blob
+    return await new Response(stream).text()
+  } catch {
+    return null
+  }
+}
+
+/** Drop the cached traces that are not among *keepKeys*. */
+export async function pruneTraces(keepKeys) {
+  const keep = new Set(keepKeys || [])
+  try {
+    for (const store of [STORE, SOURCES]) {
+      const drop = (await withStore(store, 'readonly', s => s.getAllKeys())).filter(k => !keep.has(k))
+      if (drop.length) {
+        await withStore(store, 'readwrite', (s) => { for (const k of drop) s.delete(k) })
       }
     }
-    if (toDelete.length) {
-      await new Promise((resolve, reject) => {
-        const tx = db.transaction(STORE, 'readwrite')
-        const store = tx.objectStore(STORE)
-        for (const n of toDelete) store.delete(n)
-        tx.oncomplete = () => resolve()
-        tx.onerror = () => reject(tx.error)
-      })
-    }
-    db.close()
   } catch {
     /* ignore */
   }

@@ -400,14 +400,16 @@ describe('aiTools', () => {
       evidencePayload: {
         conclusion: 'Med[267] off-CPU',
         evidence: [
-          { label: 'off-CPU Med[267]', time: 15 },
+          { label: 'off-CPU Med[267]', time: 15, start: 12, stop: 15.5 },
           { label: 'outside', time: 99 },
         ],
+        trace_time_unit: 'us',
         evidence_quality: { band: 'medium', flags: { direct_evidence: true } },
         falsify: { next_check: 'Open preemption' },
       },
       analysisComplete: true,
     })
+    assert.match(html, /<td>3\.5 µs<\/td>/)
     assert.match(html, /AI Diagnostic Report/)
     assert.match(html, /BTFViewer/)
     assert.match(html, /class="report-head"/)

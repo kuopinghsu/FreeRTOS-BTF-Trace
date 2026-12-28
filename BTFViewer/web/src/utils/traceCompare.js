@@ -4,7 +4,8 @@ import { COMPARE_EVIDENCE, buildComparisonEvidence, formatEvidenceCell } from '.
  * Optional lo/hi per trace for cursor-scoped compare.
  */
 
-import { formatTime, formatTimeTrim } from './timeFormat.js'
+import { NS_PER_UNIT, commonTimeScale, formatTime, formatTimeTrim, traceUnitsToNs } from './timeFormat.js'
+import { csvGuard } from './csvGuard.js'
 import { isStiTagChannel } from '../renderer/TimelineRenderer.js'
 import { parseTaskName, taskDisplayName, taskLabelForMergeKey, taskReprGet, isIdleTaskName } from './colors.js'
 import { schedulingStats, blockingTimeSamples, collectPreemptionEvents, coreSegsInRange } from './statsAnalysis.js'
@@ -141,14 +142,15 @@ export function summarizeTimeSamples(samples, scale) {
 }
 
 /** Raw per-task samples by display name — raw counterpart of taskMetricCompareByName (B12). */
-function taskSamplesByName(trace, sampleFn, lo, hi) {
+function taskSamplesByName(trace, sampleFn, lo, hi, k = 1) {
   const map = new Map()
   if (!trace?.segByMergeKey) return map
   for (const [mk, segs] of trace.segByMergeKey) {
     const repr = taskReprGet(trace, mk) ?? mk
     const { name: tname } = parseTaskName(repr)
     if (isIdleTaskName(tname) || tname === 'TICK') continue
-    map.set(taskDisplayName(repr), sampleFn(segs, lo, hi, trace))
+    const samples = sampleFn(segs, lo, hi, trace)
+    map.set(taskDisplayName(repr), k === 1 ? samples : samples.map(v => v * k))
   }
   return map
 }
@@ -264,14 +266,18 @@ export function traceSummarySnapshot(trace, lo = null, hi = null) {
   }
 }
 
+/** Per-open-tab summary rows; the spans are in the finest unit of all rows. */
 export function crossTraceTrends(rows = []) {
   const out = []
-  for (const raw of rows || []) {
-    if (!raw || typeof raw !== 'object') continue
-    const snap = raw.snap && typeof raw.snap === 'object' ? raw.snap : raw
+  const pairs = (rows || []).filter(raw => raw && typeof raw === 'object')
+    .map(raw => [raw, raw.snap && typeof raw.snap === 'object' ? raw.snap : raw])
+  const multOf = snap => NS_PER_UNIT[snap.timeScale || 'ns'] ?? 1
+  const low = pairs.reduce((m, [, snap]) => Math.min(m, multOf(snap)), Infinity)
+  for (const [raw, snap] of pairs) {
+    const span = snap.spanNs ?? snap.span_ns ?? null
     out.push({
       name: String(raw.name || snap.name || '').trim(),
-      spanNs: snap.spanNs ?? snap.span_ns ?? null,
+      spanNs: span == null ? null : span * Math.round(multOf(snap) / low),
       migrations: snap.migrations ?? null,
       loadBalance: snap.loadBalanceScore ?? snap.load_balance_score ?? null,
       tickHealth: snap.tickHealth ?? snap.tick_health ?? '',
@@ -338,9 +344,28 @@ function fmtSignedRate(rateA, rateB) {
   return `${sign}${Math.abs(d).toFixed(2)}/s`
 }
 
-function perSecond(count, spanNs) {
-  if (spanNs == null || spanNs <= 0) return null
-  return Number(count) / (Number(spanNs) / 1e9)
+/** The unit of all times shown for two traces, and the factor of each side. */
+const unitsOf = (traceA, traceB) => commonTimeScale(traceA?.timeScale, traceB?.timeScale)
+
+/** The summary of one side, its times multiplied by *k*. */
+function scaledSummary(trace, range, k) {
+  const snap = traceSummarySnapshot(trace, range.lo, range.hi)
+  if (!snap) return null
+  return { ...snap, spanNs: snap.spanNs * k, gapAvgNs: snap.gapAvgNs * k, gapMaxNs: snap.gapMaxNs * k }
+}
+
+/** The numbers of each task (not their texts) multiplied by *k*. */
+function scaledTimes(byName, k) {
+  if (k === 1) return byName
+  return new Map([...byName].map(([name, row]) => [name, Object.fromEntries(
+    Object.entries(row).map(([f, v]) => [f, f.endsWith('Ns') ? v * k : v]),
+  )]))
+}
+
+/** Count / span (in *scale* units) as a rate per second. */
+function perSecond(count, span, scale) {
+  if (span == null || span <= 0) return null
+  return Number(count) / (traceUnitsToNs(span, scale) / 1e9)
 }
 
 function fmtRatePerS(rate) {
@@ -363,14 +388,14 @@ function blockingTotalNs(trace, lo, hi) {
 
 function fmtBlockingPerS(blockNs, spanNs, scale) {
   if (spanNs <= 0) return '—'
-  const perS = Math.round(blockNs / (spanNs / 1e9))
+  const perS = Math.round(perSecond(blockNs, spanNs, scale))
   return `${formatTimeTrim(perS, scale)}/s`
 }
 
 function fmtBlockingPerSDelta(ba, bb, sa, sb, scale) {
   if (sa <= 0 || sb <= 0) return '—'
-  const ra = Math.round(ba / (sa / 1e9))
-  const rb = Math.round(bb / (sb / 1e9))
+  const ra = Math.round(perSecond(ba, sa, scale))
+  const rb = Math.round(perSecond(bb, sb, scale))
   const d = ra - rb
   if (d === 0) return '0'
   return `${fmtSignedTime(d, scale)}/s`
@@ -392,22 +417,22 @@ function fmtLbSigma(v) {
 export function buildSummaryCompareRows(traceA, traceB, tabA = null, tabB = null, scopeEnabled = false, deadlines = null) {
   const ra = rangeForTab(tabA, scopeEnabled)
   const rb = rangeForTab(tabB, scopeEnabled)
-  const a = traceSummarySnapshot(traceA, ra.lo, ra.hi)
-  const b = traceSummarySnapshot(traceB, rb.lo, rb.hi)
+  const { scale, ka, kb } = unitsOf(traceA, traceB)
+  const a = scaledSummary(traceA, ra, ka)
+  const b = scaledSummary(traceB, rb, kb)
   if (!a || !b) return []
-  const scale = a.timeScale || b.timeScale || 'ns'
   const scoreDelta = (a.loadBalanceScore != null && b.loadBalanceScore != null)
     ? fmtSignedPct(a.loadBalanceScore - b.loadBalanceScore)
     : '—'
   const sigmaDelta = (a.loadBalanceSigma != null && b.loadBalanceSigma != null)
     ? fmtSignedPct(a.loadBalanceSigma - b.loadBalanceSigma)
     : '—'
-  const csRateA = perSecond(a.contextSwitches, a.spanNs)
-  const csRateB = perSecond(b.contextSwitches, b.spanNs)
-  const migRateA = perSecond(a.migrations, a.spanNs)
-  const migRateB = perSecond(b.migrations, b.spanNs)
-  const blockNsA = blockingTotalNs(traceA, ra.lo, ra.hi)
-  const blockNsB = blockingTotalNs(traceB, rb.lo, rb.hi)
+  const csRateA = perSecond(a.contextSwitches, a.spanNs, scale)
+  const csRateB = perSecond(b.contextSwitches, b.spanNs, scale)
+  const migRateA = perSecond(a.migrations, a.spanNs, scale)
+  const migRateB = perSecond(b.migrations, b.spanNs, scale)
+  const blockNsA = blockingTotalNs(traceA, ra.lo, ra.hi) * ka
+  const blockNsB = blockingTotalNs(traceB, rb.lo, rb.hi) * kb
   return [
     {
       label: scopeEnabled ? 'Span (cursor range)' : 'Span',
@@ -502,7 +527,7 @@ export function buildSummaryCompareRows(traceA, traceB, tabA = null, tabB = null
       b: b.missedTicks,
       delta: fmtSignedInt(a.missedTicks - b.missedTicks),
     },
-    ...analysisCompareSummaryRows(traceA, traceB, tabA, tabB, scopeEnabled, scale, deadlines),
+    ...analysisCompareSummaryRows(traceA, traceB, tabA, tabB, scopeEnabled, deadlines),
   ]
 }
 
@@ -518,14 +543,15 @@ function fmtCompareP99(ns, task, scale) {
   return name ? `${text} (${name})` : text
 }
 
-function analysisCompareSummaryRows(traceA, traceB, tabA, tabB, scopeEnabled, scale, deadlines = null) {
+function analysisCompareSummaryRows(traceA, traceB, tabA, tabB, scopeEnabled, deadlines = null) {
   if (!traceA || !traceB) return []
   const extras = analysisCompareExtras(traceA, traceB, tabA, tabB, scopeEnabled, deadlines)
   const m = extras.metrics || {}
   const ra = rangeForTab(tabA, scopeEnabled)
   const rb = rangeForTab(tabB, scopeEnabled)
-  const a = traceSummarySnapshot(traceA, ra.lo, ra.hi)
-  const b = traceSummarySnapshot(traceB, rb.lo, rb.hi)
+  const { scale, ka, kb } = unitsOf(traceA, traceB)
+  const a = scaledSummary(traceA, ra, ka)
+  const b = scaledSummary(traceB, rb, kb)
   const mutexA = m.mutex_ns_a || 0
   const mutexB = m.mutex_ns_b || 0
   return [
@@ -558,7 +584,7 @@ function analysisCompareSummaryRows(traceA, traceB, tabA, tabB, scopeEnabled, sc
 
 export function buildResponseCompareRows(traceA, traceB, tabA = null, tabB = null, scopeEnabled = false, deadlines = null, rowLimit = 15) {
   const extras = analysisCompareExtras(traceA, traceB, tabA, tabB, scopeEnabled, deadlines, rowLimit)
-  const scale = traceA?.timeScale || traceB?.timeScale || 'ns'
+  const { scale } = unitsOf(traceA, traceB)
   return (extras.response || []).map(r => ({
     name: r.name,
     a: formatTime(r.p99_a || 0, scale),
@@ -569,7 +595,7 @@ export function buildResponseCompareRows(traceA, traceB, tabA = null, tabB = nul
 
 export function buildMutexBlockCompareRows(traceA, traceB, tabA = null, tabB = null, scopeEnabled = false, deadlines = null, rowLimit = 15) {
   const extras = analysisCompareExtras(traceA, traceB, tabA, tabB, scopeEnabled, deadlines, rowLimit)
-  const scale = traceA?.timeScale || traceB?.timeScale || 'ns'
+  const { scale } = unitsOf(traceA, traceB)
   return (extras.mutex_block || []).map(r => ({
     name: r.name,
     a: formatTime(r.total_a || 0, scale),
@@ -682,7 +708,7 @@ export function buildMigrationCompareRows(traceA, traceB, tabA = null, tabB = nu
     const nb = (mapA.get(b) || mapB.get(b))?.name ?? taskLabelForMergeKey(traceA || traceB, b)
     return na.localeCompare(nb)
   })
-  const timeScale = traceA?.timeScale || traceB?.timeScale || 'us'
+  const { scale: timeScale, ka, kb } = unitsOf(traceA, traceB)
   return keys.map((mk) => {
     const raRow = mapA.get(mk)
     const rbRow = mapB.get(mk)
@@ -690,8 +716,9 @@ export function buildMigrationCompareRows(traceA, traceB, tabA = null, tabB = nu
     const mb = rbRow?.migrations ?? 0
     const rateA = raRow?.ratePerS ?? -1
     const rateB = rbRow?.ratePerS ?? -1
-    const dwellA = raRow?.avgDwellTu ?? -1
-    const dwellB = rbRow?.avgDwellTu ?? -1
+    // -1 (no dwell) stays below zero.
+    const dwellA = (raRow?.avgDwellTu ?? -1) * ka
+    const dwellB = (rbRow?.avgDwellTu ?? -1) * kb
     return {
       mk,
       name: raRow?.name ?? rbRow?.name ?? taskLabelForMergeKey(traceA || traceB, mk),
@@ -740,10 +767,11 @@ function blockingSummaryByName(trace, lo, hi) {
 export function buildBlockingCompareRows(traceA, traceB, tabA = null, tabB = null, scopeEnabled = false, limit = 15) {
   const ra = rangeForTab(tabA, scopeEnabled)
   const rb = rangeForTab(tabB, scopeEnabled)
-  const mapA = blockingSummaryByName(traceA, ra.lo, ra.hi)
-  const mapB = blockingSummaryByName(traceB, rb.lo, rb.hi)
-  const sampA = taskSamplesByName(traceA, blockingTimeSamples, ra.lo, ra.hi)
-  const sampB = taskSamplesByName(traceB, blockingTimeSamples, rb.lo, rb.hi)
+  const { scale, ka, kb } = unitsOf(traceA, traceB)
+  const mapA = scaledTimes(blockingSummaryByName(traceA, ra.lo, ra.hi), ka)
+  const mapB = scaledTimes(blockingSummaryByName(traceB, rb.lo, rb.hi), kb)
+  const sampA = taskSamplesByName(traceA, blockingTimeSamples, ra.lo, ra.hi, ka)
+  const sampB = taskSamplesByName(traceB, blockingTimeSamples, rb.lo, rb.hi, kb)
   const names = [...new Set([...mapA.keys(), ...mapB.keys()])]
     .sort((a, b) => {
       const ga = Math.max(mapA.get(a)?.gaps ?? 0, mapB.get(a)?.gaps ?? 0)
@@ -751,7 +779,6 @@ export function buildBlockingCompareRows(traceA, traceB, tabA = null, tabB = nul
       return gb - ga || a.localeCompare(b)
     })
   const limited = applyRowLimit(names, limit)
-  const scale = traceA?.timeScale || traceB?.timeScale || 'ns'
   return limited.map((name) => {
     const a = mapA.get(name)
     const b = mapB.get(name)
@@ -806,11 +833,11 @@ function buildNamedMetricCompareRows(mapA, mapB, scale, limit, {
 export function buildExecutionCompareRows(traceA, traceB, tabA = null, tabB = null, scopeEnabled = false, limit = 15) {
   const ra = rangeForTab(tabA, scopeEnabled)
   const rb = rangeForTab(tabB, scopeEnabled)
-  const mapA = taskMetricCompareByName(traceA, execSliceSamples, ra.lo, ra.hi)
-  const mapB = taskMetricCompareByName(traceB, execSliceSamples, rb.lo, rb.hi)
-  const sampA = taskSamplesByName(traceA, execSliceSamples, ra.lo, ra.hi)
-  const sampB = taskSamplesByName(traceB, execSliceSamples, rb.lo, rb.hi)
-  const scale = traceA?.timeScale || traceB?.timeScale || 'ns'
+  const { scale, ka, kb } = unitsOf(traceA, traceB)
+  const mapA = scaledTimes(taskMetricCompareByName(traceA, execSliceSamples, ra.lo, ra.hi), ka)
+  const mapB = scaledTimes(taskMetricCompareByName(traceB, execSliceSamples, rb.lo, rb.hi), kb)
+  const sampA = taskSamplesByName(traceA, execSliceSamples, ra.lo, ra.hi, ka)
+  const sampB = taskSamplesByName(traceB, execSliceSamples, rb.lo, rb.hi, kb)
   return buildNamedMetricCompareRows(mapA, mapB, scale, limit, {
     sortKey: 'runs',
     deltaField: 'maxNs',
@@ -831,11 +858,11 @@ export function buildExecutionCompareRows(traceA, traceB, tabA = null, tabB = nu
 export function buildInterArrivalCompareRows(traceA, traceB, tabA = null, tabB = null, scopeEnabled = false, limit = 15) {
   const ra = rangeForTab(tabA, scopeEnabled)
   const rb = rangeForTab(tabB, scopeEnabled)
-  const mapA = taskMetricCompareByName(traceA, interArrivalSamples, ra.lo, ra.hi, { runsFromStarts: true })
-  const mapB = taskMetricCompareByName(traceB, interArrivalSamples, rb.lo, rb.hi, { runsFromStarts: true })
-  const sampA = taskSamplesByName(traceA, interArrivalSamples, ra.lo, ra.hi)
-  const sampB = taskSamplesByName(traceB, interArrivalSamples, rb.lo, rb.hi)
-  const scale = traceA?.timeScale || traceB?.timeScale || 'ns'
+  const { scale, ka, kb } = unitsOf(traceA, traceB)
+  const mapA = scaledTimes(taskMetricCompareByName(traceA, interArrivalSamples, ra.lo, ra.hi, { runsFromStarts: true }), ka)
+  const mapB = scaledTimes(taskMetricCompareByName(traceB, interArrivalSamples, rb.lo, rb.hi, { runsFromStarts: true }), kb)
+  const sampA = taskSamplesByName(traceA, interArrivalSamples, ra.lo, ra.hi, ka)
+  const sampB = taskSamplesByName(traceB, interArrivalSamples, rb.lo, rb.hi, kb)
   return buildNamedMetricCompareRows(mapA, mapB, scale, limit, {
     sortKey: 'runs',
     deltaField: 'avgNs',
@@ -859,8 +886,9 @@ function preemptionTotalsByVictim(trace, lo, hi) {
 export function buildPreemptionCompareRows(traceA, traceB, tabA = null, tabB = null, scopeEnabled = false, limit = 15) {
   const ra = rangeForTab(tabA, scopeEnabled)
   const rb = rangeForTab(tabB, scopeEnabled)
-  const mapA = preemptionTotalsByVictim(traceA, ra.lo, ra.hi)
-  const mapB = preemptionTotalsByVictim(traceB, rb.lo, rb.hi)
+  const { scale, ka, kb } = unitsOf(traceA, traceB)
+  const mapA = scaledTimes(preemptionTotalsByVictim(traceA, ra.lo, ra.hi), ka)
+  const mapB = scaledTimes(preemptionTotalsByVictim(traceB, rb.lo, rb.hi), kb)
   const names = applyRowLimit(
     [...new Set([...mapA.keys(), ...mapB.keys()])]
       .sort((a, b) => {
@@ -870,7 +898,6 @@ export function buildPreemptionCompareRows(traceA, traceB, tabA = null, tabB = n
       }),
     limit,
   )
-  const scale = traceA?.timeScale || traceB?.timeScale || 'ns'
   return names.map((name) => {
     const a = mapA.get(name)
     const b = mapB.get(name)
@@ -940,7 +967,7 @@ function trimTimePad(v) {
 }
 
 function csvCell(v) {
-  const s = trimTimePad(v)
+  const s = trimTimePad(csvGuard(v))
   if (/[",\n\r]/.test(s)) return `"${s.replace(/"/g, '""')}"`
   return s
 }
@@ -1021,11 +1048,13 @@ function trendCells(row) {
 export function buildFocusedCompareEvidence(traceA, traceB, tabA = null, tabB = null, scopeEnabled = false, deadlines = null) {
   const ra = rangeForTab(tabA, scopeEnabled), rb = rangeForTab(tabB, scopeEnabled)
   const extras = analysisCompareExtras(traceA, traceB, tabA, tabB, scopeEnabled, deadlines, 0)
+  const { scale, ka, kb } = unitsOf(traceA, traceB)
   function side(trace, range, suffix) {
+    const k = suffix === 'a' ? ka : kb
     const cpu = topTasksCpuByName(trace, 0, range.lo, range.hi, true)
-    const execution = taskMetricCompareByName(trace, execSliceSamples, range.lo, range.hi, { includeSystem: true })
-    const blocking = blockingSummaryByName(trace, range.lo, range.hi)
-    const arrival = taskMetricCompareByName(trace, interArrivalSamples, range.lo, range.hi)
+    const execution = scaledTimes(taskMetricCompareByName(trace, execSliceSamples, range.lo, range.hi, { includeSystem: true }), k)
+    const blocking = scaledTimes(blockingSummaryByName(trace, range.lo, range.hi), k)
+    const arrival = scaledTimes(taskMetricCompareByName(trace, interArrivalSamples, range.lo, range.hi), k)
     const response = new Map((extras.response || []).map(r => [r.name, r[`p99_${suffix}`] || 0]))
     const result = Object.create(null)
     for (const mk of trace?.tasks || []) {
@@ -1047,7 +1076,7 @@ export function buildFocusedCompareEvidence(traceA, traceB, tabA = null, tabB = 
   const a = side(traceA, ra, 'a'), b = side(traceB, rb, 'b')
   const shape = compareTraceShapeInfo(traceA, traceB, tabA, tabB, scopeEnabled)
   const evidence = buildComparisonEvidence(a, b, [
-    ['Trace span (ns)', shape.span_a_ns, shape.span_b_ns],
+    [`Trace span (${scale})`, shape.span_a_ns, shape.span_b_ns],
     ['Task count', Object.keys(a).length, Object.keys(b).length],
     ['Core count', shape.cores_a, shape.cores_b],
   ])
@@ -1098,13 +1127,14 @@ export function compareTraceShapeInfo(traceA, traceB, tabA = null, tabB = null, 
   const names = trace => [...new Set(
     (trace?.tasks || []).map(mk => taskDisplayName(taskReprGet(trace, mk) || mk)),
   )].sort()
+  const { ka, kb } = unitsOf(traceA, traceB)
   return {
     cores_a: (traceA?.coreNames || []).length,
     cores_b: (traceB?.coreNames || []).length,
     task_names_a: names(traceA),
     task_names_b: names(traceB),
-    span_a_ns: spanOf(traceA, ra),
-    span_b_ns: spanOf(traceB, rb),
+    span_a_ns: spanOf(traceA, ra) * ka,
+    span_b_ns: spanOf(traceB, rb) * kb,
   }
 }
 
