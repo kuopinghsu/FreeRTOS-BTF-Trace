@@ -9,6 +9,7 @@ Do not edit builds/btf_viewer.py; run make -C BTFViewer bundle.
 from __future__ import annotations
 
 from ._imports import *  # noqa: F403,F401
+from .anonymize_export import json_string_anonymizer
 from .config import _STI_EXPANDABLE_RE, _is_tag_sti_channel
 from .parser import (  # noqa: F401
     _SYNC_OBJECT_TARGETS,
@@ -404,13 +405,43 @@ def build_perfetto_chrome_trace(
     }
 
 
+def anonymize_perfetto_trace(payload: dict, alias_map: Dict[str, str]) -> dict:
+    """*payload* with aliases for the task names. The words that the exporter
+    writes itself ("run", "create", "mutex") stay, also if a task has that name."""
+    swap = json_string_anonymizer(alias_map)
+
+    def swap_event(ev: dict) -> dict:
+        ph, cat, pid = ev.get("ph"), ev.get("cat"), ev.get("pid")
+        if ph == "M" and (ev.get("name") == "process_name"
+                          or pid in (_PID_CORES, _PID_TAGS, _PID_SYNC)):
+            return ev
+        out = swap(ev)
+        if (ph == "M" or (cat == "sched" and pid == _PID_TASKS)
+                or (cat == "sync" and ph == "i")):
+            out["name"] = ev["name"]
+        if cat == "sync":
+            out["args"] = ev["args"]
+        return out
+
+    out = {k: swap(v) for k, v in payload.items() if k != "traceEvents"}
+    out["displayTimeUnit"] = payload.get("displayTimeUnit")
+    out["traceEvents"] = [swap_event(ev) for ev in payload.get("traceEvents") or []]
+    return out
+
+
 def export_perfetto(
     trace: "BtfTrace",
     path: str,
     lo: Optional[int] = None,
     hi: Optional[int] = None,
+    alias_map: Optional[Dict[str, str]] = None,
 ) -> None:
-    """Write a Perfetto-compatible Chrome Trace JSON file to *path*."""
+    """Write a Perfetto-compatible Chrome Trace JSON file to *path*.
+
+    *alias_map* (``{task name: alias}``) replaces the task names in it.
+    """
     payload = build_perfetto_chrome_trace(trace, lo=lo, hi=hi)
+    if alias_map:
+        payload = anonymize_perfetto_trace(payload, alias_map)
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, separators=(",", ":"), ensure_ascii=False)

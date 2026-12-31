@@ -679,7 +679,7 @@ pub fn core_pair_rows(cx: &StatsCtx) -> Vec<CorePairRow> {
             .entry((m.from_core.as_str(), m.to_core.as_str()))
             .or_insert((0, 0, 0));
         d.0 += 1;
-        if t.lock_bounce_migration_ns.contains(&m.ns) {
+        if t.is_lock_bounce(&m.merge_key, m.ns) {
             d.1 += 1;
         }
         d.2 += m.gap_ns;
@@ -1113,10 +1113,10 @@ pub fn task_core_matrix(
     }
 }
 
-/// Task × Core for the context scope (`task_core_matrix(ux_events, core_names, span)`).
+/// Task × Core for the context scope (`task_core_matrix(cpu_slices, core_names, span)`).
 pub fn task_core_rows(cx: &StatsCtx) -> TaskCoreMatrix {
     task_core_matrix(
-        cx.ux_events(),
+        cx.cpu_slices(),
         &cx.t.core_names,
         cx.total_ns().max(1),
         TASK_CORE_LIMIT,
@@ -1287,7 +1287,7 @@ pub fn core_util_over_time(
 /// Core Utilization Over Time for the context scope.
 pub fn core_time_rows(cx: &StatsCtx) -> CoreTimeGrid {
     core_util_over_time(
-        cx.ux_events(),
+        cx.cpu_slices(),
         &cx.t.core_names,
         cx.lo,
         cx.hi,
@@ -1773,6 +1773,31 @@ pub fn csv_deadline(cx: &StatsCtx, w: &mut Csv) {
 mod tests {
     use super::*;
 
+    /// A and B change cores at the same tick while A holds the mutex. A taker
+    /// that is not known (no task running at the take) makes no bounce at all.
+    #[test]
+    fn only_migrations_of_the_mutex_holder_are_bounces() {
+        for (take, bounces) in [(50, 1), (105, 0)] {
+            let text = format!(
+                "#timeScale us\n0,Core_0,0,T,A[1],0,resume,\n0,Core_1,0,T,B[2],0,resume,\n\
+                 {take},Core_0,0,STI,mutex,0,trigger,take 0x10\n\
+                 100,Core_0,0,T,A[1],0,preempt,\n100,Core_1,0,T,B[2],0,preempt,\n\
+                 110,Core_1,0,T,A[1],0,resume,\n110,Core_0,0,T,B[2],0,resume,\n\
+                 150,Core_1,0,STI,mutex,0,trigger,give 0x10\n\
+                 210,Core_1,0,T,A[1],0,preempt,\n210,Core_0,0,T,B[2],0,preempt,\n"
+            );
+            let t = crate::parser::parse_btf_text(&text, &mut |_, _| {}).unwrap();
+            let cx = StatsCtx::new(&t, None, 0);
+            let pairs: IndexMap<(String, String), usize> =
+                core_pair_rows(&cx).into_iter().map(|r| ((r.from_core, r.to_core), r.bounces)).collect();
+            let pair = |a: &str, b: &str| pairs[&(a.to_string(), b.to_string())];
+            assert_eq!((pair("Core_0", "Core_1"), pair("Core_1", "Core_0")), (bounces, 0), "take at {take}");
+            assert!(!t.is_lock_bounce(&crate::names::task_merge_key("B[2]"), 110));
+            let model = crate::corridor::build_inspector_model(&t, None, None, true, None, 32);
+            assert_eq!(model.corridors.len(), bounces);
+        }
+    }
+
     /// The same cases as BTFViewer/tests/test_deadline_ns_scale.py.
     #[test]
     fn a_deadline_by_id_goes_before_one_by_name() {
@@ -1883,6 +1908,7 @@ mod tests {
             duration: 8,
             jump_ns: 0,
             core: "Core_0".into(),
+            prev_core: String::new(),
             section: "exec",
             reason: String::new(),
         };

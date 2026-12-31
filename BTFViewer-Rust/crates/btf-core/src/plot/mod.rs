@@ -62,7 +62,9 @@ pub enum Payload {
     Priority(PriorityEpisode),
     /// `SyncIssueRef` — `_scroll_to_sync_issue`.
     SyncIssue { time_ns: i64, core: String },
-    /// Any other object (a hold / wait dict, an int marker time, …).
+    /// A mutex wait (a dict in Python): what was waited for.
+    Wait { object: String },
+    /// Any other object (a hold dict, an int marker time, …).
     /// `class` is the Python type name (`dict`, `int`, …); `ends` is
     /// `(start_ns, stop_ns)` when the dict carries both keys
     /// (`_plot_point_endpoints`), which makes a click zoom to that span and
@@ -290,6 +292,7 @@ pub fn payload_class(p: &Payload) -> &'static str {
         Payload::Tag { .. } => "TagSample",
         Payload::Priority(_) => "PriorityEpisode",
         Payload::SyncIssue { .. } => "SyncIssueRef",
+        Payload::Wait { .. } => "dict",
         Payload::Other { class, .. } => class,
     }
 }
@@ -395,7 +398,7 @@ pub fn point_note(
                     );
                 }
                 "pair_gap" => {
-                    let bounce = if t.lock_bounce_migration_ns.contains(ns) {
+                    let bounce = if t.is_lock_bounce(merge_key, *ns) {
                         " · bounce"
                     } else {
                         ""
@@ -411,7 +414,21 @@ pub fn point_note(
         }
         _ => {}
     }
+    let or = |s: &str, other: &str| if s.is_empty() { other.to_string() } else { s.to_string() };
+    let name = || if mk.is_empty() { "?".to_string() } else { task_name(t, mk) };
     match kind {
+        "response" => format!("{}: {} ready→complete at {}", name(), fmt(y), fmt(x)),
+        "ready_gap" => format!("{}: ready gap {} at {}", name(), fmt(y), fmt(x)),
+        "activation" => format!("{}: activation error {} at {}", name(), fmt(y), fmt(x)),
+        "mutex_wait" => {
+            let object = match &p.payload {
+                Payload::Wait { object } => object.as_str(),
+                _ => "",
+            };
+            format!("{} ← {}: wait {} at {}", name(), or(object, "?"), fmt(y), fmt(x))
+        }
+        "sync_hold" => format!("{}: hold {} at {}", or(mk, "?"), fmt(y), fmt(x)),
+        "idle" => format!("{}: idle {} at {}", or(mk, "core"), fmt(y), fmt(x)),
         "tick" => format!("Tick interval {} at {}", fmt(y), fmt(x)),
         "switch_overhead" => {
             let core = if mk.is_empty() { "core" } else { mk };
@@ -427,5 +444,29 @@ pub fn point_note(
         }
         "concurrency" => format!("{mk} active cores: dwell {} starting {}", fmt(y), fmt(x)),
         _ => format!("{} at {}", fmt(y), fmt(x)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The same as in BTFViewer/tests/test_metric_validity.py.
+    #[test]
+    fn marks_from_charts_say_what_they_mark() {
+        let text = "#timeScale ns\n0,Core_0,0,T,[0/7]Worker,0,resume,\n10,Core_0,0,T,[0/7]Worker,0,preempt,\n";
+        let t = crate::parser::parse_btf_text(text, &mut |_, _| {}).unwrap();
+        let mk = t.task_repr.keys().next().unwrap().to_string();
+        let name = task_name(&t, &mk);
+        let note = |kind, key: &str, payload| point_note(&t, kind, key, None, &PlotPoint { x: 300, y: 14.0, payload, color: None });
+        let dict = || Payload::Other { class: "dict", ends: None };
+        let at = "at 300.000 ns";
+        assert_eq!(note("response", &mk, dict()), format!("{name}: 14.000 ns ready→complete {at}"));
+        assert_eq!(note("ready_gap", &mk, Payload::None), format!("{name}: ready gap 14.000 ns {at}"));
+        assert_eq!(note("activation", &mk, Payload::None), format!("{name}: activation error 14.000 ns {at}"));
+        let wait = Payload::Wait { object: "mutex:0x10".into() };
+        assert_eq!(note("mutex_wait", &mk, wait), format!("{name} ← mutex:0x10: wait 14.000 ns {at}"));
+        assert_eq!(note("sync_hold", "mutex:0x10", dict()), format!("mutex:0x10: hold 14.000 ns {at}"));
+        assert_eq!(note("idle", "Core_0", Payload::None), format!("Core_0: idle 14.000 ns {at}"));
     }
 }

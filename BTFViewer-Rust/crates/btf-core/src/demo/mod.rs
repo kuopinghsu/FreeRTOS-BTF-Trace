@@ -8,7 +8,7 @@ use crate::io::is_btf_open_path;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 pub type Vars = indexmap::IndexMap<String, String>;
@@ -127,17 +127,33 @@ pub fn parse_xml(bytes: &[u8]) -> Result<Elem, String> {
 
 // ---------------------------------------------------------------- values
 
-/// `expand_vars`: `${name}` replaced, nested up to eight levels.
-pub fn expand_vars(text: &str, vars: &Vars) -> String {
+/// What the variables may add to one text. Variables made of variables grow by a
+/// factor per level: a few hundred bytes of script could fill the memory.
+const VARS_MAX_CHARS: usize = 64 * 1024;
+pub(crate) const VARS_TOO_LONG: &str = "the variables of the demo script are too long";
+
+/// `expand_vars`: `${name}` replaced, nested up to eight levels. An error when
+/// the variables grow out of hand.
+pub fn expand_vars(text: &str, vars: &Vars) -> Result<String, String> {
     let mut out = text.to_string();
+    let mut left = Some(VARS_MAX_CHARS);
     for _ in 0..8 {
-        let next = VAR_RE.replace_all(&out, |c: &regex::Captures| vars.get(&c[1]).cloned().unwrap_or_else(|| c[0].to_string())).into_owned();
+        let next = VAR_RE
+            .replace_all(&out, |c: &regex::Captures| {
+                let Some(v) = vars.get(&c[1]) else { return c[0].to_string() };
+                left = left.and_then(|n| n.checked_sub(v.chars().count()));
+                if left.is_some() { v.clone() } else { String::new() }
+            })
+            .into_owned();
+        if left.is_none() {
+            return Err(VARS_TOO_LONG.into());
+        }
         if next == out {
             break;
         }
         out = next;
     }
-    out
+    Ok(out)
 }
 
 /// `truthy(value, default)` for an attribute.
@@ -193,8 +209,26 @@ pub fn pick_voice_lang<S: AsRef<str>>(preferred: &str, available: &[S], fallback
     ids.into_iter().next().unwrap_or(fb)
 }
 
-/// `voice_path_candidates` for a script path such as `…/voice/01_title.mp3`.
-pub fn voice_path_candidates(rel: &str, lang: &str, default_lang: &str) -> Vec<String> {
+/// Language → the names of its folders (`voice_lang_folders`).
+pub type VoiceFolders = HashMap<String, Vec<String>>;
+
+/// `voice_lang_folders`: folder names under `<root>/voice/` by normalized
+/// language: `{"zh": ["zh-CN"]}`.
+pub fn voice_lang_folders(root: &Path) -> VoiceFolders {
+    let dir = std::fs::read_dir(root.join("voice")).into_iter().flatten().flatten();
+    let mut names: Vec<String> = dir.filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    let mut out = VoiceFolders::new();
+    for name in names {
+        out.entry(normalize_voice_lang(&name)).or_default().push(name);
+    }
+    out
+}
+
+/// `voice_path_candidates` for a script path such as `…/voice/01_title.mp3`,
+/// preferred language first. `folders`: the real folder names of each language,
+/// for packs that name them `zh-CN` or `pt-BR`.
+pub fn voice_path_candidates(rel: &str, lang: &str, default_lang: &str, folders: &VoiceFolders) -> Vec<String> {
     // The two slashes before the server's name (`//server/share`) stay.
     let single = |s: &str| match s.strip_prefix("//") {
         Some(share) if cfg!(windows) => format!("//{}", share.replace("//", "/")),
@@ -206,7 +240,8 @@ pub fn voice_path_candidates(rel: &str, lang: &str, default_lang: &str) -> Vec<S
         return vec![];
     }
     let parts: Vec<&str> = n.split('/').collect();
-    let Some(vi) = parts.iter().position(|p| p.to_lowercase() == "voice") else { return vec![n] };
+    // The last such folder: one above the demo may be called "voice" too.
+    let Some(vi) = parts[..parts.len() - 1].iter().rposition(|p| p.to_lowercase() == "voice") else { return vec![n] };
     let prefix = parts[..=vi].join("/");
     let rest = &parts[vi + 1..];
     let base = match rest.first() {
@@ -222,12 +257,17 @@ pub fn voice_path_candidates(rel: &str, lang: &str, default_lang: &str) -> Vec<S
     };
     let lang = normalize_voice_lang(lang);
     let def = Some(normalize_voice_lang(default_lang)).filter(|d| !d.is_empty()).unwrap_or_else(|| "en".into());
+    let dirs = |id: &String| [id.clone()].into_iter().chain(folders.get(id).into_iter().flatten().cloned()).collect::<Vec<_>>();
     if !lang.is_empty() {
-        add(format!("{prefix}/{lang}/{base}"));
+        for dir in dirs(&lang) {
+            add(format!("{prefix}/{dir}/{base}"));
+        }
     }
     add(format!("{prefix}/{base}"));
     if def != lang {
-        add(format!("{prefix}/{def}/{base}"));
+        for dir in dirs(&def) {
+            add(format!("{prefix}/{dir}/{base}"));
+        }
     }
     add(n.clone());
     out
@@ -372,7 +412,7 @@ pub(crate) fn realpath(p: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// `build_variables`
-pub fn build_variables(root: &Elem, xml: &Path) -> Vars {
+pub fn build_variables(root: &Elem, xml: &Path) -> Result<Vars, String> {
     let xml = realpath(xml).unwrap_or_else(|_| abspath(xml));
     let dir = parent(&xml).to_string_lossy().into_owned();
     let mut vars: Vars = [
@@ -395,14 +435,14 @@ pub fn build_variables(root: &Elem, xml: &Path) -> Vars {
             t => t.to_string(),
         };
         if !name.is_empty() {
-            let v = expand_vars(&child.text_or_value(), &vars);
+            let v = expand_vars(&child.text_or_value(), &vars)?;
             vars.insert(name, v);
         }
     }
     for _ in 0..3 {
-        vars = vars.iter().map(|(k, v)| (k.clone(), expand_vars(v, &vars))).collect();
+        vars = vars.iter().map(|(k, v)| Ok((k.clone(), expand_vars(v, &vars)?))).collect::<Result<_, String>>()?;
     }
-    vars
+    Ok(vars)
 }
 
 /// `parse_targets`: named points as fractions of the window.
@@ -493,14 +533,14 @@ fn suffix(p: &Path) -> bool {
 /// `resolve_media_path`: `${vars}`, `voice/<lang>/` and the usual audio
 /// extensions, looked up beside the script and in its base folders.
 pub fn resolve_media_path(raw: &str, vars: &Vars) -> PathBuf {
-    let expanded = strip(&expand_vars(raw, vars)).to_string();
+    let expanded = strip(&expand_vars(raw, vars).unwrap_or_else(|_| raw.to_string())).to_string();
     let p = expand_user(&expanded).to_string_lossy().into_owned();
     let var = |k: &str| vars.get(k).cloned().unwrap_or_else(|| ".".into());
     let bases: Vec<PathBuf> = [var("XML_DIR"), var("CWD"), var("BTF"), var("REPO"), ".".into()].iter().map(PathBuf::from).collect();
     let set = |k: &str| vars.get(k).filter(|v| !v.is_empty()).cloned();
     let lang = set("LANG").or_else(|| set("VOICE_LANG")).unwrap_or_default();
     let default = set("VOICE_DEFAULT").unwrap_or_else(|| "en".into());
-    let mut roots = voice_path_candidates(&p, &lang, &default);
+    let mut roots = voice_path_candidates(&p, &lang, &default, &voice_lang_folders(&bases[0]));
     if roots.is_empty() {
         roots.push(p);
     }
@@ -579,9 +619,10 @@ pub fn discover_demo_ai_case(xml: &str) -> Option<Value> {
     if let Ok(root) = load_xml(&xml) {
         if let Some(node) = root.find("meta").and_then(|m| m.find("ai_case")) {
             let r = strip(&node.text_or_value()).to_string();
-            if !r.is_empty() {
+            let path = build_variables(&root, &xml).and_then(|vars| expand_vars(&r, &vars));
+            if let Some(path) = path.ok().filter(|_| !r.is_empty()) {
                 // `join` keeps an absolute path as it is.
-                cands.push(dir.join(expand_vars(&r, &build_variables(&root, &xml))));
+                cands.push(dir.join(path));
             }
         }
     }
@@ -626,17 +667,57 @@ mod tests {
         assert_eq!(pick_voice_lang("zh-CN", &["en", "zh-tw"], "en"), "zh-tw");
         assert_eq!(pick_voice_lang("de", &["en", "zh-tw"], "zh-tw"), "zh-tw");
         assert_eq!(pick_voice_lang("", &["ja"], "en"), "ja");
-        assert_eq!(voice_path_candidates("/d/voice/en/01.mp3", "zh-tw", "en"), ["/d/voice/zh-tw/01.mp3", "/d/voice/01.mp3", "/d/voice/en/01.mp3"]);
-        assert_eq!(voice_path_candidates("clips/a.mp3", "en", "en"), ["clips/a.mp3"]);
+        let paths = |rel: &str, lang: &str| voice_path_candidates(rel, lang, "en", &VoiceFolders::new());
+        assert_eq!(paths("/d/voice/en/01.mp3", "zh-tw"), ["/d/voice/zh-tw/01.mp3", "/d/voice/01.mp3", "/d/voice/en/01.mp3"]);
+        assert_eq!(paths("clips/a.mp3", "en"), ["clips/a.mp3"]);
+        // A folder above the demo is called "voice" too.
+        assert_eq!(
+            paths("/me/Voice/tour/voice/01_title.mp3", "zh-TW"),
+            ["/me/Voice/tour/voice/zh-tw/01_title.mp3", "/me/Voice/tour/voice/01_title.mp3", "/me/Voice/tour/voice/en/01_title.mp3"]
+        );
+        assert_eq!(paths("voice/voice", "en"), ["voice/en/voice", "voice/voice"]);
+    }
+
+    /// The case of tests/test_demo_voice_lang.py.
+    #[test]
+    fn voice_folders_with_a_region_are_played() {
+        let dir = std::env::temp_dir().join(format!("btf-voice-region-{}", std::process::id()));
+        for name in ["en", "zh-CN", "pt-BR"] {
+            std::fs::create_dir_all(dir.join("voice").join(name)).unwrap();
+            std::fs::write(dir.join("voice").join(name).join("01.mp3"), b"x").unwrap();
+        }
+        assert_eq!(discover_voice_langs(&dir, "en"), ["en", "pt", "zh"]);
+        for (lang, folder) in [("zh", "zh-CN"), ("pt", "pt-BR"), ("en", "en"), ("ja", "en")] {
+            let xml_dir = dir.to_string_lossy().into_owned();
+            let vars: Vars = [("XML_DIR", xml_dir.as_str()), ("LANG", lang), ("VOICE_DEFAULT", "en")].map(|(k, v)| (k.to_string(), v.to_string())).into();
+            for rel in ["voice/01.mp3", "${XML_DIR}/voice/01.mp3"] {
+                let got = resolve_media_path(rel, &vars);
+                assert_eq!(got.parent().unwrap().file_name().unwrap(), folder, "{lang} {rel}: {got:?}");
+                assert!(got.is_file());
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn variables_that_multiply_are_refused() {
+        let meta: String = (1..6).map(|i| format!("<v{i}>{}</v{i}>", format!("${{v{}}}", i - 1).repeat(10))).collect();
+        let text = format!("<demo><meta><v0>xxxxxxxxxx</v0>{meta}<ai_case>${{v5}}</ai_case></meta></demo>");
+        let root = parse_xml(text.as_bytes()).unwrap();
+        assert_eq!(build_variables(&root, Path::new("/no/such/demo.xml")), Err(VARS_TOO_LONG.to_string()));
+        // A long text of its own is fine.
+        let long = "y".repeat(200_000);
+        let vars = Vars::from([("a".to_string(), "b".to_string())]);
+        assert_eq!(expand_vars(&format!("{long}${{a}}"), &vars), Ok(format!("{long}b")));
     }
 
     #[test]
     fn script_values() {
         let root = parse_xml(b"\xef\xbb\xbf<demo><!-- c --><meta><title>T</title><a>x <!-- c -->y</a><var name='b'>${a}!</var><c value='${b}'/></meta><languages default='zh_TW'><language id='zh-TW'/></languages></demo>").unwrap();
-        let v = build_variables(&root, Path::new("/no/such/demo.xml"));
+        let v = build_variables(&root, Path::new("/no/such/demo.xml")).unwrap();
         assert_eq!((v["a"].as_str(), v["b"].as_str(), v["c"].as_str(), v["XML_DIR"].as_str()), ("x y", "x y!", "x y!", &*std::path::absolute("/no/such").unwrap().to_string_lossy()));
         assert!(!v.contains_key("title"));
-        assert_eq!(expand_vars("${a}-${none}", &v), "x y-${none}");
+        assert_eq!(expand_vars("${a}-${none}", &v).unwrap(), "x y-${none}");
         let l = merge_voice_langs(&parse_languages(&root), &["ja".into(), "xx".into(), "zh-tw".into()]);
         assert_eq!(l.default_id, "zh-tw");
         assert_eq!(l.list.iter().map(|x| x.label.as_str()).collect::<Vec<_>>(), ["zh-tw", "日本語", "xx"]);
@@ -656,13 +737,13 @@ mod tests {
         for f in ["demo/script.xml", "demo/voice/01.mp3", "trace/source.btf"] {
             std::fs::write(dir.join(f), b"").unwrap();
         }
-        let v = build_variables(&parse_xml(b"<demo/>").unwrap(), &dir.join("demo/script.xml"));
-        assert!(Path::new(&expand_vars("${XML_DIR}/../trace/source.btf", &v)).is_file(), "{}", v["XML_DIR"]);
+        let v = build_variables(&parse_xml(b"<demo/>").unwrap(), &dir.join("demo/script.xml")).unwrap();
+        assert!(Path::new(&expand_vars("${XML_DIR}/../trace/source.btf", &v).unwrap()).is_file(), "{}", v["XML_DIR"]);
         assert!(resolve_media_path("${XML_DIR}/voice/01.mp3", &v).is_file());
         assert!(resolve_media_path("${XML_DIR}/voice/01.aac", &v).is_file());
         std::fs::remove_dir_all(&dir).unwrap();
         let share = if cfg!(windows) { "//pc/d/voice/01.mp3" } else { "/pc/d/voice/01.mp3" };
-        assert!(voice_path_candidates(r"\\pc\d\voice\01.mp3", "en", "en").contains(&share.to_string()));
+        assert!(voice_path_candidates(r"\\pc\d\voice\01.mp3", "en", "en", &VoiceFolders::new()).contains(&share.to_string()));
     }
 
     #[test]

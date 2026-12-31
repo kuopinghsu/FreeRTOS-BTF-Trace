@@ -1,4 +1,5 @@
 import { ref, computed } from 'vue'
+import { emptyEvidenceHistory } from '../utils/evidenceHistory.js'
 
 let _nextTabId = 1
 
@@ -40,6 +41,7 @@ export function createTraceTab(name, key = name) {
     statsSectionCollapsed: null,
     investigation: null,
     notebookHistory: { stack: [], index: -1 },
+    evidenceHistory: emptyEvidenceHistory(),
     taskFilterText: '',
     migratedOnlyFilter: false,
     taskFilterKeys: null,
@@ -82,6 +84,14 @@ export function useTraceTabs() {
     get: () => activeTab.value?.highlightSegment ?? null,
     set: (v) => {
       if (activeTab.value) activeTab.value.highlightSegment = v
+    },
+  })
+
+  /** The jumps of the evidence bar: their times belong to the trace. */
+  const evidenceHistory = computed({
+    get: () => activeTab.value?.evidenceHistory ?? emptyEvidenceHistory(),
+    set: (v) => {
+      if (activeTab.value) activeTab.value.evidenceHistory = v
     },
   })
 
@@ -169,6 +179,7 @@ export function useTraceTabs() {
     marks,
     pinnedHighlightKey,
     highlightSegment,
+    evidenceHistory,
     timelineViewport,
     cpuLoadExpanded,
     openTab,

@@ -422,8 +422,11 @@ pub enum Drag {
         t0: f64,
         scroll: f32,
     },
+    /// Moves once the pointer went a little: a click removes it.
     Cursor {
         idx: usize,
+        press: Pos2,
+        moves: bool,
     },
     Measure {
         press_ns: f64,
@@ -749,9 +752,13 @@ pub fn show(
         }
     });
     let hover_mk = doc.hover_task.take().or(hover_mk);
-    let hl_h = (22.0 + 4.0) * 1.10;
+    let gap = row_size(vert, cfg).1;
+    // Ends far out of view: with a width of millions of pixels the other end
+    // would be drawn beside its place.
+    let cut = |x1: f32, x2: f32| (x1.max(tl_left - 50.0), x2.min(canvas.right() + 50.0));
     for r in &rows {
         let yt = row_top(r);
+        let hl_h = (r.h + gap) * 1.10;
         if yt > canvas.bottom() || yt + r.h < y0 + ruler_h {
             continue;
         }
@@ -804,11 +811,12 @@ pub fn show(
                 let mut label_slots: Vec<Rect> = Vec::new();
                 for s in &segs {
                     let x1 = doc.time_to_x(s.start as f64, x0);
-                    let x2 = doc.time_to_x(s.end as f64, x0);
-                    let w = (x2 - x1).max(MIN_SEG_WIDTH);
-                    if x1 > canvas.right() || x1 + w < tl_left {
+                    let x2 = doc.time_to_x(s.end as f64, x0).max(x1 + MIN_SEG_WIDTH);
+                    if x1 > canvas.right() || x2 < tl_left {
                         continue;
                     }
+                    let (x1, x2) = cut(x1, x2);
+                    let w = x2 - x1;
                     let base = match &r.kind {
                         RowKind::Task { .. } => colors.blended(&s.task, &s.core),
                         _ => colors.task(&s.task),
@@ -1119,6 +1127,7 @@ pub fn show(
                         }
                         let x1 = doc.time_to_x(inst.start_ns as f64, x0).floor();
                         let x2 = doc.time_to_x(inst.stop_ns as f64, x0).ceil();
+                        let (x1, x2) = cut(x1, x2);
                         let w = x2 - x1;
                         if w < 0.5 {
                             continue;
@@ -1816,6 +1825,10 @@ pub fn show(
     };
     let seg_at = |doc: &Doc, ri: usize, x: f32| -> Option<TaskSegment> {
         let r = &rows[ri];
+        // Those are not drawn.
+        if matches!(r.kind, RowKind::CoreSum { .. }) && doc.task_filter_active() {
+            return None;
+        }
         let segs = row_segments(doc, &r.kind);
         let tns = doc.x_to_time(x, x0);
         let i = segs.partition_point(|s| doc.time_to_x(s.start as f64, x0) <= x);
@@ -1867,6 +1880,7 @@ pub fn show(
     let middle_pressed = ui.input(|i| i.pointer.button_pressed(PointerButton::Middle));
     let primary_down = ui.input(|i| i.pointer.button_down(PointerButton::Primary));
     let middle_down = ui.input(|i| i.pointer.button_down(PointerButton::Middle));
+    let primary_released = ui.input(|i| i.pointer.button_released(PointerButton::Primary));
     let any_released = ui.input(|i| i.pointer.any_released());
 
     if primary_pressed {
@@ -1914,8 +1928,7 @@ pub fn show(
                 if let Some((was, part)) = held {
                     ix.drag = Drag::Held { was, part, press: q, press_row: q.y - y0 + sy, moves: false };
                 } else if let Some(ci) = doc.nearest_cursor(ns, 8.0) {
-                    doc.push_undo();
-                    ix.drag = Drag::Cursor { idx: ci };
+                    ix.drag = Drag::Cursor { idx: ci, press: q, moves: false };
                 } else if let Some(id) = doc.nearest_mark(ns, 6.0) {
                     ix.drag = Drag::Mark { id, press: q, moves: false };
                 } else {
@@ -1955,13 +1968,19 @@ pub fn show(
                 doc.scroll_y = (scroll - (q.y - start.y)).clamp(0.0, max_scroll);
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
             }
-            Drag::Cursor { idx } if primary_down => {
-                let mut ns = doc.x_to_time(q.x, x0) as i64;
-                if mods.shift {
-                    ns = snap_to_boundary(doc, ns);
-                }
-                if idx < doc.cursors.len() {
-                    doc.cursors[idx] = ns;
+            Drag::Cursor { idx, press, moves } if primary_down => {
+                if moves || went(press, q) {
+                    if !moves {
+                        doc.push_undo();
+                        ix.drag = Drag::Cursor { idx, press, moves: true };
+                    }
+                    let mut ns = doc.x_to_time(q.x, x0) as i64;
+                    if mods.shift {
+                        ns = snap_to_boundary(doc, ns);
+                    }
+                    if idx < doc.cursors.len() {
+                        doc.cursors[idx] = ns;
+                    }
                 }
                 ui.ctx().set_cursor_icon(along_time);
             }
@@ -2022,7 +2041,17 @@ pub fn show(
         }
     }
     if any_released {
+        // Only the first click of the same double-click can be taken back.
+        if !resp.double_clicked() {
+            ix.last_click_cursor = None;
+        }
         match std::mem::take(&mut ix.drag) {
+            // Only a click. (The second one of a double-click removes the
+            // cursor of the first below.)
+            Drag::Cursor { idx, moves: false, .. } if primary_released && !resp.double_clicked() && idx < doc.cursors.len() => {
+                doc.push_undo();
+                doc.cursors.remove(idx);
+            }
             Drag::Pending { start: at } | Drag::Held { press: at, moves: false, .. } | Drag::Mark { press: at, moves: false, .. } => was_click = Some(at),
             Drag::Middle { press_ns } => {
                 if let Some(cur) = ix.middle_cur.take() {
@@ -2082,12 +2111,11 @@ pub fn show(
             } else if q.x > tl_left {
                 if let Some(ri) = row_at(q.y) {
                     if let Some(s) = seg_at(doc, ri, q.x) {
-                        let key = SegKey {
-                            mk: task_merge_key(&s.task),
-                            start: s.start,
-                            end: s.end,
-                            core: s.core.to_string(),
-                        };
+                        let key = zoom_key(&s);
+                        // Zoomed by other means since then (Fit, wheel, preset): nothing to undo.
+                        if doc.zoom_history.last().is_some_and(|h| h.zoomed_tpp != doc.tpp) {
+                            doc.zoom_history.clear();
+                        }
                         if doc
                             .zoom_history
                             .last()
@@ -2105,14 +2133,6 @@ pub fn show(
                                 doc.clamp_view();
                             }
                         } else {
-                            let center = doc.t0 + doc.time_px() as f64 * doc.tpp / 2.0;
-                            doc.zoom_history.push(ZoomHist {
-                                tpp: doc.tpp,
-                                center,
-                                scroll_y: doc.scroll_y,
-                                fit: doc.fit_mode,
-                                seg: key,
-                            });
                             zoom_to_segment(doc, &s);
                         }
                     }
@@ -2120,7 +2140,6 @@ pub fn show(
             }
         }
     } else if let Some(q) = was_click {
-        ix.last_click_cursor = None;
         if q.x < tl_left && q.y > y0 + ruler_h {
             let row = row_at(q.y);
             let on_pill = |ch: &str| {
@@ -2251,11 +2270,19 @@ fn toggle_task_lock(doc: &mut Doc, mk: &str) {
     }
 }
 
+fn zoom_key(s: &TaskSegment) -> SegKey {
+    SegKey { mk: task_merge_key(&s.task), start: s.start, end: s.end, core: s.core.to_string() }
+}
+
+/// `_zoom_to_segment`: a double-click on the slice afterwards goes back.
 pub fn zoom_to_segment(doc: &mut Doc, s: &TaskSegment) {
+    let center = doc.t0 + doc.time_px() as f64 * doc.tpp / 2.0;
+    let (tpp, scroll_y, fit) = (doc.tpp, doc.scroll_y, doc.fit_mode);
     let dur = s.end - s.start;
     let margin = (dur / 10).max(1);
     doc.zoom_to_range((s.start - margin) as f64, (s.end + margin) as f64);
     doc.center_on(((s.start + s.end) / 2) as f64);
+    doc.zoom_history.push(ZoomHist { tpp, center, scroll_y, fit, seg: zoom_key(s), zoomed_tpp: doc.tpp });
 }
 
 /// The row a [`Reveal`](crate::doc::Reveal) refers to.
@@ -2265,7 +2292,7 @@ fn reveal_row<'a>(rows: &'a [Row], rv: &crate::doc::Reveal, doc: &Doc) -> Option
     match rv {
         Reveal::Task { mk, core } => {
             if core_view {
-                let core = core.as_deref()?;
+                let core = &core.clone().or_else(|| doc.core_of_task(mk))?;
                 rows.iter()
                     .find(|r| matches!(&r.kind, RowKind::CoreSub { core: c, raw, .. } if c == core && &task_merge_key(raw) == mk))
                     .or_else(|| rows.iter().find(|r| matches!(&r.kind, RowKind::CoreSum { core: c } if c == core)))
@@ -2306,7 +2333,7 @@ pub fn cycle_task(doc: &mut Doc, cfg: &ViewCfg, forward: bool) {
             let tasks = doc.trace.core_task_order.get(c).into_iter().flatten();
             tasks.filter(|raw| doc.task_matches_filter(&task_merge_key(raw))).count() > 0
         };
-        let cores: Vec<&String> = doc.trace.core_names.iter().filter(|c| runs(c)).collect();
+        let cores: Vec<&String> = doc.trace.core_names.iter().filter(|c| doc.core_shown(c) && runs(c)).collect();
         let locked = doc.locked_segment.as_ref().and_then(|s| cores.iter().find(|c| ***c == s.core).copied());
         let own = || cur.as_ref().and_then(|mk| cores.iter().find(|c| doc.trace.core_task_order.get(**c).is_some_and(|t| t.iter().any(|raw| task_merge_key(raw) == *mk))).copied());
         let Some(core) = locked.or_else(own).or_else(|| core_at_center(doc, cfg, &cores)) else { return };
@@ -2340,20 +2367,18 @@ pub fn cycle_task(doc: &mut Doc, cfg: &ViewCfg, forward: bool) {
     doc.locked_segment = Some(seg);
 }
 
-/// `_core_at_viewport_center`
+/// `_core_at_viewport_center`: the one of `cores` whose rows are there, or
+/// the next below.
 fn core_at_center<'a>(doc: &Doc, cfg: &ViewCfg, cores: &[&'a String]) -> Option<&'a String> {
-    let mid = f64::from(doc.scroll_y + doc.vp_h / 2.0);
-    let (row_h, gap) = row_size(doc.vertical, cfg);
-    let stride = f64::from(row_h + gap);
-    let mut y = f64::from(doc.ruler());
-    for c in cores {
-        let sub = if doc.expanded_cores.contains(*c) { doc.trace.core_task_order.get(*c).map_or(0, Vec::len) } else { 0 };
-        y += (1 + sub) as f64 * stride;
-        if mid < y {
-            return Some(c);
-        }
-    }
-    cores.last().copied()
+    let mid = doc.scroll_y + doc.vp_h / 2.0;
+    let gap = row_size(doc.vertical, cfg).1;
+    let (rows, _) = build_rows(doc, cfg);
+    let below = rows.iter().filter(|r| mid < r.y + r.h + gap);
+    let mut found = below.filter_map(|r| match &r.kind {
+        RowKind::CoreSum { core } | RowKind::CoreSub { core, .. } => cores.iter().find(|c| **c == core).copied(),
+        _ => None,
+    });
+    found.next().or(cores.last().copied())
 }
 
 /// `_snap_to_boundary`: nearest segment start/end within 8 px.
@@ -2363,8 +2388,10 @@ pub fn snap_to_boundary(doc: &Doc, ns: i64) -> i64 {
     let mut bd = f64::INFINITY;
     for segs in doc.trace.seg_map_by_merge_key.values() {
         let i = segs.partition_point(|s| (s.start as f64) < ns as f64 - thr);
+        // Some that began before may end in reach.
         let lo = i.saturating_sub(32);
-        for s in &segs[lo..segs.len().min(i + 32)] {
+        let hi = segs.partition_point(|s| (s.start as f64) <= ns as f64 + thr);
+        for s in &segs[lo..hi] {
             for b in [s.start, s.end] {
                 let d = (b - ns).abs() as f64;
                 if d <= thr && d < bd {

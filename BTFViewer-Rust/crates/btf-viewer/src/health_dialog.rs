@@ -9,10 +9,10 @@ use crate::notebook_dialog::{adv, semi};
 use crate::theme::{readable_on, Tokens};
 use btf_core::trace_health as th;
 
-/// The result for one trace and scope.
+/// The result for one trace and scope, with times of so many decimals.
 #[derive(Default)]
 pub(crate) struct Health {
-    key: Option<(u64, Option<(i64, i64)>)>,
+    key: Option<(u64, Option<(i64, i64)>, usize)>,
     result: Value,
     /// The trace's first quality warning, for the task inspector.
     warning: Option<(u64, String)>,
@@ -31,7 +31,7 @@ impl BtfApp {
     pub(crate) fn trace_health(&mut self) -> &Value {
         let decimals = self.cfg.time_decimals;
         if let Some((trace, scope, _)) = self.stats_scope() {
-            let key = Some((trace.uid(), scope));
+            let key = Some((trace.uid(), scope, decimals));
             if self.health.key != key {
                 let fmt = |ns: i64| btf_core::timefmt::format_time(ns as f64, &trace.time_scale, decimals);
                 let result = th::build_trace_health_result(Some(&trace), scope.map(|s| s.0), scope.map(|s| s.1), Some(&fmt));

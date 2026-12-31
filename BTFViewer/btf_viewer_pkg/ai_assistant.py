@@ -19,6 +19,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from ._imports import *  # noqa: F403,F401
@@ -41,8 +42,11 @@ from .ai_mermaid import (
 )
 from .ai_tools import (
     AI_MALFORMED_FUNCTION_CALL_NUDGE,
+    AI_TOOL_ANALYZE_TRACES,
+    AI_TOOL_COMPARE_PERFORMANCE,
     AI_TOOL_EXPORT_INVESTIGATION,
     AI_TOOL_EXPORT_REPORT,
+    AI_TOOL_TRIGGER_COMPARE,
     AI_VIEWER_TOOL_NAMES,
     canonical_tool_name,
     looks_like_nextstep_pseudo_tool,
@@ -115,6 +119,7 @@ from .ai_investigation import (
 )
 from .investigation_ai import (
     NB_PROPOSAL_REPLY_TOKENS,
+    extract_notebook_proposal,
     summarize_notebook_proposal_for_chat,
 )
 from .ai_tool_usage import is_trace_query_tool
@@ -132,6 +137,7 @@ from .ai_case import (
     accumulate_cost,
     ai_context_limits,
     ai_context_mode_label,
+    anonymize_chat_messages,
     build_validation_catalog,
     builtin_investigation_templates,
     chat_usage_from_response,
@@ -175,6 +181,7 @@ from .ai_case import (
     infer_model_capability,
     interpret_investigation_query,
     merge_live_capability,
+    restore_task_names,
     should_confirm_interpreted_query,
     tool_calling_from_chat_response,
     investigation_mode_plan,
@@ -193,7 +200,7 @@ from .ai_case import (
     interpreted_run_prompt,
     investigation_template_prompt,
     new_user_historical_entry,
-    new_user_investigation_template,
+    add_user_investigation_template,
     parse_user_historical_knowledge,
     parse_user_investigation_templates,
     toggle_interpreted_scope,
@@ -219,6 +226,9 @@ AI_MCP_LOG_FILENAME = "ai_mcp_messages.log"
 # Separator between the visible question and the Notebook digest that is
 # sent to the model only (same text as web AiAssistantPanel NB_SEP).
 _NB_CONTEXT_SEP = "\n\n---\nInvestigation context (this is exactly what is shared):\n\n"
+# Tools that name their traces, so it does not matter which one is in front.
+_AI_ANY_TRACE_TOOLS = (
+    AI_TOOL_ANALYZE_TRACES, AI_TOOL_COMPARE_PERFORMANCE, AI_TOOL_TRIGGER_COMPARE)
 _MCP_LOG_LOCK = threading.Lock()
 _MCP_LOG_ENABLED = False
 
@@ -1362,7 +1372,7 @@ def migrate_ai_settings(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
             patch[key] = value
 
     if old_ollama_url:
-        _keep("ollama_base_url", normalize_ai_base_url(old_ollama_url))
+        _keep("ollama_base_url", storable_ai_base_url(old_ollama_url))
     _keep("ollama_model", str(c.get("ollama_model", "") or "").strip())
     _keep("ollama_api_key", str(c.get("ollama_api_key", "") or "").strip())
 
@@ -1371,10 +1381,10 @@ def migrate_ai_settings(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
     if openai_target == AI_PRESET_OPENAI:
         # Same key names before and after; the stored values already fit.
         if old_openai_url:
-            patch["openai_base_url"] = normalize_ai_base_url(old_openai_url)
+            patch["openai_base_url"] = storable_ai_base_url(old_openai_url)
     else:
         if old_openai_url:
-            _keep(f"{openai_target}_base_url", normalize_ai_base_url(old_openai_url))
+            _keep(f"{openai_target}_base_url", storable_ai_base_url(old_openai_url))
             patch["openai_base_url"] = ""
         _keep(f"{openai_target}_model", old_openai_model)
         _keep(f"{openai_target}_api_key", old_openai_key)
@@ -1535,7 +1545,7 @@ def parse_ai_settings_json(data: Any) -> Dict[str, str]:
                 raise ValueError(
                     f"Base URL must start with http:// or https:// (got {base_url!r})."
                 )
-            base_url = normalize_ai_base_url(base_url)
+            base_url = storable_ai_base_url(base_url)
         entry = {
             "base_url": base_url,
             "model": _ai_json_str(fields, "model", "model_id", "modelId"),
@@ -1733,15 +1743,23 @@ def normalize_ai_base_url(url: str) -> str:
             u = u[: -len(suffix)].rstrip("/")
             low = u.lower()
             break
-    # Ollama's native root (…/api) is not the OpenAI-compatible one.
-    if low.endswith("/api"):
-        u = u[:-4].rstrip("/")
-        low = u.lower()
+    else:
+        # Ollama's native root (…/api) is not the OpenAI-compatible one. (With a
+        # chat URL it is: Open WebUI has …/api/chat/completions.)
+        if low.endswith("/api"):
+            u = u[:-4].rstrip("/")
+            low = u.lower()
     # A bare host (no path) means the vendor's /v1 root.
     host_only = low.split("://", 1)[-1]
     if "/" not in host_only:
         u = u + "/v1"
     return u
+
+
+def storable_ai_base_url(url: str) -> str:
+    """*url* normalized, in a form that normalizes to the same root again."""
+    root = normalize_ai_base_url(url)
+    return root + "/chat/completions" if root.lower().endswith("/api") else root
 
 
 # Same names as the web viewer.
@@ -1922,10 +1940,39 @@ def ai_ssl_context(tls_verify: bool = True):
     return ctx
 
 
-def ai_urlopen(req, timeout_s: float, *, tls_verify: bool = True):
-    """``urlopen`` with optional self-signed TLS for private AI gateways."""
+def _ai_socket_opener(on_socket: Callable[[Any], None], context: Any = None):
+    """An opener that hands out the socket of every connection it makes."""
+    import http.client
+
+    def reporting(base):
+        class _Connection(base):
+            def connect(self) -> None:
+                super().connect()
+                on_socket(self.sock)
+        return _Connection
+
+    class _Http(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(reporting(http.client.HTTPConnection), req)
+
+    class _Https(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(
+                reporting(http.client.HTTPSConnection), req, context=context)
+
+    return urllib.request.build_opener(_Http, _Https)
+
+
+def ai_urlopen(req, timeout_s: float, *, tls_verify: bool = True,
+               on_socket: Optional[Callable[[Any], None]] = None):
+    """``urlopen`` with optional self-signed TLS for private AI gateways.
+
+    *on_socket* gets the socket as soon as it is connected: a server that is
+    still computing its answer has not sent a response yet."""
     kwargs: Dict[str, Any] = {"timeout": timeout_s}
     ctx = ai_ssl_context(tls_verify)
+    if on_socket is not None:
+        return _ai_socket_opener(on_socket, ctx).open(req, **kwargs)
     if ctx is not None:
         kwargs["context"] = ctx
     return urllib.request.urlopen(req, **kwargs)
@@ -2161,8 +2208,11 @@ def normalize_ai_context(ctx: Optional[Dict[str, Any]] = None) -> Dict[str, Any]
         "metrics": c.get("metrics"),
         "cursors": list(cursors),
         "findings": list(c.get("findings") or []),
+        "tasks": [str(t) for t in (c.get("tasks") or []) if t],
         "filters": [str(f) for f in filters if f],
         "trace_time_unit": str(unit or "").strip(),
+        "time_min": c.get("time_min", c.get("timeMin")),
+        "time_max": c.get("time_max", c.get("timeMax")),
         "selection": str(selection) if selection else None,
         "selected_finding": selected_finding,
         "workflow_stage": workflow_stage,
@@ -2241,9 +2291,11 @@ def build_ai_user_message(
         parts.append(f"- Statistics scope: {scope}")
     placed = placed_cursor_times(cursors)
     if placed:
+        # Numbered as on the timeline: in the order in which they were placed.
         labels = ", ".join(
             f"C{i + 1}=jump:{format_jump_time_token(t)}"
-            for i, t in enumerate(placed)
+            for i, c in enumerate(cursors or [])
+            for t in placed_cursor_times([c])
         )
         parts.append(f"- Timeline cursors: {labels}")
         bounds = cursor_region_bounds(placed)
@@ -2286,12 +2338,17 @@ _JUMP_RE = re.compile(r"jump:([0-9]+(?:\.[0-9]+)?)")
 _RANGE_RE = re.compile(r"range:([0-9]+(?:\.[0-9]+)?)/([0-9]+(?:\.[0-9]+)?)")
 _MD_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 # An underscore inside a word (Sensor_Task_A) is part of the name, not a mark.
+# Two stars are no mark with a space inside of them (char **argv, int **p).
 _MD_BOLD_RE = re.compile(
-    r"\*\*(.+?)\*\*|(?<![A-Za-z0-9_])__(.+?)__(?![A-Za-z0-9_])")
+    r"\*\*(?!\s)((?:(?!\*\*).)+?)(?<!\s)\*\*|(?<![A-Za-z0-9_])__(.+?)__(?![A-Za-z0-9_])")
+# Nor is a star with a space inside (3 * 4) or a word outside (vTask*, 3*4*5).
 _MD_ITALIC_RE = re.compile(
-    r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)"
+    r"(?<![A-Za-z0-9_*])\*(?![\s*])(.+?)(?<![\s*])\*(?![A-Za-z0-9_*])"
     r"|(?<![A-Za-z0-9_])_(?!_)(.+?)(?<!_)_(?![A-Za-z0-9_])")
-_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+# The text of a link may hold a task's [id].
+_MD_LINK_RE = re.compile(
+    r"\[((?:[^\[\]]|\[[^\[\]]*\])+)\]\(([^)]+)\)")
+_MD_STASH_RE = re.compile("\x00MD(\\d+)\x00")
 
 
 def extract_jump_times(text: str) -> List[float]:
@@ -2319,99 +2376,91 @@ def ai_jump_annotation_note(value: float) -> str:
 def _md_inline_to_html_escaped(text: str) -> str:
     """Escape text and apply inline markdown (code, bold, italic, links, jump:N)."""
     placeholders: List[str] = []
+    codes: List[str] = []
 
     def _stash(frag: str) -> str:
         placeholders.append(frag)
         return f"\x00MD{len(placeholders) - 1}\x00"
 
-    parts: List[Tuple[str, str]] = []
-    last = 0
-    src = text or ""
-    for m in _MD_INLINE_CODE_RE.finditer(src):
-        parts.append(("t", src[last:m.start()]))
-        parts.append(("c", m.group(1)))
-        last = m.end()
-    parts.append(("t", src[last:]))
+    def _code(m: re.Match) -> str:
+        val = m.group(1)
+        codes.append(val)
+        # Models often wrap jump:TIME in backticks; keep those clickable.
+        rm = _RANGE_RE.fullmatch(val.strip())
+        if rm:
+            return _stash(
+                f'<a href="{btf_range_href(rm.group(1), rm.group(2))}" '
+                f'class="ai-jump">range:{rm.group(1)}/{rm.group(2)}</a>'
+            )
+        jm = _JUMP_RE.fullmatch(val.strip())
+        if jm:
+            return _stash(
+                f'<a href="{btf_jump_href(jm.group(1))}" class="ai-jump">'
+                f"jump:{jm.group(1)}</a>"
+            )
+        return _stash(f"<code>{html.escape(val)}</code>")
 
-    out_chunks: List[str] = []
-    for kind, val in parts:
-        if kind == "c":
-            # Models often wrap jump:TIME in backticks; keep those clickable.
-            rm = _RANGE_RE.fullmatch(val.strip())
-            if rm:
-                out_chunks.append(_stash(
-                    f'<a href="{btf_range_href(rm.group(1), rm.group(2))}" '
-                    f'class="ai-jump">range:{rm.group(1)}/{rm.group(2)}</a>'
-                ))
-                continue
-            jm = _JUMP_RE.fullmatch(val.strip())
-            if jm:
-                out_chunks.append(_stash(
-                    f'<a href="{btf_jump_href(jm.group(1))}" class="ai-jump">'
-                    f"jump:{jm.group(1)}</a>"
-                ))
-            else:
-                out_chunks.append(_stash(f"<code>{html.escape(val)}</code>"))
-            continue
-        seg = val
-        seglast = 0
-        buf: List[str] = []
-        for lm in _MD_LINK_RE.finditer(seg):
-            buf.append(html.escape(seg[seglast:lm.start()]))
-            label = html.escape(lm.group(1))
-            href = lm.group(2).strip()
+    # Code first, for the whole line: bold may begin before a name in
+    # backticks and end after it. A NUL would look like a placeholder.
+    seg = _MD_INLINE_CODE_RE.sub(_code, (text or "").replace("\x00", ""))
+    seglast = 0
+    buf: List[str] = []
+    for lm in _MD_LINK_RE.finditer(seg):
+        buf.append(html.escape(seg[seglast:lm.start()]))
+        # Code in a link's text stays code: `jump:5` must not be a link in it.
+        label = _MD_STASH_RE.sub(
+            lambda m: f"<code>{html.escape(codes[int(m.group(1))])}</code>",
+            html.escape(lm.group(1)))
+        href = lm.group(2).strip()
+        low = "" if "\x00" in href else href.lower()
+        if low.startswith("btfhighlight:"):
+            name = parse_btf_highlight_href(href)
+            href = btf_highlight_href(name) if name else href
             low = href.lower()
-            if low.startswith("btfhighlight:"):
-                name = parse_btf_highlight_href(href)
-                href = btf_highlight_href(name) if name else href
-                low = href.lower()
-            if (
-                low.startswith("http://")
-                or low.startswith("https://")
-                or low.startswith("btfjump:")
-                or low.startswith("btfrange:")
-                or low.startswith("btfhighlight:")
-                or low.startswith("btfhyp:")
-                or low.startswith("btfscope:")
-                or low.startswith("btfexp:")
-                or low.startswith("btfnext:")
-                or low.startswith("btftool:")
-                or low.startswith("btfstats:")
-                or low.startswith("mailto:")
-            ):
-                buf.append(
-                    _stash(f'<a href="{html.escape(href, quote=True)}">{label}</a>')
-                )
-            else:
-                buf.append(html.escape(lm.group(0)))
-            seglast = lm.end()
-        buf.append(html.escape(seg[seglast:]))
-        chunk = "".join(buf)
-        chunk = _MD_BOLD_RE.sub(
-            lambda m: f"<strong>{m.group(1) or m.group(2)}</strong>", chunk)
+        if (
+            low.startswith("http://")
+            or low.startswith("https://")
+            or low.startswith("btfjump:")
+            or low.startswith("btfrange:")
+            or low.startswith("btfhighlight:")
+            or low.startswith("btfhyp:")
+            or low.startswith("btfscope:")
+            or low.startswith("btfexp:")
+            or low.startswith("btfnext:")
+            or low.startswith("btftool:")
+            or low.startswith("btfstats:")
+            or low.startswith("mailto:")
+        ):
+            buf.append(
+                _stash(f'<a href="{html.escape(href, quote=True)}">{label}</a>')
+            )
+        else:
+            buf.append(html.escape(lm.group(0)))
+        seglast = lm.end()
+    buf.append(html.escape(seg[seglast:]))
+    result = "".join(buf)
+    result = _MD_BOLD_RE.sub(
+        lambda m: f"<strong>{m.group(1) or m.group(2)}</strong>", result)
 
-        def _ital(m: re.Match) -> str:
-            body = m.group(1) if m.group(1) is not None else m.group(2)
-            return f"<em>{body}</em>"
+    def _ital(m: re.Match) -> str:
+        body = m.group(1) if m.group(1) is not None else m.group(2)
+        return f"<em>{body}</em>"
 
-        chunk = _MD_ITALIC_RE.sub(_ital, chunk)
-        chunk = _RANGE_RE.sub(
-            lambda m: _stash(
-                f'<a href="{btf_range_href(m.group(1), m.group(2))}" '
-                f'class="ai-jump">range:{m.group(1)}/{m.group(2)}</a>'
-            ),
-            chunk,
-        )
-        chunk = _JUMP_RE.sub(
-            lambda m: _stash(
-                f'<a href="{btf_jump_href(m.group(1))}" class="ai-jump">'
-                f"jump:{m.group(1)}</a>"
-            ),
-            chunk,
-        )
-        out_chunks.append(chunk)
-
-    result = "".join(out_chunks)
+    result = _MD_ITALIC_RE.sub(_ital, result)
+    result = _RANGE_RE.sub(
+        lambda m: _stash(
+            f'<a href="{btf_range_href(m.group(1), m.group(2))}" '
+            f'class="ai-jump">range:{m.group(1)}/{m.group(2)}</a>'
+        ),
+        result,
+    )
+    result = _JUMP_RE.sub(
+        lambda m: _stash(
+            f'<a href="{btf_jump_href(m.group(1))}" class="ai-jump">'
+            f"jump:{m.group(1)}</a>"
+        ),
+        result,
+    )
     for i, frag in enumerate(placeholders):
         result = result.replace(f"\x00MD{i}\x00", frag)
     return result
@@ -2724,6 +2773,23 @@ def parse_btf_fold_href(href: str) -> Tuple[str, str]:
     return m.group(1).lower(), urllib.parse.unquote(m.group(2) or "")
 
 
+_DETAILS_TAG_RE = re.compile(
+    r"`[^`]*`|(<details\b[^>]*>|</details>|<summary>.*?</summary>)", re.I)
+
+
+def _split_details_line(line: str) -> List[str]:
+    """Give the tags of a fold lines of their own; models also write
+    ``<details><summary>Title</summary>text</details>`` on one line."""
+    parts: List[str] = []
+    last = 0
+    for m in _DETAILS_TAG_RE.finditer(line):
+        if m.group(1):
+            parts += [line[last:m.start()], m.group(1)]
+            last = m.end()
+    parts.append(line[last:])
+    return [p for p in parts if p.strip()] or [line]
+
+
 # The first line of a diagram; prose may begin with "Graph …" as well.
 _BARE_MERMAID_RE = re.compile(
     r"^(?:(?:graph|flowchart)\s+(?:TB|TD|BT|RL|LR)\b|sequencediagram$)", re.I)
@@ -2817,13 +2883,24 @@ def markdown_to_safe_html(
         # Collapsible Evidence folds: <details class="ai-ev-fold">…</details>
         if re.match(r"^<details\b", stripped, re.I):
             _flush_para(para)
+            lines[i:i + 1] = _split_details_line(line)
+            n = len(lines)
+            stripped = lines[i].strip()
             is_open_attr = bool(re.search(r"\bopen\b", stripped, re.I))
             i += 1
             summary = ""
             body_lines: List[str] = []
             depth = 1
+            in_code = False
             while i < n and depth > 0:
+                if not in_code:
+                    pieces = _split_details_line(lines[i])
+                    if len(pieces) > 1:
+                        lines[i:i + 1] = pieces
+                        n = len(lines)
                 s = lines[i].strip()
+                if s.startswith("```"):
+                    in_code = not in_code
                 if re.match(r"^<details\b", s, re.I):
                     depth += 1
                     body_lines.append(lines[i])
@@ -3031,6 +3108,9 @@ def _ai_message_body_html(
         # A Notebook proposal reply is machine JSON — show a readable summary,
         # not a raw ```json block + btfnext link soup.
         body_text = summarize_notebook_proposal_for_chat(body_text)
+        if role != "evidence" and open_folds:
+            # "Expand all" is of the Evidence panel; an answer has its own folds.
+            open_folds = set(open_folds) - {EVIDENCE_SUBFOLDS_ALL}
         return markdown_to_safe_html(
             body_text,
             as_img=as_img,
@@ -3267,15 +3347,17 @@ def _tool_usage_summary_fold_html(
     is_dark: bool = True,
     open_folds: Optional[Set[str]] = None,
     undo_batch: str = "",
+    fold_key: str = "",
 ) -> str:
     """Collapsed "Tool usage · X calls / Y tools" fold — one per query.
     Expands to ``name ×N`` + a short brief. ``undo_batch`` adds "Undo" below.
+    ``fold_key`` tells apart the folds of answers with the same counts.
     Lockstep with the ``queryMeta`` tool-usage block in AiAssistantPanel.vue."""
     summary = format_tool_usage_summary_line(tools, labels)
     groups = tool_usage_from_chat_tools(tools)["groups"]
     if not groups:
         return ""
-    fold_id = _ev_fold_id(summary, "toolusage:" + summary)
+    fold_id = _ev_fold_id(summary, "toolusage:" + (fold_key or summary))
     opened = open_folds if isinstance(open_folds, set) else set()
     st_color = str(ui_theme_tokens(is_dark)["fg_dim"])
     rows: List[str] = []
@@ -3473,6 +3555,7 @@ def _format_ai_log_html(
     embed_ev_toggle: bool = False,
     analysis_line: str = "",
     tool_usage_tools: Optional[Sequence[Dict[str, Any]]] = None,
+    tool_usage_key: str = "",
     undo_batch: str = "",
     request_context_href: str = "",
 ) -> str:
@@ -3550,6 +3633,7 @@ def _format_ai_log_html(
             tool_usage_tools or [],
             evidence_panel_labels(response_language),
             is_dark=is_dark, open_folds=open_folds, undo_batch=undo_batch,
+            fold_key=tool_usage_key,
         )
         if usage_html:
             rows += (
@@ -3638,6 +3722,7 @@ def _ai_log_document_html(
                 closed_folds=closed_folds,
                 analysis_line=format_analysis_status(m["elapsed_s"], labels),
                 tool_usage_tools=m["tools"],
+                tool_usage_key=(m["batch_ids"] or [f"entry{idx}"])[0],
                 undo_batch=undo_batch if undo_batch in m["batch_ids"] else "",
                 request_context_href=ctx_href,
             ))
@@ -3920,6 +4005,54 @@ def _read_http_body(
     return b"".join(chunks)
 
 
+def _abort_ai_socket(sock: Any) -> None:
+    """Wake the thread that waits for *sock*, without waiting for it.
+
+    ``close()`` of the response needs the lock that a pending read holds: the
+    caller would hang until the server sends something.
+    """
+    try:
+        sock.shutdown(2)  # socket.SHUT_RDWR
+    except (OSError, ValueError):
+        pass
+
+
+# The links that linkify_next_check_lines() puts behind a next step.
+_AI_STEP_LINK_RE = re.compile(r"[ \t]*\[[^\]\n]*\]\(btf(?:next|stats):[^)\n]*\)")
+
+
+def _ai_http_error_body(exc: urllib.error.HTTPError) -> str:
+    """The provider's answer, whole: half a JSON text cannot be read."""
+    try:
+        return exc.read(65536).decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+
+
+def _drop_refused_token_cap(body_obj: Dict[str, Any], code: int, detail: str) -> bool:
+    """Take ``max_tokens`` out of a request that was refused because of it.
+
+    OpenAI's reasoning models know only ``max_completion_tokens``. That would
+    count their hidden reasoning, too, and could leave no room for the answer,
+    so the request is repeated without a limit.
+    """
+    if code not in (400, 422) or "max_tokens" not in body_obj:
+        return False
+    if "max_tokens" not in detail.lower():
+        return False
+    del body_obj["max_tokens"]
+    return True
+
+
+def _ai_key_missing(key: str, url_base: str, auth_mode: str, preset_id: str) -> bool:
+    """True when the endpoint needs a key and there is none. Authentication
+    "None" also holds for a server on another machine (Ollama in the LAN)."""
+    if key or is_local_ai_host(url_base):
+        return False
+    return normalize_ai_auth_mode(
+        auth_mode, preset_id=preset_id, base_url=url_base) != AI_AUTH_NONE
+
+
 def summarize_ai_http_error_detail(detail: str) -> str:
     """Vendor error message from an HTTP body, without JSON/HTML dump."""
     text = str(detail or "").strip()
@@ -4155,9 +4288,10 @@ def ai_chat_completion(
     preset: str = "",
     tls_verify: bool = True,
     cancel_event: Optional[threading.Event] = None,
-    on_response: Optional[Callable[[Any], None]] = None,
+    on_socket: Optional[Callable[[Any], None]] = None,
     log_mcp: bool = False,
     max_tokens: Optional[int] = None,
+    auth_mode: str = "",
 ) -> Dict[str, Any]:
     """One OpenAI-compatible ``/chat/completions`` round (non-streaming).
 
@@ -4168,7 +4302,7 @@ def ai_chat_completion(
     chat_model = (model or DEFAULT_AI_MODEL).strip() or DEFAULT_AI_MODEL
     resolved_key = resolve_ai_api_key(
         api_key, preset_id=preset, api_key_env=api_key_env)
-    if not resolved_key and not is_local_ai_host(url_base):
+    if _ai_key_missing(resolved_key, url_base, auth_mode, preset):
         raise RuntimeError(AI_API_KEY_REQUIRED)
     if cancel_event is not None and cancel_event.is_set():
         raise OllamaCancelled("Stopped")
@@ -4216,13 +4350,10 @@ def ai_chat_completion(
             method="POST",
         )
         try:
-            resp = ai_urlopen(req, timeout_s, tls_verify=tls_verify)
+            resp = ai_urlopen(
+                req, timeout_s, tls_verify=tls_verify, on_socket=on_socket)
         except urllib.error.HTTPError as exc:
-            detail = ""
-            try:
-                detail = exc.read().decode("utf-8", errors="replace")[:400]
-            except Exception:
-                pass
+            detail = _ai_http_error_body(exc)
             _log_ai_mcp("response_error", {
                 "url": url,
                 "http_code": int(exc.code),
@@ -4250,11 +4381,6 @@ def ai_chat_completion(
                 f"OpenAI-compatible request timed out after {timeout_s:.0f}s ({url}).{tip}"
             ) from exc
 
-        if on_response is not None:
-            try:
-                on_response(resp)
-            except Exception:
-                pass
         try:
             if cancel_event is not None and cancel_event.is_set():
                 raise OllamaCancelled("Stopped")
@@ -4267,35 +4393,32 @@ def ai_chat_completion(
                 resp.close()
             except Exception:
                 pass
-            if on_response is not None:
-                try:
-                    on_response(None)
-                except Exception:
-                    pass
 
-    try:
-        body = _post(payload_obj)
-    except RuntimeError as exc:
-        detail = str(getattr(exc, "http_detail", "") or exc).lower()
-        code = int(getattr(exc, "http_code", 0) or 0)
-        unsupported = any(
-            s in detail for s in (
-                "does not support tools",
-                "does not support function",
-                "tool calling is not supported",
-                "unsupported tool",
-                "unknown field: tools",
-                'unknown field "tools"',
-                "unknown field 'tools'",
+    while True:
+        try:
+            body = _post(payload_obj)
+            break
+        except RuntimeError as exc:
+            detail = str(getattr(exc, "http_detail", "") or exc).lower()
+            code = int(getattr(exc, "http_code", 0) or 0)
+            if _drop_refused_token_cap(payload_obj, code, detail):
+                continue
+            unsupported = any(
+                s in detail for s in (
+                    "does not support tools",
+                    "does not support function",
+                    "tool calling is not supported",
+                    "unsupported tool",
+                    "unknown field: tools",
+                    'unknown field "tools"',
+                    "unknown field 'tools'",
+                )
             )
-        )
-        if use_tools and code in (400, 404, 422) and unsupported:
+            if not (use_tools and code in (400, 404, 422) and unsupported):
+                raise
             payload_obj.pop("tools", None)
             payload_obj.pop("tool_choice", None)
-            body = _post(payload_obj)
             use_tools = []
-        else:
-            raise
 
     def _parse_turn(resp_body: Any) -> Tuple[str, List[Dict[str, Any]], Dict[str, Any]]:
         choices = resp_body.get("choices") if isinstance(resp_body, dict) else None
@@ -4568,7 +4691,7 @@ def ai_chat(
     timeout_s: float = AI_CHAT_TIMEOUT_S,
     history: Optional[Sequence[Dict[str, str]]] = None,
     cancel_event: Optional[threading.Event] = None,
-    on_response: Optional[Callable[[Any], None]] = None,
+    on_socket: Optional[Callable[[Any], None]] = None,
 ) -> str:
     """Call OpenAI-compatible ``/chat/completions`` (non-streaming)."""
     turn = ai_chat_completion(
@@ -4585,7 +4708,7 @@ def ai_chat(
         timeout_s=timeout_s,
         history=history,
         cancel_event=cancel_event,
-        on_response=on_response,
+        on_socket=on_socket,
     )
     text = str(turn.get("content") or "").strip()
     if text:
@@ -4676,6 +4799,7 @@ def ai_test_connection(
     timeout_s: float = AI_TEST_TIMEOUT_S,
     on_progress: Optional[Callable[[str], None]] = None,
     log_mcp: bool = False,
+    auth_mode: str = "",
 ) -> str:
     """List models, then run a tiny chat probe against the configured endpoint."""
     def _progress(msg: str) -> None:
@@ -4689,7 +4813,7 @@ def ai_test_connection(
     url_base = normalize_ai_base_url(base_url)
     model_name = (model or DEFAULT_AI_MODEL).strip() or DEFAULT_AI_MODEL
     key = resolve_ai_api_key(api_key, preset_id=preset_id, api_key_env=api_key_env)
-    if not key and not is_local_ai_host(url_base):
+    if _ai_key_missing(key, url_base, auth_mode, preset_id):
         raise RuntimeError(AI_API_KEY_REQUIRED)
 
     _progress(f"1/3 Listing models at {url_base}…")
@@ -4697,7 +4821,7 @@ def ai_test_connection(
     listing_note = ""
     try:
         served = ai_list_models(
-            url_base, timeout_s=min(AI_LIST_MODELS_TIMEOUT_S, timeout_s),
+            base_url, timeout_s=min(AI_LIST_MODELS_TIMEOUT_S, timeout_s),
             api_key=key, tls_verify=tls_verify, log_mcp=do_log)
     except RuntimeError as exc:
         if is_local_ai_host(url_base):
@@ -4720,6 +4844,33 @@ def ai_test_connection(
         )
 
     chat_url = url_base + "/chat/completions"
+
+    def _probe(probe_obj: Dict[str, Any], limit_s: float) -> Any:
+        _log_ai_mcp("request", {"url": chat_url, "body": probe_obj}, enabled=do_log)
+        req = urllib.request.Request(
+            chat_url,
+            data=json.dumps(probe_obj).encode("utf-8"),
+            headers=ai_request_headers(key, base_url=url_base),
+            method="POST",
+        )
+        try:
+            with ai_urlopen(req, limit_s, tls_verify=tls_verify) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = _ai_http_error_body(exc)
+            _log_ai_mcp("response_error", {
+                "url": chat_url,
+                "http_code": int(exc.code),
+                "detail": detail or str(exc.reason),
+            }, enabled=do_log)
+            if _drop_refused_token_cap(probe_obj, exc.code, detail):
+                return _probe(probe_obj, limit_s)
+            tip = _ai_http_error_tip(exc.code, detail, base_url=url_base)
+            raise RuntimeError(
+                format_ai_http_error(
+                    exc.code, detail, str(exc.reason or ""), tip=tip)
+            ) from exc
+
     _progress(
         f"2/3 Chat probe with {model_name} (first load can take a while)…"
     )
@@ -4729,33 +4880,10 @@ def ai_test_connection(
         "messages": [{"role": "user", "content": CAPABILITY_CHAT_PROBE}],
         "max_tokens": 24,
     }
-    _log_ai_mcp("request", {"url": chat_url, "body": body_obj}, enabled=do_log)
-    payload = json.dumps(body_obj).encode("utf-8")
-    req = urllib.request.Request(
-        chat_url,
-        data=payload,
-        headers=ai_request_headers(key, base_url=url_base),
-        method="POST",
-    )
     try:
-        with ai_urlopen(req, timeout_s, tls_verify=tls_verify) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        detail = ""
-        try:
-            detail = exc.read().decode("utf-8", errors="replace")[:300]
-        except Exception:
-            pass
-        _log_ai_mcp("response_error", {
-            "url": chat_url,
-            "http_code": int(exc.code),
-            "detail": detail or str(exc.reason),
-        }, enabled=do_log)
-        tip = _ai_http_error_tip(exc.code, detail, base_url=url_base)
-        raise RuntimeError(
-            format_ai_http_error(
-                exc.code, detail, str(exc.reason or ""), tip=tip)
-        ) from exc
+        body = _probe(body_obj, timeout_s)
+    except RuntimeError:
+        raise
     except Exception as exc:
         _log_ai_mcp("response_error", {
             "url": chat_url,
@@ -4778,16 +4906,8 @@ def ai_test_connection(
     tool_ok = None
     try:
         _progress(f"3/3 Tool-calling probe with {model_name}…")
-        probe_obj = capability_probe_body(model_name)
-        _log_ai_mcp("request", {"url": chat_url, "body": probe_obj}, enabled=do_log)
-        probe_req = urllib.request.Request(
-            chat_url,
-            data=json.dumps(probe_obj).encode("utf-8"),
-            headers=ai_request_headers(key, base_url=url_base),
-            method="POST",
-        )
-        with ai_urlopen(probe_req, min(timeout_s, 20.0), tls_verify=tls_verify) as resp:
-            probe_body = json.loads(resp.read().decode("utf-8"))
+        probe_body = _probe(
+            capability_probe_body(model_name), min(timeout_s, 20.0))
         _log_ai_mcp("response", {"url": chat_url, "body": probe_body}, enabled=do_log)
         tool_ok = tool_calling_from_chat_response(probe_body)
     except Exception as exc:
@@ -4798,6 +4918,7 @@ def ai_test_connection(
         probe_body = None
     cap = infer_model_capability(
         model_name, chat_ok=True, tool_call_ok=tool_ok,
+        endpoint_is_local=is_local_ai_host(url_base),
         chat_text=reply, tool_body=probe_body,
     )
     cap = merge_live_capability(
@@ -5360,6 +5481,8 @@ def create_ai_assistant_panel(
     build_compare_context: Optional[
         Callable[[int, int], Dict[str, Any]]
     ] = None,
+    get_active_trace: Optional[Callable[[], Tuple[Any, str]]] = None,
+    get_task_names: Optional[Callable[[], List[str]]] = None,
 ):
     """Build the right-panel AI chat widget (requires Qt bindings).
 
@@ -5369,6 +5492,9 @@ def create_ai_assistant_panel(
     *on_keep_undo*: called before a batch that changes the window, with whether
     it belongs to the same answer as the last one; *on_undo_tools* puts the
     window back as it was before that answer.
+    *get_active_trace*: ``(trace, name)`` of the tab in front, which is where
+    *on_execute_tools* runs.
+    *get_task_names*: the tasks of all open traces, for redaction.
     """
 
     class _AiLanguageDialog(QDialog):
@@ -5460,58 +5586,66 @@ def create_ai_assistant_panel(
 
         finished = Signal(str)
         failed = Signal(str)
-        cancelled = Signal()
+        _done = Signal(bool, str)
 
         def __init__(self, parent: QObject, kwargs: dict) -> None:
             super().__init__(parent)
             self._kwargs = kwargs
             self._cancel = threading.Event()
-            self._resp = None
+            self._sock = None
             self._resp_lock = threading.Lock()
+            self._done.connect(self._deliver, Qt.ConnectionType.QueuedConnection)
 
         def cancel(self) -> None:
-            self._cancel.set()
-            with self._resp_lock:
-                resp = self._resp
-            if resp is not None:
-                try:
-                    resp.close()
-                except Exception:
-                    pass
+            """Give the request up at once; nothing is reported after this.
 
-        def _set_resp(self, resp: Any) -> None:
+            The end of the connection also tells a server that is still
+            computing the answer to give it up."""
             with self._resp_lock:
-                self._resp = resp
+                self._cancel.set()
+                sock = self._sock
+            if sock is not None:
+                _abort_ai_socket(sock)
+
+        def _set_sock(self, sock: Any) -> None:
+            with self._resp_lock:
+                self._sock = sock
+                if self._cancel.is_set():
+                    raise OllamaCancelled("Stopped")
 
         def start(self) -> None:
             threading.Thread(target=self._run, name="ai-chat", daemon=True).start()
 
-        def _emit_safe(self, signal: Any, *args: Any) -> None:
-            """Emit only while this QObject still exists (tests tear down early)."""
-            try:
-                signal.emit(*args)
-            except RuntimeError:
-                # "Signal source has been deleted" — window/panel already gone.
-                pass
+        def _report(self, ok: bool, text: str) -> None:
+            """Emit unless cancelled: the QObject may be gone after that."""
+            with self._resp_lock:
+                if self._cancel.is_set():
+                    return
+                try:
+                    self._done.emit(ok, text)
+                except RuntimeError:
+                    # "Signal source has been deleted" — window/panel already
+                    # gone (tests tear down early).
+                    pass
+
+        def _deliver(self, ok: bool, text: str) -> None:
+            # GUI thread. Stop may have come while the reply was in the queue.
+            if self._cancel.is_set():
+                return
+            (self.finished if ok else self.failed).emit(text)
 
         def _run(self) -> None:
             try:
                 turn = ai_chat_completion(
                     **self._kwargs,
                     cancel_event=self._cancel,
-                    on_response=self._set_resp,
+                    on_socket=self._set_sock,
                 )
-                if self._cancel.is_set():
-                    self._emit_safe(self.cancelled)
-                else:
-                    self._emit_safe(self.finished, json.dumps(turn, default=str))
+                self._report(True, json.dumps(turn, default=str))
             except OllamaCancelled:
-                self._emit_safe(self.cancelled)
+                pass
             except Exception as exc:
-                if self._cancel.is_set():
-                    self._emit_safe(self.cancelled)
-                else:
-                    self._emit_safe(self.failed, str(exc))
+                self._report(False, str(exc))
 
     class AiAssistantPanel(QWidget):
         # Notebook-side inline status (mirrors the web aiRequestState bridge) —
@@ -5528,6 +5662,22 @@ def create_ai_assistant_panel(
             self._open_ev_folds: Set[str] = set()
             self._closed_ev_folds: Set[str] = set()
             self._chat_messages: List[Dict[str, Any]] = []
+            # Task name -> alias, the same for the whole conversation.
+            self._task_aliases: Dict[str, str] = {}
+            # All tasks that its messages can name, also of closed traces.
+            self._chat_tasks: Dict[str, None] = {}
+            # The tasks that the last question was about (Compare: of both traces).
+            self._asked_tasks: List[str] = []
+            # The trace in front when the question was asked, and its context.
+            self._asked_trace: Any = None
+            self._asked_trace_name = ""
+            self._asked_context: Dict[str, Any] = {}
+            # What _evidence_payload was then: anything newer is of this question.
+            self._evidence_at_question: Optional[Dict[str, Any]] = None
+            self._last_failed_query = ""
+            # (question, Notebook digest) as sent, and of a request that failed.
+            self._sent_nb_context: Tuple[str, str] = ("", "")
+            self._failed_nb_context: Tuple[str, str] = ("", "")
             self._tool_round = 0
             self._last_analysis_findings: List[Dict[str, Any]] = []
             self._pending_batches: Dict[str, Dict[str, Any]] = {}
@@ -5537,6 +5687,8 @@ def create_ai_assistant_panel(
             self._batch_seq = 0
             self._cost_meter: Dict[str, Any] = empty_cost_meter()
             self._cost_started = 0.0
+            # The meter's model time when the current question was sent.
+            self._cost_at_question = 0.0
 
             root = QVBoxLayout(self)
             root.setContentsMargins(12, 10, 12, 8)
@@ -6481,6 +6633,12 @@ def create_ai_assistant_panel(
         def _mark_cost_start(self) -> None:
             self._cost_started = time.monotonic()
 
+        def _model_time_s(self) -> float:
+            try:
+                return float((self._cost_meter or {}).get("model_time_s") or 0.0)
+            except (TypeError, ValueError):
+                return 0.0
+
         def _flash_main_status(self, msg: str) -> None:
             short = (msg or "").split("\n", 1)[0][:200]
             if not short:
@@ -6651,16 +6809,7 @@ def create_ai_assistant_panel(
                         closed = set()
                         self._closed_ev_folds = closed
                     if fold_id == EVIDENCE_SUBFOLDS_ALL:
-                        inner = evidence_panel_inner_fold_ids(
-                            self._evidence_log_text())
-                        if action == "open":
-                            folds.add(EVIDENCE_SUBFOLDS_ALL)
-                            for fid in inner:
-                                closed.discard(fid)
-                        else:
-                            folds.discard(EVIDENCE_SUBFOLDS_ALL)
-                            for fid in inner:
-                                closed.add(fid)
+                        self._set_evidence_subfolds(action == "open")
                     elif action == "open":
                         folds.add(fold_id)
                         closed.discard(fold_id)
@@ -6849,6 +6998,13 @@ def create_ai_assistant_panel(
 
         def _toggle_evidence_subfolds(self) -> None:
             """Expand or collapse every Evidence nested fold (viewport button)."""
+            self._set_evidence_subfolds(not self._evidence_subfolds_expanded())
+            self._refresh_log(
+                stick_bottom=False,
+                pin_text=ai_role_label("evidence", self._reply_language()),
+            )
+
+        def _set_evidence_subfolds(self, expand: bool) -> None:
             folds = getattr(self, "_open_ev_folds", None)
             if not isinstance(folds, set):
                 folds = set()
@@ -6857,19 +7013,17 @@ def create_ai_assistant_panel(
             if not isinstance(closed, set):
                 closed = set()
                 self._closed_ev_folds = closed
+            # Every section gets its own state, too: the marker goes away as
+            # soon as the user opens or closes a single one.
             inner = evidence_panel_inner_fold_ids(self._evidence_log_text())
-            if self._evidence_subfolds_expanded():
-                folds.discard(EVIDENCE_SUBFOLDS_ALL)
-                for fid in inner:
-                    closed.add(fid)
-            else:
+            if expand:
                 folds.add(EVIDENCE_SUBFOLDS_ALL)
-                for fid in inner:
-                    closed.discard(fid)
-            self._refresh_log(
-                stick_bottom=False,
-                pin_text=ai_role_label("evidence", self._reply_language()),
-            )
+                folds.update(inner)
+                closed.difference_update(inner)
+            else:
+                folds.discard(EVIDENCE_SUBFOLDS_ALL)
+                folds.difference_update(inner)
+                closed.update(inner)
 
         def _sync_evidence_expand_btn(self) -> None:
             """Pin Expand/Collapse to the viewport’s right edge beside the Evidence title."""
@@ -7022,27 +7176,42 @@ def create_ai_assistant_panel(
 
         def clear_conversation(self) -> None:
             """Clear chat replies, accumulated cost, and current investigation issues."""
+            self._forget_conversation()
+            self._log.clear()
+            self._clear_evidence_log_entry()
+            self._refresh_tool_bar()
+            self._persist_investigation_session()
+            self._refresh_intent_landing()
+
+        def _forget_conversation(self) -> None:
+            """Drop all that belongs to the conversation, also a running request."""
             if self._busy:
-                self.stop_query()
+                self._cleanup_worker()
+            self._set_status("")
             self._entries.clear()
             self._open_ev_folds = set()
             self._closed_ev_folds = set()
             self._last_request_context = None
             self._chat_messages = []
+            self._task_aliases = {}
+            self._chat_tasks = {}
+            self._asked_tasks = []
+            self._asked_trace = None
+            self._asked_trace_name = ""
+            self._asked_context = {}
+            self._evidence_at_question = None
+            self._failed_nb_context = ("", "")
             self._pending_batches.clear()
             self._undo_batches = []
             self._tool_round = 0
             self._last_analysis_findings = []
-            self._log.clear()
             self._cost_meter = empty_cost_meter()
             self._cost_started = 0.0
+            self._cost_at_question = 0.0
             self._interpreted_query = None
-            self._clear_evidence_log_entry()
+            self._evidence_payload = None
             self._clear_investigation_plan()
-            self._set_status("")
-            self._refresh_tool_bar()
-            self._persist_investigation_session()
-            self._refresh_intent_landing()
+            self._refresh_usage()
 
         def _load_template_history(self) -> None:
             """Load MRU + usage from ``[ai] recent_templates`` / ``template_usage``."""
@@ -7615,22 +7784,19 @@ def create_ai_assistant_panel(
             """Abort the current AI request if one is running."""
             if not self._busy:
                 return
-            self._set_status("Stopping…")
+            # Not when the server answers: that can take until the timeout.
             worker = self._worker
             if worker is not None:
                 try:
                     worker.cancel()
                 except RuntimeError:
                     pass
+            self._on_cancelled()
 
         def closeEvent(self, event) -> None:  # noqa: N802
             # Cancel before Qt deletes this panel (and the child worker QObject).
-            worker = self._worker
-            if worker is not None:
-                try:
-                    worker.cancel()
-                except RuntimeError:
-                    pass
+            if self._worker is not None:
+                self._cleanup_worker()
             super().closeEvent(event)
 
         def _ai_is_enabled(self) -> bool:
@@ -8012,21 +8178,9 @@ def create_ai_assistant_panel(
         def _maybe_emit_notebook_proposal(self, text: str) -> None:
             if not self._nb_collab or not callable(self._notebook_proposal_sink):
                 return
-            raw = str(text or "")
-            blocks = re.findall(r"```(?:json)?\s*([\s\S]*?)```", raw, re.IGNORECASE)
-            if not blocks:
-                blocks = [raw]
-            for b in blocks:
-                try:
-                    obj = json.loads(b.strip())
-                except (TypeError, ValueError):
-                    continue
-                if (isinstance(obj, dict)
-                        and str(obj.get("schema") or "").startswith(
-                            "btf-viewer-nb-proposal/")
-                        and isinstance(obj.get("operations"), list)):
-                    self._notebook_proposal_sink(obj)
-                    return
+            obj = extract_notebook_proposal(text)
+            if obj is not None:
+                self._notebook_proposal_sink(obj)
 
         def query_analysis_findings(self) -> None:
             """Run the Analysis Findings template (toolbar Analysis → Query with AI)."""
@@ -8259,6 +8413,16 @@ def create_ai_assistant_panel(
                     steps.append(str(s.get("id")))
                 elif s:
                     steps.append(str(s))
+            # The plan of an agent template has phases ("narrow", "validate").
+            steps = [s for s in steps if s in AI_VIEWER_TOOL_NAMES]
+            if not steps:
+                # What ran. The case also lists tools that were only suggested.
+                steps = list(dict.fromkeys(
+                    str(t.get("name") or "")
+                    for e in self._entries if isinstance(e, dict)
+                    for t in (e.get("tools") or [])
+                    if t.get("status") == "applied" and t.get("name")
+                ))
             if not steps:
                 case = (self._evidence_payload or {}).get("investigation_case") or {}
                 steps = [str(t) for t in (case.get("tools_executed") or []) if t]
@@ -8269,10 +8433,8 @@ def create_ai_assistant_panel(
             )
             if not ok:
                 return
-            tpl = new_user_investigation_template(name, steps)
-            items = self._user_investigation_templates()
-            items = [it for it in items if it.get("id") != tpl["id"]]
-            items.append(tpl)
+            items = add_user_investigation_template(
+                self._user_investigation_templates(), name, steps)
             if on_save_settings:
                 on_save_settings({
                     "user_investigation_templates": dump_user_investigation_templates(items),
@@ -8572,15 +8734,15 @@ def create_ai_assistant_panel(
             if not investigation_session_has_chat(msgs):
                 self._refresh_guide_ui()
                 return False
+            if replace:
+                self._forget_conversation()
+                self._note_chat_tasks()
             if parsed.get("payload"):
                 self._evidence_payload = parsed["payload"]
             if parsed.get("plan"):
                 self._investigation_plan = parsed["plan"]
                 self._set_investigation_plan(parsed["plan"])
             if msgs and (replace or not self._entries):
-                if replace:
-                    self._entries.clear()
-                    self._undo_batches = []
                 for m in msgs:
                     role = str(m.get("role") or "")
                     text = str(m.get("content") or "")
@@ -8600,6 +8762,12 @@ def create_ai_assistant_panel(
                         self._entries.append(entry)
                     else:
                         self._entries.append((role, text))
+                    if replace and role in ("user", "assistant") and text.strip():
+                        # The next question goes on with the chat on screen.
+                        self._chat_messages.append({
+                            "role": role,
+                            "content": _AI_STEP_LINK_RE.sub("", text),
+                        })
                 if self._entries:
                     self._refresh_log()
             self._refresh_guide_ui()
@@ -8768,18 +8936,22 @@ def create_ai_assistant_panel(
             src = str(text or "").strip()
             if not src:
                 return
-            ctx = {}
-            if get_context:
-                try:
-                    ctx = normalize_ai_context(get_context() or {})
-                except Exception:
-                    ctx = {}
-            bounds = cursor_region_bounds(ctx.get("cursors"))
+            try:
+                ctx = self._question_context()
+            except Exception:
+                ctx = {}
+            # A comparison has no range: the trace in front is only one of the two.
+            asked = self._asked_context or ctx
+            compared = bool(self._asked_context) and asked.get("time_min") is None
+            bounds = None if compared else cursor_region_bounds(ctx.get("cursors"))
             catalog = build_validation_catalog(
                 findings_text=str(ctx.get("findings_text") or ""),
                 evidence=(self._evidence_payload or {}).get("evidence"),
+                tasks=[*(ctx.get("tasks") or []), *self._asked_tasks],
                 cursor_lo=bounds[0] if bounds else None,
                 cursor_hi=bounds[1] if bounds else None,
+                trace_lo=asked.get("time_min"),
+                trace_hi=asked.get("time_max"),
             )
             report = validate_ai_response(
                 src,
@@ -8787,6 +8959,8 @@ def create_ai_assistant_panel(
                 known_times=catalog.get("times"),
                 cursor_lo=catalog.get("cursor_lo"),
                 cursor_hi=catalog.get("cursor_hi"),
+                trace_lo=catalog.get("trace_lo"),
+                trace_hi=catalog.get("trace_hi"),
             )
             payload = dict(self._evidence_payload or {})
             payload["validation"] = report
@@ -8797,10 +8971,23 @@ def create_ai_assistant_panel(
                 payload["conclusion"] = payload.get("conclusion") or ""
             self._evidence_payload = payload
 
+        def _asked_trace_left(self) -> bool:
+            """Another trace is in front now than when the question was asked."""
+            if self._asked_trace is None or not get_active_trace:
+                return False
+            asked = self._asked_trace()
+            return asked is None or asked is not get_active_trace()[0]
+
+        def _question_context(self) -> Dict[str, Any]:
+            """The context of the trace that the question is about."""
+            if self._asked_trace_left():
+                return dict(self._asked_context)
+            return normalize_ai_context(dict(get_context() or {})) if get_context else {}
+
         def _trace_time_unit(self) -> str:
-            """The unit of the times in the active trace."""
+            """The unit of the times in the trace that was asked about."""
             try:
-                ctx = normalize_ai_context(dict(get_context() or {})) if get_context else {}
+                ctx = self._question_context()
             except Exception:
                 return ""
             return str(ctx.get("trace_time_unit") or "")
@@ -8846,6 +9033,9 @@ def create_ai_assistant_panel(
                 if updated:
                     payload["hypotheses_managed"] = updated
                     payload["hypotheses"] = updated
+                    if payload.get("investigation_case"):
+                        payload["investigation_case"] = {
+                            **payload["investigation_case"], "hypotheses": updated}
             finding = payload.get("finding") if isinstance(payload.get("finding"), dict) else None
             if finding:
                 payload["historical_knowledge"] = historical_knowledge_for_finding(
@@ -9016,7 +9206,7 @@ def create_ai_assistant_panel(
             if isinstance(cached, list) and cached:
                 return [f for f in cached if isinstance(f, dict)]
             try:
-                ctx = normalize_ai_context(dict(get_context() or {})) if get_context else {}
+                ctx = self._question_context()
             except Exception:
                 ctx = {}
             return [f for f in (ctx.get("findings") or []) if isinstance(f, dict)]
@@ -9044,7 +9234,9 @@ def create_ai_assistant_panel(
                 self._evidence_payload = payload
                 if has_case or payload.get("next_steps"):
                     self._sync_evidence_log_entry(payload)
-            prose: List[str] = []
+            # One list for the whole conversation: a link holds the index in it,
+            # and those in earlier answers must keep their step.
+            prose = list(payload.get("prose_nextsteps") or [])
             tagged = ensure_nextstep_lines(text, payload.get("next_steps"))
             shown = linkify_next_check_lines(
                 tagged, payload.get("next_steps"), findings, prose,
@@ -9091,13 +9283,9 @@ def create_ai_assistant_panel(
 
         def _stamp_query_complete(self) -> None:
             """Mark the active query done + stamp its analysis time from the one
-            authoritative timer (cost meter's accumulated model time), so the
-            log flips to the compact block."""
-            elapsed = 0.0
-            try:
-                elapsed = float((self._cost_meter or {}).get("model_time_s") or 0.0)
-            except (TypeError, ValueError):
-                elapsed = 0.0
+            authoritative timer (what the cost meter's model time grew by since
+            the question), so the log flips to the compact block."""
+            elapsed = round(max(0.0, self._model_time_s() - self._cost_at_question), 3)
             for k in range(len(self._entries) - 1, -1, -1):
                 e = self._entries[k]
                 if isinstance(e, dict) and e.get("role") == "user":
@@ -9113,17 +9301,21 @@ def create_ai_assistant_panel(
                     }
                     return
 
-        def _complete_final_assistant_reply(self, text: str) -> None:
-            """Show a final assistant reply (linkified) and close the turn."""
+        def _complete_final_assistant_reply(self, text: str, error: str = "") -> None:
+            """Show a final assistant reply (linkified) and close the turn.
+
+            *error* goes above it: only the last reply of a turn is shown."""
             # After tools, the model often returns an empty follow-up. Always
             # synthesize a wrap-up from Evidence so the log is never tools +
             # Evidence only.
             source = str(text or "").strip() or self._sns_fallback_reply()
-            if source:
+            if source or error:
                 try:
                     body = self._finalize_assistant_text(source)
                 except Exception:
                     body = source
+                if error:
+                    body = f"(Error) {error}\n\n{body}".rstrip()
                 self._append("assistant", body, **self._request_context_extra())
             self._finish_investigation_plan()
             self._attach_response_validation(source)
@@ -9135,9 +9327,14 @@ def create_ai_assistant_panel(
             self._stamp_query_complete()
             self._refresh_log()
 
+        def _has_new_evidence(self) -> bool:
+            """Evidence of the current question, not of an earlier one."""
+            payload = getattr(self, "_evidence_payload", None)
+            return bool(payload) and payload is not self._evidence_at_question
+
         def _sns_fallback_reply(self) -> str:
             return format_sns_fallback_reply(
-                getattr(self, "_evidence_payload", None),
+                self._evidence_payload if self._has_new_evidence() else None,
                 self._reply_language(),
             )
 
@@ -9159,6 +9356,8 @@ def create_ai_assistant_panel(
                 )
             elif text:
                 self._chat_messages.append({"role": "assistant", "content": text})
+            # The model writes aliases for redacted tasks; only it knows them.
+            text = restore_task_names(text, self._task_aliases, self._asked_tasks)
 
             tools_norm: List[Dict[str, Any]] = []
             for c in calls:
@@ -9170,6 +9369,8 @@ def create_ai_assistant_panel(
                         and looks_like_nextstep_pseudo_tool(raw_name)):
                     continue  # "nextstep:{action}" prose mis-sent as a tool call
                 args = c.get("arguments") if isinstance(c.get("arguments"), dict) else {}
+                # The model knows a redacted task by its alias only.
+                args = restore_task_names(args, self._task_aliases, self._asked_tasks)
                 ok_args, err = validate_tool_call(name, args)
                 tools_norm.append({
                     "id": str(c.get("id") or f"call_{len(tools_norm)}"),
@@ -9201,6 +9402,8 @@ def create_ai_assistant_panel(
                 )
                 if auto:
                     self._cleanup_worker()
+                    # A Notebook proposal may come along with a tool call.
+                    self._maybe_emit_notebook_proposal(text)
                     self._apply_tool_batch(batch_id, skipped=False)
                     return
                 self._set_status("Review GUI actions, then Apply or Skip.")
@@ -9238,6 +9441,16 @@ def create_ai_assistant_panel(
                     t["status"] = "skipped"
                     results.append(tool_result_payload(False, "User declined to apply this GUI action."))
             elif on_execute_tools or any(is_export_tool(str(t.get("name") or "")) for t in tools):
+                if self._asked_trace_left():
+                    # The tools would read, and mark, the trace in front.
+                    for t in tools:
+                        if not t.get("error") and t.get("name") not in _AI_ANY_TRACE_TOOLS:
+                            t["error"] = (
+                                "Not run: the question is about the trace "
+                                f"“{self._asked_trace_name}”, but the user has switched "
+                                "to another one. Ask the user to go back to that trace "
+                                "and to ask again."
+                            )
                 host_tools = [t for t in tools if not is_export_tool(str(t.get("name") or ""))]
                 host_results: List[Dict[str, Any]] = []
                 if on_execute_tools and any(
@@ -9257,9 +9470,12 @@ def create_ai_assistant_panel(
                 hi = 0
                 for t in tools:
                     if is_export_tool(str(t.get("name") or "")):
-                        results.append(self._export_ai_report(
-                            str(t.get("name") or ""),
-                            t.get("arguments") if isinstance(t.get("arguments"), dict) else {}))
+                        results.append(
+                            tool_result_payload(False, str(t["error"])) if t.get("error")
+                            else self._export_ai_report(
+                                str(t.get("name") or ""),
+                                t.get("arguments") if isinstance(t.get("arguments"), dict)
+                                else {}))
                     else:
                         res = (
                             host_results[hi]
@@ -9311,6 +9527,30 @@ def create_ai_assistant_panel(
             final_round = self._tool_round >= max_tool_rounds(self._active_template_id)
             self._continue_with_messages(final_round=final_round)
 
+        @staticmethod
+        def _redacts_task_names(cfg: Dict[str, Any], active: Dict[str, Any]) -> bool:
+            return (
+                str(cfg.get("redact_task_names", "")).lower() in ("1", "true", "yes", "on")
+                and not is_local_ai_host(active.get("base_url", "")))
+
+        def _outgoing_messages(
+            self, messages: List[Dict[str, Any]], cfg: Dict[str, Any], active: Dict[str, Any],
+        ) -> List[Dict[str, Any]]:
+            """What leaves the computer: history and tool results are redacted
+            like the question."""
+            # Also without redaction: it may be switched on later in the chat.
+            self._note_chat_tasks()
+            if not self._redacts_task_names(cfg, active):
+                return messages
+            messages, self._task_aliases = anonymize_chat_messages(
+                messages, list(self._chat_tasks), self._task_aliases)
+            return messages
+
+        def _note_chat_tasks(self) -> None:
+            """Remember the tasks of the question and of all open traces."""
+            names = [*self._asked_tasks, *((get_task_names() if get_task_names else None) or [])]
+            self._chat_tasks.update(dict.fromkeys(names))
+
         def _continue_with_messages(self, final_round: bool = False) -> None:
             cfg = self._settings_dict()
             active = resolve_ai_settings(cfg)
@@ -9329,12 +9569,13 @@ def create_ai_assistant_panel(
                     messages.append({"role": "user", "content": rem})
             kwargs = {
                 "query": "",
-                "messages": messages,
+                "messages": self._outgoing_messages(messages, cfg, active),
                 "tools": [] if final_round else self._chat_tools(),
                 "base_url": active["base_url"],
                 "model": active["model"],
                 "api_key": active["api_key"],
                 "api_key_env": active.get("api_key_env", ""),
+                "auth_mode": active.get("auth_mode", ""),
                 "preset": active["preset"],
                 "tls_verify": parse_ai_tls_verify(active.get("tls_verify")),
                 "response_language": cfg.get(
@@ -9347,21 +9588,22 @@ def create_ai_assistant_panel(
             label = ai_preset_info(active["preset"])[1]
             self._set_status(f"Waiting for {label} ({active['model']})…")
             worker = _OllamaWorker(self, kwargs)
-            worker.finished.connect(self._on_ok, Qt.ConnectionType.QueuedConnection)
-            worker.failed.connect(self._on_err, Qt.ConnectionType.QueuedConnection)
-            worker.cancelled.connect(self._on_cancelled, Qt.ConnectionType.QueuedConnection)
+            worker.finished.connect(self._on_ok)
+            worker.failed.connect(self._on_err)
             self._worker = worker
             self._mark_cost_start()
             worker.start()
 
         def _on_err(self, msg: str) -> None:
             empty_reply = is_empty_assistant_message_error(msg)
-            if getattr(self, "_evidence_payload", None):
-                self._complete_final_assistant_reply("")
+            if self._has_new_evidence():
+                self._complete_final_assistant_reply("", error="" if empty_reply else msg)
                 if empty_reply:
                     return
             else:
                 self._append("assistant", f"(Error) {msg}")
+                self._stamp_query_complete()
+            self._failed_nb_context = self._sent_nb_context
             tip = (msg or "").split("\n", 1)[0][:160]
             last_q = str(getattr(self, "_last_failed_query", "") or "").strip()
             if last_q and not self._input.toPlainText().strip():
@@ -9378,7 +9620,7 @@ def create_ai_assistant_panel(
         def _on_cancelled(self) -> None:
             self._set_status("Stopped.")
             if (
-                getattr(self, "_evidence_payload", None)
+                self._has_new_evidence()
                 and not self._has_prose_assistant_reply()
             ):
                 self._complete_final_assistant_reply("")
@@ -9449,13 +9691,17 @@ def create_ai_assistant_panel(
             active = resolve_ai_settings(cfg)
             # §9 — fold the Notebook digest in before cloud privacy (web parity).
             nb_context = str(getattr(self, "_pending_nb_context", "") or "")
+            if not nb_context and self._nb_collab and query == self._failed_nb_context[0]:
+                nb_context = self._failed_nb_context[1]  # Send again after an error
+            asked_query, asked_context = query, dict(ctx)
             full_query = f"{query}{_NB_CONTEXT_SEP}{nb_context}" if nb_context else query
             privacy = apply_cloud_privacy(
                 ctx.get("findings_text", ""),
                 full_query,
+                ctx.get("tasks"),
+                mapping=self._task_aliases,
                 endpoint_is_local=is_local_ai_host(active.get("base_url", "")),
-                redact_task_names=str(cfg.get("redact_task_names", "")).lower()
-                in ("1", "true", "yes", "on"),
+                redact_task_names=self._redacts_task_names(cfg, active),
                 sensitive=str(cfg.get("trace_sensitive", "")).lower()
                 in ("1", "true", "yes", "on"),
             )
@@ -9464,6 +9710,13 @@ def create_ai_assistant_panel(
                 self._set_status(str(privacy.get("note") or "Cloud AI disabled."))
                 return
             ctx["findings_text"] = privacy.get("findings_text") or ctx.get("findings_text", "")
+            self._task_aliases = dict(privacy.get("mapping") or {})
+            self._asked_tasks = list(ctx.get("tasks") or [])
+            trace, self._asked_trace_name = (
+                get_active_trace() if get_active_trace else (None, ""))
+            self._asked_trace = weakref.ref(trace) if trace is not None else None
+            self._asked_context = asked_context
+            self._evidence_at_question = self._evidence_payload
             self._pending_nb_context = ""
             sent_query = str(privacy.get("query") or full_query)
             if nb_context:
@@ -9472,8 +9725,12 @@ def create_ai_assistant_panel(
             else:
                 shown = sent_query
             query = sent_query
-            self._last_failed_query = query
-            self._append("user", shown)
+            # As the user wrote it: without the digest, and with the real names.
+            self._last_failed_query = asked_query
+            self._sent_nb_context, self._failed_nb_context = (asked_query, nb_context), ("", "")
+            self._append("user", restore_task_names(
+                shown, self._task_aliases, self._asked_tasks))
+            self._cost_at_question = self._model_time_s()
             self._tool_round = 0
             self._last_analysis_findings = [
                 f for f in (ctx.get("findings") or []) if isinstance(f, dict)
@@ -9521,12 +9778,13 @@ def create_ai_assistant_panel(
 
             kwargs = {
                 "query": query,
-                "messages": list(self._chat_messages),
+                "messages": self._outgoing_messages(list(self._chat_messages), cfg, active),
                 "tools": self._chat_tools(),
                 "base_url": active["base_url"],
                 "model": active["model"],
                 "api_key": active["api_key"],
                 "api_key_env": active.get("api_key_env", ""),
+                "auth_mode": active.get("auth_mode", ""),
                 "preset": active["preset"],
                 "tls_verify": parse_ai_tls_verify(active.get("tls_verify")),
                 "response_language": cfg.get(
@@ -9537,9 +9795,8 @@ def create_ai_assistant_panel(
             }
             # Worker stays on the GUI thread; only the HTTP call runs off-thread.
             worker = _OllamaWorker(self, kwargs)
-            worker.finished.connect(self._on_ok, Qt.ConnectionType.QueuedConnection)
-            worker.failed.connect(self._on_err, Qt.ConnectionType.QueuedConnection)
-            worker.cancelled.connect(self._on_cancelled, Qt.ConnectionType.QueuedConnection)
+            worker.finished.connect(self._on_ok)
+            worker.failed.connect(self._on_err)
             self._worker = worker
             self._mark_cost_start()
             worker.start()
@@ -9556,7 +9813,6 @@ def create_ai_assistant_panel(
                 try:
                     worker.finished.disconnect(self._on_ok)
                     worker.failed.disconnect(self._on_err)
-                    worker.cancelled.disconnect(self._on_cancelled)
                 except (TypeError, RuntimeError):
                     pass
                 try:

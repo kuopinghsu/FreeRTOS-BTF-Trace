@@ -209,7 +209,11 @@ class AiRuntimeParity(unittest.TestCase):
         from btf_viewer_pkg.ai_investigation import parse_what_if_change
         texts = ["pin CS[7] to core 1", "pin CS[7] on c3", "pin to 2",
                  "raise priority of MX[27]", "lower priority of group",
-                 "reduce mutex contention 30%", "bind CS[7]"]
+                 "reduce mutex contention 30%", "bind CS[7]",
+                 "reduce spinlock contention 50% for Net[3]", "raise priority of Ping[5]",
+                 "reduce migrations by 80%", "pin Worker-2 to core 1",
+                 "pin X from core 0 to core 1", "pin 9 to preferred core",
+                 "pin CS[7] and cut its load to 50%", "raise the clock speed"]
         js = self._node(
             "import { parseWhatIfChange } from './src/utils/aiInvestigation.js';"
             "console.log(JSON.stringify(JSON.parse(process.argv[1]).map(t => parseWhatIfChange(t))))",

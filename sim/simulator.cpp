@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -61,6 +62,11 @@ constexpr uint64_t kStoreAddrMisaligned = 6;
 constexpr uint64_t kStoreAccessFault = 7;
 constexpr uint64_t kEcallFromMmode = 11;
 constexpr uint64_t kMachineTimerInterrupt = (1ull << 63) | 7ull;
+
+// Sweeps to wait for the other half of a tohost written with 32-bit stores.
+constexpr unsigned kHtifPartialStoreSweeps = 64;
+
+static_assert(kMaxHarts <= GDB_MAX_THREADS, "the GDB stub needs a place for every hart");
 
 constexpr uint64_t kHtifDevSyscall = 0;
 constexpr uint64_t kHtifDevConsole = 1;
@@ -169,6 +175,35 @@ uint64_t mulhu_u64(uint64_t lhs, uint64_t rhs) {
     return static_cast<uint64_t>(product >> 64);
 }
 
+// Stdin and stdout of a terminal are one open file, so O_NONBLOCK on stdin
+// would make stdout drop output.  Ask before reading instead.
+bool stdin_ready() {
+    fd_set fds;
+    FD_ZERO(&fds);
+    FD_SET(STDIN_FILENO, &fds);
+    struct timeval no_wait {};
+    int rc = select(STDIN_FILENO + 1, &fds, nullptr, nullptr, &no_wait);
+    // On an error other than a signal let read() report what is wrong.
+    return rc > 0 || (rc < 0 && errno != EINTR);
+}
+
+void write_console(char ch) {
+    while (write(STDOUT_FILENO, &ch, 1) < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            // Whoever started the simulator made stdout non-blocking.
+            fd_set fds;
+            FD_ZERO(&fds);
+            FD_SET(STDOUT_FILENO, &fds);
+            (void)select(STDOUT_FILENO + 1, nullptr, &fds, nullptr, nullptr);
+        } else if (errno != EINTR) {
+            return;
+        }
+        if (g_sigint_requested != 0) {
+            return;
+        }
+    }
+}
+
 std::vector<uint8_t> read_file(const std::string &path) {
     std::ifstream input(path, std::ios::binary);
     if (!input) {
@@ -247,11 +282,6 @@ Simulator::Simulator(const Options &options)
         mtimecmp_[hart] = std::numeric_limits<uint64_t>::max();
     }
     refresh_mtip_all();
-
-    stdin_flags_ = fcntl(STDIN_FILENO, F_GETFL, 0);
-    if (stdin_flags_ >= 0) {
-        (void)fcntl(STDIN_FILENO, F_SETFL, stdin_flags_ | O_NONBLOCK);
-    }
 }
 
 void Simulator::load_elf(const std::string &path) {
@@ -320,6 +350,9 @@ void Simulator::reset() {
             store64(fromhost_addr_, 0);
         }
     }
+    htif_tohost_dirty_ = false;
+    htif_tohost_bytes_ = 0;
+    htif_tohost_delay_ = 0;
 
     for (int hart = 0; hart < options_.cores; ++hart) {
         HartState &state = harts_[hart];
@@ -384,18 +417,19 @@ RunStats Simulator::run() {
     gdb_context_t gdb_ctx{};
     bool gdb_enabled = options_.gdb_port != 0;
     if (gdb_enabled) {
-        if (gdb_stub_init(&gdb_ctx, options_.gdb_port) != 0) {
+        if (gdb_stub_init(&gdb_ctx, options_.gdb_address.c_str(), options_.gdb_port) != 0) {
             throw std::runtime_error("failed to initialize GDB stub");
         }
         std::cerr << "GDB stub listening on tcp::" << options_.gdb_port << '\n';
         if (gdb_stub_accept(&gdb_ctx) != 0) {
             throw std::runtime_error("failed to accept GDB connection");
         }
+        gdb_ctx_ = &gdb_ctx;
     }
 
     uint64_t retired = 0;
     auto t_start = std::chrono::steady_clock::now();
-    const unsigned sweep_batch = gdb_enabled ? 1u : kRunSweepBatch;
+    unsigned gdb_poll_in = 0;
     bool stop_run = false;
     try {
         while (!exit_requested_ && !stop_run) {
@@ -409,14 +443,24 @@ RunStats Simulator::run() {
                 break;
             }
 
-            for (unsigned sweep = 0; sweep < sweep_batch && !exit_requested_ && !stop_run; ++sweep) {
-                if (gdb_enabled && poll_gdb(&gdb_ctx) < 0) {
-                    stop_run = true;
-                    break;
+            for (unsigned sweep = 0; sweep < kRunSweepBatch && !exit_requested_ && !stop_run; ++sweep) {
+                if (gdb_enabled && (!gdb_ctx.running || gdb_poll_in-- == 0)) {
+                    gdb_poll_in = kGdbPollSweeps;
+                    if (!service_gdb(&gdb_ctx)) {
+                        // Ctrl-C at the simulator also ends the wait for GDB.
+                        stop_run = g_sigint_requested == 0;
+                        break;
+                    }
                 }
 
                 collect_runnable_harts(runnable_scratch_);
                 if (runnable_scratch_.empty()) {
+                    if (htif_tohost_delay_ != 0) {
+                        // All harts wait: the rest of tohost will not come.
+                        htif_tohost_dirty_ = true;
+                        service_htif();
+                        continue;
+                    }
                     if (!fast_forward_wfi()) {
                         bool any_waiting = false;
                         for (int hart = 0; hart < options_.cores; ++hart) {
@@ -436,7 +480,17 @@ RunStats Simulator::run() {
                 }
 
                 bool advanced = false;
+                int gdb_stop = -1;  // hart that stops the program for the debugger
                 for (int hart : runnable_scratch_) {
+                    if (gdb_enabled && at_breakpoint(&gdb_ctx, hart)) {
+                        if (gdb_stop >= 0) {
+                            gdb_ctx.breakpoint_hit = false;  // reported when the program goes on
+                            continue;
+                        }
+                        gdb_stop = hart;
+                        break;
+                    }
+                    const bool gdb_step = harts_[hart].single_step;
                     if (step_hart(hart)) {
                         advanced = true;
                         ++retired;
@@ -444,10 +498,25 @@ RunStats Simulator::run() {
                             throw std::runtime_error("instruction limit reached");
                         }
                     }
+                    if (gdb_enabled && (harts_[hart].halted || gdb_ctx.last_watchpoint_addr != 0)) {
+                        gdb_stop = hart;
+                        if (!gdb_step || gdb_ctx.last_watchpoint_addr != 0) {
+                            break;
+                        }
+                        // After a single step let the other harts have their turn,
+                        // or stepping would wait forever for a lock they hold.
+                    }
                 }
 
-                advance_mtime_tick();
+                if (advanced || gdb_stop < 0) {
+                    advance_mtime_tick();
+                }
                 service_htif();
+
+                if (gdb_stop >= 0 && !exit_requested_) {
+                    report_gdb_stop(&gdb_ctx, gdb_stop);
+                    continue;
+                }
 
                 if (!advanced) {
                     bool any_waiting = false;
@@ -475,10 +544,11 @@ RunStats Simulator::run() {
     }
 
     if (gdb_enabled) {
+        if (exit_requested_ && gdb_ctx.running) {
+            (void)gdb_stub_send_exit(&gdb_ctx, exit_code_);
+        }
+        gdb_ctx_ = nullptr;
         gdb_stub_close(&gdb_ctx);
-    }
-    if (stdin_flags_ >= 0) {
-        (void)fcntl(STDIN_FILENO, F_SETFL, stdin_flags_);
     }
     auto t_end = std::chrono::steady_clock::now();
     RunStats stats;
@@ -494,7 +564,8 @@ bool Simulator::step_hart(int hart_id) {
         return false;
     }
     if (hart.waiting_for_interrupt) {
-        if (!should_wake_from_wfi(hart)) {
+        // A single step takes WFI as a NOP, as the debug specification says.
+        if (!hart.single_step && !should_wake_from_wfi(hart)) {
             return false;
         }
         hart.waiting_for_interrupt = false;
@@ -579,6 +650,9 @@ uint64_t Simulator::read_memory(uint64_t addr, unsigned size, bool exec) {
 }
 
 void Simulator::write_memory(uint64_t addr, uint64_t value, unsigned size) {
+    if (reservations_active_) {
+        break_reservations(-1, addr, size);
+    }
     switch (size) {
     case 1: store8(addr, static_cast<uint8_t>(value)); break;
     case 2: store16(addr, static_cast<uint16_t>(value)); break;
@@ -649,6 +723,45 @@ void Simulator::dump_signature(const std::string &path, uint32_t granularity) co
     }
 }
 
+// Handles what the debugger sends, and waits for it while the program is
+// stopped.  Returns false when the session is over.
+bool Simulator::service_gdb(gdb_context_t *ctx) {
+    while (!ctx->running || gdb_stub_has_packet(ctx)) {
+        int result = poll_gdb(ctx);
+        if (result < 0) {
+            return false;
+        }
+        if (result > 0) {
+            for (int hart = 0; hart < options_.cores; ++hart) {
+                HartState &state = harts_[static_cast<size_t>(hart)];
+                state.halted = !gdb_stub_should_run_thread(ctx, hart + 1);
+                state.single_step = gdb_stub_should_step_thread(ctx, hart + 1);
+            }
+        }
+    }
+    return true;
+}
+
+// True if the hart's next instruction has a breakpoint.  A single step begins
+// at the current instruction, and a pending interrupt is taken before it.
+bool Simulator::at_breakpoint(gdb_context_t *ctx, int hart_id) {
+    const HartState &hart = harts_[static_cast<size_t>(hart_id)];
+    if (hart.single_step || ((hart.mstatus & kMstatusMie) != 0 && should_wake_from_wfi(hart))) {
+        return false;
+    }
+    return gdb_stub_check_breakpoint(ctx, hart.pc);
+}
+
+void Simulator::report_gdb_stop(gdb_context_t *ctx, int hart_id) {
+    halt_all();
+    stop_hart_ = hart_id;
+    // GDB takes the thread it is told about as the selected one.
+    set_focus_hart(hart_id);
+    ctx->current_thread = hart_id + 1;
+    gdb_stub_set_stop_thread(ctx, hart_id + 1);
+    (void)gdb_stub_send_stop_signal(ctx, 5);  // SIGTRAP
+}
+
 int Simulator::poll_gdb(gdb_context_t *ctx) {
     gdb_callbacks_t callbacks{};
     callbacks.read_reg = [](void *opaque, int reg_num) -> uint64_t {
@@ -659,13 +772,24 @@ int Simulator::poll_gdb(gdb_context_t *ctx) {
         auto *sim = static_cast<Simulator *>(opaque);
         sim->write_reg(sim->focus_hart(), reg_num, value);
     };
-    callbacks.read_mem = [](void *opaque, uint64_t addr, int size) -> uint64_t {
+    // The debugger's own accesses must not end the simulator with a Trap.
+    callbacks.read_mem = [](void *opaque, uint64_t addr, uint64_t *value, int size) -> bool {
         auto *sim = static_cast<Simulator *>(opaque);
-        return sim->read_memory(addr, static_cast<unsigned>(size));
+        try {
+            *value = sim->read_memory(addr, static_cast<unsigned>(size));
+        } catch (const Trap &) {
+            return false;
+        }
+        return true;
     };
-    callbacks.write_mem = [](void *opaque, uint64_t addr, uint64_t value, int size) {
+    callbacks.write_mem = [](void *opaque, uint64_t addr, uint64_t value, int size) -> bool {
         auto *sim = static_cast<Simulator *>(opaque);
-        sim->write_memory(addr, value, static_cast<unsigned>(size));
+        try {
+            sim->write_memory(addr, value, static_cast<unsigned>(size));
+        } catch (const Trap &) {
+            return false;
+        }
+        return true;
     };
     callbacks.get_pc = [](void *opaque) -> uint64_t {
         auto *sim = static_cast<Simulator *>(opaque);
@@ -688,7 +812,7 @@ int Simulator::poll_gdb(gdb_context_t *ctx) {
     callbacks.get_num_harts = [](void *opaque) -> int { return static_cast<Simulator *>(opaque)->core_count(); };
     callbacks.set_focus_hart = [](void *opaque, int hart) { static_cast<Simulator *>(opaque)->set_focus_hart(hart); };
     callbacks.get_focus_hart = [](void *opaque) -> int { return static_cast<Simulator *>(opaque)->focus_hart(); };
-    callbacks.get_stop_hart = [](void *opaque) -> int { return static_cast<Simulator *>(opaque)->stop_hart() + 1; };
+    callbacks.get_stop_hart = [](void *opaque) -> int { return static_cast<Simulator *>(opaque)->stop_hart(); };
     callbacks.halt_cpus = [](void *opaque) { static_cast<Simulator *>(opaque)->halt_all(); };
     return gdb_stub_process(ctx, this, &callbacks);
 }
@@ -745,7 +869,7 @@ uint16_t Simulator::load16(uint64_t addr, bool exec) {
 uint32_t Simulator::load32(uint64_t addr, bool exec) {
     // Fast path: aligned flat-RAM access
     uint64_t off = addr - options_.ram_base;
-    if (__builtin_expect((addr & 3u) == 0 && off + 4 <= options_.ram_size, 1)) {
+    if (__builtin_expect((addr & 3u) == 0 && in_ram(off, 4), 1)) {
         uint32_t v;
         __builtin_memcpy(&v, &flat_ram_[static_cast<size_t>(off)], sizeof(v));
         return v;
@@ -760,7 +884,7 @@ uint32_t Simulator::load32(uint64_t addr, bool exec) {
 uint64_t Simulator::load64(uint64_t addr, bool exec) {
     // Fast path: aligned flat-RAM access
     uint64_t off = addr - options_.ram_base;
-    if (__builtin_expect((addr & 7u) == 0 && off + 8 <= options_.ram_size, 1)) {
+    if (__builtin_expect((addr & 7u) == 0 && in_ram(off, 8), 1)) {
         uint64_t v;
         __builtin_memcpy(&v, &flat_ram_[static_cast<size_t>(off)], sizeof(v));
         return v;
@@ -772,7 +896,22 @@ uint64_t Simulator::load64(uint64_t addr, bool exec) {
     return value;
 }
 
+// A store narrower than 64 bits touched tohost.  Programs either write all of
+// it in parts or end with a single `sw 1, tohost`; only waiting tells which.
+void Simulator::note_tohost_store(uint64_t addr, unsigned size) {
+    if (__builtin_expect(tohost_addr_ == 0 || addr - tohost_addr_ >= 8, 1)) {
+        return;
+    }
+    htif_tohost_bytes_ |= static_cast<uint8_t>(((1u << size) - 1u) << (addr - tohost_addr_));
+    if (htif_tohost_bytes_ == 0xFF) {
+        htif_tohost_dirty_ = true;
+    } else if (htif_tohost_delay_ == 0) {
+        htif_tohost_delay_ = kHtifPartialStoreSweeps;
+    }
+}
+
 void Simulator::store8(uint64_t addr, uint8_t value) {
+    note_tohost_store(addr, 1);
     // Fast path: flat RAM
     uint64_t off = addr - options_.ram_base;
     if (__builtin_expect(off < options_.ram_size, 1)) {
@@ -808,7 +947,8 @@ void Simulator::store16(uint64_t addr, uint16_t value) {
 void Simulator::store32(uint64_t addr, uint32_t value) {
     // Fast path: aligned flat-RAM access
     uint64_t off = addr - options_.ram_base;
-    if (__builtin_expect((addr & 3u) == 0 && off + 4 <= options_.ram_size, 1)) {
+    if (__builtin_expect((addr & 3u) == 0 && in_ram(off, 4), 1)) {
+        note_tohost_store(addr, 4);
         __builtin_memcpy(&flat_ram_[static_cast<size_t>(off)], &value, sizeof(value));
         return;
     }
@@ -820,7 +960,7 @@ void Simulator::store32(uint64_t addr, uint32_t value) {
 void Simulator::store64(uint64_t addr, uint64_t value) {
     // Fast path: aligned flat-RAM access
     uint64_t off = addr - options_.ram_base;
-    if (__builtin_expect((addr & 7u) == 0 && off + 8 <= options_.ram_size, 1)) {
+    if (__builtin_expect((addr & 7u) == 0 && in_ram(off, 8), 1)) {
         __builtin_memcpy(&flat_ram_[static_cast<size_t>(off)], &value, sizeof(value));
         if (__builtin_expect(tohost_addr_ != 0 && addr == tohost_addr_ && value != 0, false)) {
             htif_tohost_dirty_ = true;
@@ -889,11 +1029,32 @@ bool Simulator::write_mmio(uint64_t addr, uint64_t value, unsigned size) {
     return false;
 }
 
+// A store ends the reservations of the other harts on the same 8 bytes.
+void Simulator::break_reservations(int storing_hart, uint64_t addr, uint64_t len) {
+    bool active = false;
+    for (int hart = 0; hart < options_.cores; ++hart) {
+        HartState &state = harts_[static_cast<size_t>(hart)];
+        if (!state.reservation_valid) {
+            continue;
+        }
+        uint64_t block = state.reservation & ~UINT64_C(7);
+        if (hart != storing_hart && addr < block + 8 && block < addr + len) {
+            state.reservation_valid = false;
+        } else {
+            active = true;
+        }
+    }
+    reservations_active_ = active;
+}
+
 void Simulator::write_blob(uint64_t addr, const void *data, size_t len) {
+    if (reservations_active_) {
+        break_reservations(-1, addr, len);
+    }
     // Fast path: fully within flat RAM (covers virtually all ELF load and
     // syscall-write paths).
     uint64_t off = addr - options_.ram_base;
-    if (__builtin_expect(off + len <= options_.ram_size, 1)) {
+    if (__builtin_expect(in_ram(off, len), 1)) {
         std::memcpy(&flat_ram_[static_cast<size_t>(off)], data, len);
         return;
     }
@@ -906,7 +1067,7 @@ void Simulator::write_blob(uint64_t addr, const void *data, size_t len) {
 void Simulator::zero_fill(uint64_t addr, size_t len) {
     // Fast path: fully within flat RAM.
     uint64_t off = addr - options_.ram_base;
-    if (__builtin_expect(off + len <= options_.ram_size, 1)) {
+    if (__builtin_expect(in_ram(off, len), 1)) {
         std::memset(&flat_ram_[static_cast<size_t>(off)], 0, len);
         return;
     }
@@ -959,8 +1120,13 @@ void Simulator::service_htif() {
     if (tohost_addr_ == 0) {
         return;
     }
+    if (htif_tohost_delay_ != 0 && --htif_tohost_delay_ == 0) {
+        htif_tohost_dirty_ = true;
+    }
     if (htif_tohost_dirty_) {
         htif_tohost_dirty_ = false;
+        htif_tohost_bytes_ = 0;
+        htif_tohost_delay_ = 0;
         uint64_t tohost = load64(tohost_addr_);
         if (tohost != 0) {
             store64(tohost_addr_, 0);
@@ -1009,13 +1175,13 @@ void Simulator::handle_htif_command(uint64_t value) {
 void Simulator::handle_htif_console(uint8_t cmd, uint64_t payload) {
     if (cmd == 1) {
         char ch = static_cast<char>(payload & 0xFFu);
-        (void)!write(STDOUT_FILENO, &ch, 1);
+        write_console(ch);
         complete_htif_request(kHtifDevConsole, cmd, payload & 0xFFu);
         return;
     }
     if (cmd == 0) {
         char ch = 0;
-        ssize_t rc = read(STDIN_FILENO, &ch, 1);
+        ssize_t rc = stdin_ready() ? read(STDIN_FILENO, &ch, 1) : 0;
         uint64_t response = rc == 1 ? static_cast<uint8_t>(ch) : 0;
         complete_htif_request(kHtifDevConsole, cmd, response);
         return;
@@ -1029,6 +1195,22 @@ void Simulator::handle_htif_syscall(uint64_t payload) {
         magic[i] = load64(payload + i * sizeof(uint64_t));
     }
 
+    // A bad pointer or length is the program's error, not the end of the run.
+    try {
+        magic[0] = run_syscall(magic);
+    } catch (const Trap &) {
+        magic[0] = static_cast<uint64_t>(-EFAULT);
+    } catch (const std::length_error &) {
+        magic[0] = static_cast<uint64_t>(-EFAULT);
+    }
+    for (size_t i = 0; i < magic.size(); ++i) {
+        store64(payload + i * sizeof(uint64_t), magic[i]);
+    }
+    complete_htif_request(kHtifDevSyscall, 0, 1);
+}
+
+// Returns the result for the program.  Throws Trap if it gave a bad pointer.
+uint64_t Simulator::run_syscall(const std::array<uint64_t, 8> &magic) {
     auto sysret = [](long rc) -> uint64_t {
         return rc == -1 ? static_cast<uint64_t>(-errno) : static_cast<uint64_t>(rc);
     };
@@ -1053,6 +1235,11 @@ void Simulator::handle_htif_syscall(uint64_t payload) {
         }
         break;
     case kSysRead: {
+        if (static_cast<int>(magic[1]) == STDIN_FILENO && !stdin_ready()) {
+            // Waiting for input would stop all harts and the clock.
+            result = static_cast<uint64_t>(-EAGAIN);
+            break;
+        }
         std::vector<char> buf(static_cast<size_t>(magic[3]));
         ssize_t rc = read(static_cast<int>(magic[1]), buf.data(), buf.size());
         if (rc > 0) {
@@ -1179,11 +1366,7 @@ void Simulator::handle_htif_syscall(uint64_t payload) {
         break;
     }
 
-    magic[0] = result;
-    for (size_t i = 0; i < magic.size(); ++i) {
-        store64(payload + i * sizeof(uint64_t), magic[i]);
-    }
-    complete_htif_request(kHtifDevSyscall, 0, 1);
+    return result;
 }
 
 void Simulator::complete_htif_request(uint8_t dev, uint8_t cmd, uint64_t payload) {
@@ -1314,7 +1497,7 @@ bool Simulator::hart_steppable(int hart_id) const {
     if (hart.halted) {
         return false;
     }
-    if (!hart.waiting_for_interrupt) {
+    if (!hart.waiting_for_interrupt || hart.single_step) {
         return true;
     }
     return should_wake_from_wfi(hart);
@@ -1393,9 +1576,7 @@ bool Simulator::fast_forward_wfi() {
         if (state.halted || !state.waiting_for_interrupt) {
             continue;
         }
-        if ((state.mstatus & kMstatusMie) == 0) {
-            continue;
-        }
+        // mstatus.MIE does not matter: WFI also ends without taking the interrupt.
         if ((state.mie & kMieMtip) == 0) {
             continue;
         }
@@ -1418,7 +1599,8 @@ bool Simulator::fast_forward_wfi() {
 
 void Simulator::step_internal(int hart_id) {
     HartState &hart = harts_[hart_id];
-    if (handle_interrupt(hart_id)) {
+    // A single step stays in the code that is debugged; the interrupt waits.
+    if (!hart.single_step && handle_interrupt(hart_id)) {
         return;
     }
 
@@ -1510,7 +1692,7 @@ void Simulator::execute_trap(int hart_id, const Trap &trap, uint64_t trap_pc, bo
     hart.mepc = trap_pc;
     hart.mcause = trap.cause();
     hart.mtval = trap.tval();
-    hart.pc = hart.mtvec;
+    hart.pc = hart.mtvec & ~UINT64_C(3);  // exceptions go to the base in both modes
     if (trap.cause() == kBreakpoint && options_.gdb_port != 0) {
         hart.halted = true;
         stop_hart_ = hart_id;
@@ -1531,7 +1713,10 @@ bool Simulator::handle_interrupt(int hart_id) {
         hart.mepc = hart.pc;
         hart.mcause = cause;
         hart.mtval = 0;
-        hart.pc = hart.mtvec;
+        hart.pc = hart.mtvec & ~UINT64_C(3);
+        if ((hart.mtvec & 1) != 0) {  // vectored mode
+            hart.pc += 4 * (cause & 0x3F);
+        }
     };
     if ((hart.mie & kMieMsip) && (hart.mip & kMipMsip)) {
         do_int_trap(kMachineSoftwareInterrupt);
@@ -1569,6 +1754,9 @@ uint32_t Simulator::decompress(uint16_t insn) const {
         case 0: {
             uint32_t rd = 8 + ((insn >> 2) & 0x7);
             uint32_t imm = ((insn >> 7) & 0x30) | ((insn >> 1) & 0x3C0) | ((insn >> 4) & 0x4) | ((insn >> 2) & 0x8);
+            if (imm == 0) {
+                break;  // reserved, and all zeros is illegal by definition
+            }
             return (imm << 20) | (2 << 15) | (0 << 12) | (rd << 7) | 0x13;
         }
         case 2: {
@@ -1753,11 +1941,21 @@ void Simulator::execute32(int hart_id, uint32_t insn, bool compressed) {
             }
         }
     };
+    // In all loads, stores and atomics the low bits of funct3 are the size.
     auto log_mem_r = [&](uint64_t maddr, uint64_t mval) {
         if (options_.trace) commit_log_.push_back({CommitEntry::Kind::MemR, 0, maddr, mval, 0});
+        if (__builtin_expect(gdb_ctx_ != nullptr, 0)) {
+            (void)gdb_stub_check_watchpoint_read(gdb_ctx_, maddr, 1u << (funct3 & 3));
+        }
     };
     auto log_mem_w = [&](uint64_t maddr, uint64_t mval) {
         if (options_.trace) commit_log_.push_back({CommitEntry::Kind::MemW, 0, maddr, mval, 0});
+        if (__builtin_expect(gdb_ctx_ != nullptr, 0)) {
+            (void)gdb_stub_check_watchpoint_write(gdb_ctx_, maddr, 1u << (funct3 & 3));
+        }
+        if (__builtin_expect(reservations_active_, 0)) {
+            break_reservations(hart_id, maddr, 1u << (funct3 & 3));
+        }
     };
     auto log_csr = [&](uint32_t csr_num, uint64_t oval, uint64_t nval) {
         if (options_.trace) commit_log_.push_back({CommitEntry::Kind::Csr, csr_num, 0, nval, oval});
@@ -1875,6 +2073,7 @@ void Simulator::execute32(int hart_id, uint32_t insn, bool compressed) {
             // correctly even if LR itself faults — matching Spike's behaviour.
             hart.reservation = addr;
             hart.reservation_valid = true;
+            reservations_active_ = true;
             uint64_t loaded = dword ? load64(addr) : sign_extend(load32(addr), 32);
             write_rd(loaded);
             log_mem_r(addr, loaded);
@@ -1968,10 +2167,11 @@ void Simulator::execute32(int hart_id, uint32_t insn, bool compressed) {
         case (0x20 << 3) | 5: write_rd(sign_extend(static_cast<uint32_t>(static_cast<int32_t>(lhs) >> (rhs & 0x1F)), 32)); break;
         case (0x01 << 3) | 0: write_rd(sign_extend(lhs * rhs, 32)); break;
         case (0x01 << 3) | 4:
-            write_rd(sign_extend(rhs == 0 ? 0xFFFFFFFFu : static_cast<uint32_t>(static_cast<int32_t>(lhs) / static_cast<int32_t>(rhs)), 32));
+            // In 64 bits, because INT32_MIN / -1 does not fit into 32.
+            write_rd(sign_extend(rhs == 0 ? 0xFFFFFFFFu : static_cast<uint32_t>(static_cast<int64_t>(static_cast<int32_t>(lhs)) / static_cast<int32_t>(rhs)), 32));
             break;
         case (0x01 << 3) | 5: write_rd(sign_extend(rhs == 0 ? 0xFFFFFFFFu : lhs / rhs, 32)); break;
-        case (0x01 << 3) | 6: write_rd(sign_extend(rhs == 0 ? lhs : static_cast<uint32_t>(static_cast<int32_t>(lhs) % static_cast<int32_t>(rhs)), 32)); break;
+        case (0x01 << 3) | 6: write_rd(sign_extend(rhs == 0 ? lhs : static_cast<uint32_t>(static_cast<int64_t>(static_cast<int32_t>(lhs)) % static_cast<int32_t>(rhs)), 32)); break;
         case (0x01 << 3) | 7: write_rd(sign_extend(rhs == 0 ? lhs : lhs % rhs, 32)); break;
         default: throw Trap(kIllegalInstruction, insn, "illegal op-32");
         }

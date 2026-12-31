@@ -622,9 +622,9 @@ Baseline 與 Candidate 代表等效條件，目標指標已重新量測，而且
 
 **保存與再利用。**
 
-- **Export… / Import…** 可單獨將筆記存成 / 載入 JSON（`btf-viewer-investigation/1` schema：`title`、`trace_identity`、`analysis_range`、`bookmarks[]`、`links[]`、`conclusion`、`unresolved_questions[]`）。
+- **Export… / Import…** 可單獨將筆記存成 / 載入 JSON（`btf-viewer-investigation/2` schema：`title`、`trace_identity`、`analysis_range`、`bookmarks[]`、`links[]`、`conclusion`、`unresolved_questions[]`）。使用舊版 `/1` schema 的檔案仍可匯入；不是調查檔的檔案會被拒絕，並顯示訊息。
 - 它會內嵌在可攜式工作區中（`investigation/bookmarks.json`），並以匯出 HTML 報告的 **Investigation** 區段呈現——單一自包含離線檔案。
-- **Evidence pack…** 會從筆記，加上目前的問題、範圍、trace health 狀態、findings 與必要統計，建立一份精簡、與供應商無關的 AI 證據包（`.json`），並附上 token 估計，讓模型只拿到回答所需的證據，並帶有可引用的穩定識別碼。無介面的對應指令為 `btfviewer report trace.btf --ai-package pkg.json --question "…"`。
+- **Evidence pack…** 會從筆記，加上目前的問題、範圍、trace health 狀態、findings 與必要統計，建立一份精簡、與供應商無關的 AI 證據包（`.json`），並附上 token 估計，讓模型只拿到回答所需的證據，並帶有可引用的穩定識別碼。無介面的對應指令為 `btfviewer report trace.btf --ai-package pkg.json --question "…"`。啟用 **Anonymize task names for cloud** 時（命令列：`--redact-names`），檔案中所有工作名稱都會換成 `task_N`，包括你的問題與註記，書籤則編號為 B1、B2、…。
 
 Headless：`btfviewer report trace.btf --investigation notes.json -o report.html` 會從已存的筆記 JSON 加入該區段；報告的 JSON 輸出會以解析後的 `chains` 與 `broken_references` 回填。
 
@@ -683,7 +683,7 @@ Headless：
 }
 ```
 
-門檻可用 `min` / `max`（原生單位）、`minimum_us` / `maximum_us`（亦支援 `_ms` / `_ns`）用於時間指標，或 `expect` / `expect_one_of` 用於狀態指標。`btfviewer verify --list-metrics` 會列出所有支援的指標名稱。`--lo` / `--hi` 可將檢查限定在游標範圍；`--json` 會輸出完整結果供建置紀錄使用。本版涵蓋全追蹤與結構健康指標；限定到 `entity` 的逐工作時序指標會回報為資料錯誤（結束碼 2）。
+門檻可用 `min` / `max`（原生單位）、`minimum_us` / `maximum_us`（亦支援 `_ms` / `_ns`）用於時間指標，或 `expect` / `expect_one_of` 用於狀態指標與精確數值。`tick_health` 的值為 `good`、`warning`、`critical` 與 `unknown`。`btfviewer verify --list-metrics` 會列出所有支援的指標名稱。`--lo` / `--hi` 可將檢查限定在游標範圍；`--json` 會輸出完整結果供建置紀錄使用。本版涵蓋全追蹤與結構健康指標；任何帶有 `entity` 的規則都會回報為資料錯誤（結束碼 2）。
 
 若要以基準線做回歸比較而非固定門檻，請使用 `btfviewer analyze candidate.btf --baseline baseline.btf --fail-on-regression`（以 `--save-baseline base.json` 記錄基準線）。
 

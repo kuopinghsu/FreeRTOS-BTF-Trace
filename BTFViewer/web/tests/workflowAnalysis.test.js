@@ -8,6 +8,19 @@ import {
 } from '../src/utils/workflowAnalysis.js'
 
 describe('buildWorkflowAnalysisFindings', () => {
+  it('reports the migrations of a task once, also with a space in its name', () => {
+    for (const name of ['MotorCtrl[5]', 'Motor Ctrl[5]']) {
+      const findings = buildWorkflowAnalysisFindings({
+        migRows: [{
+          name, migrations: 200, pingPong: 50, ratePerS: 5000, migrRate: '5000/s',
+          avgDwell: '50us', avgDwellTu: 50, primaryPct: 50, coreCount: 2,
+        }],
+      })
+      const about = findings.filter(f => /migration/i.test(f.title))
+      assert.deepEqual(about.map(f => f.id), ['thrashing'], name)
+    }
+  })
+
   it('flags load imbalance and thrashing', () => {
     const findings = buildWorkflowAnalysisFindings({
       coreRows: [

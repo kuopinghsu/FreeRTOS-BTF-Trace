@@ -51,7 +51,14 @@ export function idleAnalysisRows(trace, lo = null, hi = null) {
   if (cores.length && cores.every(c => (idleByCore.get(c) || []).length)) {
     const evts = []
     for (const c of cores) {
+      // One idle task directly after another keeps the core idle.
+      const joined = []
       for (const [a, b] of idleByCore.get(c)) {
+        const last = joined[joined.length - 1]
+        if (last && a <= last[1]) last[1] = Math.max(last[1], b)
+        else joined.push([a, b])
+      }
+      for (const [a, b] of joined) {
         evts.push([a, 1])
         evts.push([b, -1])
       }
@@ -88,17 +95,18 @@ export function idleFragmentPlotPoints(trace, core, lo = null, hi = null) {
 }
 
 /** Running fill level of every queue / semaphore — parity with
- * `_sync_level_rows` (A8).
+ * `_sync_level_rows` (A8). A scope starts with the level its earlier events left.
  * @returns {Array<{key,kind,ptr,label,maxLevel,timeAtMaxNs,endLevel,starved,
  *   peakStartNs,firstStarveNs}>}
  */
 export function syncLevelRows(trace, lo = null, hi = null) {
   const byTgt = trace?.stiEventsByTarget
+  const scoped = lo != null && hi != null
   const seq = new Map()
   const meta = new Map()
   for (const tgt of ['queue', 'sem']) {
     for (const ev of (byTgt?.get?.(tgt) || [])) {
-      if (lo != null && hi != null && !(ev.time >= lo && ev.time <= hi)) continue
+      if (scoped && ev.time > hi) continue
       const parsed = parseSyncObjectNote(ev.note)
       if (!parsed || parsed.action === 'delete') continue
       const key = syncObjectKey(tgt, parsed.ptr)
@@ -111,10 +119,18 @@ export function syncLevelRows(trace, lo = null, hi = null) {
   }
   const effHi = hi != null ? hi : (trace?.timeMax ?? 0)
   const rows = []
-  for (const [key, evts] of seq) {
-    evts.sort((a, b) => a[0] - b[0])
-    let lvl = 0
-    let maxLevel = 0
+  for (const [key, all] of seq) {
+    all.sort((a, b) => a[0] - b[0])
+    let startLevel = 0
+    let nBefore = 0
+    while (scoped && nBefore < all.length && all[nBefore][0] < lo) {
+      const d = all[nBefore++][1]
+      startLevel = d === 0 ? 0 : Math.max(0, startLevel + d)
+    }
+    const evts = nBefore ? all.slice(nBefore) : all
+    if (!evts.length) continue
+    let lvl = startLevel
+    let maxLevel = startLevel
     let starved = 0
     let firstStarveNs = null
     for (const [t, d] of evts) {
@@ -127,10 +143,10 @@ export function syncLevelRows(trace, lo = null, hi = null) {
         maxLevel = Math.max(maxLevel, lvl)
       }
     }
-    lvl = 0
+    lvl = startLevel
     let timeAtMaxNs = 0
-    let lastT = evts[0][0]
-    let peakStartNs = null
+    let lastT = scoped ? lo : evts[0][0]
+    let peakStartNs = maxLevel > 0 && startLevel === maxLevel ? lastT : null
     for (const [t, d] of evts) {
       if (t > lastT && lvl === maxLevel && maxLevel > 0) timeAtMaxNs += t - lastT
       lastT = t

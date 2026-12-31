@@ -1,7 +1,7 @@
 <template>
   <div
+    v-backdrop-close="() => emit('close')"
     class="dialog-overlay"
-    @click.self="emit('close')"
   >
     <div
       class="jump-dialog"
@@ -81,9 +81,10 @@
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
+import { vBackdropClose } from '../utils/backdropClose.js'
 import { formatTimeFixed } from '../utils/timeFormat.js'
 import {
-  parseTimeInput, JUMP_TIME_LABEL, JUMP_TIME_PLACEHOLDER, JUMP_TIME_ERROR,
+  parseJumpTime, JUMP_TIME_LABEL, JUMP_TIME_PLACEHOLDER, JUMP_TIME_ERROR,
 } from '../utils/jumpTime.js'
 
 const props = defineProps({
@@ -101,13 +102,13 @@ const rangeLo = computed(() => formatTimeFixed(props.trace.timeMin, props.trace.
 const rangeHi = computed(() => formatTimeFixed(props.trace.timeMax, props.trace.timeScale))
 
 function onJump() {
-  // Desktop parity: a bare number is ns, no range check (the view clamps).
-  const ns = parseTimeInput(text.value)
-  if (ns == null) {
+  // Desktop parity: a bare number is in trace units, no range check (the view clamps).
+  const at = parseJumpTime(text.value, props.trace.timeScale)
+  if (at == null) {
     error.value = JUMP_TIME_ERROR
     return
   }
-  emit('jump', ns)
+  emit('jump', at)
 }
 
 onMounted(() => inputRef.value?.focus())

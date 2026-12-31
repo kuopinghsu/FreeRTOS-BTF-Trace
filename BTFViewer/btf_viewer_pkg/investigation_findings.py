@@ -407,7 +407,7 @@ def normalize_investigation_finding(
 # ---------------------------------------------------------------------------
 # Ranking
 # ---------------------------------------------------------------------------
-def _magnitude(finding: Dict[str, Any]) -> float:
+def _severity_magnitude(finding: Dict[str, Any]) -> float:
     base = _MAGNITUDE_BY_SEVERITY.get(str(finding.get("severity") or "info"), 0.25)
     for mv in finding.get("measured_values") or []:
         name = str(mv.get("name") or "").lower()
@@ -442,7 +442,7 @@ def _duration_norm(finding: Dict[str, Any], total_span_ns: Optional[int]) -> flo
 
 def _rank_score(finding: Dict[str, Any], total_span_ns: Optional[int]) -> float:
     sev = _SEVERITY_WEIGHT.get(str(finding.get("severity") or "info"), 0.33)
-    mag = _magnitude(finding)
+    mag = _severity_magnitude(finding)
     dur = _duration_norm(finding, total_span_ns)
     evq = _EVIDENCE_QUALITY.get(str(finding.get("evidence_strength") or "estimated"), 0.3)
     score = (_W_SEVERITY * sev + _W_MAGNITUDE * mag
@@ -470,7 +470,7 @@ def rank_investigation_findings(
 # ---------------------------------------------------------------------------
 # Deduplication
 # ---------------------------------------------------------------------------
-_SEV_RANK = {"error": 3, "warning": 2, "info": 1, "ask": 0}
+_SEV_WEIGHT = {"error": 3, "warning": 2, "info": 1, "ask": 0}
 
 
 def _ranges_overlap(a: Optional[Dict[str, int]], b: Optional[Dict[str, int]]) -> bool:
@@ -511,7 +511,7 @@ def _merge_pair(keep: Dict[str, Any], drop: Dict[str, Any]) -> Dict[str, Any]:
 def _prefer(a: Dict[str, Any], b: Dict[str, Any]) -> tuple:
     """Sort key: the finding that should survive a merge sorts first."""
     return (
-        -_SEV_RANK.get(str(a.get("severity") or "info"), 1),
+        -_SEV_WEIGHT.get(str(a.get("severity") or "info"), 1),
         -float(a.get("rank_score") or 0.0),
         -len(a.get("evidence_refs") or []),
         str(a.get("id") or ""),

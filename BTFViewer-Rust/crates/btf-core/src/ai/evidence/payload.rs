@@ -4,7 +4,7 @@
 //! `compute_evidence_score`.
 use super::case::{
     build_investigation_case, compute_evidence_coverage, compute_next_steps, format_confidence_evolution,
-    format_experiment_verdict, normalize_next_steps,
+    format_experiment_verdict, normalize_next_steps, record_tool_usage, seed_tool_usage, tool_names,
 };
 use super::pyv::*;
 use crate::ai::investigation::case as icase;
@@ -41,6 +41,13 @@ const PLANNER_TOOLS: [&str; 22] = [
 const NEGATIVE_VERDICTS: [&str; 9] =
     ["inconclusive", "rejected", "refuted", "contradicted", "unverified", "fail", "failed", "not_verified", "unproven"];
 
+/// `_failed_verdict(verification)`.
+pub(crate) fn failed_verdict(verification: Option<&Value>) -> bool {
+    verification
+        .filter(|v| v.is_object())
+        .is_some_and(|v| NEGATIVE_VERDICTS.contains(&lower(strip(&s(v, "verdict"))).as_str()))
+}
+
 /// `evidence_score_bar(score)`.
 fn evidence_score_bar(score: i64) -> String {
     let pct = score.clamp(0, 100);
@@ -58,7 +65,6 @@ pub(crate) fn compute_evidence_score(
 ) -> (i64, Vec<Value>, String) {
     let ev = dicts(evidence.filter(|v| truthy(v)));
     let alts = dicts(alternatives.filter(|v| truthy(v)));
-    let chks = dicts(checks.filter(|v| truthy(v)));
     let chain_text = strip(evidence_chain);
     let mut breakdown: Vec<Value> = Vec::new();
     let mut score: i64 = 0;
@@ -70,7 +76,7 @@ pub(crate) fn compute_evidence_score(
         score += 25;
         breakdown.push(json!({"label": "Timeline correlation", "delta": 25}));
     }
-    if !chks.is_empty() {
+    if icase::has_supporting_checks(&py_list(checks)) {
         score += 15;
         breakdown.push(json!({"label": "Metric correlation", "delta": 15}));
     }
@@ -363,10 +369,69 @@ pub(crate) fn extract_evidence_panel_payload(tool_name: &str, result: &Value) ->
             set(&mut payload, "evidence_chain", json!(format!("{} priority-inversion episode(s){suffix}", inversions.len())));
         }
         set(&mut payload, "confidence", json!(s_or(&data, &["confidence"], "Medium")));
+    } else if name == "verify_claim" || name == "challenge_conclusion" {
+        // Structured verification is authoritative: a negative verdict goes into
+        // payload["validation"], so it cannot be displayed as Confirmed.
+        let text = |keys: &[&str]| s_or(&data, keys, "");
+        let mut verdict = lower(strip(&text(&["verdict", "status"])));
+        if verdict.is_empty() && name == "verify_claim" {
+            verdict = lower(strip(&s(result, "message")));
+            if verdict.is_empty() {
+                verdict = "inconclusive".into();
+            }
+        }
+        let checks: Vec<Value> = py_list(data.get("checks")).into_iter().filter(Value::is_object).collect();
+        let mut misses = checks.iter().filter(|c| c.get("ok") == Some(&Value::Bool(false)));
+        let mut reason = text(&["reason", "detail", "summary"]);
+        if reason.is_empty() {
+            // A contradiction, the last check, is what rejects a claim.
+            let miss = if verdict == "rejected" { misses.last() } else { misses.next() };
+            reason = miss.map(|c| s(c, "detail")).unwrap_or_default();
+        }
+        let reason = strip(&reason).to_string();
+        let claim = strip(&text(&["claim"])).to_string();
+        let conclusion = if !claim.is_empty() && !verdict.is_empty() {
+            let first = verdict.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+            let rest: String = verdict.chars().skip(1).collect();
+            format!("{first}{rest}: {claim}")
+        } else {
+            match first_of(&[(result, "message"), (&data, "message")]) {
+                Some(m) => pystr(m),
+                None if reason.is_empty() => name.to_string(),
+                None => reason.clone(),
+            }
+        };
+        set(&mut payload, "conclusion", json!(conclusion));
+        set(&mut payload, "confidence", json!(s_or(&data, &["confidence"], "Medium")));
+        if !checks.is_empty() {
+            let rows = checks.iter().map(|c| {
+                let label = if c.get("check") == Some(&json!("contradiction")) {
+                    "agrees with findings".to_string()
+                } else {
+                    s_or(c, &["label", "check"], "check").replace('_', " ")
+                };
+                let status = s_or(c, &["status"], if t(c, "ok") { "Observed" } else { "Not observed" });
+                json!({"label": label, "status": status, "detail": s(c, "detail")})
+            });
+            set(&mut payload, "checks", Value::Array(rows.collect()));
+        }
+        if !verdict.is_empty() {
+            let verification = json!({"tool": name, "verdict": verdict, "reason": reason});
+            let validation = if failed_verdict(Some(&verification)) {
+                let detail = if reason.is_empty() { format!("{name} was {verdict}") } else { reason };
+                json!({"ok": false, "unverified": 1, "issues": [{"kind": "verification", "detail": detail}]})
+            } else {
+                // Replaces what an earlier check of another claim said.
+                json!({"ok": true, "unverified": 0, "issues": []})
+            };
+            set(&mut payload, "verification", verification);
+            set(&mut payload, "validation", validation);
+        }
     } else if name == "compare_performance" || dget("checks") {
-        let conclusion = match get_obj(&data, "primary") {
-            Some(p) => s_or(p, &["label"], "Performance comparison"),
-            None => "Performance comparison".to_string(),
+        // Without a regression this is the first check that passed.
+        let conclusion = match get_obj(&data, "primary_regression") {
+            Some(p) if s(p, "status") == "fail" => s_or(p, &["label"], "Performance comparison"),
+            _ => "Performance comparison".to_string(),
         };
         set(&mut payload, "conclusion", json!(conclusion));
         set(&mut payload, "confidence", json!(s_or(&data, &["confidence"], "Medium")));
@@ -428,38 +493,6 @@ pub(crate) fn extract_evidence_panel_payload(tool_name: &str, result: &Value) ->
             _ => "Medium",
         };
         set(&mut payload, "confidence", json!(conf));
-    } else if name == "verify_claim" || name == "challenge_conclusion" {
-        let verdict = lower(strip(&first_of(&[(&data, "verdict"), (&data, "status"), (result, "message")]).map(pystr).unwrap_or_default()));
-        let reason = strip(&first_of(&[(&data, "reason"), (&data, "detail"), (&data, "summary")]).map(pystr).unwrap_or_default()).to_string();
-        let conclusion = match first_of(&[(result, "message"), (&data, "message")]) {
-            Some(m) => pystr(m),
-            None => {
-                if reason.is_empty() {
-                    name.to_string()
-                } else {
-                    reason.clone()
-                }
-            }
-        };
-        set(&mut payload, "conclusion", json!(conclusion));
-        set(&mut payload, "confidence", json!(s_or(&data, &["confidence"], "Medium")));
-        set(
-            &mut payload,
-            "verification",
-            json!({"tool": name, "verdict": if verdict.is_empty() { "inconclusive".to_string() } else { verdict.clone() }, "reason": reason}),
-        );
-        if NEGATIVE_VERDICTS.contains(&verdict.as_str()) {
-            let detail = if reason.is_empty() {
-                format!("{name} was {}", if verdict.is_empty() { "inconclusive" } else { &verdict })
-            } else {
-                reason.clone()
-            };
-            set(
-                &mut payload,
-                "validation",
-                json!({"ok": false, "unverified": 1, "issues": [{"kind": "verification", "detail": detail}]}),
-            );
-        }
     } else if PLANNER_TOOLS.contains(&name) || dget("steps") || dget("verdict") || dget("pattern") {
         let conclusion = match first_of(&[(result, "message"), (&data, "message")]) {
             Some(m) => pystr(m),
@@ -521,6 +554,11 @@ pub(crate) fn extract_evidence_panel_payload(tool_name: &str, result: &Value) ->
         }
     };
     let or_list = |v: &Value, k: &str| if t(v, k) { raw(v, k) } else { json!([]) };
+    // Only what ran: the tools that the result suggests are still to do.
+    let mut ran = py_list(data.get("tools_executed").filter(|v| truthy(v)));
+    ran.retain(|t| t.as_str() != Some(name));
+    let usage = record_tool_usage(Some(&seed_tool_usage(&tool_names(&ran))), name, result);
+    ran.push(json!(name));
     let ctx = obj(vec![
         ("finding", finding.filter(|f| truthy(f)).unwrap_or_else(new_obj)),
         ("hypotheses", or_list(&payload, "hypotheses")),
@@ -534,9 +572,9 @@ pub(crate) fn extract_evidence_panel_payload(tool_name: &str, result: &Value) ->
         ("evidence_score_breakdown", json!(breakdown)),
         ("evidence_chain", if t(&payload, "evidence_chain") { raw(&payload, "evidence_chain") } else { json!("") }),
         ("message", if t(&payload, "conclusion") { raw(&payload, "conclusion") } else { json!("") }),
+        ("tool_usage", usage),
     ]);
-    let tools_run = first_of(&[(&data, "suggested_tools"), (&data, "tools_executed")]).cloned();
-    let case = build_investigation_case(&ctx, score, &breakdown, tools_run.as_ref());
+    let case = build_investigation_case(&ctx, score, &breakdown, Some(&Value::Array(ran)));
     let coverage = first_of(&[(&case, "evidence_coverage"), (&case, "coverage")]).cloned().unwrap_or_else(|| raw(&case, "coverage"));
     let falsify = first_of(&[(&case, "falsification"), (&case, "falsify")]).cloned().unwrap_or_else(|| raw(&case, "falsify"));
     let graph = first_of(&[(&case, "evidence_graph")]).cloned().unwrap_or_else(new_obj);
@@ -544,7 +582,12 @@ pub(crate) fn extract_evidence_panel_payload(tool_name: &str, result: &Value) ->
         Some(m) => m.clone(),
         None => json!(icase::evidence_graph_mermaid(&py_list(graph.get("nodes")), &py_list(graph.get("edges")))),
     };
-    let hyps_managed = raw(&case, "hypotheses");
+    let hyps_managed = if name == "manage_hypotheses" && t(&payload, "hypotheses") {
+        // Already complete; the case would rate them by this call's evidence only.
+        raw(&payload, "hypotheses")
+    } else {
+        raw(&case, "hypotheses")
+    };
     let reasons = if t(&case, "tool_reasons") { raw(&case, "tool_reasons") } else { json!([]) };
     let evo = format_confidence_evolution(case.get("confidence_history"));
     set(&mut payload, "investigation_case", case);
@@ -657,6 +700,10 @@ pub(crate) fn merge_evidence_panel_payload(prev: &Value, new: &Value) -> Value {
         if t(prev, "trace_time_unit") {
             set(&mut out, "trace_time_unit", raw(prev, "trace_time_unit"));
         }
+        // The verdict on this evidence stays with it.
+        if t(prev, "verification") && !t(&out, "verification") {
+            set(&mut out, "verification", raw(prev, "verification"));
+        }
     }
     if strip(&s(&out, "evidence_chain")).is_empty() && !strip(&s(prev, "evidence_chain")).is_empty() {
         set(&mut out, "evidence_chain", raw(prev, "evidence_chain"));
@@ -680,6 +727,7 @@ pub(crate) fn merge_evidence_panel_payload(prev: &Value, new: &Value) -> Value {
         "investigation_case",
         "graph_mermaid",
         "tool_usage",
+        "prose_nextsteps",
     ] {
         if !t(&out, key) && t(prev, key) {
             set(&mut out, key, raw(prev, key));

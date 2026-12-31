@@ -5,6 +5,8 @@ import org.eclipse.core.runtime.Status;
 import org.eclipse.ui.plugin.AbstractUIPlugin;
 import org.osgi.framework.BundleContext;
 
+import com.btfviewer.eclipse.resources.ViewerResourceServer;
+
 public final class BTFViewerPlugin extends AbstractUIPlugin {
     public static final String PLUGIN_ID = "com.btfviewer.eclipse";
     private static BTFViewerPlugin instance;
@@ -17,6 +19,7 @@ public final class BTFViewerPlugin extends AbstractUIPlugin {
 
     @Override
     public void stop(BundleContext context) throws Exception {
+        ViewerResourceServer.shutdown();
         instance = null;
         super.stop(context);
     }

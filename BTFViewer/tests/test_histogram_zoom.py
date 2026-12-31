@@ -117,6 +117,31 @@ class HistogramZoomModelTest(unittest.TestCase):
         model = S._hist_build_model(values, "ns", "linear", view=(1e9 + 300, 1e9 + 420))
         self.assertEqual([t[1] for t in model["x_ticks"]], [f"1.000000{i} s" for i in range(30, 43, 2)])
 
+    def test_times_less_than_a_unit_apart_fill_the_axis(self) -> None:
+        values = [0.3 + i / 400 for i in range(201)]   # interrupt latencies
+        for scale, last in (("us", "800.0 ns"), ("ms", "800.0 µs")):
+            for mode in ("auto", "linear", "percentile"):
+                model = S._hist_build_model(values, scale, mode)
+                self.assertTrue(all(b[5] for b in model["bars"]), (scale, mode, model["bars"]))
+                if mode != "percentile":
+                    self.assertEqual(model["x_ticks"][-1][1], last)
+        # Equal ones still get a unit, also when they differ by rounding only.
+        for same in ([0.3] * 5, [0.3, 0.30000000000000004]):
+            model = S._hist_build_model(same, "us", "linear")
+            self.assertEqual([t[1] for t in model["x_ticks"]], ["300.0 ns", "800.0 ns", "1.3 µs"])
+        self.assertEqual(S._hist_positive_span(5, 5), 1.0)
+        self.assertEqual(S._hist_positive_span(5, 7), 2)
+
+    def test_names_on_the_axis_are_not_cut_to_whole_units(self) -> None:
+        def names(values, scale, mode="linear"):
+            return [t[1] for t in S._hist_build_model(values, scale, mode)["x_ticks"]]
+
+        self.assertEqual(names([27, 27, 27], "ms"), ["27.0 ms", "27.5 ms", "28.0 ms"])
+        self.assertEqual(names([0, 99], "us"), ["0.0 ns", "49.5 µs", "99.0 µs"])
+        # As many decimals as tell them apart.
+        self.assertEqual(names([10 ** 6, 10 ** 6 + 100], "ns"), ["1.00000 ms", "1.00005 ms", "1.00010 ms"])
+        self.assertIn("full range 300.0 ns–20.0 µs", S._hist_build_model([0.3, 19.96], "us")["caption"])
+
     def test_a_huge_step_out_of_a_log_axis_shows_all(self) -> None:
         values = SAMPLES["whole"]
         model = S._hist_build_model(values, "ns", "log", view=(100.0, 200.0))
@@ -368,6 +393,14 @@ class TestSamplesOverTime(unittest.TestCase):
         self.assertEqual(self.dlg._hist_scale.currentIndex(), 0)
         self.assertEqual(self.dlg._scatter_lbl.text(), "Samples over time")
 
+    def test_other_samples_drop_the_clicked_one(self) -> None:
+        self._click(self._point(3))
+        self.assertEqual(self.plot._highlight, 3)
+        self.plot.set_points(list(self.points))
+        self.assertEqual(self.plot._highlight, 3)
+        self.plot.set_points([(x, y + 1, p) for x, y, p in self.points])
+        self.assertEqual(self.plot._highlight, -1)
+
     def test_buttons_with_icons(self) -> None:
         out, inn, fit = buttons = self.dlg._scatter_zoom.buttons
         self.assertEqual([b.isEnabled() for b in buttons], [False, True, False])
@@ -395,6 +428,15 @@ class TestSamplesOverTime(unittest.TestCase):
             self.assertEqual(self.plot.can_zoom(), (False, False, False))
             self._wheel(0.5, 120)
             self.assertIsNone(self.plot._view)
+
+    def test_the_names_of_a_short_range_differ(self) -> None:
+        for times, names in (
+                ([1_613_033, 1_622_905], ["1.613 s", "1.618 s", "1.623 s"]),
+                ([1_000_000, 3_000_000], ["1.0 s", "2.0 s", "3.0 s"]),
+                ([1_613_033], ["1.6 s"] * 3)):
+            plot = S._ScatterWidget([(t, 5, None) for t in times], "us", QColor("#4CAF50"), None)
+            self.addCleanup(plot.deleteLater)
+            self.assertEqual([name for _, name in plot._x_ticks()], names)
 
 
 if __name__ == "__main__":

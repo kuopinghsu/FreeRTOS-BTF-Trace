@@ -232,6 +232,40 @@ class PerfettoExportTests(unittest.TestCase):
             self.assertGreater(len(data["traceEvents"]), 0)
             self.assertEqual(data["otherData"]["export_lo"], 100)
 
+    def test_anonymized_export_keeps_the_words_of_the_exporter(self) -> None:
+        trace = _sync_trace()
+        words = ["run", "migrate", "create", "mutex", "Tasks", "thread_name", "Worker"]
+        amap = {name: f"Task-{i}" for i, name in enumerate(words, 1)}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "out.json"
+            export_perfetto(trace, str(path))
+            plain = json.loads(path.read_text(encoding="utf-8"))
+            export_perfetto(trace, str(path), alias_map=amap)
+            text = path.read_text(encoding="utf-8")
+        self.assertNotIn("Worker", text)
+        self.assertEqual(json.loads(text), json.loads(
+            json.dumps(plain).replace("Worker", amap["Worker"])))
+        # A task called "run" is renamed where the name of the task stands.
+        trace = _mini_trace(segments=[
+            TaskSegment(task="run", start=100, end=150, core="Core_0")])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "out.json"
+            export_perfetto(trace, str(path), alias_map={"run": "Task-1"})
+            events = json.loads(path.read_text(encoding="utf-8"))["traceEvents"]
+        slices = [e for e in events if e.get("cat") == "sched" and e["ph"] == "X"]
+        self.assertEqual([(e["name"], e["args"]["task"]) for e in slices],
+                         [("Task-1", "Task-1"), ("run", "Task-1")])
+
+    def test_anonymizing_many_tasks_prepares_the_names_once(self) -> None:
+        from unittest.mock import patch
+        from btf_viewer_pkg import anonymize_export
+        amap = {f"T{i}": f"Task-{i}" for i in range(9)}
+        with patch.object(anonymize_export, "_alias_regex",
+                          wraps=anonymize_export._alias_regex) as made:
+            out = anonymize_export.anonymize_json_strings([f"T{i}" for i in range(9)], amap)
+        self.assertEqual(out, list(amap.values()))
+        self.assertEqual(made.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

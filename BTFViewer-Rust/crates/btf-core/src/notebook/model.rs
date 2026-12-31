@@ -85,6 +85,17 @@ pub fn try_normalize_evidence_card(card: &Value, refs: Option<&Value>) -> PyResu
         Value::Null
     };
     set(&mut out, "scope", scope);
+    let prov = g(card, "ai_provenance");
+    if author == EV_AUTHOR_AI && prov.is_object() {
+        let ids = g(prov, "source_evidence_ids").as_array();
+        let ids: Vec<String> = ids.into_iter().flatten().map(pystr).collect();
+        let kept = json!({
+            "model": s_or(g(prov, "model")),
+            "provider": s_or(g(prov, "provider")),
+            "source_evidence_ids": ids,
+        });
+        set(&mut out, "ai_provenance", kept);
+    }
     Ok(Some(out))
 }
 
@@ -898,6 +909,26 @@ pub(crate) fn dump_sorted(v: &Value) -> String {
 /// fallback [`load_investigation`].
 pub fn dump_investigation(inv: &Value) -> String {
     dump_sorted(&load_investigation(inv))
+}
+
+/// `parse_investigation_file(text)`: the investigation in the text of an
+/// exported file. [`load_investigation`] makes an empty notebook of whatever it
+/// can't read. Before one replaces the user's own, this gives an error instead.
+pub fn parse_investigation_file(text: &str) -> Result<Value, String> {
+    let raw = crate::ai::pyjson::loads(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("The file is damaged or not JSON ({e})."))?;
+    let known = match raw.get("schema") {
+        Some(s) => pystr(s).starts_with("btf-viewer-investigation/"),
+        // Written by hand; the bookmarks of a session have no type.
+        None => raw.get("bookmarks").and_then(Value::as_array).is_some_and(|rows| {
+            let typed = |b: &Value| b.get("type").and_then(Value::as_str).is_some_and(|t| BOOKMARK_TYPES.contains(&t));
+            !rows.is_empty() && rows.iter().all(typed)
+        }),
+    };
+    if !known {
+        return Err("The file is not an investigation.".into());
+    }
+    try_load_investigation(&raw).map_err(|_| "The investigation in the file is damaged.".into())
 }
 
 /// `load_investigation(raw)` — see [`load_investigation`].

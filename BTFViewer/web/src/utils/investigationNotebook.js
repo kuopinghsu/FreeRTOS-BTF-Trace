@@ -142,7 +142,7 @@ export function normalizeEvidenceCard(card, { refs = null } = {}) {
   if (sc && typeof sc === 'object' && sc.start != null && sc.end != null) {
     scope = { start: Math.trunc(sc.start), end: Math.trunc(sc.end) }
   }
-  return {
+  const out = {
     source: src,
     kind,
     author,
@@ -156,6 +156,16 @@ export function normalizeEvidenceCard(card, { refs = null } = {}) {
     value,
     scope,
   }
+  const prov = card.ai_provenance
+  if (author === EV_AUTHOR_AI && prov && typeof prov === 'object' && !Array.isArray(prov)) {
+    const ids = prov.source_evidence_ids
+    out.ai_provenance = {
+      model: String(prov.model || ''),
+      provider: String(prov.provider || ''),
+      source_evidence_ids: Array.isArray(ids) ? ids.map(String) : [],
+    }
+  }
+  return out
 }
 
 export function evidenceCardIsMeasured(card) {
@@ -193,14 +203,15 @@ function slug(text, used, prefix = 'bm') {
   return cand
 }
 
-export function traceIdentity(trace, filename = '') {
+/** Fingerprint of a trace; *tasks* takes the place of the task keys of the trace. */
+export function traceIdentity(trace, filename = '', tasks = null) {
   if (!trace) return { file: String(filename || ''), hash: '', time_scale: '', event_count: 0, span: null }
   const segs = trace.segments || []
   const sti = trace.stiEvents || []
   const tMin = trace.timeMin
   const tMax = trace.timeMax
   // Deterministic non-cryptographic digest (host may replace with SHA-256).
-  const names = [...(trace.tasks || [])].map(String).sort().slice(0, 200)
+  const names = [...(tasks || trace.tasks || [])].map(String).sort().slice(0, 200)
   const material = `${trace.timeScale || ''}|${tMin}|${tMax}|${segs.length}|${sti.length}|${names.join('|')}`
   let hash = 0
   for (let i = 0; i < material.length; i++) {
@@ -591,9 +602,16 @@ export function evidenceScopeRestorePlan(card, { currentScope = null, fmt = null
 }
 
 function hypothesisStatus(inv, bid) {
+  // A check that somebody still has to do says nothing about the explanation.
+  const checks = new Set((inv.bookmarks || [])
+    .filter(b => b.type === BM_VERIFICATION).map(b => String(b.id)))
   const rels = new Set()
   for (const l of inv.links || []) {
-    if (String(l.to) === bid || String(l.from) === bid) rels.add(String(l.relation))
+    const from = String(l.from)
+    const to = String(l.to)
+    if (to !== bid && from !== bid) continue
+    if (l.relation === 'verifies' && (checks.has(from) || checks.has(to))) continue
+    rels.add(String(l.relation))
   }
   if (rels.has('contradicts')) return 'contradicted'
   if (rels.has('supports') || rels.has('verifies')) return 'supported'
@@ -709,14 +727,16 @@ export function pushNotebookState(history, inv, { limit = 100 } = {}) {
   const out = { ...(history || emptyNotebookHistory()) }
   let stack = [...(out.stack || [])].map(s => s)
   const idx = Number(out.index ?? -1)
-  if (idx >= 0 && idx < stack.length - 1) stack = stack.slice(0, idx + 1)
+  const at = idx >= 0 && idx < stack.length ? idx : stack.length - 1
   const snap = JSON.parse(dumpInvestigation(inv))
   const snapStr = JSON.stringify(snap)
-  if (stack.length && JSON.stringify(stack[stack.length - 1]) === snapStr) {
+  if (stack.length && JSON.stringify(stack[at]) === snapStr) {
+    // Nothing changed: what was undone can still be redone.
     out.stack = stack
-    out.index = stack.length - 1
+    out.index = at
     return out
   }
+  stack = stack.slice(0, at + 1)
   stack.push(snap)
   const lim = Math.max(2, Number(limit))
   if (stack.length > lim) stack = stack.slice(-lim)
@@ -819,6 +839,30 @@ function entityVocabulary(trace, knownEntities) {
   return ents
 }
 
+/**
+ * Whether two traceIdentity() results mean the same trace. The desktop apps
+ * have a longer hash of their own; a notebook they wrote is compared by the
+ * plain facts next to the hash.
+ */
+function isSameTrace(saved, current) {
+  const a = String(saved.hash)
+  const b = String(current.hash)
+  if (a === b || a.length === b.length) return a === b
+  return !!current.time_scale && saved.time_scale === current.time_scale
+    && !!current.event_count && saved.event_count === current.event_count
+    && !!current.span && saved.span?.start === current.span.start && saved.span?.end === current.span.end
+}
+
+/**
+ * The identity a notebook of *trace* needs next to a copy of the trace in which
+ * the tasks are called *tasks*. Notes on another trace keep theirs.
+ */
+export function renamedTraceIdentity(saved, trace, tasks, filename) {
+  const ident = { ...(saved || {}) }
+  if (!ident.hash || !isSameTrace(ident, traceIdentity(trace))) return ident
+  return traceIdentity(trace, filename, tasks)
+}
+
 export function detectBrokenReferences(inv, {
   trace = null, knownRuleIds = null, knownEntities = null, currentIdentity = null,
 } = {}) {
@@ -837,7 +881,7 @@ export function detectBrokenReferences(inv, {
   let staleTrace = false
   const savedId = inv.trace_identity || {}
   if (currentIdentity && savedId.hash && currentIdentity.hash) {
-    staleTrace = savedId.hash !== currentIdentity.hash
+    staleTrace = !isSameTrace(savedId, currentIdentity)
   }
   for (const b of inv.bookmarks || []) {
     const bid = String(b.id || '')
@@ -935,6 +979,41 @@ function sortKeys(v) {
     return out
   }
   return v
+}
+
+/**
+ * The investigation in the text of an exported file. loadInvestigation() makes
+ * an empty notebook of whatever it can't read; before one replaces the user's
+ * own, this throws instead.
+ */
+export function parseInvestigationFile(text) {
+  let raw
+  try {
+    raw = JSON.parse(String(text).replace(/^\ufeff/, ''))
+  } catch (err) {
+    throw new Error(`The file is damaged or not JSON (${err.message}).`, { cause: err })
+  }
+  let known = false
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    if ('schema' in raw) {
+      known = String(raw.schema).startsWith(`${INVESTIGATION_SCHEMA.split('/')[0]}/`)
+    } else { // written by hand; the bookmarks of a session have no type
+      const rows = raw.bookmarks
+      known = Array.isArray(rows) && rows.length > 0
+        && rows.every(b => b && typeof b === 'object' && BOOKMARK_TYPES.includes(b.type))
+    }
+  }
+  if (!known) throw new Error('The file is not an investigation.')
+  try {
+    const inv = loadInvestigation(raw)
+    JSON.stringify(inv, (key, value) => {
+      if (typeof value === 'number' && !Number.isFinite(value)) throw new TypeError(`${key} is not a number`)
+      return value
+    })
+    return inv
+  } catch (err) {
+    throw new Error('The investigation in the file is damaged.', { cause: err })
+  }
 }
 
 export function loadInvestigation(raw) {

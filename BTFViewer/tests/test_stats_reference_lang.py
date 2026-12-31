@@ -28,6 +28,8 @@ from btf_viewer_pkg._bootstrap import install  # noqa: E402
 
 install()
 
+from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from btf_viewer_pkg import stats_reference  # noqa: E402
@@ -124,6 +126,16 @@ class StatsReferenceLangToggleTests(unittest.TestCase):
         viewer2 = self._make_viewer(win2)
         self.assertEqual(viewer2._lang, "zh-tw")
         self.assertEqual(viewer2._lang_btn.text(), "繁中")
+
+    def test_esc_gives_the_main_window_its_keys_back(self) -> None:
+        win = self._make_win()
+        viewer = self._make_viewer(win)
+        for leave in (lambda: QTest.keyClick(viewer._toc, Qt.Key.Key_Escape), viewer.close):
+            viewer.show()
+            self.assertFalse(win._app_filter_on)
+            leave()
+            self.assertFalse(viewer.isVisible())
+            self.assertTrue(win._app_filter_on)
 
     def test_toggle_is_a_noop_before_any_section_is_opened(self) -> None:
         win = self._make_win()

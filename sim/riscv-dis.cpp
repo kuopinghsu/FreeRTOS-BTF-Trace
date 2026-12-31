@@ -435,7 +435,7 @@ std::string RiscvDisassembler::decode_amo(uint32_t instr, uint32_t funct3, uint3
     uint32_t rs1 = (instr >> 15) & 0x1F;
     uint32_t rs2 = (instr >> 20) & 0x1F;
     uint32_t aq  = (instr >> 26) & 0x1;
-    uint32_t rl  = (instr >> 27) & 0x1;
+    uint32_t rl  = (instr >> 25) & 0x1;
 
     std::ostringstream oss;
     std::string mnemonic;
@@ -851,7 +851,7 @@ std::string RiscvDisassembler::decode_c_quadrant1(uint16_t instr, uint64_t pc) {
             } else {
                 int32_t nzimm = sign_extend(((instr >> 7) & 0x20) | ((instr >> 2) & 0x1F), 6);
                 if (rd_rs1 == 0 || nzimm == 0) return "illegal";
-                oss << "c.lui " << reg_name(rd_rs1) << ",0x" << std::hex << (nzimm & 0x1F);
+                oss << "c.lui " << reg_name(rd_rs1) << ",0x" << std::hex << (nzimm & 0xFFFFF);
                 return oss.str();
             }
         }

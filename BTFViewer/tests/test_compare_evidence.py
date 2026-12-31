@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
-from btf_viewer_pkg.compare_evidence import build_comparison_evidence
+from btf_viewer_pkg.compare_evidence import build_comparison_evidence, format_evidence_cell
 
 
 def test_cross_runtime_evidence_parity():
@@ -80,6 +80,14 @@ class CompareEvidenceTests(unittest.TestCase):
         test_cross_runtime_evidence_parity()
         with tempfile.TemporaryDirectory() as tmp:
             test_parsed_trace_pair_evidence_parity(Path(tmp))
+
+    def test_large_numbers_keep_all_digits(self):
+        for value, text in ((1234567, "1234567"), (-297346000, "-297346000"),
+                            (46876123.0, "46876123"), (1234567.25, "1234567.25"),
+                            (12.5, "12.5"), (0.000125, "0.000125"), (0, "0"), (None, "—")):
+            self.assertEqual(format_evidence_cell("timing_change_candidates", value, 1), text)
+        self.assertEqual(format_evidence_cell("relative_changes", 12.345, 4), "12.3")
+        self.assertEqual(format_evidence_cell("relative_changes", None, 4), "new")
 
     def test_report_parts_have_distinct_roles(self):
         test_report_overview_and_summary_have_distinct_roles()

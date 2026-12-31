@@ -121,6 +121,7 @@ AI 面板會依目前的追蹤資料與調查狀態建立分析內容。
 **問題輸入框**
 
 直接輸入目前追蹤資料的問題。AI 會取得 BTFViewer 提供的目前分析內容。
+回答完成前，請讓該追蹤資料保持在最前面：AI 的工具不會在其他追蹤資料上執行。
 
 **Start Investigation**
 
@@ -603,7 +604,7 @@ BTFViewer
 -   `search_timeline`：搜尋時間軸事件並回傳時間點。
 -   `analyze_distribution`：計算百分位數、離散程度、變異係數與離群值。
 -   `analyze_periodicity`：檢查週期與時間抖動。
--   `check_budget`：比較執行時間、回應時間或截止期限與設定門檻。
+-   `check_budget`：比較執行時間、回應時間或截止期限與設定門檻。工作的最長片段與最長等待由 BTFViewer 自行量測；回應時間與截止期限的數值則必須提供。
 -   `decompose_response_time`：整理回應時間中各類延遲的相對比例。
 
 #### 3. 找出並連結相關問題
@@ -621,7 +622,7 @@ BTFViewer
 
 #### 4. 驗證與反證
 
--   `verify_claim`：檢查一項說法，回傳 confirmed（成立）、rejected（不成立）或 inconclusive（無法判定）。
+-   `verify_claim`：檢查一項說法，回傳 confirmed（成立）、rejected（不成立）或 inconclusive（無法判定）。只有分析結果與說法矛盾時才會回傳 rejected；分析結果未提及的說法，或不是以英文撰寫的說法，會回傳 inconclusive。
 -   `detect_contradictions`：尋找與目前解釋矛盾的證據。
 -   `challenge_conclusion`：提出合理的替代解釋與缺少的證據。
 -   `assess_evidence_sufficiency`：判斷應停止調查、繼續收集證據，或修改假設。
@@ -636,7 +637,7 @@ BTFViewer
 -   `regression_explain`：說明主要的實際效能退步。
 -   `regression_localize`：找出可能與效能退步相關的工作與時間區段。
 -   `compare_tasks`：比較兩個工作的量測資料。
--   `baseline_score`：把目前結果與已儲存的基準比較。
+-   `baseline_score`：把目前結果與已儲存的基準比較。若基準樣本的數值全部相同，不同的數值會直接標示，不附 z-score。舊版儲存的時間長度會被捨棄，因此請重新儲存這類基準。
 -   `analyze_traces`：比較多份已開啟追蹤資料的排程行為。
 -   `generate_fingerprint`：整理排程、同步與時間特徵。
 
@@ -686,6 +687,11 @@ AI**，依服務提供者設定端點、模型與必要的驗證資訊。開始�
 
 BTFViewer 會依端點支援程度測試模型清單、對話、結構化輸出與工具呼叫。
 
+若伺服器不需要金鑰，請將 **Authentication** 設為 **None**；本機或區域網路中其他電腦上的伺服器都適用。
+
+使用 Open WebUI 這類伺服器時，請在 Base URL 輸入完整位址，例如
+`http://host:3000/api/chat/completions`。只以 `/api` 結尾的位址會被視為 Ollama 的原生位址，並改為 `/v1`。
+
 #### 匯入服務設定
 
 **Settings → AI → Import…**
@@ -721,6 +727,8 @@ Custom。每個匯入的預設集都各自保留自己的 Base URL、模型、AP
 AI 面板會顯示目前使用本機或雲端服務。把追蹤資料衍生資訊送到遠端服務前，先確認目前的隱私狀態。
 
 雲端隱私處理可以清理部分註解內容，並依設定替換工作名稱。敏感設定可禁止傳送到雲端。
+
+啟用 **Anonymize task names for cloud** 後，雲端服務在問題、分析結果、工具結果與先前對話中只會收到 `Task-1` 這類別名；同一工作在整段對話中使用相同別名。電腦上的工具仍使用真實名稱，AI 面板與 Notebook 也會顯示真實名稱。`IDLE` 與 `TICK` 會維持原樣。若輸入的名稱大小寫不同，則無法辨識，會照原樣送出。
 
 #### 認證資訊
 
@@ -811,6 +819,7 @@ BTFViewer 已在每次 Notebook 協同作業要求提案大小的回覆額度（
 
 `num_ctx`（輸入視窗）與回覆額度是兩回事。**Compact** 上下文模式也適用於
 Notebook 協同作業——4096 token 的提案額度會覆蓋它平時 500 token 的回覆上限。
+拒絕 `max_tokens` 的模型（例如 OpenAI 推理模型）不受此上限限制。
 
 #### 連線錯誤
 

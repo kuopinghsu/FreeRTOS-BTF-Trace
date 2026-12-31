@@ -68,7 +68,8 @@ def main():
     parser.add_argument("trace", type=Path, help="BTF, BTF.GZ or BTF.BZ2")
     args = parser.parse_args()
     opener = {".gz": gzip.open, ".bz2": bz2.open}.get(args.trace.suffix.lower(), open)
-    with opener(args.trace, "rt", encoding="utf-8-sig", newline="") as trace:
+    # A task name may hold any bytes: the recorder can cut one in the middle of a character.
+    with opener(args.trace, "rt", encoding="utf-8-sig", errors="replace", newline="") as trace:
         rows, warnings, rejected = analyze(trace)
     for warning in warnings:
         print(f"Warning: {warning}; retained samples only.")

@@ -38,13 +38,15 @@ function basename(p) {
   return i < 0 ? n : n.slice(i + 1)
 }
 
-function lookupFile(files, rel) {
+/** The file at `rel`, or else (`byName`) the only one with its name in any folder. */
+function lookupFile(files, rel, byName = true) {
   const want = normalizePackPath(rel)
   if (files.has(want)) return files.get(want)
   const lower = want.toLowerCase()
   for (const [k, v] of files) {
     if (k.toLowerCase() === lower) return v
   }
+  if (!byName) return null
   const base = basename(want).toLowerCase()
   if (!base) return null
   let hit = null
@@ -109,8 +111,8 @@ export async function packFromFileMap(files) {
     parsed,
     traceFile,
     aiCase,
-    resolve(rel) {
-      return lookupFile(files, rel)
+    resolve(rel, byName = true) {
+      return lookupFile(files, rel, byName)
     },
   }
 }
@@ -361,7 +363,7 @@ async function tryParentDirectoryPack(handle) {
  *   { kind: 'demo', pack: object } |
  *   { kind: 'demo-folder', xmlName: string, startIn: object|null } |
  *   { kind: 'workspace', file: File } |
- *   { kind: 'btf', file: File } |
+ *   { kind: 'btf', file: File, files: File[] } |
  *   null
  * >}
  */
@@ -388,8 +390,8 @@ export async function classifyPickedOpen(files, xmlHandle = null) {
       files: map,
     }
   }
-  const btf = [...(map?.values?.() || [])].find(f => isBtfOpenName(f.name))
-  return btf ? { kind: 'btf', file: btf } : null
+  const btfs = [...(map?.values?.() || [])].filter(f => isBtfOpenName(f.name))
+  return btfs.length ? { kind: 'btf', file: btfs[0], files: btfs } : null
 }
 
 /**

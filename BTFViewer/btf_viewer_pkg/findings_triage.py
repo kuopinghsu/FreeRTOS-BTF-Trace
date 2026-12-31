@@ -36,6 +36,13 @@ def finding_category(finding: Dict[str, Any]) -> str:
     # so it is not mistaken for a task deadline or period finding.
     if finding.get("id") == "irq_latency":
         return "general"
+    # The words below are a guess: the load rule also names Core Migrations.
+    # A known rule says its category itself.
+    from .investigation_findings import rule_spec
+    spec = rule_spec(re.sub(r"-\d+$", "", str(
+        finding.get("rule_id") or finding.get("id") or "")))
+    if spec and spec.category in FINDING_CATEGORIES and spec.category != "general":
+        return spec.category
     blob = f"{finding.get('title') or ''} {finding.get('text') or ''}".lower()
     if "migrat" in blob or "thrash" in blob or "bounce" in blob:
         return "migration"

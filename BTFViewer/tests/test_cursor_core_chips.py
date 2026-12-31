@@ -151,8 +151,15 @@ class CursorChipsIntegrationTest(unittest.TestCase):
 
         all_rows = [t for t in trace.tasks if sc._task_merge_key_matches_filter(t)]
 
+        def at_cursor() -> list:
+            table = win._cursor_table
+            return [table.item(r, c).text() for r in range(table.rowCount())
+                    for c in range(table.columnCount()) if table.item(r, c)]
+
+        unfiltered = at_cursor()
         chips._chips["Core_1"].setChecked(False)   # hide Core_1
         self._app.processEvents()
+        self.assertNotEqual(at_cursor(), unfiltered)
 
         self.assertEqual(sorted(sc._core_filter_keys), ["Core_0"])
         self.assertEqual(sorted(win._legend._core_filter_keys), ["Core_0"])
@@ -164,6 +171,7 @@ class CursorChipsIntegrationTest(unittest.TestCase):
         # Legend now shows the Core Filter as chips (not checkboxes), for any
         # multi-core trace regardless of view mode, and its list follows.
         win._clear_core_filter()
+        self.assertEqual(at_cursor(), unfiltered)
         win._legend.rebuild(trace)
         self._app.processEvents()
         self.assertFalse(win._legend._cores_section.isHidden())

@@ -26,11 +26,13 @@
       :limit-on="limitOn"
       :filter-active="!!activeFilterSummaryLabel"
       :filter-label="activeFilterSummaryLabel || ''"
+      :cores-expanded="coresExpanded"
+      :timescale-per-px-default="appSettings.timescalePerPxDefault"
       @update:model-value="onToolbarOptionsUpdate"
       @toggle-limit="onToggleLimit"
       @clear-filters="clearAllActiveFilters"
       @file-error="onFileError"
-      @trace-file="onUserTraceFile"
+      @trace-files="onUserTraceFiles"
       @workspace-file="onOpenWorkspaceFile"
       @load-demo="onLoadDemo"
       @demo-pack="startDemoPack"
@@ -143,8 +145,8 @@
 
     <div
       v-if="demoFolderPrompt"
+      v-backdrop-close="() => { demoFolderPrompt = null }"
       class="dialog-overlay"
-      @click.self="demoFolderPrompt = null"
     >
       <div
         class="demo-folder-dialog"
@@ -644,6 +646,7 @@
             @mark-move="onMoveMark"
             @copy-screenshot="onCopyScreenshot"
             @tag-representation-change="onTagRepresentationChange"
+            @cores-expanded-change="coresExpanded = $event"
             @export-svg="onExportSvg"
             @before-cursor-change="pushUndoSnapshot"
             @before-mark-change="pushUndoSnapshot"
@@ -773,6 +776,7 @@
                     :cursors="cursors"
                     :trace="trace"
                     :time-scale="trace.timeScale"
+                    :time-decimals="appSettings.timeDecimals"
                     :dark-mode="timelineOptions.darkMode"
                     :core-filter-keys="timelineOptions.coreFilterKeys"
                     @delete-cursor="onDeleteCursor"
@@ -990,6 +994,7 @@
                   @update:section-pins="onStatsSectionPinsChange"
                   @update:section-order="onStatsSectionOrderChange"
                   @highlight-task="onHighlightClick"
+                  @select-task="highlightForJump"
                   @core-click="onAiHighlight"
                   @plot-point-activate="onStatsPlotPointActivate"
                   @explore-range="applyExploreRange"
@@ -1036,6 +1041,8 @@
                   :ai-trace-sensitive="!!appSettings.aiTraceSensitive"
                   :dark-mode="timelineOptions.darkMode"
                   :get-context="buildAiContext"
+                  :get-active-trace="aiActiveTrace"
+                  :get-task-names="aiTaskNames"
                   :get-loaded-tabs="listAiLoadedTabs"
                   :build-compare-context="buildAiCompareContext"
                   :execute-tools="onAiExecuteTools"
@@ -1225,6 +1232,27 @@
       </Teleport>
     </div>
 
+    <!-- The report of a saved workspace, while another page than Statistics is open -->
+    <div
+      v-if="workspaceReportMounted"
+      hidden
+    >
+      <StatisticsPanel
+        ref="workspaceReportRef"
+        :trace="trace"
+        :cursors="cursors"
+        :tabs="tabs"
+        stats-paused
+        :scope-to-cursors="activeTab?.scopeToCursors !== false"
+        :analysis-settings="appSettings"
+        :tag-representations="timelineOptions.tagRepresentations"
+        :section-collapsed-state="appSettings.statsSectionCollapsed"
+        :active-filter-label="activeFilterSummaryLabel"
+        :trace-file-name="activeTab?.name || ''"
+        :investigation="investigation"
+      />
+    </div>
+
     <!-- Settings dialog -->
     <SettingsDialog
       v-if="settingsOpen"
@@ -1239,8 +1267,8 @@
     <!-- Help dialog -->
     <div
       v-if="helpOpen"
+      v-backdrop-close="() => { helpOpen = false }"
       class="dialog-overlay"
-      @click.self="helpOpen = false"
     >
       <div
         class="help-dialog"
@@ -1526,8 +1554,8 @@
     <!-- About dialog -->
     <div
       v-if="aboutOpen"
+      v-backdrop-close="() => { aboutOpen = false }"
       class="dialog-overlay"
-      @click.self="aboutOpen = false"
     >
       <div
         class="about-dialog"
@@ -1641,8 +1669,8 @@
 
     <div
       v-if="paletteOpen"
+      v-backdrop-close="closePalette"
       class="palette-overlay"
-      @click.self="closePalette"
     >
       <div
         class="palette-box"
@@ -1679,14 +1707,14 @@
 
     <AnalysisFindingsDialog
       v-if="analysisOpen && trace"
-      :findings="analysisFindings"
-      :scope-label="analysisScopeLabel"
+      :findings="findingsShown.findings"
+      :scope-label="findingsShown.scopeLabel"
       :analysis-context="findingsAnalysisContext"
       :context-stale="findingsContextStale"
       :show-clear-filters="!!activeFilterSummaryLabel"
       :on-clear-filters="clearAllActiveFilters"
       :ai-enabled="appSettings.aiEnabled !== false"
-      :ux-events="analysisUxEvents"
+      :ux-events="findingsShown.events"
       :time-min="trace.timeMin"
       :time-max="trace.timeMax"
       :quality-warnings="analysisQuality"
@@ -1715,6 +1743,7 @@
       :trace="trace"
       :trace-file-name="activeTab?.name || ''"
       :cursor-range="notebookCursorRange"
+      :filter-label="activeFilterSummaryLabel || ''"
       :format-ns="(ns) => formatTime(ns, trace.timeScale, appSettings.timeDecimals)"
       :ai-enabled="appSettings.aiEnabled !== false"
       :has-second-trace="compareTabs.length > 1"
@@ -1839,8 +1868,8 @@
         >
           <template v-if="statusBarFlash">{{ statusBarFlash }}</template>
           <template v-else>
-            <template v-if="trace.meta?.creator">{{ trace.meta.creator }} · </template>{{ trace.tasks.length }} tasks · {{ trace.segments.length.toLocaleString() }} segments ·
-            {{ trace.stiEvents.length.toLocaleString() }} STI events ·
+            <template v-if="trace.meta?.creator">{{ trace.meta.creator }} · </template>{{ trace.tasks.length }} tasks · {{ trace.segments.length.toLocaleString('en-US') }} segments ·
+            {{ trace.stiEvents.length.toLocaleString('en-US') }} STI events ·
             {{ formatTime(trace.timeMax - trace.timeMin, trace.timeScale, appSettings.timeDecimals) }} total
           </template>
         </span>
@@ -1962,7 +1991,7 @@
 <script setup>
 import { plotPointEndpointNotes } from './utils/plotPointEndpoints.js'
 import { updateTagPreferences, tagPreferences } from './utils/tagAnalysis.js'
-import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick, markRaw } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick, markRaw, shallowRef } from 'vue'
 import { toBlob as domToBlob, toSvg as domToSvg } from 'html-to-image'
 import Toolbar          from './components/Toolbar.vue'
 import TimelinePanel    from './components/TimelinePanel.vue'
@@ -1986,9 +2015,11 @@ import ExportDialog from './components/ExportDialog.vue'
 import SettingsDialog from './components/SettingsDialog.vue'
 import DomSelect from './components/DomSelect.vue'
 import { formatTime }   from './renderer/TimelineRenderer.js'
-import { zoomStatusFromViewport } from './utils/timeFormat.js'
-import { taskMergeKey, setColorblindMode, setDarkMode } from './utils/colors.js'
-import { traceTaskAliasMap, anonymizeBtfText, anonymizeJsonStrings } from './utils/anonymizeExport.js'
+import { vBackdropClose } from './utils/backdropClose.js'
+import { isImeKey } from './utils/imeKeys.js'
+import { traceUnitsToNs, zoomStatusFromViewport } from './utils/timeFormat.js'
+import { taskDisplayName, taskLabelForMergeKey, taskMergeKey, setColorblindMode, setDarkMode } from './utils/colors.js'
+import { traceTaskAliasMap, traceTaskNames, anonymizeBtfText, anonymizeJsonStrings } from './utils/anonymizeExport.js'
 import { taskPassesRowFilter, rawTaskNameMatchesTextFilter, normalizeTaskFilterText, coreFilterActive, taskRunsOnSelectedCore } from './utils/taskFilter.js'
 import {
   AI_TOOL_ADD_ANNOTATION,
@@ -2116,7 +2147,7 @@ import {
 import { detectAnomalies, parseWhatIfChange, snapshotFromSummary, updateBaselineProfile, scoreAgainstBaseline, normalizeComparePayload } from './utils/aiInvestigation.js'
 import { formatAnalysisStory } from './utils/aiPlanner.js'
 import {
-  bestFindingScope, harvestMutexHolds, harvestUxEvents, pairMutexWaits, taskInspectorLine,
+  bestFindingScope, harvestCpuSlices, harvestUxEvents, mutexWaitsInRange, taskInspectorLine,
 } from './utils/uxExplore.js'
 import { incidentOverlayTimes } from './utils/incidentOverlay.js'
 import { resolveFindingEvidence } from './utils/evidenceNav.js'
@@ -2137,9 +2168,9 @@ import {
   REPORT_EXPAND_FRACTION,
   uiThemeTokens,
 } from './utils/uiTheme.js'
-import { installViewerHostApi, notifyViewerHost } from './utils/viewerHost.js'
+import { installViewerHostApi, isEclipseHost, notifyViewerHost } from './utils/viewerHost.js'
 import { createEclipsePanelWindow } from './utils/eclipsePanelWindow.js'
-import { experimentPercentsFromCompare, newUserInvestigationTemplate } from './utils/aiCase.js'
+import { addUserInvestigationTemplate, experimentPercentsFromCompare } from './utils/aiCase.js'
 import { filterBtfTextToRange, reconstructBtfSlice } from './utils/btfSlice.js'
 import {
   DARK_MODE,
@@ -2168,14 +2199,14 @@ import { setTimelineLayout } from './utils/timelineLayout.js'
 import { traceIsMultiCore } from './utils/migrationAnalysis.js'
 import { collectTraceAnalysisFindings, formatAnalysisFindingsText, FINDING_SECTION_MAP } from './utils/workflowAnalysis.js'
 import { getPlacedCursors, getStatsRange } from './utils/statsRange.js'
-import { buildAllCompareTables, buildCompareCsv, cursorRangeForCursors, traceSummarySnapshot } from './utils/traceCompare.js'
+import { buildAllCompareTables, buildCompareCsv, cursorRangeForCursors, summaryInNs, traceSummarySnapshot } from './utils/traceCompare.js'
 import {
   cpuLoadPreferredPaneHeight, cpuLoadPaneDefaultH, cpuLoadPaneMaxH,
   CPU_LOAD_PANE_MIN_H,
 } from './utils/cpuLoadHelpers.js'
 import { selectedTaskFromHighlight } from './utils/highlightLock.js'
 import { useTraceTabs } from './composables/useTraceTabs.js'
-import { loadSession, saveSession, sessionTabs, takeTabState, buildSessionSnapshot, isRestorableViewport, applySavedLayout, applyTabState } from './utils/sessionStore.js'
+import { loadSession, saveSession, sessionForTraceEditor, sessionTabs, takeTabState, buildSessionSnapshot, isRestorableViewport, applySavedLayout, applyTabState } from './utils/sessionStore.js'
 import { saveSessionOpfs, loadSessionOpfs } from './utils/sessionOpfs.js'
 import { buildEvidencePackZip, downloadBlob } from './utils/evidencePack.js'
 import { defaultTriageState, normalizeTriageState } from './utils/findingsTriage.js'
@@ -2193,13 +2224,13 @@ import {
 import { downloadPerfetto, buildPerfettoChromeTrace } from './utils/perfettoExport.js'
 import { buildTraceHealthResult } from './utils/traceHealth.js'
 import {
-  newInvestigation, loadInvestigation, dumpInvestigation, traceIdentity, addBookmark,
+  newInvestigation, loadInvestigation, renamedTraceIdentity, traceIdentity, addBookmark,
   emptyNotebookHistory, pushNotebookState, notebookUndo, notebookRedo, notebookGoto, notebookHistoryState,
   scaffoldInvestigationFromFindings,
 } from './utils/investigationNotebook.js'
 import {
   collaborateContext, collaborateHeader, collaborateDigest,
-  NB_AI_ACTION_PROMPTS, applyProposal, parseQuestionSuggestion,
+  NB_AI_ACTION_PROMPTS, applyProposal, parseQuestionSuggestion, proposalWithBookmarkIds,
   looksLikeTruncatedProposal, NB_PROPOSAL_TRUNCATED_HINT,
 } from './utils/investigationAi.js'
 import {
@@ -2242,6 +2273,7 @@ import {
   evidenceNavState,
   pushEvidenceEntry,
   stepEvidenceHistory,
+  readableEvidenceEntry,
   formatEvidenceInspector,
   SHOW_ON_TIMELINE_LABEL,
 } from './utils/evidenceHistory.js'
@@ -2285,6 +2317,7 @@ const {
   marks,
   pinnedHighlightKey,
   highlightSegment,
+  evidenceHistory,
   timelineViewport,
   cpuLoadExpanded,
   openTab,
@@ -2298,6 +2331,8 @@ const timelinePanelRef = ref(null)
 const findPanelRef = ref(null)
 const toolbarRef = ref(null)
 const statsPanelRef = ref(null)
+const workspaceReportMounted = ref(false)
+const workspaceReportRef = ref(null)
 const statsPageEl = ref(null)
 const aiPanelRef = ref(null)
 const marksPanelRef = ref(null)
@@ -2415,7 +2450,6 @@ const compareInitialA = ref(null)
 const compareInitialB = ref(null)
 const compareTabs = computed(() => tabs.value.filter(t => t?.trace))
 /** Viewport/cursors saved when migration inspector opens; restored by Show all tasks. */
-let _heatmapRestoreSnapshot = null
 const statsPaused = ref(false)
 const rightPanelTab = ref('stats')
 const aiTabVisible = computed(
@@ -2538,23 +2572,29 @@ function setRightPanelCollapsed(next) {
 function toggleRightPanelCollapsed() {
   setRightPanelCollapsed(!rightPanelCollapsed.value)
 }
-/** Rail click: switch to the tab and, if collapsed, pop the panel back open. */
-function selectRightPanelTab(tab) {
+/** Rail click: switch to the tab and, if collapsed, pop the panel back open.
+ *  Focus Mode hides the panel and ends when the user asks for one; with
+ *  *keepFocusMode* the panel stays hidden and shows the tab later. */
+function selectRightPanelTab(tab, { keepFocusMode = false } = {}) {
+  if (focusMode.value && !keepFocusMode) setFocusMode(false)
   rightPanelTab.value = tab
   if (rightPanelCollapsed.value) setRightPanelCollapsed(false)
   if (reportExpanded.value && !reportExpandTabAllowed(tab)) setReportExpanded(false)
 }
 
-function openAnalysisTab(tab) {
-  selectRightPanelTab(tab)
+function openAnalysisTab(tab, options) {
+  selectRightPanelTab(tab, options)
   if (eclipseHost.value && trace.value) notifyViewerHost('revealAnalysis')
 }
 
 const pendingStatsSection = ref(null)
 
-function openStatsSection(id, options = {}) {
-  pendingStatsSection.value = { tabId: activeTabId.value, options: { id, expand: true, scroll: id, ...options } }
-  openAnalysisTab('stats')
+function openStatsSection(id, { keepFocusMode = false, ...options } = {}) {
+  pendingStatsSection.value = {
+    tabId: activeTabId.value,
+    options: { id, expand: true, scroll: id, remember: true, collapse_others: false, ...options },
+  }
+  openAnalysisTab('stats', { keepFocusMode })
 }
 
 watch([pendingStatsSection, activeTabId, rightPanelTab, statsPageEl, statsPanelRef, () => eclipsePanels.analysis],
@@ -2585,13 +2625,16 @@ const reportReturnPending = ref(false)
 const reportExpandBtn = computed(() => reportExpandButton(reportExpanded.value, reportReturnPending.value))
 const rightPanelPreExpandWidth = ref(RIGHT_PANEL_WIDTH)
 const reportExpandAllowed = computed(() => reportExpandTabAllowed(rightPanelTab.value))
+// window.innerWidth is not reactive.
+const windowWidth = ref(window.innerWidth)
 const effectiveRightPanelWidth = computed(() => {
-  if (reportExpanded.value) return expandedReportWidth(window.innerWidth, REPORT_EXPAND_FRACTION, undefined, rightPanelPreExpandWidth.value)
+  if (reportExpanded.value) return expandedReportWidth(windowWidth.value, REPORT_EXPAND_FRACTION, undefined, rightPanelPreExpandWidth.value)
   return rightPanelWidth.value
 })
 
 function applyExpandedReportWidth() {
-  rightPanelWidth.value = expandedReportWidth(window.innerWidth, REPORT_EXPAND_FRACTION, undefined, rightPanelPreExpandWidth.value)
+  windowWidth.value = window.innerWidth
+  rightPanelWidth.value = expandedReportWidth(windowWidth.value, REPORT_EXPAND_FRACTION, undefined, rightPanelPreExpandWidth.value)
 }
 
 /** Evidence jumps need the timeline: drop to the normal layout and offer
@@ -2700,13 +2743,13 @@ const statusBarFlash = ref('')
 const statusBarFlashError = ref(false)
 let   _statusBarFlashTimer = 0
 
-function showToast(msg, type = 'info') {
+function showToast(msg, type = 'info', ms = type === 'error' ? 5000 : 3000) {
   const text = typeof msg === 'object' && msg !== null ? formatErrorToast(msg) : String(msg || '')
   toastMsg.value     = text
   toastType.value    = type
   toastVisible.value = true
   clearTimeout(_toastTimer)
-  _toastTimer = setTimeout(() => { toastVisible.value = false }, type === 'error' ? 5000 : 3000)
+  _toastTimer = setTimeout(() => { toastVisible.value = false }, ms)
 }
 
 function showParseError(err, fileName = '') {
@@ -2715,10 +2758,10 @@ function showParseError(err, fileName = '') {
 }
 
 const traceQualityDetailsOpen = ref(false)
-const evidenceHistory = ref({ entries: [], index: -1 })
 const evidenceNav = computed(() => evidenceNavState(evidenceHistory.value))
 const evidenceInspectorText = computed(() =>
-  formatEvidenceInspector(evidenceNavState(evidenceHistory.value).current))
+  formatEvidenceInspector(readableEvidenceEntry(
+    evidenceNavState(evidenceHistory.value).current, trace.value, appSettings.timeDecimals)))
 
 function panelAnalysisContext(panel, panelFilter = '') {
   const tr = trace.value
@@ -2776,9 +2819,9 @@ function restoreEvidenceJump(entry) {
   if (!entry || entry.time == null) return
   timelinePanelRef.value?.jumpToNs(Number(entry.time))
   syncTimelineViewport()
-  if (entry.task) onHighlightClick(String(entry.task))
+  highlightForJump(entry.task)
   if (entry.stats_section) {
-    openStatsSection(entry.stats_section)
+    openStatsSection(entry.stats_section, { keepFocusMode: true })
   }
 }
 
@@ -2807,6 +2850,12 @@ const showCursorScopeBanner = computed(() => {
   const dismissed = cursorScopeDismissedCount.value
   if (dismissed != null && n === dismissed) return false
   return true
+})
+
+// With fewer than two cursors the limit goes off, whatever page of the right
+// panel is open: a cursor added later (Show Evidence) must not limit the numbers.
+watch([activeTabId, () => placedCursorTimes.value.length], ([, n], [, was]) => {
+  if (n < 2 && (n || was) && activeTab.value?.scopeToCursors !== false) onStatsScopeChange(false)
 })
 
 const multiCursorWarning = computed(() =>
@@ -2878,6 +2927,8 @@ const demoFolderPrompt = ref(null)
 const zoomPresetValue = ref('fit')
 const zoomPresetOptions = ref(buildZoomPresetOptions(NaN, 0))
 let _demoRunner = null
+/** The tab of the running demo, once its trace is open. */
+let _demoTabId = null
 let _demoEscAt = 0
 let _demoRecorder = null
 let _demoNavArmTimer = 0
@@ -2941,7 +2992,7 @@ async function demoSetPanel(name) {
       openSettingsDialog('ai')
       return
     }
-    rightPanelTab.value = 'ai'
+    selectRightPanelTab('ai')
   } else if (key === 'find' || key === 'search') {
     focusFindPanel()
   } else if (key === 'marks' || key === 'mark') {
@@ -2949,19 +3000,19 @@ async function demoSetPanel(name) {
       appSettings.showMarks = true
       saveSettings(appSettings)
     }
-    rightPanelTab.value = 'marks'
+    selectRightPanelTab('marks')
   } else if (key === 'legend') {
     if (!appSettings.showLegend) {
       appSettings.showLegend = true
       saveSettings(appSettings)
     }
-    rightPanelTab.value = 'legend'
+    selectRightPanelTab('legend')
   } else {
     if (!appSettings.showStats) {
       appSettings.showStats = true
       saveSettings(appSettings)
     }
-    rightPanelTab.value = 'stats'
+    selectRightPanelTab('stats')
   }
   await nextTick()
 }
@@ -3028,7 +3079,18 @@ function demoHost() {
       dispatchClickAt(x, y)
     },
     loadTraceFile: async (file) => {
-      if (!await loadTraceFile(file)) return
+      const runner = _demoRunner
+      // Each trace of the last session comes to the front: start after the last.
+      while (_restoringSession && _demoRunner === runner) await demoSleep(50)
+      if (_demoRunner !== runner) return
+      const opened = await loadTraceFile(file)
+      if (_demoRunner !== runner) return
+      if (!opened) {
+        // Its steps would act on the trace that is in front instead.
+        stopDemo()
+        return
+      }
+      _demoTabId = activeTabId.value
       await demoWaitLoading()
       await nextTick()
       onFit()
@@ -3304,9 +3366,49 @@ function demoHost() {
   }
 }
 
+let _stopDemoAiCaseWatch = null
+
+/** Put the demo's investigation into the AI panel, now or when the panel shows up. */
+function seedDemoAiCase(aiCase) {
+  const restore = panel => nextTick(() => {
+    try {
+      panel.restoreInvestigation?.(aiCase, { replace: true })
+    } catch (err) {
+      console.error('demo AI-case restore failed:', err)
+    }
+  })
+  if (aiPanelRef.value) {
+    restore(aiPanelRef.value)
+    return
+  }
+  // The AI panel only mounts once `trace` is set (right-panel `v-if`), and
+  // the demo's own trace load happens later inside runner.run().
+  _stopDemoAiCaseWatch = watch(aiPanelRef, (panel) => {
+    if (!panel) return
+    dropDemoAiCase()
+    restore(panel)
+  })
+}
+
+/** A demo that is over must not reach the panel of the user's next trace. */
+function dropDemoAiCase() {
+  _stopDemoAiCaseWatch?.()
+  _stopDemoAiCaseWatch = null
+}
+
+/** The steps of a demo act on the trace in front: with another one there they
+ *  would change its cursors and marks. */
+watch(activeTabId, (id) => {
+  if (!_demoRunner || _demoTabId == null || id === _demoTabId) return
+  stopDemo()
+  showToast('Demo stopped: another trace is in front', 'info')
+})
+
 function stopDemo() {
+  dropDemoAiCase()
   _demoRunner?.abort()
   _demoRunner = null
+  _demoTabId = null
   demoRunning.value = false
   demoPaused.value = false
   demoStatusText.value = ''
@@ -3407,23 +3509,7 @@ async function startDemoPack(pack) {
   demoVoiceLang.value = picked
   // Pre-seed the AI panel with the demo's investigation case, if it ships one
   // (packed investigation/ai_case.json, or next to a loose demo folder).
-  if (pack.aiCase) {
-    // The AI panel only mounts once `trace` is set (right-panel `v-if`), and
-    // the demo's own trace load happens later inside runner.run() — so a
-    // single nextTick here is too early the first time a trace is opened.
-    // Wait for the panel to actually exist before restoring into it.
-    const stopAiCaseWatch = watch(aiPanelRef, (panel) => {
-      if (!panel) return
-      stopAiCaseWatch()
-      nextTick(() => {
-        try {
-          panel.restoreInvestigation?.(pack.aiCase, { replace: true })
-        } catch (err) {
-          console.error('demo AI-case restore failed:', err)
-        }
-      })
-    }, { immediate: true })
-  }
+  if (pack.aiCase) seedDemoAiCase(pack.aiCase)
   const runner = createDemoRunner(demoHost(), pack, { aiWaitCapSec: 4, voiceLang: picked })
   _demoRunner = runner
   demoRunning.value = true
@@ -3437,7 +3523,9 @@ async function startDemoPack(pack) {
     showToast(err?.message || 'Demo failed', 'error')
   } finally {
     if (_demoRunner === runner) {
+      dropDemoAiCase()
       _demoRunner = null
+      _demoTabId = null
       demoRunning.value = false
       demoPaused.value = false
       demoStatusText.value = ''
@@ -3611,8 +3699,10 @@ function applyAppSettings(next, { silent = false, persist = true } = {}) {
   appSettings.statsSectionOrder = [...(runtime.statsSectionOrder || [])]
   setColorblindMode(appSettings.colorblindSafe)
   syncTimelineOptionsFromSettings()
-  resizeTabCursors(tabs.value, appSettings.maxCursors)
-  if (persist) saveSettings(appSettings)
+  if (persist) {
+    resizeTabCursors(tabs.value, appSettings.maxCursors)
+    saveSettings(appSettings)
+  }
   scheduleRender()
   autofitCpuLoadPaneHeight()
   if (!silent) showToast('Settings saved', 'info')
@@ -3645,7 +3735,8 @@ function closeSettingsDialog() {
 }
 
 function onSettingsPreview(next) {
-  applyAppSettings(next, { silent: true, persist: false })
+  // A lower cursor limit removes cursors, and Cancel would not bring them back.
+  applyAppSettings({ ...next, maxCursors: appSettings.maxCursors }, { silent: true, persist: false })
 }
 
 function onSettingsCancel() {
@@ -3654,6 +3745,10 @@ function onSettingsCancel() {
 
 function onSettingsSave(next, meta = {}) {
   const resetLayout = !!(meta.resetLayout || next?.resetLayout)
+  // Undo brings back the cursors that a lower limit removes.
+  for (const tab of tabs.value) {
+    if (getPlacedCursors(tab.cursors).length > next.maxCursors) tabUndoStack(tab).push(tab)
+  }
   applyAppSettings(next, { silent: false, persist: true })
   if (resetLayout) {
     const { pins, collapsed } = defaultStatsPresentation(trace.value)
@@ -3781,9 +3876,13 @@ function cycleHighlightedSegment(forward) {
   // still has that task under the active text filter; else fall back to
   // the core at the viewport center.
   const textQ = normalizeTaskFilterText(timelineOptions.taskFilterText)
+  // A core hidden by the Core Filter has no row and is never the scope.
+  const coreKeys = timelineOptions.coreFilterKeys
+  const coreShown = c => !coreKeys?.length || coreKeys.includes(c)
   let curCore = cur?.core ?? null
+  if (isCoreView && !coreShown(curCore)) curCore = null
   if (curCore == null && isCoreView && curTaskKey != null) {
-    for (const c of trace.value.coreNames || []) {
+    for (const c of (trace.value.coreNames || []).filter(coreShown)) {
       const tasks = trace.value.coreTaskOrder?.get(c) || []
       if (tasks.some(t => taskMergeKey(t) === curTaskKey
         && rawTaskNameMatchesTextFilter(trace.value, t, textQ))) { curCore = c; break }
@@ -3805,10 +3904,7 @@ function cycleHighlightedSegment(forward) {
     timelineOptions.taskFilterText, timelineOptions.coreFilterKeys,
   ))
   // Core view shows one row per core, so also drop segments on hidden cores.
-  if (isCoreView && timelineOptions.coreFilterKeys?.length) {
-    const coreSet = new Set(timelineOptions.coreFilterKeys)
-    navSegs = navSegs.filter(s => coreSet.has(s.core))
-  }
+  if (isCoreView && coreKeys?.length) navSegs = navSegs.filter(s => coreShown(s.core))
   if (!navSegs || navSegs.length === 0) return
 
   let idx = -1
@@ -3904,17 +4000,24 @@ watch(marks, (m) => {
   timelineOptions.marks = m
 }, { deep: true })
 
+/** The tab that came to the front because its trace was opened: it brings its own
+ *  filters and view, and attachParsedTrace has shown the filters already. */
+let _openedTabId = null
+
 watch(activeTabId, (newId, oldId) => {
+  const opened = newId === _openedTabId
+  _openedTabId = null
   let linkedRel = null
-  if (oldId != null && appSettings.linkCompareViewports && tabs.value.length >= 2) {
+  if (oldId != null && !opened && !_restoringSession
+      && appSettings.linkCompareViewports && tabs.value.length >= 2) {
     const leaving = tabs.value.find(t => t.id === oldId)
     const trLeave = leaving?.trace
     const vp = leaving?.timelineViewport
-    if (trLeave && vp && Number.isFinite(vp.t0) && Number.isFinite(vp.t1)) {
+    if (trLeave && isRestorableViewport(vp, trLeave)) {
       const span = Math.max(1, trLeave.timeMax - trLeave.timeMin)
       linkedRel = {
-        lo: (vp.t0 - trLeave.timeMin) / span,
-        hi: (vp.t1 - trLeave.timeMin) / span,
+        lo: (vp.timeStart - trLeave.timeMin) / span,
+        hi: (vp.timeEnd - trLeave.timeMin) / span,
       }
     }
   }
@@ -3928,7 +4031,7 @@ watch(activeTabId, (newId, oldId) => {
     notebookProposal.value = null
     notebookCollab.value = null
     const leaving = tabs.value.find(t => t.id === oldId)
-    if (leaving) saveFiltersToActiveTab(leaving)
+    if (leaving && !opened) saveFiltersToActiveTab(leaving)
   }
   const tab = activeTab.value
   const lockKey = selectedTaskFromHighlight(tab)
@@ -3939,6 +4042,7 @@ watch(activeTabId, (newId, oldId) => {
   syncFiltersFromTab(tab)
   _navCache = tab ? getNavCache(tab) : null
   nextTick(() => {
+    applyTimelineViewport()
     if (linkedRel && tab?.trace) {
       const span = Math.max(1, tab.trace.timeMax - tab.trace.timeMin)
       const lo = tab.trace.timeMin + linkedRel.lo * span
@@ -3946,8 +4050,6 @@ watch(activeTabId, (newId, oldId) => {
       if (hi > lo) {
         timelinePanelRef.value?.zoomToTimeRange(lo, hi, 0, { programmatic: true })
       }
-    } else {
-      applyTimelineViewport()
     }
     timelineOptions.layoutRev += 1
     scheduleRender()
@@ -4006,7 +4108,7 @@ watch(marks, () => {
 const traceInfo = computed(() => {
   if (!trace.value) return ''
   const t = trace.value
-  return `${t.meta?.creator || ''} · ${t.tasks.length}T · ${t.segments.length.toLocaleString()} segs`
+  return `${t.meta?.creator || ''} · ${t.tasks.length}T · ${t.segments.length.toLocaleString('en-US')} segs`
 })
 
 const heatmapEnabled = computed(() => traceIsMultiCore(trace.value))
@@ -4061,6 +4163,13 @@ const notebookProposal = ref(null)
 // no per-step concurrent-request system, just this one read-only view.
 const aiPanelRequestState = computed(() =>
   aiPanelRef.value?.requestStatus?.() ?? { busy: false, error: '', status: '' })
+
+/** Say so if the AI Assistant is still busy: it takes no question then. */
+function aiBusyNotice() {
+  if (!aiPanelRequestState.value.busy) return false
+  showToast('The AI Assistant is still working on the last question.', 'info')
+  return true
+}
 
 const investigation = computed({
   get: () => activeTab.value?.investigation ?? null,
@@ -4136,16 +4245,21 @@ function notebookRestoreAction(index) {
  *  with a compact Notebook context header and the focused action's prompt.
  *  No chat history and no other trace is sent; nothing writes to the Notebook
  *  until the user accepts a structured proposal (§10). */
-async function onNotebookCollaborate({ action = '', selectedEvidenceIds = null, sourceStep = '' } = {}) {
+async function onNotebookCollaborate({ action = '', selectedEvidenceIds = null, sourceStep = '', question = '' } = {}) {
   if (!trace.value || appSettings.aiEnabled === false) return
+  // The panel's answer to the running question, maybe about another trace,
+  // would be taken for the answer to this one.
+  if (aiBusyNotice()) return
   ensureInvestigation()
   const findings = analysisFindings.value || []
-  const ctx = collaborateContext(investigation.value, { action, findings, selectedEvidenceIds })
+  // A question that is still being typed is sent, not saved.
+  const inv = question ? { ...investigation.value, title: question } : investigation.value
+  const ctx = collaborateContext(inv, { action, findings, selectedEvidenceIds })
   const digest = collaborateDigest(ctx)
   notebookCollab.value = {
     action,
     sourceStep,
-    header: collaborateHeader(investigation.value, { selectedCount: (selectedEvidenceIds || []).length }),
+    header: collaborateHeader(inv, { selectedCount: (selectedEvidenceIds || []).length }),
     context: ctx,
     digest,
     refineSuggestion: '',
@@ -4157,17 +4271,18 @@ async function onNotebookCollaborate({ action = '', selectedEvidenceIds = null, 
   // digest is sent to the model but shown only in the collaboration banner's
   // "What the AI receives" disclosure — no JSON in the chat.
   const prompt = NB_AI_ACTION_PROMPTS[action] || 'Help with this investigation.'
+  let replyText = ''
   if (aiPanelRef.value?.askNotebook) {
-    await aiPanelRef.value.askNotebook(prompt, digest)
+    replyText = await aiPanelRef.value.askNotebook(prompt, digest) || ''
   } else if (aiPanelRef.value?.ask) {
     await aiPanelRef.value.ask(`${prompt}\n\n---\n${digest}`)
+    replyText = aiPanelRef.value?.lastAssistantText?.() || ''
   }
   // Always capture the plain-text reply so the Notebook can show it inline
   // on the step it was asked from (InvestigationNotebookDialog's
   // :last-ai-reply prop) — the chat bubble itself lives in the AI Assistant
   // panel, which sits behind this dialog's full-screen modal.
   if (notebookCollab.value) {
-    const replyText = aiPanelRef.value?.lastAssistantText?.() || ''
     // A local model can run out of context mid-answer and hand back a
     // btf-viewer-nb-proposal JSON that never closes — extraction then silently
     // yields nothing. Detect that and show an actionable hint on the step card
@@ -4195,7 +4310,10 @@ async function onNotebookCollaborate({ action = '', selectedEvidenceIds = null, 
  *  (open it if the user closed it mid-request). */
 function onNotebookProposal(proposal) {
   if (!investigation.value) return
-  notebookProposal.value = proposal
+  // E1 / H1 in the answer count the cards as they were sent; the Notebook may
+  // have changed by the time it arrives.
+  notebookProposal.value = proposalWithBookmarkIds(
+    proposal, notebookCollab.value?.context?.investigation?.sections)
   notebookDialogOpen.value = true
 }
 
@@ -4289,13 +4407,14 @@ function onExportAiEvidencePackage({ question = '' } = {}) {
     analysisRange: range ? { start: range.lo, end: range.hi } : null,
     traceName: activeTab.value?.name || '',
     // Scoped summary snapshot — desktop _trace_summary_snapshot(trace, lo, hi).
-    traceSummary: traceSummarySnapshot(tr, range?.lo ?? null, range?.hi ?? null),
+    traceSummary: summaryInNs(traceSummarySnapshot(tr, range?.lo ?? null, range?.hi ?? null)),
     health: traceHealthResult.value,
     findings,
     investigation: investigation.value,
-    entities: (tr.tasks || []).map(String).slice(0, 40),
+    entities: (tr.tasks || []).slice(0, 40).map(mk => taskLabelForMergeKey(tr, mk)),
     cores: (tr.coreNames || []).map(String),
     redactNames: !!appSettings.aiRedactTaskNames,
+    taskNames: traceTaskNames(tr),
   })
   const base = (activeTab.value?.name || 'trace').replace(/\.btf(\.gz)?$/i, '')
   downloadBlob(
@@ -4349,9 +4468,12 @@ const findingHits = computed(() => {
   return incidentOverlayTimes(
     analysisFindings.value,
     analysisUxEvents.value,
-    pairMutexWaits(harvestMutexHolds(tr, range?.lo ?? null, range?.hi ?? null), undefined, tr.timeScale),
+    mutexWaitsInRange(tr, range?.lo ?? null, range?.hi ?? null),
     appSettings.taskDeadlines,
     tr.timeScale,
+    harvestCpuSlices(tr, range?.lo ?? null, range?.hi ?? null, analysisUxEvents.value),
+    range?.lo ?? null,
+    range?.hi ?? null,
   )
 })
 const taskInspectorText = computed(() => taskInspectorLine(
@@ -4535,7 +4657,6 @@ function finishTraceLoadTab(tab) {
   const lockKey = selectedTaskFromHighlight(tab)
   timelineOptions.highlightKey = lockKey
   timelineOptions.lockedTaskKey = lockKey
-  timelineOptions.showCpuLoad = true
   timelineOptions.highlightSegment = tab.highlightSegment ?? null
   loading.value    = false
   loadingPct.value = 0
@@ -4560,8 +4681,12 @@ async function attachParsedTrace(name, packedOrTrace, {
     const trace = packedOrTrace?.segStore ? packedOrTrace : unpackTrace(packedOrTrace)
     const fileName = name || 'trace.btf'
     const key = savedKey || traceKey(fileName, sourceText || `${trace.timeMin}-${trace.timeMax}`)
+    // The filters and tag settings shown until now belong to the tab in front.
+    saveFiltersToActiveTab()
+    const frontId = activeTabId.value
     const tab = openTab(fileName, key)
-    resizeTabCursors(tabs.value, appSettings.maxCursors)
+    _openedTabId = tab.id !== frontId ? tab.id : null
+    resizeTabCursors([tab], appSettings.maxCursors)
     resetTabForLoad(tab)
     tab._undoStack = null
     const restored = takeTabState(key, fileName)
@@ -4577,7 +4702,7 @@ async function attachParsedTrace(name, packedOrTrace, {
     syncFiltersFromTab(tab)
     inspectorOpen.value = false
     inspectorFocusPair.value = null
-    _heatmapRestoreSnapshot = null
+    tab._heatmapRestoreSnapshot = null
     timelineOptions.highlightInterval = null
 
     tab.trace = markRaw(trace)
@@ -4592,11 +4717,9 @@ async function attachParsedTrace(name, packedOrTrace, {
       appSettings.statsSectionCollapsed = collapsed
       saveSettings(appSettings)
     }
-    if (trace.meta?._versionWarning) {
-      showToast(trace.meta._versionWarning, 'info')
-    }
-    if (trace.meta?._timestampWarning) {
-      showToast(trace.meta._timestampWarning, 'error')
+    const loadWarnings = [trace.meta?._versionWarning, trace.meta?._timestampWarning].filter(Boolean)
+    if (loadWarnings.length) {
+      showToast(loadWarnings.join('; '), trace.meta._timestampWarning ? 'error' : 'info')
     }
     await nextTick()
     signal?.throwIfAborted()
@@ -4639,6 +4762,7 @@ async function parseTraceOnMainThread(text, name, { savedKey, signal }) {
   await attachParsedTrace(name, finalizeAndEnrich(trace), { savedKey, sourceText: text, signal })
 }
 
+/** true, false after an error, or null when the load was cancelled or replaced. */
 async function loadTraceFile(file) {
   try {
     const entries = await readTraceData(file.name, () => {
@@ -4649,14 +4773,22 @@ async function loadTraceFile(file) {
     })
     return onTracesLoaded({ entries, sourceName: file.name })
   } catch (err) {
-    if (err?.name !== 'AbortError') onFileError(`Failed to read "${file.name}": ${err?.message || err}`)
+    if (err?.name === 'AbortError') return null
+    onFileError(`Failed to read "${file.name}": ${err?.message || err}`)
     return false
   }
 }
 
-async function onUserTraceFile(file) {
+/** One after the other; a file that cannot be read does not keep the rest out. */
+async function loadTraceFiles(files) {
+  for (const file of files) {
+    if (await loadTraceFile(file) === null) return
+  }
+}
+
+async function onUserTraceFiles(files) {
   stopDemo()
-  return loadTraceFile(file)
+  await loadTraceFiles(files)
 }
 
 async function onTracesLoaded({ entries, sourceName }) {
@@ -4708,13 +4840,14 @@ async function openHostTraceUrl(traceRef, requestedName = '') {
 async function drainPendingTraceLoads() {
   if (_drainPromise) return _drainPromise
   _drainPromise = (async () => {
-    let allSucceeded = true
+    let outcome = true
     try {
       while (_pendingTraceLoads.length) {
         const next = _pendingTraceLoads.shift()
-        if (!await loadOneTrace(next)) allSucceeded = false
+        const loaded = await loadOneTrace(next)
+        if (!loaded && outcome !== null) outcome = loaded
       }
-      return allSucceeded
+      return outcome
     } finally {
       _drainPromise = null
       // Items may have been queued while we were clearing the promise.
@@ -4766,10 +4899,9 @@ async function loadOneTrace({ text, name, packed, savedKey = '' }) {
     }
     return true
   } catch (error) {
-    if (!signal.aborted) {
-      showParseError(error, name)
-      dismissLoadingOverlay()
-    }
+    if (signal.aborted) return null
+    showParseError(error, name)
+    dismissLoadingOverlay()
     return false
   } finally {
     if (_traceParse === controller) _traceParse = null
@@ -4839,6 +4971,7 @@ function applyWorkspacePreset(id) {
 }
 
 function onPaletteKeydown(e) {
+  if (isImeKey(e)) return
   const hits = paletteHits.value
   if (e.key === 'Escape') {
     e.preventDefault()
@@ -5130,6 +5263,7 @@ async function focusAiAndAsk(templateIdOrPayload) {
     saveSettings(appSettings)
   }
   openAnalysisTab('ai')
+  if (aiBusyNotice()) return
   let templateId = templateIdOrPayload
   let findingId = ''
   let prompt = null
@@ -5176,11 +5310,29 @@ const analysisUxEvents = computed(() => {
   return harvestUxEvents(tr, range?.lo ?? null, range?.hi ?? null)
 })
 
+/** What the open findings window lists. It stays when the scope changes, until
+ *  Recalculate: "Apply cursors" on one finding narrows the scope, and the next
+ *  finding would no longer find its task there. */
+const findingsShown = shallowRef({ findings: [], scopeLabel: '', events: [] })
+watch(() => (analysisOpen.value && !findingsContextStale.value
+  ? {
+      findings: analysisFindings.value,
+      scopeLabel: analysisScopeLabel.value,
+      events: analysisUxEvents.value,
+    }
+  : null), (now) => {
+  if (now) findingsShown.value = now
+})
+
 function onApplyFindingScope(finding) {
   const tr = trace.value
   if (!tr || !finding) return
-  const scope = bestFindingScope(finding, analysisUxEvents.value, tr.timeMin, tr.timeMax)
-  if (scope) applyExploreRange(scope)
+  const scope = bestFindingScope(finding, findingsShown.value.events, tr.timeMin, tr.timeMax)
+  if (!scope) {
+    showToast('No cursor window for this finding', 'info')
+    return
+  }
+  applyExploreRange(scope)
 }
 
 /**
@@ -5205,7 +5357,7 @@ function onShowFindingEvidence(finding) {
   const tr = trace.value
   if (!tr || !finding) return
   const target = resolveFindingEvidence(
-    finding, analysisUxEvents.value, tr.timeMin, tr.timeMax)
+    finding, findingsShown.value.events, tr.timeMin, tr.timeMax)
   if (!target.ok) {
     showToast(target.reason || 'No Timeline Evidence for this finding', 'info')
     return
@@ -5230,7 +5382,7 @@ function onShowFindingEvidence(finding) {
   timelinePanelRef.value?.jumpToNs(ns)
   syncTimelineViewport()
   const highlightKey = String(target.mk || target.task || '').trim()
-  if (highlightKey) onHighlightClick(highlightKey)
+  highlightForJump(highlightKey)
   recordEvidenceJump({
     time: ns,
     task: highlightKey,
@@ -5245,13 +5397,11 @@ function onShowFindingEvidence(finding) {
 }
 
 function onSaveAnalysisRecipe() {
-  const tpl = newUserInvestigationTemplate('Analysis recipe', [
-    'investigate', 'correlate', 'generate_report',
-  ])
-  const items = (loadAiUserInvestigationTemplates() || []).filter(it => it.id !== tpl.id)
-  items.push(tpl)
+  const items = addUserInvestigationTemplate(
+    loadAiUserInvestigationTemplates(), 'Analysis recipe',
+    ['investigate', 'correlate', 'generate_report'])
   saveAiUserInvestigationTemplates(items)
-  showToast(`Saved recipe “${tpl.label}”.`, 'info')
+  showToast(`Saved recipe “${items.at(-1).label}”.`, 'info')
 }
 
 function onSaveAnalysisStory() {
@@ -5297,7 +5447,7 @@ async function queryCorridorWithAi(payload) {
 }
 
 function onInspectorInspectTask(mk) {
-  if (mk) onHighlightClick(mk)
+  highlightForJump(mk)
 }
 
 function onInspectorOpenLoadBalance() {
@@ -5321,6 +5471,7 @@ async function queryCompareWithAi(payload) {
     saveSettings(appSettings)
   }
   openAnalysisTab('ai')
+  if (aiBusyNotice()) return
   await nextTick()
   if (!aiPanelRef.value) await nextTick()
   await aiPanelRef.value?.askCompare?.(idA, idB, payload?.sectionLabel || '')
@@ -5343,6 +5494,7 @@ async function queryValidateExperimentWithAi(payload) {
     saveSettings(appSettings)
   }
   openAnalysisTab('ai')
+  if (aiBusyNotice()) return
   await nextTick()
   if (!aiPanelRef.value) await nextTick()
   await aiPanelRef.value?.askValidateExperiment?.(idA, idB)
@@ -5369,6 +5521,7 @@ function buildAiContext() {
   return {
     findingsText: formatAnalysisFindingsText(findings, scopeLabel),
     findings,
+    tasks: traceTaskNames(tr),
     scope: range ? `C1–C${range.nCursors}` : 'full trace',
     span,
     cores: tr.coreNames?.length ?? tr.cores?.length ?? 0,
@@ -5380,7 +5533,19 @@ function buildAiContext() {
     selection: pinnedHighlightKey.value || null,
     selectedFinding: findingsSelectedId.value || findings[0]?.id || '',
     timeScale: tr.timeScale || '',
+    timeMin: tr.timeMin,
+    timeMax: tr.timeMax,
   }
+}
+
+/** The trace in front, where the AI tools run, and its name. */
+function aiActiveTrace() {
+  return { trace: trace.value, name: activeTab.value?.name || '' }
+}
+
+/** The tasks of all open traces, for redaction. */
+function aiTaskNames() {
+  return traceTaskNames(...tabs.value.map(t => t.trace))
 }
 
 function listAiLoadedTabs() {
@@ -5398,14 +5563,15 @@ function buildAiCompareContext(idA, idB, section = '') {
   const nameA = tabA.name || 'Trace A'
   const nameB = tabB.name || 'Trace B'
   const scopeEnabled = true
+  // All rows, so that the Overview counts what the dialog counts.
   const tables = buildAllCompareTables(
-    tabA.trace, tabB.trace, tabA, tabB, scopeEnabled, appSettings.taskDeadlines)
+    tabA.trace, tabB.trace, tabA, tabB, scopeEnabled, appSettings.taskDeadlines, 0)
   try {
-    lastAiCompare = compareAiPerformance(idA, idB)
+    lastAiCompare = compareAiTabs(tabA, tabB)
   } catch {
     /* keep prior lastAiCompare */
   }
-  let csvText = buildCompareCsv(nameA, nameB, scopeEnabled, tables)
+  let csvText = buildCompareCsv(nameA, nameB, scopeEnabled, tables, 15)
   if (csvText.length > 60000) {
     csvText = `${csvText.slice(0, 60000)}\n… (truncated for AI context)`
   }
@@ -5423,6 +5589,7 @@ function buildAiCompareContext(idA, idB, section = '') {
     scope: `Trace Compare: ${nameA} vs ${nameB}`,
     span: '',
     cores: '',
+    tasks: traceTaskNames(tabA.trace, tabB.trace),
   }
 }
 
@@ -5470,22 +5637,28 @@ function onAiRange({ lo, hi } = {}) {
   applyExploreRange({ lo, hi, note: `AI range:${lo}/${hi}`, ns: lo })
 }
 
+/** C1–C2 instead of the placed cursors. Undo brings those back. */
+function setRangeCursors(lo, hi) {
+  const placed = (cursors.value || []).filter(c => c != null)
+  if (placed.length !== 2 || placed[0] !== lo || placed[1] !== hi) pushUndoSnapshot()
+  const next = Array(appSettings.maxCursors || 4).fill(null)
+  next[0] = lo
+  next[1] = hi
+  cursors.value = next
+}
+
 function applyExploreRange(spec = {}) {
   const lo = Number(spec.lo)
   const hi = Number(spec.hi)
   if (!Number.isFinite(lo) || !Number.isFinite(hi)) return
   const a = Math.min(lo, hi)
-  const b = Math.max(lo, hi)
-  const max = appSettings.maxCursors || 4
-  const next = Array(max).fill(null)
-  next[0] = a
-  next[1] = Math.max(b, a + 1)
-  cursors.value = next
+  const b = Math.max(lo, hi, a + 1)
+  setRangeCursors(a, b)
   onStatsScopeChange(true)
   timelinePanelRef.value?.zoomToTimeRange(
-    a, next[1], 0.05, { programmatic: true, animate: true },
+    a, b, 0.05, { programmatic: true, animate: true },
   )
-  if (spec.mk) onHighlightClick(spec.mk)
+  highlightForJump(spec.mk)
   if (spec.ns != null && Number.isFinite(Number(spec.ns))) {
     timelinePanelRef.value?.jumpToNs(Number(spec.ns))
   }
@@ -5616,18 +5789,15 @@ function onAiHighlight(name) {
   ]
   const resolved = resolveTaskKey(key, candidates)
   if (resolved) {
-    const mk = taskMergeKey(resolved)
-    pinnedHighlightKey.value = mk
-    timelineOptions.highlightKey = mk
-    timelineOptions.lockedTaskKey = mk
-    timelinePanelRef.value?.scrollToTask(mk)
-    scheduleRender()
+    setTaskHighlight(taskMergeKey(resolved))
     return
   }
   const core = resolveCoreKey(key, trace.value?.coreNames || [])
   if (!core) return
   timelineOptions.viewMode = 'core'
   persistTimelineViewPrefs()
+  highlightSegment.value = null
+  timelineOptions.highlightSegment = null
   pinnedHighlightKey.value = null
   timelineOptions.highlightKey = null
   timelineOptions.lockedTaskKey = null
@@ -5657,7 +5827,7 @@ function onAiExecuteTools(calls) {
       continue
     }
     try {
-      const out = dispatchAiTool(name, checked.args || {})
+      const out = dispatchAiTool(name, checked.args || {}, results)
       if (out && typeof out === 'object' && 'ok' in out) results.push(out)
       else results.push({ ok: true, message: String(out) })
     } catch (err) {
@@ -5676,7 +5846,28 @@ function loadSavedExperimentOutcomes() {
   } catch { /* storage blocked */ }
 }
 
-function dispatchAiTool(name, args) {
+/** Hypotheses of the running investigation, with the statuses set so far.
+ * `results` are those of the round: the panel gets them only when all its calls
+ * are done. */
+function aiCurrentHypotheses(results) {
+  for (let i = results.length - 1; i >= 0; i -= 1) {
+    const hyps = results[i].ok ? results[i].data?.hypotheses : null
+    if (hyps?.length) return hyps
+  }
+  const payload = aiPanelRef.value?.getEvidencePayload?.() || {}
+  return payload.hypotheses_managed?.length ? payload.hypotheses_managed : payload.hypotheses || []
+}
+
+/** aiCurrentHypotheses with the finding that they are about. */
+function aiCurrentInvestigation(results) {
+  let finding = aiPanelRef.value?.getEvidencePayload?.()?.hypotheses_for
+  for (const res of results) {
+    if (res.ok && res.data?.hypotheses?.length) finding = res.data.finding || finding
+  }
+  return { finding, hypotheses: aiCurrentHypotheses(results) }
+}
+
+function dispatchAiTool(name, args, results = []) {
   if (!trace.value) throw new Error('No trace loaded')
   if (name === AI_TOOL_SET_CURSORS) {
     const max = appSettings.maxCursors || 4
@@ -5785,6 +5976,7 @@ function dispatchAiTool(name, args) {
   if (name === AI_TOOL_INVESTIGATE) {
     return investigateFinding(analysisFindings.value || [], args.finding_id || '', {
       depth: args.depth ?? 2,
+      current: aiCurrentInvestigation(results),
     })
   }
   if (name === AI_TOOL_DETECT_ANOMALIES) {
@@ -5793,16 +5985,22 @@ function dispatchAiTool(name, args) {
     })
   }
   if (name === AI_TOOL_CORRELATE_EVENTS) {
+    const range = getStatsRange(cursors.value, activeTab.value?.scopeToCursors !== false)
     return correlateTaskEvents(trace.value, args.task || '', {
       aroundTime: args.around_time,
       window: args.window || 0,
+      lo: range?.lo ?? null,
+      hi: range?.hi ?? null,
       annotations: (marks.value || []).filter(m => m.type === 'annotation'),
     })
   }
   if (name === AI_TOOL_FIND_CRITICAL_PATH) {
+    const range = getStatsRange(cursors.value, activeTab.value?.scopeToCursors !== false)
     return findCriticalPathTask(trace.value, args.task || '', {
       timestamp: args.timestamp ?? null,
       window: args.window ?? 2000,
+      lo: range?.lo ?? null,
+      hi: range?.hi ?? null,
       annotations: (marks.value || []).filter(m => m.type === 'annotation'),
     })
   }
@@ -5828,6 +6026,7 @@ function dispatchAiTool(name, args) {
       metric: args.metric || '',
       window: args.window ?? null,
       limit: args.limit ?? 10,
+      timeScale: trace.value?.timeScale,
     })
   }
   if (name === AI_TOOL_COMPARE_TASKS) {
@@ -5843,6 +6042,7 @@ function dispatchAiTool(name, args) {
   if (name === AI_TOOL_EXPLAIN_FINDING) {
     return explainFindingTool(analysisFindings.value || [], args.finding_id || '', {
       level: args.level || 'technical',
+      current: aiCurrentInvestigation(results),
     })
   }
   if (name === AI_TOOL_INTERPRET_QUERY) {
@@ -5864,7 +6064,11 @@ function dispatchAiTool(name, args) {
       analysisFindings.value || [],
       args.hypothesis_id || '',
       args.status || '',
-      { reason: args.reason || '', findingId: args.finding_id || '' },
+      {
+        reason: args.reason || '',
+        findingId: args.finding_id || '',
+        current: aiCurrentHypotheses(results),
+      },
     )
   }
   const findings = analysisFindings.value || []
@@ -5983,7 +6187,10 @@ function dispatchAiTool(name, args) {
     return payload
   }
   if (name === AI_TOOL_CLUSTER_INCIDENTS) {
-    return clusterIncidentsTool(findings, { windowNs: args.window_ns ?? 1e6 })
+    return clusterIncidentsTool(findings, {
+      windowNs: args.window_ns ?? 1e6,
+      timeScale: trace.value?.timeScale,
+    })
   }
   if (name === AI_TOOL_CLOSE_INVESTIGATION) {
     return closeInvestigationTool(args.conclusion || '', {
@@ -6031,6 +6238,7 @@ function dispatchAiTool(name, args) {
       releaseTimes: ctx.releaseTimes || [],
       lo,
       hi,
+      task: ctx.task || '',
     })
   }
   if (name === AI_TOOL_SUMMARIZE_INVESTIGATION_CONTEXT) {
@@ -6046,8 +6254,12 @@ function dispatchAiTool(name, args) {
     })
   }
   if (name === AI_TOOL_CHECK_BUDGET) {
+    const range = getStatsRange(cursors.value, activeTab.value?.scopeToCursors !== false)
     return checkBudgetFinding(args.tasks || null, args.budgets || null, {
       findings: analysisFindings.value || [],
+      trace: trace.value,
+      lo: range?.lo ?? null,
+      hi: range?.hi ?? null,
     })
   }
   if (name === AI_TOOL_OPTIMIZE) {
@@ -6135,13 +6347,8 @@ function dispatchAiTool(name, args) {
     if (!profile || typeof profile !== 'object') profile = loadAiBaselineProfile()
     let snapshot = args.snapshot
     if (!snapshot || typeof snapshot !== 'object') {
-      const scopeOn = activeTab.value?.scopeToCursors !== false
-      const range = getStatsRange(cursors.value, scopeOn)
-      snapshot = buildAiTaskMetricsSnapshot(trace.value, task, {
-        lo: range?.lo ?? null,
-        hi: range?.hi ?? null,
-        findingsText: buildAiContext().findingsText || '',
-      })
+      // Of the whole trace, as the values in the baseline.
+      snapshot = buildAiTaskMetricsSnapshot(trace.value, task, { findings: analysisFindings.value })
     }
     return baselineScoreFinding(snapshot, { profile, task })
   }
@@ -6156,17 +6363,22 @@ function dispatchAiTool(name, args) {
 }
 
 /** Lightweight {task: {wcet_us, blocking_us, migrations}} snapshot for
- * baseline_score, mirroring mainwindow.py _ai_current_task_metrics_snapshot. */
-function buildAiTaskMetricsSnapshot(traceObj, taskFilter = '', { lo = null, hi = null, findingsText = '' } = {}) {
+ * baseline_score, mirroring mainwindow.py _ai_current_task_metrics_snapshot.
+ * Without *findings* the tasks are those of the trace's own findings: another
+ * trace may be the one in front. */
+function buildAiTaskMetricsSnapshot(traceObj, taskFilter = '', { findings = null } = {}) {
   const tasks = {}
   if (!traceObj) return { tasks }
+  // queryRawMetric gives durations in the unit of the trace.
+  const usPerUnit = traceUnitsToNs(1, traceObj.timeScale) / 1000
   const taskF = String(taskFilter || '').trim()
   let taskNames = []
   if (taskF) {
     taskNames = [taskF]
   } else {
     const seen = new Set()
-    for (const row of budgetTaskRowsFromFindings(analysisFindings.value || [])) {
+    const own = findings ?? collectTraceAnalysisFindings(traceObj, null, null, appSettings)
+    for (const row of budgetTaskRowsFromFindings(own)) {
       const t = String(row.task || '').trim()
       if (t && !seen.has(t)) {
         seen.add(t)
@@ -6177,18 +6389,18 @@ function buildAiTaskMetricsSnapshot(traceObj, taskFilter = '', { lo = null, hi =
   for (const t of taskNames.slice(0, 12)) {
     const metrics = {}
     let label = t
-    const execRes = queryRawMetric(traceObj, t, 'execution', { lo, hi, findingsText })
+    const execRes = queryRawMetric(traceObj, t, 'execution')
     if (execRes.ok) {
       const d = execRes.data || {}
-      if (d.max != null) metrics.wcet_us = Number(d.max) / 1000
-      label = String(d.task || label)
+      if (d.max != null) metrics.wcet_us = Number(d.max) * usPerUnit
+      label = taskDisplayName(String(d.task || label))
     }
-    const blockRes = queryRawMetric(traceObj, t, 'blocking', { lo, hi, findingsText })
+    const blockRes = queryRawMetric(traceObj, t, 'blocking')
     if (blockRes.ok) {
       const d = blockRes.data || {}
-      if (d.max != null) metrics.blocking_us = Number(d.max) / 1000
+      if (d.max != null) metrics.blocking_us = Number(d.max) * usPerUnit
     }
-    const migRes = queryRawMetric(traceObj, t, 'migrations', { lo, hi, findingsText })
+    const migRes = queryRawMetric(traceObj, t, 'migrations')
     if (migRes.ok) {
       const d = migRes.data || {}
       if (d.count != null) metrics.migrations = Number(d.count)
@@ -6198,15 +6410,17 @@ function buildAiTaskMetricsSnapshot(traceObj, taskFilter = '', { lo = null, hi =
   return { tasks }
 }
 
-/** Merge *traceObj*'s current per-task metrics into the stored baseline. */
+/** Merge *traceObj*'s current per-task metrics into the stored baseline.
+ *  'saved', 'empty' when there was nothing to store, or 'failed'. */
 function updateAiBaselineFromTrace(traceObj) {
   try {
     const snapshot = buildAiTaskMetricsSnapshot(traceObj)
-    if (!Object.keys(snapshot.tasks || {}).length) return
+    if (!Object.keys(snapshot.tasks || {}).length) return 'empty'
     const profile = updateBaselineProfile(loadAiBaselineProfile(), snapshot)
-    saveAiBaselineProfile(profile)
+    return saveAiBaselineProfile(profile) ? 'saved' : 'failed'
   } catch {
     /* best-effort; never blocks the calling tool */
+    return 'empty'
   }
 }
 
@@ -6250,6 +6464,14 @@ function triggerAiCompare(tabARef, tabBRef) {
 function compareAiPerformance(tabARef, tabBRef, { scopeToCursors = true } = {}) {
   const tabA = resolveAiTabRef(tabARef, 0)
   const tabB = resolveAiTabRef(tabBRef, 1)
+  const result = compareAiTabs(tabA, tabB, { scopeToCursors })
+  // Only the tools of the model do this; Trace Compare has a button for it.
+  updateAiBaselineFromTrace(tabA.trace)
+  updateAiBaselineFromTrace(tabB.trace)
+  return result
+}
+
+function compareAiTabs(tabA, tabB, { scopeToCursors = true } = {}) {
   if (tabA.id === tabB.id) throw new Error('tab_a and tab_b must name different traces')
   if (!tabA.trace || !tabB.trace) throw new Error('Both tabs must have a loaded trace')
   const ra = scopeToCursors !== false
@@ -6262,8 +6484,6 @@ function compareAiPerformance(tabARef, tabBRef, { scopeToCursors = true } = {}) 
   const nameB = tabB.name || `Tab ${tabB.id}`
   const snapA = traceSummarySnapshot(tabA.trace, ra.lo, ra.hi) || {}
   const snapB = traceSummarySnapshot(tabB.trace, rb.lo, rb.hi) || {}
-  updateAiBaselineFromTrace(tabA.trace)
-  updateAiBaselineFromTrace(tabB.trace)
   return comparePerformanceTabs(snapA, snapB, { labelA: nameA, labelB: nameB })
 }
 
@@ -6272,7 +6492,11 @@ function explainAiRegression(tabARef, tabBRef) {
   const compare = { ...(cmpPayload.data || {}) }
   if (compare.message == null) compare.message = cmpPayload.message
   if (compare.failed == null && 'failed' in cmpPayload) compare.failed = cmpPayload.failed
-  return explainRegressionFromCompare(compare, analysisFindings.value || [])
+  // The findings of the candidate, not of the trace in front.
+  const tabB = resolveAiTabRef(tabBRef, 1)
+  const { lo, hi } = cursorRangeForCursors(tabB.cursors)
+  const findings = collectTraceAnalysisFindings(tabB.trace, lo, hi, appSettings)
+  return explainRegressionFromCompare(compare, findings)
 }
 
 function analyzeAiTraces() {
@@ -6292,9 +6516,11 @@ function analyzeAiTraces() {
 
 function onTraceCompared({ idA, idB, scopeToCursors = true, activateId = null }) {
   try {
-    lastAiCompare = compareAiPerformance(idA, idB, {
-      scopeToCursors: scopeToCursors !== false,
-    })
+    // Tab ids, not the positions the model names tabs by (resolveAiTabRef).
+    lastAiCompare = compareAiTabs(
+      tabs.value.find(t => t.id === idA), tabs.value.find(t => t.id === idB),
+      { scopeToCursors: scopeToCursors !== false },
+    )
   } catch {
     /* tabs not ready */
   }
@@ -6329,7 +6555,16 @@ async function onCompareInvestigate({
 
 function onCompareSaveBaseline(idA) {
   const tab = tabs.value.find(t => t.id === idA)
-  if (tab?.trace) updateAiBaselineFromTrace(tab.trace)
+  if (!tab?.trace) return
+  const outcome = updateAiBaselineFromTrace(tab.trace)
+  if (outcome === 'empty') {
+    showToast('Nothing was saved: the Analysis Findings of Trace A name no task.', 'info')
+    return
+  }
+  if (outcome === 'failed') {
+    showToast('Nothing was saved: the storage of the browser is full or blocked.', 'error')
+    return
+  }
   showToast('Saved Trace A metrics as the regression baseline.', 'info')
 }
 
@@ -6337,6 +6572,10 @@ function onCompareScoreBaseline(idA) {
   const tab = tabs.value.find(t => t.id === idA)
   if (!tab?.trace) return
   const snapshot = buildAiTaskMetricsSnapshot(tab.trace)
+  if (!Object.keys(snapshot.tasks).length) {
+    showToast('Nothing to score: the Analysis Findings of Trace A name no task.', 'info')
+    return
+  }
   const result = scoreAgainstBaseline(loadAiBaselineProfile(), snapshot)
   showToast(result.message || 'Baseline score', 'info')
 }
@@ -6459,9 +6698,7 @@ async function onFileDrop(e) {
       .filter(([k, f]) => isBtfOpenName(f.name) || isBtfOpenName(k))
       .map(([, f]) => f)
     if (!btfs.length) return
-    for (const file of btfs) {
-      if (!await loadTraceFile(file)) break
-    }
+    await loadTraceFiles(btfs)
     return
   }
   showToast(
@@ -6661,6 +6898,23 @@ function workspaceAiCase({ anonymize = false } = {}) {
   return (snap && Array.isArray(snap.messages) && snap.messages.length) ? snap : null
 }
 
+/** The Statistics report, also while its page is not open and so not mounted. */
+async function workspaceReportHtml(anonymize) {
+  try {
+    if (!statsPanelRef.value) {
+      workspaceReportMounted.value = true
+      await nextTick()
+    }
+    const panel = statsPanelRef.value ?? workspaceReportRef.value
+    return panel?.exportHtml({ returnHtml: true, anonymize }) || null
+  } catch (err) {
+    console.error('workspace report render failed:', err)
+    return null
+  } finally {
+    workspaceReportMounted.value = false
+  }
+}
+
 async function onExportWorkspace({ embedTrace = true, anonymize = false } = {}) {
   if (!trace.value || !activeTab.value) {
     showToast('Open a trace before saving a workspace.', 'error')
@@ -6701,15 +6955,15 @@ async function onExportWorkspace({ embedTrace = true, anonymize = false } = {}) 
     const findings = buildInvestigationFindings(analysisFindings.value || [], { totalSpanNs: spanNs })
       .map(investigationFindingExport)
       .map(anon)
-    let reportHtml = null
-    try {
-      reportHtml = statsPanelRef.value?.exportHtml?.({ returnHtml: true, anonymize: !!(amap && amap.size) }) || null
-    } catch (err) {
-      console.error('workspace report render failed:', err)
-    }
+    const reportHtml = await workspaceReportHtml(!!(amap && amap.size))
     if (amap && amap.size && srcText) srcText = anonymizeBtfText(srcText, amap)
     const traceBytes = embedTrace && srcText ? new TextEncoder().encode(srcText) : null
-    const investigationDump = investigation.value ? dumpInvestigation(investigation.value) : null
+    const notebook = investigation.value ? anon(loadInvestigation(investigation.value)) : null
+    if (notebook && amap && amap.size && traceBytes) {
+      // The embedded trace has other task names, and so another identity.
+      notebook.trace_identity = renamedTraceIdentity(
+        notebook.trace_identity, trace.value, anon(trace.value.tasks || []), activeTab.value.name)
+    }
     const { blob } = buildWorkspaceBlob({
       traceBytes,
       traceRef: traceBytes ? '' : activeTab.value.name,
@@ -6719,7 +6973,7 @@ async function onExportWorkspace({ embedTrace = true, anonymize = false } = {}) 
       viewState: anon(viewState),
       health: anon(traceHealthResult.value),
       findings,
-      investigation: investigationDump ? anon(investigationDump) : null,
+      investigation: notebook,
       aiCase: anon(workspaceAiCase({ anonymize: !!(amap && amap.size) })),
       reportHtml,
       analysisSettings: (amap && amap.size) ? { anonymized: true } : undefined,
@@ -6731,7 +6985,7 @@ async function onExportWorkspace({ embedTrace = true, anonymize = false } = {}) 
     const kb = Math.max(1, Math.round(blob.length / 1024))
     showToast(
       `Workspace saved (${kb} KB, trace ${traceBytes ? 'embedded' : 'referenced'}`
-      + `${amap && amap.size ? ', anonymized' : ''})`,
+      + `${amap && amap.size ? ', anonymized' : ''}${reportHtml ? '' : ', without the statistics report'})`,
       'info',
     )
   } catch (err) {
@@ -6757,6 +7011,7 @@ async function onOpenWorkspaceFile(file) {
     try {
       const pack = await packFromOpenedWorkspace(ws)
       stopDemo()
+      if (ws.warnings?.length) showToast(`Warning: ${ws.warnings.join('; ')}.`, 'error', 12000)
       await startDemoPack(pack)
     } catch (err) {
       showToast(err?.message || 'Failed to open demo package', 'error')
@@ -6815,6 +7070,10 @@ function applyWorkspaceRestore(ws) {
         resizeTabCursors(tabs.value, appSettings.maxCursors)
       }
       applyPortableSession(tab, data, timelineOptions, tab.trace)
+      if (data.statsSectionCollapsed && tab.statsSectionCollapsed) {
+        appSettings.statsSectionCollapsed = mergeSectionCollapsed(tab.statsSectionCollapsed)
+        saveSettings(appSettings)
+      }
       syncFiltersFromTab(tab)
       nextTick(() => {
         applyTimelineViewport()
@@ -6846,19 +7105,19 @@ function applyWorkspaceRestore(ws) {
     })
   }
 
-  for (const w of ws.warnings || []) showToast(w, 'info')
-  if (ws.read_only) {
-    showToast('Workspace was written by a newer BTFViewer \u2014 opened read-only.', 'info')
-  }
+  // There is one toast: the warnings go in front of the message.
+  const warnings = [tab.trace?.meta?._versionWarning, tab.trace?.meta?._timestampWarning, ...(ws.warnings || [])]
+    .filter(Boolean)
+    .map(w => String(w).replace(/\.$/, ''))
+  if (ws.read_only) warnings.push('workspace written by a newer BTFViewer \u2014 opened read-only')
   const extras = []
   if (ws.health) extras.push('trace health')
   if (ws.findings?.length) extras.push(`${ws.findings.length} finding${ws.findings.length === 1 ? '' : 's'}`)
   if (ws.report_html) extras.push('HTML report')
-  showToast(
-    `Workspace opened \u2014 restored ${notes.join(' + ') || 'trace only'}`
-    + (extras.length ? `; also carries ${extras.join(', ')}` : ''),
-    'info',
-  )
+  const opened = `Workspace opened \u2014 restored ${notes.join(' + ') || 'trace only'}`
+    + (extras.length ? `; also carries ${extras.join(', ')}` : '')
+  if (warnings.length) showToast(`Warning: ${warnings.join('; ')}. ${opened}`, 'error', 12000)
+  else showToast(opened, 'info')
   scheduleSessionSave()
 }
 
@@ -6950,10 +7209,12 @@ async function captureLeftPaneSvgBlob(cpu) {
   const options = { cacheBust: true, filter: captureFilter }
 
   try {
-    const timelineUrl = await domToSvg(root, { ...options, width, height })
+    // Control characters in names are not allowed in XML: the file would not open.
+    const toSvgUrl = async (el, opts) => (await domToSvg(el, opts)).replace(/%(?:0[0-8BCEF]|1[\dA-F])/g, '')
+    const timelineUrl = await toSvgUrl(root, { ...options, width, height })
     if (root.contains(cpu)) return await (await fetch(timelineUrl)).blob()
 
-    const cpuUrl = await domToSvg(cpu, { ...options, width: cpuWidth, height: cpuHeight })
+    const cpuUrl = await toSvgUrl(cpu, { ...options, width: cpuWidth, height: cpuHeight })
     const parser = new DOMParser()
     const parseSvg = async url => parser.parseFromString(
       await (await fetch(url)).text(), 'image/svg+xml',
@@ -6975,6 +7236,8 @@ async function captureLeftPaneSvgBlob(cpu) {
     return null
   }
 }
+
+const coresExpanded = ref(true)
 
 function onExpandAll() {
   timelinePanelRef.value?.expandAll()
@@ -7104,13 +7367,15 @@ function clearCpuLoadSelection() {
 
 function onMigratedFilterChange(enabled) {
   timelineOptions.migratedOnlyFilter = !!enabled
-  if (enabled) clearHeatmapTaskFilter()
-  else {
-    timelineOptions.layoutRev += 1
-    scheduleRender()
-    autofitCpuLoadPaneHeight()
+  if (enabled) {
+    // It takes the place of a task filter; cursors and view stay.
+    timelineOptions.taskFilterKeys = null
+    timelineOptions.heatmapFilterLabel = null
   }
   saveFiltersToActiveTab()
+  timelineOptions.layoutRev += 1
+  scheduleRender()
+  autofitCpuLoadPaneHeight()
 }
 
 let _filterRenderTimer = null
@@ -7148,10 +7413,11 @@ function clearCoreFilter() {
   autofitCpuLoadPaneHeight()
 }
 
+/** Remember the view and the cursors that "All tasks" gives back to this tab. */
 function _captureInspectorRestoreSnapshot() {
   syncTimelineViewport()
   if (activeTab.value) {
-    _heatmapRestoreSnapshot = {
+    activeTab.value._heatmapRestoreSnapshot = {
       viewport: { ...activeTab.value.timelineViewport },
       cursors: [...cursors.value],
       pinnedHighlightKey: pinnedHighlightKey.value,
@@ -7164,23 +7430,27 @@ function _captureInspectorRestoreSnapshot() {
   }
 }
 
-function onOpenHeatmap() {
-  _captureInspectorRestoreSnapshot()
-  inspectorMode.value = 'heatmap'
-  inspectorFocusPair.value = null
+function openInspector(mode, focus) {
+  // With the filter still on, the view from before it is what counts.
+  if (!(activeTab.value?._heatmapRestoreSnapshot
+      && (inspectorOpen.value || timelineOptions.taskFilterKeys?.length))) {
+    _captureInspectorRestoreSnapshot()
+  }
+  inspectorMode.value = mode
+  inspectorFocusPair.value = focus || null
   inspectorOpen.value = true
+}
+
+function onOpenHeatmap() {
+  openInspector('heatmap', null)
 }
 
 function onOpenPairHeatmap(focus) {
-  inspectorMode.value = 'heatmap'
-  inspectorFocusPair.value = focus || null
-  inspectorOpen.value = true
+  openInspector('heatmap', focus)
 }
 
 function onOpenPairChord(focus) {
-  inspectorMode.value = 'chord'
-  inspectorFocusPair.value = focus || null
-  inspectorOpen.value = true
+  openInspector('chord', focus)
 }
 
 function onInspectorClose() {
@@ -7190,7 +7460,7 @@ function onInspectorClose() {
 
 function clearHeatmapTaskFilter() {
   const hadFilter = !!timelineOptions.taskFilterKeys?.length
-  const snap = _heatmapRestoreSnapshot
+  const snap = activeTab.value?._heatmapRestoreSnapshot
   statsPaused.value = true
 
   timelineOptions.taskFilterKeys = null
@@ -7201,8 +7471,11 @@ function clearHeatmapTaskFilter() {
   timelineOptions.lockedTaskKey = null
   highlightSegment.value = null
 
-  const restored = !!(snap && activeTab.value)
+  // (Without a snapshot the filter moved neither view nor cursors.)
+  const restored = !!snap
   if (restored) {
+    const placed = list => list.filter(c => c != null).join()
+    if (placed(snap.cursors) !== placed(cursors.value)) pushUndoSnapshot()
     timelineOptions.viewMode = snap.viewMode
     pinnedHighlightKey.value = snap.pinnedHighlightKey
     highlightSegment.value = snap.highlightSegment
@@ -7210,6 +7483,8 @@ function clearHeatmapTaskFilter() {
     timelineOptions.highlightSegment = snap.highlightSegment
     timelineOptions.lockedTaskKey = snap.lockedTaskKey
     cursors.value = [...snap.cursors]
+    // (The number of cursors in Settings may have changed since.)
+    resizeTabCursors([activeTab.value], appSettings.maxCursors)
     nextTick(() => {
       timelinePanelRef.value?.applyViewport?.(snap.viewport)
       syncTimelineViewport()
@@ -7219,30 +7494,26 @@ function clearHeatmapTaskFilter() {
       })
     })
   } else {
-    clearCursors()
     scheduleRender()
     requestAnimationFrame(() => {
       statsPaused.value = false
     })
   }
 
-  _heatmapRestoreSnapshot = null
+  if (activeTab.value) activeTab.value._heatmapRestoreSnapshot = null
 
   saveFiltersToActiveTab()
   if (hadFilter || restored) showToast('Showing all tasks', 'info')
 }
 
 function onCorridorJump(payload) {
-  const c = Array(appSettings.maxCursors).fill(null)
-  c[0] = payload.binLo
-  c[1] = payload.binHi
-  cursors.value = c
+  setRangeCursors(payload.binLo, payload.binHi)
   // Evidence loop: Scope stats to the corridor bin and open Core-Pair Summary.
   onStatsScopeChange(true)
   if (payload.enableCpuLoad !== false) timelineOptions.showCpuLoad = true
   nextTick(() => {
     timelinePanelRef.value?.zoomToTimeRange(payload.binLo, payload.binHi, 0.05, { programmatic: true })
-    if (payload.lockTaskKey) onHighlightClick(payload.lockTaskKey)
+    highlightForJump(payload.lockTaskKey)
     autofitCpuLoadPaneHeight()
     openStatsSection('core_pairs', { collapse_others: false })
   })
@@ -7253,6 +7524,8 @@ function onCorridorJump(payload) {
 }
 
 function onCorridorSpotlight(payload) {
+  // Filtered again after "All tasks" in the same window.
+  if (!activeTab.value?._heatmapRestoreSnapshot) _captureInspectorRestoreSnapshot()
   timelineOptions.viewMode = 'task'
   timelineOptions.migratedOnlyFilter = false
   timelineOptions.taskFilterKeys = payload.mergeKeys
@@ -7260,10 +7533,7 @@ function onCorridorSpotlight(payload) {
   if (payload.enableCpuLoad) timelineOptions.showCpuLoad = true
   saveFiltersToActiveTab()
 
-  const c = Array(appSettings.maxCursors).fill(null)
-  c[0] = payload.binLo
-  c[1] = payload.binHi
-  cursors.value = c
+  setRangeCursors(payload.binLo, payload.binHi)
   onStatsScopeChange(true)
 
   highlightSegment.value = null
@@ -7276,7 +7546,7 @@ function onCorridorSpotlight(payload) {
     timelinePanelRef.value?.expandCoresForMergeKeys(payload.mergeKeys)
     timelinePanelRef.value?.zoomToTimeRange(payload.binLo, payload.binHi, 0.05, { programmatic: true })
     if (lockKey) {
-      onHighlightClick(lockKey)
+      highlightForJump(lockKey)
     } else {
       pinnedHighlightKey.value = null
       timelineOptions.highlightKey = null
@@ -7296,21 +7566,34 @@ function onCorridorSpotlight(payload) {
 
 /** Task × Core Filter Timeline — set filter without changing Scope/cursors. */
 function onStatsFilterTimeline(payload) {
+  // This filter moves neither view nor cursors: nothing to go back to.
+  if (activeTab.value && !timelineOptions.taskFilterKeys?.length) activeTab.value._heatmapRestoreSnapshot = null
   timelineOptions.viewMode = 'task'
   timelineOptions.migratedOnlyFilter = false
   timelineOptions.taskFilterKeys = payload.mergeKeys || null
   timelineOptions.heatmapFilterLabel = payload.pairLabel || null
   saveFiltersToActiveTab()
   const lockKey = payload.mergeKeys?.length === 1 ? payload.mergeKeys[0] : null
-  if (lockKey) onHighlightClick(lockKey)
+  highlightForJump(lockKey)
 }
 
 function onHighlightClick(key) {
   // Task-name clicks act at task scope, so clear any segment lock first.
   const segmentKey = highlightSegment.value?.task ? taskMergeKey(highlightSegment.value.task) : null
   const effectiveKey = pinnedHighlightKey.value ?? segmentKey
-  const nextKey = effectiveKey === key ? null : key
+  setTaskHighlight(effectiveKey === key ? null : key)
+}
 
+/** The task a jump leads to: unlike a click on its name, a second jump keeps
+ *  it highlighted. A label or a core is resolved first. */
+function highlightForJump(name) {
+  const key = String(name || '').trim()
+  if (!key) return
+  if (trace.value?.segByMergeKey?.has(key)) setTaskHighlight(key)
+  else onAiHighlight(key)
+}
+
+function setTaskHighlight(nextKey) {
   highlightSegment.value = null
   timelineOptions.highlightSegment = null
   pinnedHighlightKey.value = nextKey
@@ -7415,6 +7698,7 @@ function onEclipsePanelKeydown(e) {
 }
 
 function onGlobalKeydown(e) {
+  if (isImeKey(e)) return
   const palMod = e.ctrlKey || e.metaKey
   if (palMod && e.key.toLowerCase() === 'k') {
     e.preventDefault()
@@ -7435,6 +7719,12 @@ function onGlobalKeydown(e) {
     if (exportDialogOpen.value) exportDialogOpen.value = false
     else if (notebookDialogRef.value) notebookDialogRef.value.onEscape()
     else notebookDialogOpen.value = false
+    return
+  }
+  // So does Jump to Time, which opens with the focus in its field.
+  if (e.key === 'Escape' && jumpDialogOpen.value && !demoRunning.value) {
+    jumpDialogOpen.value = false
+    e.preventDefault()
     return
   }
   // So does the Migration & Corridor Inspector, whose lists close first.
@@ -7491,11 +7781,6 @@ function onGlobalKeydown(e) {
       e.preventDefault()
       return
     }
-    if (focusMode.value && !demoRunning.value) {
-      setFocusMode(false)
-      e.preventDefault()
-      return
-    }
     if (demoRunning.value) {
       const now = Date.now()
       if (now - _demoEscAt < 2500) {
@@ -7508,10 +7793,9 @@ function onGlobalKeydown(e) {
       e.preventDefault()
       return
     }
-    if (jumpDialogOpen.value) {
-      jumpDialogOpen.value = false
-      e.preventDefault()
-    } else if (inspectorOpen.value) {
+    // An open menu inside a dialog took the key.
+    if (e.defaultPrevented) return
+    if (inspectorOpen.value) {
       onInspectorClose()
       e.preventDefault()
     } else if (analysisOpen.value) {
@@ -7528,6 +7812,14 @@ function onGlobalKeydown(e) {
       e.preventDefault()
     } else if (snapshotEditorOpen.value) {
       onSnapshotEditorClose()
+      e.preventDefault()
+    } else if (compareOpen.value && compareTabs.value.length >= 2) {
+      // It takes the key itself unless a click moved the focus out of it.
+      compareOpen.value = false
+      e.preventDefault()
+    } else if (focusMode.value) {
+      // Last: an open dialog closes first.
+      setFocusMode(false)
       e.preventDefault()
     }
     return
@@ -7833,6 +8125,7 @@ onMounted(async () => {
     const fromOpfs = await loadSessionOpfs()
     if (sessionTabs(fromOpfs).length) saved = saveSession(fromOpfs)
   }
+  if (!own && isEclipseHost()) saved = sessionForTraceEditor(saved)
   _lastSession = saved
   // (A reload before all tabs are back finds the whole list too.)
   if (!own) saveWindowSession({ openTabs: sessionTabs(saved), activeTabKey: saved?.activeTabKey ?? null })
@@ -8042,7 +8335,7 @@ function scheduleSessionSave() {
     const snapshot = buildSessionSnapshot({
       timelineOptions,
       layout: {
-        rightPanelWidth: rightPanelWidth.value,
+        rightPanelWidth: reportExpanded.value ? rightPanelPreExpandWidth.value : rightPanelWidth.value,
         cpuLoadPaneHeight: cpuLoadPaneHeight.value,
         sectionHeights: { ...statsSectionHeights.value },
       },
@@ -8064,13 +8357,25 @@ function onUpdateMarkLabel({ id, label }) {
   if (m) m.label = label
 }
 
-function onImportMarks(imported) {
+/** Add the marks of a CSV file, without those that the trace already has. */
+function onImportMarks(imported, fileName) {
   if (!activeTab.value) return
-  pushUndoSnapshot()
-  for (const mark of imported) {
-    marks.value.push({ ...mark, id: activeTab.value.markNextId++ })
+  const markId = m => (markKind(m) === 'measurement'
+    ? JSON.stringify([m.ns, m.end, m.row || ''])
+    : `${markKind(m)} ${m.ns}`)
+  const known = new Set(marks.value.map(markId))
+  const added = imported.filter((mark) => {
+    const id = markId(mark)
+    return !known.has(id) && known.add(id)
+  })
+  if (added.length) {
+    pushUndoSnapshot()
+    for (const mark of added) {
+      marks.value.push({ ...mark, id: activeTab.value.markNextId++ })
+    }
+    marks.value.sort((a, b) => a.ns - b.ns)
   }
-  marks.value.sort((a, b) => a.ns - b.ns)
+  showToast(`Imported ${added.length} mark(s) from ${fileName}`, 'info')
 }
 
 function onClearBookmarks() {

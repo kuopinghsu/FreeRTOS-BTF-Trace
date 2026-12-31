@@ -4,7 +4,6 @@
  * These mirror the Python _make_lod_summary() and _lod_reduce() functions
  * in btf_viewer.py.
  */
-import { wasmLodSummaryIndices, wasmParseReady } from '../renderer/wasmAccel.js'
 
 /** LOD bin counts (match Python / btfParser constants). */
 export const LOD_SUMMARY_BINS = 4096
@@ -23,7 +22,8 @@ export function segmentStartsF64(segs) {
 /**
  * Down-sample a sorted segment array to at most `bins` representative entries.
  * When the trace has more segments than bins, consecutive segments that fall
- * in the same time bin are de-duplicated (keeping only the first of each bin).
+ * in the same time bin are de-duplicated. The one that ends last is kept, as
+ * in lodReduce: a short slice must not hide a long one.
  *
  * @param {Array}  segs     Sorted array of TaskSegment objects.
  * @param {number} bins     Target max output length.
@@ -38,21 +38,6 @@ export function makeLodSummary(segs, bins, binSpan, timeMin) {
   }
   const safeBinSpan = binSpan > 0 ? binSpan : 1e-9
 
-  if (wasmParseReady()) {
-    const starts = segmentStartsF64(segs)
-    const idx = wasmLodSummaryIndices(starts, safeBinSpan, timeMin, segs.length)
-    if (idx?.length) {
-      const result = new Array(idx.length)
-      const outStarts = new Array(idx.length)
-      for (let j = 0; j < idx.length; j++) {
-        const i = idx[j]
-        result[j] = segs[i]
-        outStarts[j] = starts[i]
-      }
-      return [result, outStarts]
-    }
-  }
-
   const result = []
   const starts = []
   let prevBin = -2
@@ -62,13 +47,16 @@ export function makeLodSummary(segs, bins, binSpan, timeMin) {
       result.push(s)
       starts.push(s.start)
       prevBin = b
+    } else if (s.end > result[result.length - 1].end) {
+      result[result.length - 1] = s
+      starts[starts.length - 1] = s.start
     }
   }
   return [result, starts]
 }
 
 /**
- * WASM/JS LOD bin de-duplication on flat store indices (no segment object copies).
+ * The same as makeLodSummary on flat store indices (no segment object copies).
  * @param {import('../parser/segStore.js').SegStore} store
  * @param {Uint32Array} indices sorted segment indices into store
  * @returns {Uint32Array} reduced index list
@@ -83,15 +71,7 @@ export function lodIndicesFromStore(store, indices, bins, binSpan, timeMin) {
   const starts = store.startsForIndices(indices)
   const safeBinSpan = binSpan > 0 ? binSpan : 1e-9
 
-  if (wasmParseReady()) {
-    const pick = wasmLodSummaryIndices(starts, safeBinSpan, timeMin, n)
-    if (pick?.length) {
-      const out = new Uint32Array(pick.length)
-      for (let j = 0; j < pick.length; j++) out[j] = indices[pick[j]]
-      return out
-    }
-  }
-
+  const ends = store.ends
   const out = []
   let prevBin = -2
   for (let i = 0; i < n; i++) {
@@ -99,6 +79,8 @@ export function lodIndicesFromStore(store, indices, bins, binSpan, timeMin) {
     if (b !== prevBin) {
       out.push(indices[i])
       prevBin = b
+    } else if (ends[indices[i]] > ends[out[out.length - 1]]) {
+      out[out.length - 1] = indices[i]
     }
   }
   return Uint32Array.from(out)

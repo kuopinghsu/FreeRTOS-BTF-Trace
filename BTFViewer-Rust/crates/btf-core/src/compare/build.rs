@@ -11,11 +11,11 @@ use crate::names::{core_sort_key, is_idle_task_name, is_tag_sti_channel, parse_t
 use crate::stats::common::{exec_slice_samples, inter_arrival_samples, py_round, repr};
 use crate::stats::overview::{core_util_pct_rows, load_balance_metrics, tick_health_report};
 use crate::stats::sched::{is_migrated_task, migration_rows_in, migrations_in_range, MigrationRow};
-use crate::stats::syncs::{collect_preemption_events, mutex_blocking_table, sync_object_rows};
+use crate::stats::syncs::{for_each_preemption_event, sync_object_rows};
 use crate::stats::timing::blocking_time_samples;
 use crate::stats::triage::{
-    analyze_response_times, deadline_misses, detect_timeline_anomalies, harvest_mutex_holds, int_div, kind_label_or,
-    pair_mutex_waits, Episode, MutexWait,
+    analyze_response_times, deadline_misses, detect_timeline_anomalies, int_div, kind_label_or, mutex_waits, Episode,
+    MutexWait,
 };
 use crate::stats::{ux, StatsCtx};
 use crate::timefmt::{format_time, format_time_trim};
@@ -424,7 +424,7 @@ fn task_samples_by_name(t: &BtfTrace, kind: SampleKind, lo: Option<i64>, hi: Opt
 }
 
 /// `_ks_statistic(a, b)`.
-fn ks_statistic(a: &[i64], b: &[i64]) -> f64 {
+pub(super) fn ks_statistic(a: &[i64], b: &[i64]) -> f64 {
     if a.is_empty() || b.is_empty() {
         return 0.0;
     }
@@ -436,11 +436,12 @@ fn ks_statistic(a: &[i64], b: &[i64]) -> f64 {
     let (mut ia, mut ib) = (0usize, 0usize);
     let mut d = 0.0f64;
     while ia < na && ib < nb {
-        let (va, vb) = (sa[ia], sb[ib]);
-        if va <= vb {
+        // The curves are only defined after every sample equal to x.
+        let x = sa[ia].min(sb[ib]);
+        while ia < na && sa[ia] == x {
             ia += 1;
         }
-        if vb <= va {
+        while ib < nb && sb[ib] == x {
             ib += 1;
         }
         let gap = (ia as f64 / na as f64 - ib as f64 / nb as f64).abs();
@@ -462,11 +463,11 @@ fn fmt_ks(a: Option<&Vec<i64>>, b: Option<&Vec<i64>>) -> String {
 /// `_preemption_totals_by_victim` → name → (count, total_ns).
 fn preemption_totals_by_victim(t: &BtfTrace, lo: Option<i64>, hi: Option<i64>) -> IndexMap<String, (i64, i64)> {
     let mut out: IndexMap<String, (i64, i64)> = IndexMap::new();
-    for ev in collect_preemption_events(t, lo, hi) {
-        let e = out.entry(label(t, &ev.victim_mk)).or_insert((0, 0));
+    for_each_preemption_event(t, lo, hi, |ev| {
+        let e = out.entry(label(t, ev.victim_mk)).or_insert((0, 0));
         e.0 += 1;
         e.1 += ev.duration_ns;
-    }
+    });
     out
 }
 
@@ -508,9 +509,10 @@ fn sync_compare_summary(t: &BtfTrace, lo: Option<i64>, hi: Option<i64>) -> SyncS
             _ => {}
         }
     }
+    let bounces = t.lock_bounce_migration_ns.values().flatten();
     out.lock_bounce_migrations = match scope {
-        Some((a, b)) => t.lock_bounce_migration_ns.iter().filter(|&&ns| a <= ns && ns <= b).count() as i64,
-        None => t.lock_bounce_migration_ns.len() as i64,
+        Some((a, b)) => bounces.filter(|&&ns| a <= ns && ns <= b).count() as i64,
+        None => bounces.count() as i64,
     };
     out
 }
@@ -555,18 +557,16 @@ pub(crate) struct Extras {
     pub shared: Vec<SharedPattern>,
 }
 
-fn to_syncs_wait(w: &MutexWait) -> crate::stats::syncs::MutexWait {
-    crate::stats::syncs::MutexWait {
-        waiter: w.waiter.clone(),
-        waiter_mk: w.waiter_mk.clone(),
-        owner: w.owner.clone(),
-        owner_mk: w.owner_mk.clone(),
-        object: w.object.clone(),
-        start: w.start,
-        stop: w.stop,
-        duration: w.duration,
-        jump_ns: w.jump_ns,
+/// `_mutex_wait_ns_by_task(waits)`: the time every task waited, over all its
+/// mutexes (`mutex_blocking_table` holds the largest pairs only).
+pub(super) fn mutex_wait_ns_by_task(waits: &[MutexWait]) -> IndexMap<String, i64> {
+    let mut totals: IndexMap<String, i64> = IndexMap::new();
+    for w in waits {
+        if !w.waiter_mk.is_empty() && !w.object.is_empty() {
+            *totals.entry(task_or_mk_key(&w.waiter, &w.waiter_mk)).or_default() += w.duration;
+        }
     }
+    totals
 }
 
 /// `str(r.get("task") or r.get("mk"))`
@@ -592,8 +592,8 @@ pub(crate) fn compare_analysis_tables(
 ) -> Extras {
     let evs_a = ux::harvest(a, lo_a, hi_a);
     let evs_b = ux::harvest(b, lo_b, hi_b);
-    let waits_a = pair_mutex_waits(&harvest_mutex_holds(a, lo_a, hi_a), crate::stats::syncs::mutex_handoff_slack(a));
-    let waits_b = pair_mutex_waits(&harvest_mutex_holds(b, lo_b, hi_b), crate::stats::syncs::mutex_handoff_slack(b));
+    let waits_a = mutex_waits(a, lo_a, hi_a);
+    let waits_b = mutex_waits(b, lo_b, hi_b);
     let resp_a = analyze_response_times(&evs_a);
     let resp_b = analyze_response_times(&evs_b);
     let mut by_a: IndexMap<String, i64> = IndexMap::new();
@@ -630,16 +630,8 @@ pub(crate) fn compare_analysis_tables(
     }
     response.sort_by_key(|r| std::cmp::Reverse(r.delta_ns.unsigned_abs()));
 
-    let sw_a: Vec<_> = waits_a.iter().map(to_syncs_wait).collect();
-    let sw_b: Vec<_> = waits_b.iter().map(to_syncs_wait).collect();
-    let mut mutex_a: IndexMap<String, i64> = IndexMap::new();
-    for r in mutex_blocking_table(&sw_a, 24) {
-        mutex_a.insert(task_or_mk_key(&r.task, &r.mk), r.total_ns);
-    }
-    let mut mutex_b: IndexMap<String, i64> = IndexMap::new();
-    for r in mutex_blocking_table(&sw_b, 24) {
-        mutex_b.insert(task_or_mk_key(&r.task, &r.mk), r.total_ns);
-    }
+    let mutex_a = mutex_wait_ns_by_task(&waits_a);
+    let mutex_b = mutex_wait_ns_by_task(&waits_b);
     let mut mnames: Vec<String> = mutex_a.keys().chain(mutex_b.keys()).cloned().collect::<IndexSet<_>>().into_iter().collect();
     mnames.sort();
     let mut mutex_block = Vec::new();
@@ -657,8 +649,11 @@ pub(crate) fn compare_analysis_tables(
     };
     m.deadline_misses_a = misses(&resp_a.events, &a.time_scale);
     m.deadline_misses_b = misses(&resp_b.events, &b.time_scale);
-    let anoms_a = detect_timeline_anomalies(&evs_a, 12, &waits_a, deadlines, &a.time_scale);
-    let anoms_b = detect_timeline_anomalies(&evs_b, 12, &waits_b, deadlines, &b.time_scale);
+    let cpu_a = ux::harvest_cpu_slices(a, lo_a, hi_a, &evs_a);
+    let cpu_b = ux::harvest_cpu_slices(b, lo_b, hi_b, &evs_b);
+    // All of them: the table counts how often a pattern occurs.
+    let anoms_a = detect_timeline_anomalies(&evs_a, None, &waits_a, deadlines, &a.time_scale, &cpu_a, lo_a.zip(hi_a));
+    let anoms_b = detect_timeline_anomalies(&evs_b, None, &waits_b, deadlines, &b.time_scale, &cpu_b, lo_b.zip(hi_b));
     let shared = recurring_patterns_across(&anoms_a, &anoms_b);
     Extras { response, mutex_block, metrics: m, shared }
 }
@@ -1443,6 +1438,7 @@ pub(crate) fn build(
         task_names_b: names_of(tb),
         span_a_ns: a.span_ns,
         span_b_ns: b.span_ns,
+        time_scale: ts.to_string(),
     };
     CompareTables {
         summary,

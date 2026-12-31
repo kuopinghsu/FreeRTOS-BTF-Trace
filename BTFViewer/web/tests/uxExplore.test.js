@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { describe, it } from 'node:test'
 
 import {
@@ -38,6 +39,10 @@ import {
   compareCellSortKey,
   compareFieldSortAccessors,
   percentileIndex,
+  PreemptionPairs,
+  compareAnalysisTables,
+  distributionMetricSamples,
+  preemptionMatrix,
   preemptionPairs,
   preemptionStory,
   preemptorRanking,
@@ -116,6 +121,17 @@ describe('uxExplore', () => {
     assert.equal(scope.section, 'exec')
   })
 
+  it('never proposes the episode of another task', () => {
+    const evs = [ev('exec', 'A[1]', 1000, 400)]
+    const finding = { title: 'Long off-CPU gap: B[2]', task: 'B[2]' }
+    assert.equal(bestFindingScope(finding, evs, 0, 10_000), null)
+    const at = bestFindingScope({ ...finding, evidence: [{ time: 5000 }] }, evs, 0, 10_000)
+    assert.deepEqual([at.task, at.mk], ['B[2]', ''])
+    assert.ok(at.lo > 1400)
+    // About no task: the longest episode there is.
+    assert.equal(bestFindingScope({ title: 'Balance' }, evs, 0, 10_000).task, 'A[1]')
+  })
+
   it('parses compare deltas and ranks regressions', () => {
     assert.equal(parseSignedDelta('+12.3 µs').signed, 12300)
     assert.equal(parseSignedDelta('−2').signed, -2)
@@ -177,6 +193,25 @@ describe('uxExplore', () => {
     assert.equal(waits[0].owner_mk, 'L[1]')
     const matrix = waiterOwnerMatrix(waits)
     assert.equal(matrix.cells['H[2]|L[1]'].ns, 400)
+  })
+
+  it('keeps task names with a | whole in matrices and shared patterns', () => {
+    const mk = '\x003\x00RX|TX'
+    const waits = waiterOwnerMatrix([
+      { waiter: 'RX|TX[3]', waiter_mk: mk, owner: 'O', owner_mk: 'O', start: 0, stop: 50, duration: 50 },
+    ])
+    assert.deepEqual(waits.tasks.map(t => t.task).sort(), ['O', 'RX|TX[3]'])
+    assert.equal(waits.cells[`${mk}|O`].owner, 'O')
+    const preempt = preemptionMatrix([
+      { victim: 'RX|TX[3]', victim_mk: mk, preemptor: 'P', preemptor_mk: 'P', start: 0, duration: 7 },
+    ])
+    assert.equal(preempt.cells[`${mk}|P`].ns, 7)
+    assert.equal(preempt.cells[`${mk}|P`].victim, 'RX|TX[3]')
+    const evs = [{ kind: 'starve', task: 'RX|TX', duration: 10, start: 0 }]
+    const [shared] = recurringPatternsAcross(evs, evs)
+    assert.equal(shared.task, 'RX|TX')
+    assert.equal(shared.kind, 'starve')
+    assert.match(shared.reason, /for RX\|TX$/)
   })
 
   it('scores task health as a labelled heuristic', () => {
@@ -276,6 +311,49 @@ describe('uxExplore', () => {
     ])
     assert.match(preemptionStory(pairs, 'V[1]'), /P\[2\]/)
     assert.match(preemptorRanking(pairs, 8)[0].story, /resumed/)
+  })
+
+  it('gives the same tables from pairs read one at a time', () => {
+    const evs = []
+    for (let i = 0; i < 60; i++) {
+      evs.push({ ...ev('exec', `P${i % 5}[${i % 5}]`, i * 10, 10), core: 'Core_0' })
+      evs.push({ ...ev('exec', `Q${i % 3}[9${i % 3}]`, i * 10, 7), core: 'Core_1' })
+    }
+    for (let v = 0; v < 30; v++) {
+      const core = v % 2 ? { core: 'Core_0' } : {} // without: every core counts
+      evs.push({ ...ev('block', `V${v}[${v + 10}]`, v * 15, 140 + v), ...core })
+      evs.push({ ...ev('block', `V${v}[${v + 10}]`, v * 15 + 200, 55), ...core })
+    }
+    const pairs = preemptionPairs(evs)
+    const lazy = new PreemptionPairs(evs)
+    assert.ok(pairs.length > 100)
+    assert.equal(typeof lazy[Symbol.iterator]().next, 'function')
+    assert.deepEqual([...lazy], pairs)
+    assert.deepEqual([...lazy], pairs, 'it can be read again')
+    assert.deepEqual(preemptorRanking(lazy, 16), preemptorRanking(pairs, 16))
+    assert.deepEqual(preemptionMatrix(lazy), preemptionMatrix(pairs))
+    assert.deepEqual(distributionMetricSamples(evs, 'preempt', 'V3[13]'),
+      pairs.filter(p => p.victim_mk === 'V3[13]').map(p => p.duration))
+  })
+
+  it('counts every anomaly in the patterns, not only the 12 longest', () => {
+    const evs = []
+    for (let t = 0; t < 20; t++) {
+      for (let i = 0; i < 30; i++) evs.push(ev('exec', `Long${t}[${t}]`, i * 10_000_000, 10))
+      evs.push(ev('exec', `Long${t}[${t}]`, 300_000_000, 5000 + t))
+    }
+    for (let i = 0; i < 200; i++) evs.push(ev('exec', 'Short[99]', i * 10_000_000, 1))
+    for (let i = 0; i < 3; i++) evs.push(ev('exec', 'Short[99]', 2_000_000_000 + i * 10_000_000, 50))
+    const trace = { timeScale: 'ns', uxEventsFull: evs }
+    const mine = r => r.task === 'Short[99]' && r.kind === 'exec'
+    const shared = compareAnalysisTables(trace, trace, null, null, null, null, null, null).shared_patterns
+    assert.deepEqual([shared.find(mine).count_a, shared.find(mine).count_b], [3, 3])
+    assert.equal(detectTimelineAnomalies(evs).length, 12)
+    assert.equal(recurringPatterns(detectTimelineAnomalies(evs, null)).find(mine).count, 3)
+    // Recurring Patterns in Statistics reads all of them, too.
+    const panel = readFileSync(new URL('../src/components/StatisticsPanel.vue', import.meta.url), 'utf8')
+    assert.match(panel, /const allAnomalyRows = computed\(\(\) => detectTimelineAnomalies\(\s*uxEvents\.value, null,/)
+    assert.match(panel, /recurringPatterns\(allAnomalyRows\.value, 2\)/)
   })
 
   it('ranks top blockers and shared patterns', () => {
@@ -379,6 +457,13 @@ describe('uxExplore', () => {
     assert.doesNotMatch(html, /class="paired-label" title=/)
     assert.equal((html.match(/class="paired-row"/g) || []).length, 2)
     assert.equal(comparePairedBarsHtml([], { title: 'x' }), '')
+  })
+
+  it('paired bars show times with their unit', () => {
+    const html = comparePairedBarsHtml(
+      [{ label: 'NC[118]', a: 110223, b: 0 }], { title: 'x', labelKey: 'label', timeScale: 'us' })
+    assert.match(html, /title="NC\[118\]: A 110\.223 ms \u00b7 B 0 ns"/)
+    assert.match(html, /class="paired-value">110\.223 ms</)
   })
 
   it('migration delta bars diverge around zero', () => {
@@ -557,6 +642,12 @@ describe('uxExplore', () => {
     // Percent is of the shared max magnitude (320).
     assert.ok(db[0].bPct > db[0].aPct)
     assert.ok(db.every(r => r.aPct >= 0 && r.aPct <= 100))
+  })
+
+  it('unified jitter names a task that has only dispatch samples', () => {
+    const mk = '\x007\x00Worker'
+    assert.equal(unifiedJitter([], { [mk]: [5, 50] })[0].task, 'Worker[7]')
+    assert.equal(unifiedJitter([], { [mk]: [5, 50] }, new Map([[mk, '[0/0x7]Worker']]))[0].task, 'Worker[0x7]')
   })
 
   it('unified jitter has dispatch/wakeup and period spark', () => {

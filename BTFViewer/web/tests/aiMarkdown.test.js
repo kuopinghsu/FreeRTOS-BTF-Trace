@@ -27,6 +27,55 @@ describe('aiMarkdown', () => {
     )
   })
 
+  it('reads the marks around code and task names', () => {
+    const line = text => markdownToSafeHtml(text).slice('<p>'.length, -'</p>'.length)
+    // Bold that begins before a name in backticks and ends after it.
+    assert.equal(
+      line('**`Low[1]`** waits for **`High[2]`** here'),
+      '<strong><code>Low[1]</code></strong> waits for <strong><code>High[2]</code></strong> here',
+    )
+    assert.equal(line('**Task `Low[1]` blocked**'), '<strong>Task <code>Low[1]</code> blocked</strong>')
+    assert.equal(line('`a ** b` and `c ** d`'), '<code>a ** b</code> and <code>c ** d</code>')
+    // A star is a mark only at the edge of a word.
+    for (const plain of ['Load = 3 * 4 * 5 us', '3*4*5', 'vTask* and xQueue* calls', 'vTask*, xQueue*',
+      'configUSE_*/configMAX_*', '(prvTask_*, xTask_*)', '*_Handler/*_Task', 'x_*Foo and y_*']) {
+      assert.equal(line(plain), plain)
+    }
+    assert.equal(line('an *important* one, *two words*'), 'an <em>important</em> one, <em>two words</em>')
+    assert.equal(line('這是*重要*的'), '這是<em>重要</em>的')
+    // A link's text may hold a task's [id], or code.
+    assert.equal(
+      line('[Open Core Migrations → CS[7]](btfstats:section/migrations)'),
+      '<a href="btfstats:section/migrations">Open Core Migrations → CS[7]</a>',
+    )
+    assert.ok(line('[Low[266]](btfhighlight:Low%5B266%5D)').includes('>Low[266]</a>'))
+    assert.equal(
+      line('CS[7]: see [`jump:5`](btfjump:time/5)'),
+      'CS[7]: see <a href="btfjump:time/5"><code>jump:5</code></a>',
+    )
+    assert.equal(line('[x](http://h/`a`)'), '[x](http://h/<code>a</code>)')
+    assert.equal(line('a\0MD0\0 `b`'), 'aMD0 <code>b</code>')
+  })
+
+  it('renders a fold that is written on one line', () => {
+    const folds = text => markdownToSafeHtml(text).replace(/ class="[^"]*"/g, '')
+    assert.equal(
+      folds('<details><summary>Why</summary>The key fact</details>\n\nEnd'),
+      '<details><summary>Why</summary><div><p>The key fact</p></div></details><p>End</p>',
+    )
+    assert.equal(
+      folds('<details><summary>open it</summary>\n\nBody\nlast</details> End'),
+      '<details><summary>open it</summary><div><p>Body<br>last</p></div></details><p>End</p>',
+    )
+    // Tags that are quoted do not count.
+    assert.ok(folds('<details open><summary>S</summary>\nThe `</details>` tag\n</details>')
+      .includes('<code>&lt;/details&gt;</code> tag'))
+    assert.equal(
+      folds('<details><summary>S</summary>\n```\na <details>x</details>\n```\n</details>\nEnd'),
+      '<details><summary>S</summary><div><pre><code>a &lt;details&gt;x&lt;/details&gt;</code></pre></div></details><p>End</p>',
+    )
+  })
+
   it('renders headings, lists, bold, code, and jump links', () => {
     const html = markdownToSafeHtml(
       '## Title\n\n'

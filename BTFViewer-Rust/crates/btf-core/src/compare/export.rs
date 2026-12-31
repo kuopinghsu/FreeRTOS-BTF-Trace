@@ -101,7 +101,7 @@ fn evidence_rows(t: &CompareTables, key: &str) -> Vec<Vec<String>> {
         .unwrap_or_default()
 }
 
-pub(crate) fn build_compare_csv(name_a: &str, name_b: &str, scope_enabled: bool, t: &CompareTables) -> String {
+pub(crate) fn build_compare_csv(name_a: &str, name_b: &str, scope_enabled: bool, t: &CompareTables, list_limit: Option<usize>) -> String {
     let mut lines: Vec<String> = Vec::new();
     let notable = compare_notable_changes(t, 8, name_a, name_b);
     let or = |a: &str, b: &str| if a.is_empty() { b.to_string() } else { a.to_string() };
@@ -150,18 +150,28 @@ pub(crate) fn build_compare_csv(name_a: &str, name_b: &str, scope_enabled: bool,
     }
     lines.push(String::new());
 
-    fn section(lines: &mut Vec<String>, title: &str, header: &str, rows: &[Vec<Cell>], ncols: usize) {
+    fn section_of(lines: &mut Vec<String>, title: &str, header: &str, rows: &[Vec<Cell>], ncols: usize, limit: Option<usize>) {
+        let shown = limit.map_or(rows.len(), |n| n.min(rows.len()));
         lines.push(title.into());
         lines.push(header.into());
-        for row in rows {
+        for row in &rows[..shown] {
             if row.len() >= ncols {
                 lines.push(row[..ncols].iter().map(csv_cell).collect::<Vec<_>>().join(","));
             }
         }
+        if rows.len() > shown {
+            lines.push(format!("… {} more row(s) not listed", rows.len() - shown));
+        }
         lines.push(String::new());
     }
+    let section = |lines: &mut Vec<String>, title: &str, header: &str, rows: &[Vec<Cell>], ncols: usize| {
+        section_of(lines, title, header, rows, ncols, None)
+    };
+    let long_section = |lines: &mut Vec<String>, title: &str, header: &str, rows: &[Vec<Cell>], ncols: usize| {
+        section_of(lines, title, header, rows, ncols, list_limit)
+    };
     section(&mut lines, "Summary", "Metric,Baseline A,Candidate B,Δ", &t.summary, 4);
-    section(&mut lines, "Top Tasks", "Task,CPU A (%),CPU B (%),Δ (pp)", &t.top, 4);
+    long_section(&mut lines, "Top Tasks", "Task,CPU A (%),CPU B (%),Δ (pp)", &t.top, 4);
     section(&mut lines, "Core Utilization", "Core,Util A (%),Util B (%),Δ (pp)", &t.core_util, 4);
     section(
         &mut lines,
@@ -170,15 +180,15 @@ pub(crate) fn build_compare_csv(name_a: &str, name_b: &str, scope_enabled: bool,
         &t.migrations,
         16,
     );
-    section(&mut lines, "Execution Time", "Task,Runs A,Runs B,Avg A,Avg B,Max A,Max B,Δ max,Shape Δ", &t.execution, 9);
-    section(&mut lines, "Off-CPU Gap", "Task,Gaps A,Gaps B,Avg A,Avg B,Max A,Max B,Δ avg,Shape Δ", &t.blocking, 9);
-    section(&mut lines, "Inter-Arrival Time", "Task,Runs A,Runs B,Avg A,Avg B,Max A,Max B,Δ avg,Shape Δ", &t.inter_arrival, 9);
-    section(&mut lines, "Preemption Chains", "Victim,Count A,Count B,Δ,Total A,Total B", &t.preemption, 6);
+    long_section(&mut lines, "Execution Time", "Task,Runs A,Runs B,Avg A,Avg B,Max A,Max B,Δ max,Shape Δ", &t.execution, 9);
+    long_section(&mut lines, "Off-CPU Gap", "Task,Gaps A,Gaps B,Avg A,Avg B,Max A,Max B,Δ avg,Shape Δ", &t.blocking, 9);
+    long_section(&mut lines, "Inter-Arrival Time", "Task,Runs A,Runs B,Avg A,Avg B,Max A,Max B,Δ avg,Shape Δ", &t.inter_arrival, 9);
+    long_section(&mut lines, "Preemption Chains", "Victim,Count A,Count B,Δ,Total A,Total B", &t.preemption, 6);
     section(&mut lines, "Sync Objects", "Metric,Baseline A,Candidate B,Δ", &t.sync, 4);
-    section(&mut lines, "Response P99", "Task,P99 A,P99 B,Δ", &t.response, 4);
-    section(&mut lines, "Mutex Blocking", "Task,Total A,Total B,Δ", &t.mutex_block, 4);
+    long_section(&mut lines, "Response P99", "Task,P99 A,P99 B,Δ", &t.response, 4);
+    long_section(&mut lines, "Mutex Blocking", "Task,Total A,Total B,Δ", &t.mutex_block, 4);
     let shared: Vec<Vec<Cell>> = t.shared_patterns.iter().map(shared_row).collect();
-    section(&mut lines, "Shared Patterns", "Task,Kind,Count A,Count B,Description", &shared, 5);
+    long_section(&mut lines, "Shared Patterns", "Task,Kind,Count A,Count B,Description", &shared, 5);
     section(&mut lines, "Trends", "Trace,Tasks,Migrations,Load balance,Tick health,Span", &t.trends, 6);
     while lines.last().is_some_and(|l| l.is_empty()) {
         lines.pop();
@@ -430,9 +440,6 @@ fn card(title: &str, headers: &[&str], rows: &[Vec<String>], empty: &str, lead_h
     )
 }
 
-const EVIDENCE_NOTE: &str =
-    "Timing values are ns. Relative and timing Δ = B − A; migration count Δ = A − B. Direction is quantitative, not a verdict.";
-
 fn evidence_cards(t: &CompareTables, page: &str, keys: Option<&[&str]>) -> String {
     let mut specs: Vec<&super::EvidenceSpec> = COMPARE_EVIDENCE.iter().collect();
     if let Some(keys) = keys {
@@ -440,10 +447,14 @@ fn evidence_cards(t: &CompareTables, page: &str, keys: Option<&[&str]>) -> Strin
             specs.sort_by_key(|s| keys.iter().position(|k| *k == s.key).unwrap_or(keys.len()));
         }
     }
+    let unit = if t.shape.time_scale.is_empty() { "in the time unit of the trace" } else { &t.shape.time_scale };
+    let note = format!(
+        "Timing values are {unit}. Relative and timing Δ = B − A; migration count Δ = A − B. Direction is quantitative, not a verdict."
+    );
     specs
         .into_iter()
         .filter(|s| s.page == page && keys.is_none_or(|k| k.contains(&s.key)))
-        .map(|s| card(s.title, s.headers, &evidence_rows(t, s.key), "No differences to show", "", EVIDENCE_NOTE))
+        .map(|s| card(s.title, s.headers, &evidence_rows(t, s.key), "No differences to show", "", &note))
         .collect()
 }
 
@@ -519,7 +530,6 @@ pub(crate) fn build_compare_html(name_a: &str, name_b: &str, scope_enabled: bool
         true,
         "Candidate B − Baseline A",
         88,
-        None,
     );
     let sum_svg = p99_delta_chart_svg(
         &compare_summary_change_bar_rows(t, 8),
@@ -528,7 +538,6 @@ pub(crate) fn build_compare_html(name_a: &str, name_b: &str, scope_enabled: bool
         false,
         "Candidate B − Baseline A · bar = % of max(A, B)",
         132,
-        Some(22),
     );
     let decision_html = summary_decision_html(t, name_a, name_b, false);
     let chart = |k: &str| t.charts.get(k).map(|v| v.as_slice()).unwrap_or(&[]);

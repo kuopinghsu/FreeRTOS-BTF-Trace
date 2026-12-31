@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { describe, it } from 'node:test'
 
-import { addBookmark, addEvidence, newInvestigation } from '../src/utils/investigationNotebook.js'
+import {
+  addBookmark, addEvidence, dumpInvestigation, investigationSections, loadInvestigation, newInvestigation,
+  removeBookmark,
+} from '../src/utils/investigationNotebook.js'
 import {
   NB_AI_ACTIONS,
   NB_AI_DISABLED_REASON,
@@ -19,6 +23,7 @@ import {
   parseQuestionSuggestion,
   parseReplyBlocks,
   proposalDiff,
+  proposalWithBookmarkIds,
   summarizeNotebookProposalForChat,
   stripModelSecrets,
   validateProposal,
@@ -89,6 +94,82 @@ describe('§9 collaborate with AI', () => {
     assert.ok(!d.includes('"bookmark_id"'))
     assert.equal(typeof collaborateDigest(null), 'string')
   })
+  it('digest numbers the cards as the Notebook does', () => {
+    const two = addEvidence(inv(), { title: 'Wait 5 ms', note: 'on Mutex_1' })
+    let d = collaborateDigest(collaborateContext(two, { action: 'draft_hypotheses' }))
+    assert.ok(d.includes('- E1 _[Measured]_ 120 migrations'), d)
+    assert.ok(d.includes('- E2 _['), d)
+    assert.ok(d.includes('- H1 core thrash'), d)
+    // A selection keeps the numbers of the whole list.
+    const only = two.bookmarks.find(b => b.title === 'Wait 5 ms').id
+    d = collaborateDigest(collaborateContext(two, {
+      action: 'review_investigation', selectedEvidenceIds: [only],
+    }))
+    assert.ok(d.includes('**Evidence (1)**'), d)
+    assert.ok(d.includes('- E2 _['), d)
+    assert.ok(!d.includes('E1'), d)
+  })
+})
+
+describe('evidence numbers in a proposal', () => {
+  function numberedInv() {
+    let x = newInvestigation({ title: 'Why late?' })
+    x = addEvidence(x, { title: 'Migrations 42' })
+    x = addEvidence(x, { title: 'Wait 5 ms' })
+    return addBookmark(x, { type: 'hypothesis', title: 'Lock is held' })
+  }
+
+  it('find their cards', () => {
+    const start = numberedInv()
+    const [e1, e2, h1] = start.bookmarks.map(b => b.id)
+    const v = validateProposal(start, { operations: [
+      { op: 'add', role: 'hypothesis', title: 'Bounce', evidence_ids: ['E1', '[e2]'] },
+      { op: 'update', bookmark_id: 'E2', changes: { note: 'waits for the lock' } },
+      { op: 'link', from: 'E1', to: 'H1', relation: 'supports' },
+      { op: 'add', role: 'supporting', title: 'x', evidence_ids: 'E1' },
+      { op: 'update', bookmark_id: 'E3', changes: { note: 'x' } },
+      { op: 'add', role: 'hypothesis', title: 'y', evidence_ids: ['E9'] },
+    ] })
+    assert.deepEqual(v.operations.map(o => o.status), [OP_OK, OP_OK, OP_OK, OP_OK, OP_REJECTED, OP_OK])
+    assert.equal(v.operations[0].reason, undefined)
+    assert.equal(v.operations[5].reason, 'unknown evidence id: E9')
+    const { inv: out, applied } = applyProposal(start, v, { acceptAll: true })
+    assert.deepEqual(applied, [0, 1, 2, 3, 5])
+    const added = out.bookmarks.find(b => b.title === 'Bounce').id
+    assert.deepEqual(
+      out.links.map(l => `${l.from} ${l.relation} ${l.to}`).sort(),
+      [`${e1} supports ${added}`, `${e2} supports ${added}`, `${e1} supports ${h1}`].sort())
+    assert.equal(out.bookmarks.find(b => b.id === e2).note, 'waits for the lock')
+    assert.deepEqual(
+      out.bookmarks.find(b => b.title === 'x').evidence.ai_provenance.source_evidence_ids, [e1])
+  })
+
+  it('keep the cards they were sent with', () => {
+    const start = numberedInv()
+    const [e1, e2, h1] = start.bookmarks.map(b => b.id)
+    const got = proposalWithBookmarkIds({ operations: [
+      { op: 'link', from: 'E2', to: 'H1', relation: 'supports' },
+      { op: 'link', from: 'E1', to: 'H1', relation: 'supports' },
+    ] }, investigationSections(start))
+    const v = validateProposal(removeBookmark(start, e1), got)
+    assert.deepEqual(v.operations.map(o => [o.status, o.from, o.to]),
+      [[OP_OK, e2, h1], [OP_REJECTED, e1, h1]])
+    assert.deepEqual(proposalWithBookmarkIds(null, null), {})
+    const app = readFileSync(new URL('../src/App.vue', import.meta.url), 'utf8')
+    assert.match(app, /notebookProposal\.value = proposalWithBookmarkIds\(\s*proposal, notebookCollab\.value\?\.context\?\.investigation\?\.sections\)/)
+  })
+
+  it('are not needed for a conclusion', () => {
+    const proposal = { operations: [{ op: 'update', changes: { conclusion: 'Low misses because of X' } }] }
+    let v = validateProposal(inv(), proposal)
+    assert.equal(v.operations[0].status, OP_OK)
+    const { inv: out, applied } = applyProposal(inv(), v, { acceptAll: true })
+    assert.deepEqual([applied, out.conclusion], [[0], 'Low misses because of X'])
+    // One that is there already is replaced only when the user confirms it.
+    v = validateProposal(out, proposal)
+    assert.equal(v.operations[0].status, OP_CONFIRM)
+    assert.equal(v.operations[0].reason, 'replaces a conclusion')
+  })
 })
 
 describe('refine_question suggestion parsing (bypasses the proposal machinery)', () => {
@@ -104,6 +185,23 @@ describe('refine_question suggestion parsing (bypasses the proposal machinery)',
     assert.equal(
       parseQuestionSuggestion('Suggested question: "Why does it stall?"'),
       'Why does it stall?')
+  })
+  it('leaves out Markdown marks', () => {
+    for (const reply of [
+      '**Suggested question:** Why is T late?',
+      '**Suggested question: Why is T late?**',
+      '**Suggested question**: *Why is T late?*',
+      '**Suggested question:**\n\nWhy is T late?',
+      '__Suggested question:__ "Why is **T** late?"',
+      'Suggested question: **Why is `T` late?**',
+      'Suggested question: _Why is T late?_',
+    ]) {
+      assert.equal(parseQuestionSuggestion(reply), 'Why is T late?', reply)
+    }
+    assert.equal(
+      parseQuestionSuggestion('**Suggested question:** Why is _init_task late?'),
+      'Why is _init_task late?')
+    assert.equal(parseQuestionSuggestion('**Suggested question:**'), '')
   })
   it('returns empty for non-matching text — never invents from unstructured prose', () => {
     assert.equal(parseQuestionSuggestion('Here is a general review of your investigation.'), '')
@@ -150,6 +248,11 @@ describe('§10 proposal review', () => {
     assert.notEqual(ai[0].evidence.kind, 'measured')
     assert.deepEqual(ai[0].evidence.ai_provenance, { model: 'gpt-x', provider: 'openai', source_evidence_ids: ['e1'] })
     assert.equal(out.bookmarks.find(b => b.id === 'e1').evidence.value, 120)
+    // It is still there after saving and opening.
+    const again = loadInvestigation(dumpInvestigation(out))
+    assert.deepEqual(
+      again.bookmarks.filter(b => b.evidence?.author === 'ai').map(b => b.evidence.ai_provenance),
+      [ai[0].evidence.ai_provenance])
   })
   it('confirmation gates close', () => {
     assert.ok(!applyProposal(inv(), validated(), { acceptAll: true }).applied.includes(2))

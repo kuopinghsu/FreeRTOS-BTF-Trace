@@ -86,6 +86,20 @@ class FindLogicTests(unittest.TestCase):
         hits, _ = recompute_find_hits(trace, r"Work", "Regex", [])
         self.assertEqual(hits, [42])
 
+    def test_regex_anchors_mean_the_name(self) -> None:
+        trace = BtfTrace.__new__(BtfTrace)
+        trace.seg_map_by_merge_key = {
+            "\x001\x00Runner": [type("S", (), {"start": 42})()],
+            "\x002\x00PreRunner": [type("S", (), {"start": 77})()],
+        }
+        trace.task_repr = {"\x001\x00Runner": "[0/1]Runner",
+                           "\x002\x00PreRunner": "[0/2]PreRunner"}
+        for query, want in ((r"^Runner", [42]), (r"^Runner\[1\]$", [42]),
+                            (r"^runner$", [42]), (r"^\[0/2\]", [77]),
+                            (r"Runner$", [42, 77]), (r"^Run$", [])):
+            hits, _ = recompute_find_hits(trace, query, "Regex", [])
+            self.assertEqual(hits, want, query)
+
     def test_migrations_mode_filters_by_core(self) -> None:
         trace = BtfTrace.__new__(BtfTrace)
         trace.seg_map_by_merge_key = {}

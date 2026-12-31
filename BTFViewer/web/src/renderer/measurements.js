@@ -143,8 +143,10 @@ export function layoutMeasurements(items, view) {
       let x = vertical ? orth - s.w / 2 : s.badge
       if (vertical) {
         if (orth > orthLo) x = Math.max(x, orthLo + 2)   // not below the time column
+        // A little more than the gap: rounded, the sum can be under it and
+        // find the same badge for ever.
         for (let b; (b = badges.find(o => Math.abs(s.badge - o.y) < BADGE_H + 2
-          && x < o.x + o.w + 2 && o.x < x + s.w + 2));) s.badge = b.y + BADGE_H + 2
+          && x < o.x + o.w + 2 && o.x < x + s.w + 2));) s.badge = b.y + BADGE_H + 2.5
         badges.push({ x, y: s.badge, w: s.w })
       }
       out.push({

@@ -31,6 +31,33 @@ pub fn dumps(v: &Value, o: Opts) -> String {
     out
 }
 
+/// `json.loads(text)`, with U+FFFD for each half of a surrogate pair that stands
+/// alone. Python writes these for the bytes of a file name that is not UTF-8,
+/// and serde refuses them.
+pub fn loads(text: &str) -> serde_json::Result<Value> {
+    serde_json::from_str(text).or_else(|e| serde_json::from_str(&without_lone_surrogates(text)).map_err(|_| e))
+}
+
+fn without_lone_surrogates(text: &str) -> String {
+    let code = |at: usize| u32::from_str_radix(text.get(at..at + 6)?.strip_prefix("\\u")?, 16).ok();
+    let mut out = String::with_capacity(text.len());
+    let (mut at, mut copied) = (0, 0);
+    while let Some(i) = text[at..].find('\\') {
+        at += i;
+        match code(at) {
+            Some(0xD800..=0xDBFF) if matches!(code(at + 6), Some(0xDC00..=0xDFFF)) => at += 12,
+            Some(0xD800..=0xDFFF) => {
+                out += &text[copied..at];
+                out += "\\ufffd";
+                at += 6;
+                copied = at;
+            }
+            _ => at += 1 + text[at + 1..].chars().next().map_or(0, char::len_utf8),
+        }
+    }
+    out + &text[copied..]
+}
+
 /// `json.dumps(x, separators=(",", ":"), ensure_ascii=False)`
 pub fn compact(v: &Value) -> String {
     dumps(v, Opts::COMPACT_UTF8)
@@ -210,6 +237,19 @@ mod tests {
         assert_eq!(py_str(&json!([])), "[]");
         assert_eq!(py_str(&json!({})), "{}");
         assert_eq!(py_str(&json!("plain")), "plain");
+    }
+
+    #[test]
+    fn lone_surrogates_are_replaced() {
+        for (text, want) in [
+            (r#""\udcfcberlauf""#, "\u{fffd}berlauf"),
+            (r#""\ud83d\ude00 \ud83d x \uD83D\ud83d\uDE00""#, "😀 \u{fffd} x \u{fffd}😀"),
+            (r#""\\udcfc é\ud83d""#, "\\udcfc é\u{fffd}"),
+        ] {
+            assert_eq!(loads(text).unwrap(), want, "{text}");
+        }
+        assert!(loads(r#"{"a": "\udcfc""#).is_err());
+        assert!(loads("\\").is_err());
     }
 
     #[test]

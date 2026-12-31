@@ -1,7 +1,9 @@
 """Trace Compare tables: summary extras, multi-section dict, empty sync."""
 from __future__ import annotations
 
+import re
 import sys
+import types
 import unittest
 from collections import defaultdict
 from pathlib import Path
@@ -21,6 +23,7 @@ from btf_viewer_pkg.parser import (  # noqa: E402
     _build_compare_csv,
     _build_compare_html,
     _build_trace_compare_rows,
+    _parse_btf,
     _task_merge_key,
     _trace_summary_snapshot,
 )
@@ -105,6 +108,20 @@ class TraceCompareTests(unittest.TestCase):
         self.assertRegex(str(lb_row[1]), r"^\d+\.\d%$")
         self.assertIn("pp", str(lb_row[3]))
 
+    def test_migrated_tasks_within_the_cursors(self):
+        path = BTF_ROOT.parent / "tracedata" / "example-4cores.btf.gz"
+        if not path.exists():
+            self.skipTest("sample trace not available")
+        tr = _parse_btf(str(path))
+        span = tr.time_max - tr.time_min
+        lo, hi = tr.time_min + span * 50 // 100, tr.time_min + span * 52 // 100
+        moved = {m.merge_key for m in tr.migrations if lo <= m.ns <= hi}
+        self.assertTrue(moved)
+        self.assertEqual(_trace_summary_snapshot(tr, lo, hi)["migrated_tasks"], len(moved))
+        self.assertEqual(
+            _trace_summary_snapshot(tr, tr.time_min, tr.time_max)["migrated_tasks"],
+            _trace_summary_snapshot(tr)["migrated_tasks"])
+
     def test_multi_section_dict_keys(self):
         tr_a = _mini_trace({
             "A[1]": [(0, 100, "Core_0"), (200, 350, "Core_0"), (400, 500, "Core_1")],
@@ -124,7 +141,9 @@ class TraceCompareTests(unittest.TestCase):
         self.assertTrue(tables["execution"])
         self.assertTrue(tables["trends"])
         self.assertTrue(any(r[0] == "A[1]" for r in tables["blocking"]))
-        self.assertTrue(any(r[0] == "A[1]" for r in tables["inter_arrival"]))
+        # Runs is the number of samples here, as on the web: one less than the slices.
+        self.assertEqual(
+            [r[1:3] for r in tables["inter_arrival"] if r[0] == "A[1]"], [[2, 1]])
 
         csv = _build_compare_csv("A", "B", False, tables)
         html = _build_compare_html("A", "B", False, tables)
@@ -241,6 +260,38 @@ class TraceCompareTests(unittest.TestCase):
         html = _build_compare_html("A", "B", False, full)
         self.assertIn("W[15]", html)
         self.assertIn("W[10]", html)
+
+    def _slower_pair(self) -> list:
+        """Two traces: each of 20 tasks runs 1 ms in A and 3 ms in B."""
+        return [_mini_trace({f"W[{i}]": [(i * step, i * step + step, "Core_0")]
+                             for i in range(20)}, cores=("Core_0",), time_max=20 * step)
+                for step in (1_000_000, 3_000_000)]
+
+    def test_ai_context_counts_all_changes(self):
+        from btf_viewer_pkg.mainwindow import MainWindow
+        from btf_viewer_pkg.ux_explore import compare_notable_changes
+        traces = self._slower_pair()
+        view = types.SimpleNamespace(_scene=types.SimpleNamespace(cursor_times=lambda: []))
+        win = types.SimpleNamespace(_tabs=[
+            types.SimpleNamespace(trace=t, path="", view=view) for t in traces])
+        text = MainWindow._ai_build_compare_context(win, 0, 1)["findings_text"]
+        cards = compare_notable_changes(_build_trace_compare_rows(
+            *traces, row_limit=None, top_limit=None))["cards"]
+        self.assertGreaterEqual(cards["regressions"], 20)
+        self.assertIn(f"Status cards,regressions {cards['regressions']},", text)
+        # The tables stay short, and say so.
+        table = text.split("\nExecution Time\n")[1].split("\n\n")[0].splitlines()
+        self.assertEqual(len(table), 1 + 15 + 1)
+        self.assertEqual(table[-1], "… 5 more row(s) not listed")
+
+    def test_paired_bars_of_times_have_a_unit(self):
+        html = _build_compare_html("A", "B", False, _build_trace_compare_rows(
+            *self._slower_pair(), row_limit=None, top_limit=None))
+        bars = html.split("Largest execution-time changes")[1].split("<table")[0]
+        self.assertRegex(bars, r'title="W\[\d+\]: A 1 ms · B 3 ms"')
+        self.assertEqual(set(re.findall(r'paired-value">([^<]*)<', bars)), {"1 ms", "3 ms"})
+        bars = html.split("Top CPU consumers")[1].split("<table")[0]
+        self.assertEqual(set(re.findall(r'paired-value">([^<]*)<', bars)), {"5.0"})
 
     def test_empty_sync_still_works(self):
         tr = _mini_trace({"T[1]": [(0, 50, "Core_0")]}, cores=("Core_0",))

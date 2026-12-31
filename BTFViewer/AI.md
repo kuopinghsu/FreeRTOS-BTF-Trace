@@ -134,7 +134,8 @@ state.
 **Question box**
 
 Type a normal question about the current trace. The assistant receives
-the current BTFViewer context.
+the current BTFViewer context. Keep that trace in front until the answer
+is complete: the assistant's tools do not run on another trace.
 
 **Start Investigation**
 
@@ -696,7 +697,8 @@ These are read-only evidence tools.
     outlier information.
 -   `analyze_periodicity` --- inspect expected period and timing jitter.
 -   `check_budget` --- compare timing against a configured budget or
-    deadline.
+    deadline. BTFViewer measures the longest slice and the longest wait
+    of the tasks itself; response and deadline values must be supplied.
 -   `decompose_response_time` --- show relative response-delay
     components.
 
@@ -723,6 +725,8 @@ These are read-only evidence tools.
 #### 4. Verify and challenge an explanation
 
 -   `verify_claim` --- classify a claim as confirmed, rejected, or
+    inconclusive. A claim is rejected only if the findings contradict
+    it. One that they do not mention, or that is not in English, is
     inconclusive.
 -   `detect_contradictions` --- search for evidence against the current
     explanation.
@@ -744,7 +748,9 @@ These are read-only evidence tools.
     with the regression.
 -   `compare_tasks` --- compare two tasks.
 -   `baseline_score` --- compare current behavior with a stored
-    baseline.
+    baseline. If all baseline samples were equal, a different value is
+    flagged without a z-score. Durations saved by earlier versions are
+    discarded, so save such a baseline again.
 -   `analyze_traces` --- compare scheduling behavior across several open
     traces.
 -   `generate_fingerprint` --- summarize scheduling, synchronization,
@@ -806,6 +812,13 @@ starting an investigation.
 BTFViewer can test model listing, chat, structured output, and tool
 calling when supported by the endpoint.
 
+Set **Authentication** to **None** for a server that needs no key, on
+this computer or on another one in the local network.
+
+For a server such as Open WebUI, enter the full address as the Base URL,
+for example `http://host:3000/api/chat/completions`. An address that ends
+in `/api` alone is taken for Ollama's native one and becomes `/v1`.
+
 #### Import provider settings
 
 **Settings → AI → Import…** loads preset, base URL, model, API key, and
@@ -849,6 +862,13 @@ trace-derived information to a remote service.
 
 Cloud privacy handling may sanitize annotations and optionally alias
 task names. Sensitive configurations can block cloud sending.
+
+With **Anonymize task names for cloud** on, a cloud provider gets aliases
+such as `Task-1` in the question, the findings, the tool results, and the
+earlier conversation. A task keeps its alias during a conversation. The
+tools on your computer use the real names, and the AI panel and the
+Notebook show them. `IDLE` and `TICK` stay readable. A name typed with
+different upper or lower case is not recognized and is sent as typed.
 
 #### Credentials
 
@@ -955,7 +975,8 @@ the server:
 
 `num_ctx` (input window) is separate from the reply budget. **Compact**
 context mode is fine for Notebook collaboration -- the 4096-token proposal
-budget overrides its usual 500-token reply cap.
+budget overrides its usual 500-token reply cap. The cap does not apply to
+models that refuse `max_tokens`, such as OpenAI reasoning models.
 
 #### Connection errors
 

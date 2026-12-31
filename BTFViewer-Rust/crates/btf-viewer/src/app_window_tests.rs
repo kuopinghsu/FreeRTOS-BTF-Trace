@@ -1082,6 +1082,38 @@ fn a_running_demo_takes_esc_and_space() {
     assert!(!t.app.demo.visible() && t.app.active == 0);
 }
 
+/// Its steps act on the trace in front: it waits until its own is there, and
+/// ends when another one comes.
+#[test]
+fn a_demo_stays_on_its_trace() {
+    let mut t = T::with_demo(1, 0.2);
+    // As at a start: another trace is still to be opened.
+    t.app.open_file(DEMO_DIR.into());
+    t.app.open_file(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tracedata/example-2cores.btf.gz").into());
+    t.until("the demo did not start", |t| t.app.demo.running());
+    assert_eq!(t.app.tabs.len(), 3);
+    assert!(t.app.active == 1 && t.app.tabs[1].doc.path.contains("demo_8cores"));
+
+    // A zoom that is under way does not go on in the other trace, either.
+    let from = t.app.doc().unwrap().trace.time_min;
+    t.op(serde_json::json!({"op": "zoom_range", "start": from + 1000, "end": from + 5000})).unwrap();
+    t.app.switch_tab(0);
+    assert!(!t.app.demo.visible());
+    assert_eq!(t.app.status_text(), Some("Demo stopped: another trace is in front"));
+    let before = t.main();
+    t.settle(20);
+    assert_eq!(t.main(), before);
+
+    // Another tab may be closed, its own not.
+    t.app.open_file(DEMO_DIR.into());
+    assert!(t.app.demo.running() && t.app.active == 1);
+    t.app.close_tab(0);
+    t.settle(2);
+    assert!(t.app.demo.running() && t.app.active == 0);
+    t.app.close_tab(0);
+    assert!(!t.app.demo.visible() && t.app.tabs.len() == 1);
+}
+
 #[test]
 fn files_that_are_no_demo_say_so() {
     let mut t = T::with_demo(1, 0.0);
@@ -1389,6 +1421,123 @@ fn cursors_offer_a_scope() {
     t.app.doc_mut().unwrap().cursors.pop();
     t.settle(2);
     assert!(!t.app.limit_to_cursors, "one cursor is no range");
+}
+
+/// `test_evidence_jumps_belong_to_their_trace` in Python.
+#[test]
+fn evidence_jumps_belong_to_their_trace() {
+    let mut t = T::new(2);
+    let at = [0, 1].map(|i| t.app.tabs[i].doc.trace.time_min + 1000);
+    t.app.record_evidence(at[0], "", "first");
+    t.app.record_evidence(at[0] + 500, "", "first");
+    t.settle(2);
+    let shown = |t: &T, ns: i64| t.part(&format!("Time: {ns}")).is_some();
+    assert!(shown(&t, at[0] + 500));
+    t.app.switch_tab(1);
+    t.settle(2);
+    assert!(t.part("Source: first").is_none() && t.text("Back").is_none(), "nothing was looked at here");
+    t.app.record_evidence(at[1] + 7, "", "second");
+    t.settle(2);
+    t.click_text("Back");
+    assert!(shown(&t, at[1] + 7), "there is nothing before it");
+    t.app.switch_tab(0);
+    t.settle(2);
+    assert!(shown(&t, at[0] + 500));
+    t.click_text("Back");
+    assert!(shown(&t, at[0]));
+    t.app.close_tab(0);
+    t.settle(2);
+    assert!(shown(&t, at[1] + 7));
+}
+
+/// A[1] runs at the beginning, B[2] at the end, and never gives the mutex back.
+fn open_mutex_trace() -> (T, TempFile) {
+    let file = TempFile::new(&format!("mutex-{:?}.btf", std::thread::current().id()));
+    let text = "#version 1.0.0\n#timeScale us\n0,Core_0,0,T,A[1],0,resume,\n1234,Core_0,0,T,A[1],0,preempt,\n\
+                900000,Core_0,0,T,B[2],0,resume,\n900100,Core_0,0,STI,mutex,0,trigger,create 0x10\n\
+                901000,Core_0,0,STI,mutex,0,trigger,take 0x10\n905000,Core_0,0,T,B[2],0,preempt,\n\
+                905000,Core_0,0,T,A[1],0,resume,\n1000000,Core_0,0,T,A[1],0,preempt,\n";
+    std::fs::write(&file.0, text).unwrap();
+    let mut t = T::fresh();
+    t.app.open_file(file.0.to_string_lossy().into_owned());
+    for _ in 0..2000 {
+        t.run(vec![]);
+        if !t.app.tabs.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    t.settle(3);
+    assert_eq!(t.app.tabs.len(), 1);
+    (t, file)
+}
+
+#[test]
+fn a_pairing_issue_is_marked_where_it_is() {
+    let (mut t, _file) = open_mutex_trace();
+    let issue = t.app.doc().unwrap().trace.sync_issues[0].clone();
+    assert_eq!(issue.time_ns, 901_000);
+    t.open_section("sync");
+    t.click_text(&issue.detail);
+    let d = t.app.doc().unwrap();
+    let notes: Vec<_> = d.annotations.iter().map(|m| (m.ns, m.label.clone())).collect();
+    assert_eq!(notes, [(901_000, format!("mutex 0x10: {}", issue.detail))]);
+    assert_eq!(d.locked_segment.as_ref().map(|s| (s.start, s.end)), Some((900_000, 905_000)));
+    let (lo, hi) = d.visible_range();
+    assert!(lo > 800_000.0 && lo <= 901_000.0 && hi >= 901_000.0, "{lo} {hi}");
+}
+
+/// At a switch, the issue belongs to the slice that ends there.
+#[test]
+fn an_issue_at_the_end_of_a_slice() {
+    let (mut t, _file) = open_mutex_trace();
+    let core = t.app.doc().unwrap().trace.core_names[0].clone();
+    let payload = btf_core::plot::Payload::SyncIssue { time_ns: 905_000, core };
+    plot_jump(t.app.doc_mut().unwrap(), &payload, 905_000);
+    assert_eq!(t.app.doc().unwrap().locked_segment.as_ref().map(|s| s.start), Some(900_000));
+}
+
+#[test]
+fn trace_health_follows_the_decimals_of_times() {
+    let (mut t, _file) = open_mutex_trace();
+    t.app.cfg.time_decimals = 3;
+    let before = t.app.trace_health().to_string();
+    assert!(before.contains("No task was scheduled for 898.766 ms"), "{before}");
+    t.app.cfg.time_decimals = 0;
+    let after = t.app.trace_health().to_string();
+    assert!(after.contains("No task was scheduled for 899 ms"), "{after}");
+}
+
+/// A click on Max shows the slice, also when all of the trace is in view and
+/// another slice was selected before.
+#[test]
+fn max_shows_its_slice() {
+    let mut t = T::new(1);
+    t.app.doc_mut().unwrap().zoom_fit();
+    t.app.force_right_w = Some(1000.0);
+    t.open_section("exec");
+    let (mk, name, max) = {
+        let d = t.app.doc().unwrap();
+        let cx = btf_core::stats::StatsCtx::new(&d.trace, None, 0);
+        let r = &btf_core::stats::timing::exec_rows(&cx)[0];
+        let segs = &d.trace.seg_map_by_merge_key[&r.mk];
+        let max = btf_core::stats::timing::find_wcet_segment(segs, None, None, Some(&d.trace)).unwrap().clone();
+        (r.mk.clone(), r.name.clone(), max)
+    };
+    let ts = t.app.doc().unwrap().trace.time_scale.clone();
+    let long = format_time((max.end - max.start) as f64, &ts, 3);
+    t.app.doc_mut().unwrap().locked_segment = Some(SegKey { mk: "x".into(), start: 1, end: 2, core: "y".into() });
+    let link = format!("{long} \u{2197}");
+    // The panel cuts the end of the column off.
+    let at = t.drawn.iter().find_map(|s| match s {
+        egui::Shape::Text(x) if x.galley.text() == link => Some(x.pos + Vec2::new(8.0, 6.0)),
+        _ => None,
+    });
+    t.click(at.expect("the Max of the first task"));
+    let d = t.app.doc().unwrap();
+    assert_eq!(d.locked_segment.as_ref().map(|s| (&s.mk, s.start, s.end)), Some((&mk, max.start, max.end)));
+    let note = format!("{name} max observed slice: {long} at {}", format_time(max.start as f64, &ts, 3));
+    assert_eq!(d.annotations.iter().map(|m| (m.ns, &m.label)).collect::<Vec<_>>(), [(max.start, &note)]);
 }
 
 /// Timeline incident markers: a setting that shows at once and can be taken
@@ -1714,7 +1863,13 @@ fn ai_compare_tools_use_the_tabs_and_keep_the_baseline() {
     assert!(t.app.compare.open, "the dialog opens");
     assert_eq!(t.app.compare.picked(), (1, 0), "on the tabs the tool named");
 
-    assert!(t.app.ai_stores.last_compare.is_none() && t.app.rc.get("ai", "baseline_profile").is_empty());
+    let labels = |t: &T| {
+        let c = t.app.ai_stores.last_compare.as_ref().map(|c| c["data"].clone()).unwrap_or_default();
+        [&c["label_a"], &c["label_b"]].map(|v| v.as_str().unwrap_or("").to_string())
+    };
+    let (two, four) = ("example-2cores.btf.gz", "example-4cores.btf.gz");
+    assert_eq!(labels(&t), [two, four], "kept for validate_experiment");
+    assert!(t.app.rc.get("ai", "baseline_profile").is_empty());
     let r = tool(&mut t, "compare_performance", serde_json::json!({}));
     assert_eq!((r["ok"].as_bool(), r["data"]["label_a"].as_str()), (Some(true), Some("example-4cores.btf.gz")), "{r}");
     assert_eq!(t.app.ai_stores.last_compare.as_ref(), Some(&r), "kept for validate_experiment and regression_localize");
@@ -1728,11 +1883,62 @@ fn ai_compare_tools_use_the_tabs_and_keep_the_baseline() {
     let r = tool(&mut t, "no_such_tool", serde_json::json!({}));
     assert_eq!(r["ok"], false, "{r}");
 
+    // What the dialog compares, and "Validate experiment…", take its place.
+    let measured = |t: &mut T| {
+        let r = tool(t, "validate_experiment", serde_json::json!({"expected": {"migrations": -50}}));
+        r["data"]["rows"].as_array().unwrap().iter().find(|x| x["metric"] == "migrations").and_then(|x| x["actual"].as_f64())
+    };
+    let up = measured(&mut t).expect("measured by compare_performance");
+    t.app.compare.open_with(Some(1), Some(0), 2);
+    t.settle(3);
+    assert_eq!(labels(&t), [two, four], "by the dialog");
+    let down = measured(&mut t).expect("measured by the dialog");
+    assert!(up * down < 0.0, "{up} {down}");
+    t.app.ai_stores.last_compare = None;
+    t.app.ai.replies = Some([says("Tell me the change.")].into());
+    crate::ai_panel::query_validate_experiment(&mut t.app, 0, 1);
+    assert_eq!(labels(&t), [four, two], "by the button");
+    assert_eq!(measured(&mut t), Some(up));
+
     // With one tab there is nothing to compare.
     let mut t = T::new(1);
     let r = tool(&mut t, "regression_explain", serde_json::json!({}));
     assert_eq!(r, serde_json::json!({"ok": false, "message": "Open at least two trace tabs to compare"}));
     assert!(!t.app.compare.open);
+}
+
+/// Marking one hypothesis keeps the marks of the others, within a round of
+/// calls and from one round to the next.
+#[test]
+fn ai_hypothesis_marks_stay() {
+    let mut t = T::new(1);
+    t.app.ai.session(&t.app.rc);
+    let mut round = |calls: &[(&str, &str)]| {
+        let cards: Vec<_> = calls
+            .iter()
+            .map(|(id, status)| btf_core::ai::ui_model::ToolCard {
+                id: "c1".into(),
+                name: "manage_hypotheses".into(),
+                arguments: serde_json::json!({"hypothesis_id": id, "status": status}),
+                ..Default::default()
+            })
+            .collect();
+        let mut p = std::mem::take(&mut t.app.ai);
+        let results = crate::ai_panel::execute_batch(&mut p, &mut t.app, &cards);
+        let evidence = &mut p.session.as_mut().unwrap().evidence;
+        for r in &results {
+            evidence.update_from_tool_result("manage_hypotheses", r, &[], &[], 1, "English");
+        }
+        let marks: Vec<String> = evidence.hypotheses().iter().take(2).map(|h| h["status"].as_str().unwrap().to_string()).collect();
+        t.app.ai = p;
+        (results, marks)
+    };
+    assert_eq!(round(&[("h1", "rejected"), ("h2", "supported")]).1, ["rejected", "supported"]);
+    assert_eq!(round(&[("h2", "possible")]).1, ["rejected", "possible"]);
+    let (results, marks) = round(&[("h99", "supported")]);
+    assert_eq!(results[0]["ok"], false, "{results:?}");
+    assert!(results[0]["message"].as_str().unwrap().starts_with("Unknown hypothesis h99 (known: h1, h2"), "{results:?}");
+    assert_eq!(marks, ["rejected", "possible"]);
 }
 
 #[test]
@@ -1906,8 +2112,8 @@ impl T {
     }
 }
 
-/// A section dragged by its handle goes where it is dropped, before the
-/// section there, and the new order is saved.
+/// A section dragged by its handle takes the place of the section where it is
+/// dropped, and the new order is saved.
 #[test]
 fn statistics_sections_can_be_dragged() {
     let mut t = T::new(1);
@@ -1920,11 +2126,11 @@ fn statistics_sections_can_be_dragged() {
     let (cores, anomalies) = ("Core Utilization (excl. IDLE/TICK)", "Timeline Anomalies");
     let grip = |t: &T, title: &str| t.section_row(title).left_center() + Vec2::new(17.0, 0.0);
 
-    // Down, onto the fourth: it goes before it.
+    // Down, onto the fourth: it goes after it.
     let from = grip(&t, cores);
     let to = t.section_row(anomalies).center();
     t.drag(from, to - from);
-    assert_eq!(order(&t), ["health", "task_health", "cores", "anomalies"]);
+    assert_eq!(order(&t), ["health", "task_health", "anomalies", "cores"]);
     // Up, onto the first.
     let from = grip(&t, anomalies);
     let to = t.section_row("Trace Health (TICK)").center();
@@ -1937,7 +2143,7 @@ fn statistics_sections_can_be_dragged() {
     let from = grip(&t, "Trace Health (TICK)");
     let to = t.section_row(cores).center() + Vec2::new(0.0, 80.0);
     t.drag(from, to - from);
-    assert_eq!(order(&t), ["anomalies", "task_health", "health", "cores"]);
+    assert_eq!(order(&t), ["anomalies", "task_health", "cores", "health"]);
 
     // Not by its title, onto itself or onto nothing.
     let title = t.section_row(anomalies).center();
@@ -1945,9 +2151,10 @@ fn statistics_sections_can_be_dragged() {
     let from = grip(&t, anomalies);
     t.drag(from, Vec2::new(60.0, 2.0));
     t.drag(from, Vec2::new(-600.0, 0.0));
-    assert_eq!(order(&t), ["anomalies", "task_health", "health", "cores"]);
+    assert_eq!(order(&t), ["anomalies", "task_health", "cores", "health"]);
 
     t.app.stats.save(&mut t.app.rc);
+    assert_eq!(t.app.rc.get("stats", "section_order_version"), "2", "or Python takes it for an old one");
     let again = crate::stats_panel::StatsPanelState::load(&t.app.rc);
     assert_eq!(again.order, t.app.stats.order, "the order is not remembered");
 }
@@ -2678,6 +2885,223 @@ fn the_wheel_follows_one_direction() {
     assert!(t.main().scroll_y > 0.0);
 }
 
+/// With Ctrl only up and down zoom, not a swipe or a tilt to the side.
+#[test]
+fn ctrl_and_a_sideways_wheel_do_not_zoom() {
+    let mut t = T::new(1);
+    let on = t.free_point(Rect::NOTHING);
+    let was = t.main();
+    for held in [Modifiers { ctrl: true, ..Default::default() }, Modifiers::COMMAND] {
+        for x in [-60.0, 60.0, 0.0] {
+            t.wheel(on, Vec2::new(x, 0.0), held);
+            assert_eq!(t.main(), was, "{x} with {held:?}");
+        }
+    }
+}
+
+/// A point of the timeline in either layout: along the time, across the rows.
+fn point(t: &T, along: f32, across: f32) -> Pos2 {
+    let by = if t.app.doc().unwrap().vertical { Vec2::new(across, along) } else { Vec2::new(along, across) };
+    t.app.tl_capture.unwrap().min + by
+}
+
+#[test]
+fn a_click_on_a_cursor_removes_it() {
+    for vertical in [false, true] {
+        let mut t = T::new(1);
+        t.app.set_vertical(vertical);
+        t.settle(3);
+        // In the ruler, where no slice is, and in the first row.
+        let row = t.app.doc().unwrap().ruler() + 12.0;
+        t.click(point(&t, 500.0, 8.0));
+        let c = t.main().cursors;
+        assert_eq!(c.len(), 1);
+        for across in [8.0, row] {
+            t.time += 1.0;
+            t.click(point(&t, 505.0, across));
+            let d = t.app.doc_mut().unwrap();
+            assert!(d.cursors.is_empty() && d.locked_task.is_none(), "{:?} at {across}", d.cursors);
+            // One step, which has the cursor where it was.
+            d.undo();
+            assert_eq!(d.cursors, c);
+        }
+
+        // A drag moves it, in one step too.
+        t.time += 1.0;
+        t.drag(point(&t, 500.0, row), if vertical { Vec2::new(0.0, 80.0) } else { Vec2::new(80.0, 0.0) });
+        let d = t.app.doc_mut().unwrap();
+        near(d.cursors[0] as f64, c[0] as f64 + 80.0 * d.tpp, 1.5 * d.tpp);
+        d.undo();
+        assert_eq!(d.cursors, c);
+        // Back to where it was held is still a drag.
+        t.time += 1.0;
+        t.button(point(&t, 500.0, row), true, PointerButton::Primary);
+        for along in [540.0, 500.0] {
+            let to = point(&t, along, row);
+            t.run(vec![Event::PointerMoved(to)]);
+        }
+        t.button(point(&t, 500.0, row), false, PointerButton::Primary);
+        assert_eq!(t.main().cursors.len(), 1);
+    }
+}
+
+#[test]
+fn a_double_click_elsewhere_keeps_the_cursor() {
+    let mut t = T::new(1);
+    let double = |t: &mut T, along: f32, across: f32| {
+        t.time += 1.0;
+        let at = point(t, along, across);
+        for _ in 0..2 {
+            t.button(at, true, PointerButton::Primary);
+            t.button(at, false, PointerButton::Primary);
+        }
+        t.settle(2);
+    };
+    let row = t.app.doc().unwrap().ruler() + 12.0;
+    let w = t.main().label_width;
+    // The edge of the names, a name, and the ruler, which fits the trace.
+    for (along, across) in [(w, 300.0), (40.0, row), (700.0, 8.0)] {
+        t.time += 1.0;
+        t.app.doc_mut().unwrap().cursors.clear();
+        t.click(point(&t, 500.0, 8.0));
+        let c = t.main().cursors;
+        assert_eq!(c.len(), 1);
+        double(&mut t, along, across);
+        assert_eq!(t.main().cursors, c, "at {along}, {across}");
+    }
+    assert!(t.app.doc().unwrap().at_fit() && t.main().label_width != w);
+}
+
+#[test]
+fn a_double_click_zooms_to_a_slice_and_back() {
+    let mut t = T::new(1);
+    // The longest slice in view, and where its middle is now.
+    let (slice, key) = {
+        let d = t.app.doc().unwrap();
+        let (rows, _) = crate::timeline::build_rows(d, &t.app.cfg);
+        let r = rows.iter().find(|r| matches!(r.kind, crate::timeline::RowKind::Task { .. })).unwrap();
+        let (lo, hi) = d.visible_range();
+        let segs = crate::timeline::row_segments(d, &r.kind);
+        let s = segs.iter().filter(|s| s.start as f64 > lo && (s.end as f64) < hi).max_by_key(|s| s.end - s.start).unwrap();
+        ((s.start, s.end), r.y + r.h / 2.0)
+    };
+    let double = |t: &mut T| {
+        t.time += 1.0;
+        let d = t.app.doc().unwrap();
+        let mid = (slice.0 + slice.1) as f64 / 2.0;
+        let at = point(t, d.label_width + ((mid - d.t0) / d.tpp) as f32, key - d.scroll_y);
+        for _ in 0..2 {
+            t.button(at, true, PointerButton::Primary);
+            t.button(at, false, PointerButton::Primary);
+        }
+        t.settle(2);
+    };
+    let mut zoomed = 0.0;
+    for fit in [false, true] {
+        if fit {
+            t.app.doc_mut().unwrap().zoom_fit();
+            t.settle(2);
+        }
+        let view = |t: &T| t.app.doc().map(|d| (d.tpp, d.t0)).unwrap();
+        let before = view(&t);
+        double(&mut t);
+        zoomed = view(&t).0;
+        assert!(zoomed < before.0);
+        double(&mut t);
+        near(view(&t).0, before.0, 1e-9 * before.0);
+        near(view(&t).1, before.1, 2.0 * before.0);
+        assert_eq!(t.app.doc().unwrap().at_fit(), fit);
+    }
+    // Left with Fit in between: the next double-click zooms in again.
+    double(&mut t);
+    t.app.doc_mut().unwrap().zoom_fit();
+    t.settle(2);
+    double(&mut t);
+    assert_eq!(t.app.doc().unwrap().tpp, zoomed);
+}
+
+/// The rows of the cores are empty while a filter hides tasks.
+#[test]
+fn hidden_slices_of_a_core_take_no_clicks() {
+    let mut t = T::new(1);
+    t.app.doc_mut().unwrap().core_view = true;
+    t.settle(3);
+    let at = {
+        let d = t.app.doc().unwrap();
+        let (rows, _) = crate::timeline::build_rows(d, &t.app.cfg);
+        let r = rows.iter().find(|r| matches!(r.kind, crate::timeline::RowKind::CoreSum { .. })).unwrap();
+        let (lo, hi) = d.visible_range();
+        let segs = crate::timeline::row_segments(d, &r.kind);
+        let s = segs.iter().filter(|s| s.start as f64 > lo && (s.end as f64) < hi).max_by_key(|s| s.end - s.start).unwrap();
+        let along = d.label_width + (((s.start + s.end) as f64 / 2.0 - d.t0) / d.tpp) as f32;
+        point(&t, along, r.y - d.scroll_y + r.h / 2.0)
+    };
+    t.click(at);
+    let d = t.app.doc_mut().unwrap();
+    assert!(d.locked_segment.is_some() && d.cursors.is_empty());
+    (d.locked_segment, d.locked_task) = (None, None);
+    d.legend_filter = "no such task".into();
+    t.time += 1.0;
+    t.click(at);
+    let d = t.app.doc().unwrap();
+    assert!(d.locked_segment.is_none() && d.locked_task.is_none());
+    assert_eq!(d.cursors.len(), 1);
+}
+
+/// However far away its start is, a bar ends where the slice does.
+#[test]
+fn a_long_bar_ends_at_its_place() {
+    use crate::doc::Reveal;
+    let mut t = T::new(1);
+    t.app.cfg.tpp_ns = 1e-4;
+    let (slice, interval) = {
+        let tr = &t.app.doc().unwrap().trace;
+        let s = tr.segments.iter().max_by_key(|s| s.end - s.start).unwrap();
+        let (id, all) = tr.interval_instances_culled_by_id.iter().find(|(_, v)| !v.is_empty()).unwrap();
+        let i = all.iter().max_by_key(|i| i.stop_ns - i.start_ns).unwrap();
+        let task = Reveal::Task { mk: btf_core::names::task_merge_key(&s.task), core: None };
+        ((task, s.start, s.end), (Reveal::Interval(id.clone()), i.start_ns, i.stop_ns))
+    };
+    for (row, start, end) in [slice, interval] {
+        let d = t.app.doc_mut().unwrap();
+        d.fit_mode = false;
+        (d.tpp, d.t0) = (1e-4, end as f64 - 0.0503);
+        d.reveal = Some(row);
+        t.settle(3);
+        let d = t.app.doc().unwrap();
+        let left = t.app.tl_capture.unwrap().left();
+        near(d.tpp, 1e-4, 1e-9);
+        assert!((end - start) as f64 / d.tpp > 1e8, "not long enough: {start}–{end}");
+        let x = d.time_to_x(end as f64, left);
+        let edge = left + d.label_width;
+        assert!(x > edge + 400.0);
+        let ends: Vec<f32> = t.drawn.iter().filter_map(|s| if let egui::Shape::Rect(r) = s { Some(r.rect) } else { None }).filter(|r| r.left() < edge && r.right() > edge).map(|r| r.right()).collect();
+        assert!(ends.iter().any(|e| (e - x).abs() <= 1.1), "no bar ends at {x}: {ends:?}");
+    }
+}
+
+#[test]
+fn a_highlighted_slice_is_a_little_higher_than_its_row() {
+    for (row_h, vertical) in [(12.0, false), (22.0, false), (60.0, false), (60.0, true)] {
+        let mut t = T::new(1);
+        t.app.set_vertical(vertical);
+        t.app.cfg.row_h = row_h;
+        let d = t.app.doc_mut().unwrap();
+        d.locked_task = d.trace.tasks.first().cloned();
+        d.zoom_fit();
+        t.settle(3);
+        let want = (row_h + t.app.cfg.row_gap) * 1.1;
+        let high: Vec<f32> = t
+            .drawn
+            .iter()
+            .filter_map(|s| if let egui::Shape::Rect(r) = s { Some(r) } else { None })
+            .filter(|r| r.stroke.width == 2.5)
+            .map(|r| if vertical { r.rect.width() } else { r.rect.height() })
+            .collect();
+        assert!(!high.is_empty() && high.iter().all(|h| (h - want).abs() < 0.01), "{row_h}: {high:?} is not {want}");
+    }
+}
+
 /// A workspace brings the layout and its place back; the SVG has the turned
 /// texts; a click in the CPU graph is at the instant it shows there.
 #[test]
@@ -3178,6 +3602,38 @@ fn undo_is_for_the_last_answer_that_did_something() {
 }
 
 #[test]
+fn ai_tools_do_not_run_on_a_trace_that_was_not_asked_about() {
+    use serde_json::json;
+    let mut t = T::with_ai(2);
+    t.app.ai.save_as = Some(|_| panic!("nothing to export"));
+    let at = t.app.doc().map(|d| d.trace.time_min + (d.trace.time_max - d.trace.time_min) / 3).unwrap();
+    let note = || ("add_annotation", json!({"time": at, "note": "spike"}));
+    let query = || ("search_timeline", json!({"query": "CS"}));
+    // The model does not answer before the user goes to the other tab.
+    t.ask(vec![]);
+    assert!(t.app.ai.busy());
+    t.app.active = 1;
+    t.settle(3);
+    let (other, undo) = (t.window(), t.app.doc().unwrap().can_undo());
+    let compare = ("compare_performance", json!({"tab_a": "0", "tab_b": "1"}));
+    crate::ai_panel::test_go_on(&mut t.app.ai, vec![calls(&[note(), query(), ("export_report", json!({})), compare])]);
+    t.settle(10);
+    let done = |t: &T| t.statuses().into_iter().map(|s| s.1).collect::<Vec<_>>();
+    assert_eq!(done(&t), ["failed", "failed", "failed", "applied"]);
+    assert_eq!((t.window(), t.app.doc().unwrap().can_undo()), (other, undo));
+    assert!(t.text("Undo").is_none() && t.text("Undo last actions").is_none());
+    let said = t.app.ai.session.as_ref().unwrap().entries.iter().flat_map(|e| &e.tools).next().unwrap().result.clone();
+    assert!(said.starts_with("Not run: the question is about the trace “example-4cores.btf.gz”, but the user has switched"), "{said}");
+    // Back on that trace the tools run again.
+    t.app.active = 0;
+    t.settle(3);
+    crate::ai_panel::test_go_on(&mut t.app.ai, vec![calls(&[note(), query()]), says("Done.")]);
+    t.settle(10);
+    assert_eq!(done(&t)[4..], ["applied", "applied"]);
+    assert_eq!(t.app.doc().unwrap().annotations.iter().map(|m| m.ns).collect::<Vec<_>>(), [at]);
+}
+
+#[test]
 fn undo_of_a_stopped_answer_is_a_button() {
     use serde_json::json;
     let mut t = T::with_ai(1);
@@ -3418,14 +3874,17 @@ fn task_core_buttons_use_the_clicked_cell() {
     t.click(second);
     assert!(t.text("Selected: CS[10] @ Core_2").is_some(), "{:?}", t.texts());
     t.app.doc_mut().unwrap().locked_task = None;
-    t.click_text("Highlight Task");
-    assert_eq!(t.app.doc().unwrap().locked_task.as_ref(), Some(&mk));
+    for _ in 0..2 {
+        t.click_text("Highlight Task");
+        assert_eq!(t.app.doc().unwrap().locked_task.as_ref(), Some(&mk), "also when it is highlighted");
+    }
     t.click_text("Filter Timeline");
     let (tasks, label) = t.app.doc().unwrap().heatmap_filter.clone().expect("a filter");
     assert_eq!((tasks.into_iter().collect::<Vec<_>>(), label.as_str()), (vec![mk.clone()], "CS[10] @ Core_2"));
     t.click_text("Show Migrations");
     t.settle(6);
     assert_eq!(t.app.stats.collapsed.get("migrations"), Some(&false));
+    assert_eq!(t.app.doc().unwrap().locked_task.as_ref(), Some(&mk));
     t.app.active = 1;
     t.open_section("task_core");
     assert!(t.text(NONE).is_some(), "another trace");
@@ -4056,6 +4515,78 @@ fn the_marks_page_works() {
     assert_eq!(d.bookmarks[0].label, format!("Bookmark @{}", time(ns)));
 }
 
+/// "Task at cursor" goes by time, but names the cursors as the timeline does.
+#[test]
+fn the_task_table_names_the_cursors_like_the_timeline() {
+    let mut t = T::new(1);
+    t.app.cfg.max_cursors = 4;
+    t.app.show_marks = true;
+    t.app.right_tab = RightTab::Marks;
+    t.app.force_right_w = Some(600.0);
+    let d = t.app.doc_mut().unwrap();
+    let (lo, span) = (d.trace.time_min, d.trace.time_max - d.trace.time_min);
+    let (early, late) = (lo + span / 4, lo + span / 2);
+    d.cursors = vec![late, early];
+    t.settle(4);
+    assert!(t.side_text("Δ C2").is_some() && t.side_text("Δ C1").is_none(), "{:?}", t.texts());
+    let below = t.side_text("Task at cursor").unwrap().y;
+    let left = t.side_text("Task at cursor").unwrap().x - 100.0;
+    let at = |s: &str| {
+        t.drawn.iter().filter_map(|x| match x {
+            egui::Shape::Text(g) if g.galley.text() == s => Some(g.galley.rect.translate(g.pos.to_vec2()).center()),
+            _ => None,
+        }).find(|p| p.y > below && p.x > left).unwrap_or_else(|| panic!("{s:?} is not in the table"))
+    };
+    for (name, ns) in [("C2", early), ("C1", late)] {
+        let time = btf_core::timefmt::format_time_web(ns as f64, "us", 3);
+        assert!((at(name).y - at(&time).y).abs() < 3.0, "{name}");
+    }
+    assert!(at("C2").y < at("C1").y);
+}
+
+/// A label counts as it is typed: on another page or in another tab the field
+/// is gone before it could be left.
+#[test]
+fn a_typed_label_is_kept_and_stays_with_its_trace() {
+    let mut t = T::new(2);
+    t.app.show_marks = true;
+    t.app.right_tab = RightTab::Marks;
+    for tab in &mut t.app.tabs {
+        let d = &mut tab.doc;
+        (d.cursors, d.bookmarks, d.annotations, d.measurements) = Default::default();
+        let at = (d.trace.time_min + d.trace.time_max) / 2;
+        d.toggle_mark(at, true, 3);
+        d.bookmarks[0].label = "old".into();
+    }
+    assert_eq!(t.app.tabs[0].doc.bookmarks[0].id, t.app.tabs[1].doc.bookmarks[0].id);
+    let label = |t: &T, tab: usize| t.app.tabs[tab].doc.bookmarks[0].label.clone();
+    t.settle(4);
+
+    t.click_side("old");
+    t.command(Key::A);
+    t.run(vec![Event::Text("first ".into())]);
+    t.command(Key::F);
+    t.settle(2);
+    assert!(t.app.right_tab == RightTab::Find);
+    assert_eq!(label(&t, 0), "first");
+
+    // What another way changed is shown, not what was typed before.
+    t.app.tabs[0].doc.bookmarks[0].label = "second".into();
+    t.app.right_tab = RightTab::Marks;
+    t.settle(3);
+    t.click_side("second");
+    t.command(Key::A);
+    t.key(Key::Backspace);
+    assert!(label(&t, 0).starts_with("Bookmark @"));
+    t.run(vec![Event::Text("half".into())]);
+    t.command(Key::Tab);
+    assert_eq!(t.app.active, 1);
+    t.run(vec![Event::Text("more".into())]);
+    t.settle(3);
+    assert!(t.side_text("old").is_some(), "{:?}", t.texts());
+    assert_eq!((label(&t, 0).as_str(), label(&t, 1).as_str()), ("half", "old"));
+}
+
 /// A session saved here opens here again, and the one Python wrote does too.
 #[test]
 fn a_session_is_exported_and_imported() {
@@ -4498,6 +5029,137 @@ fn the_notebook_follows_the_trace() {
     assert_eq!(t.app.nb.dlg.as_ref().map(|d| d.owner), Some(ids[1]));
 }
 
+/// What is typed in the notebook is saved when another step is chosen, and a
+/// visit to a field without a change leaves the undo steps alone.
+#[test]
+fn the_notebook_saves_what_is_typed() {
+    let mut t = T::new(1);
+    t.screen = SCREEN;
+    t.mark_up();
+    t.app.doc_mut().unwrap().investigation = Some(btf_core::notebook::load_investigation(&serde_json::json!({
+        "title": "Q", "bookmarks": [{"id": "h", "type": "hypothesis", "title": "Because"}]})));
+    t.app.open_investigation_notebook();
+    let edit = |key: &str| Id::unique(("nb_edit", key));
+    let steps = |t: &T| t.app.nb.dlg.as_ref().unwrap().history().clone();
+    for (n, slow) in [(1, true), (2, false)] {
+        t.app.nb.dlg.as_mut().unwrap().go("conclusion");
+        t.settle(3);
+        t.ctx.memory_mut(|m| m.request_focus(edit("conclusion")));
+        t.settle(2);
+        t.run(vec![Event::Text("done ".into())]);
+        let at = t.text("Evidence").unwrap();
+        if slow {
+            t.click(at);
+        } else {
+            // Press and release within one frame.
+            let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            t.run(vec![Event::PointerMoved(at), button(true), button(false)]);
+            t.settle(2);
+        }
+        assert!(t.text("Summarize what the evidence supports").is_none(), "another step");
+        let saved = t.app.doc().unwrap().investigation.as_ref().unwrap()["conclusion"].as_str().unwrap().to_string();
+        assert_eq!(saved.matches("done").count(), n, "{saved}");
+    }
+    let before = steps(&t);
+    t.app.nb.dlg.as_mut().unwrap().go("verify");
+    t.settle(3);
+    for key in ["hyp_title:h", "hyp_reason:h"] {
+        t.ctx.memory_mut(|m| m.request_focus(edit(key)));
+        t.settle(2);
+        t.ctx.memory_mut(|m| m.surrender_focus(edit(key)));
+        t.settle(2);
+    }
+    assert_eq!(steps(&t), before);
+}
+
+/// Undo takes back only what was added last, the cursors are those of now, and
+/// evidence that is gone is not selected.
+#[test]
+fn the_notebook_keeps_up_with_the_window() {
+    let mut t = T::with_ai(1);
+    t.app.rc.set("ai", "enabled", "true");
+    t.screen = SCREEN;
+    t.mark_up();
+    let cursors = std::mem::take(&mut t.app.doc_mut().unwrap().cursors);
+    t.app.open_investigation_notebook();
+    t.settle(3);
+    t.app.doc_mut().unwrap().cursors = cursors;
+    let (lo, hi) = t.app.doc().unwrap().cursor_range().unwrap();
+    let marks = |t: &T| t.app.doc().unwrap().investigation.as_ref().unwrap()["bookmarks"].as_array().unwrap().clone();
+    assert!(t.app.notebook_add_findings());
+    t.settle(3);
+    let found = marks(&t);
+    assert!(!found.is_empty());
+    let range = serde_json::json!({"start": lo, "end": hi});
+    assert!(found.iter().any(|b| b["refs"].as_array().unwrap().iter().any(|r| r["range"] == range)), "{found:?}");
+
+    t.app.add_region_to_investigation();
+    t.app.nb.dlg.as_mut().unwrap().go("evidence");
+    t.settle(3);
+    assert_eq!(marks(&t).len(), found.len() + 1);
+    t.app.nb.dlg.as_mut().unwrap().test_select_all(&[]);
+    t.settle(2);
+    // Not every mark is evidence.
+    let kinds = btf_core::notebook::EVIDENCE_BOOKMARK_TYPES;
+    let n = found.iter().filter(|b| kinds.contains(&b["type"].as_str().unwrap())).count();
+    let line = |n: usize| format!("{n} evidence item(s), {n} selected.");
+    assert!(t.text(&line(n + 1)).is_some());
+    t.click_text("Undo");
+    assert_eq!(marks(&t), found);
+    assert!(t.text(&line(n)).is_some());
+
+    // The AI is switched off in the settings.
+    t.app.rc.set("ai", "enabled", "false");
+    t.settle(2);
+    assert!(t.text(&line(n)).is_none());
+}
+
+/// The answer to a question of one trace's notebook stays out of another's.
+#[test]
+fn a_late_answer_stays_out_of_the_other_notebook() {
+    let mut t = T::with_ai(2);
+    t.app.rc.set("ai", "enabled", "true");
+    for i in [1, 0] {
+        t.app.active = i;
+        t.settle(2);
+        t.app.open_investigation_notebook();
+        t.settle(2);
+        t.app.nb.dlg.as_mut().unwrap().open = false;
+        t.settle(2);
+    }
+    t.app.notebook_collaborate("gather_evidence", &serde_json::json!({"prompt": "Help", "header": {"investigation_title": "A"}}), "evidence");
+    t.settle(2);
+    assert!(t.app.nb.dlg.is_none() && t.app.ai.session.as_ref().unwrap().nb_collab.is_some());
+    t.app.active = 1;
+    t.app.ai.session.as_mut().unwrap().nb_proposal_out = Some(serde_json::json!({"summary": "s", "operations": []}));
+    t.settle(3);
+    assert!(t.app.nb.dlg.is_none(), "no proposal opens");
+    assert!(t.app.ai.session.as_ref().unwrap().nb_collab.is_none());
+}
+
+/// Long texts of the notebook go on in the next line.
+#[test]
+fn long_notebook_texts_are_wrapped() {
+    let mut t = T::with_ai(1);
+    t.app.rc.set("ai", "enabled", "true");
+    t.screen = SCREEN;
+    let check = "Compare the longest slice with the one before it ".repeat(4).trim().to_string();
+    t.app.doc_mut().unwrap().investigation = Some(btf_core::notebook::load_investigation(&serde_json::json!({
+        "title": "Q", "bookmarks": [{"type": "verification", "title": check}]})));
+    t.app.open_investigation_notebook();
+    let dlg = t.app.nb.dlg.as_mut().unwrap();
+    dlg.go("conclusion");
+    dlg.set_ai_proposal(Some(serde_json::json!({"operations": [{"op": "nonsense"}]})), false);
+    t.settle(4);
+    for text in [check.as_str(), "Nothing in this suggestion applies to the current investigation."] {
+        let rows = t.drawn.iter().find_map(|s| match s {
+            egui::Shape::Text(g) if g.galley.text() == text => Some(g.galley.rows.len()),
+            _ => None,
+        });
+        assert!(rows.is_some_and(|n| n > 1), "{text}: {rows:?}");
+    }
+}
+
 /// An answer with diagrams, as a model writes them.
 const DIAGRAMS: &str = r#"**Leading explanation:** SM[46] is blocked by SM[47] while it holds the mutex.
 
@@ -4840,6 +5502,78 @@ fn settings_pictures() {
     });
 }
 
+const MENUS: [&str; 6] = ["File", "Edit", "View", "Cursors", "Navigate", "Help"];
+
+impl T {
+    /// Opens a menu of the menu bar, or one in it, and returns where it is.
+    fn open_menu(&mut self, title: &str) -> Rect {
+        self.click_text(title);
+        // It fades in.
+        self.settle(20);
+        let bg = crate::theme::tokens(self.app.dark).menu_bg;
+        let of = |s: &egui::Shape| match s {
+            egui::Shape::Rect(r) if r.fill == bg && r.rect.width() > 40.0 => Some(r.rect),
+            _ => None,
+        };
+        self.drawn.iter().rev().find_map(of).unwrap_or_else(|| panic!("the menu {title} did not open"))
+    }
+}
+
+/// Every menu of the menu bar has the same width, and all its texts fit in it.
+#[test]
+fn the_menus_of_the_menu_bar_have_one_width() {
+    for pt in [8.0, 12.0] {
+        let mut t = T::new(1);
+        t.app.set_ui_font_px(ui_px(pt));
+        t.app.apply_theme(&t.ctx.clone());
+        t.settle(3);
+        let sizes = MENUS.map(|m| {
+            let r = t.open_menu(m);
+            // What is drawn before the menu lies under it.
+            let from = t.drawn.iter().rposition(|s| matches!(s, egui::Shape::Rect(q) if q.rect == r)).unwrap();
+            for s in &t.drawn[from..] {
+                if let egui::Shape::Text(x) = s {
+                    let q = x.galley.rect.translate(x.pos.to_vec2());
+                    if r.contains(q.center()) {
+                        assert!(q.left() >= r.left() && q.right() <= r.right(), "{m} {pt}: {:?} at {q:?} is not in {r:?}", x.galley.text());
+                    }
+                }
+            }
+            t.key(Key::Escape);
+            t.settle(20);
+            r.width()
+        });
+        assert!(sizes.iter().all(|w| (w - sizes[0]).abs() < 1.0), "{pt}: {MENUS:?} {sizes:?}");
+        // The list of files is one of them too.
+        t.open_menu("File");
+        let recent = t.open_menu("Open Recent");
+        assert!(recent.width() >= sizes[0] - 1.0, "{pt}: {recent:?}");
+    }
+}
+
+/// The menus of the menu bar.
+#[test]
+#[ignore]
+fn menu_bar_pictures() {
+    for (pt, dark) in [(8.0, true), (8.0, false), (12.0, true)] {
+        let mut t = T::at_scale(1, 2.0);
+        t.app.set_ui_font_px(ui_px(pt));
+        t.app.apply_theme(&t.ctx.clone());
+        if t.app.dark != dark {
+            let ctx = t.ctx.clone();
+            t.app.toggle_theme(&ctx);
+        }
+        t.settle(3);
+        for m in MENUS {
+            let r = t.open_menu(m);
+            println!("{pt} {m}: {}", r.width());
+            t.picture(Rect::from_min_max(Pos2::ZERO, r.max + Vec2::splat(12.0)), &format!("menu_{}_{pt}_{m}", if dark { "dark" } else { "light" }));
+            t.key(Key::Escape);
+            t.settle(20);
+        }
+    }
+}
+
 /// The whole window with each page of the right panel, to compare with the
 /// Python app's; also with a larger font.
 #[test]
@@ -5000,6 +5734,122 @@ fn the_core_filter_hides_rows() {
     d.core_filter = [core.clone()].into();
     assert!(want > 0 && want < all, "{want} of {all}");
     assert_eq!(rows(&t), want);
+}
+
+/// Core view with all cores open, and the tasks that ran on the first core
+/// and on the last one.
+fn core_view(t: &mut T) -> Vec<String> {
+    t.app.set_view_mode(true);
+    t.settle(2);
+    let d = t.app.doc_mut().unwrap();
+    let cores = d.trace.core_names.clone();
+    d.expanded_cores = cores.iter().cloned().collect();
+    let ran = |core: &String, mk: &str| d.trace.seg_map_by_merge_key[mk].iter().any(|s| *s.core == **core);
+    let moving: Vec<String> = d.trace.tasks.iter().filter(|mk| *mk != "TICK" && ran(&cores[0], mk) && ran(&cores[cores.len() - 1], mk)).cloned().collect();
+    assert!(cores.len() > 2 && !moving.is_empty());
+    moving
+}
+
+/// Tab picks slices on the cores that the Core Filter shows.
+#[test]
+fn tab_stays_on_the_cores_shown() {
+    let mut t = T::new(1);
+    let moving = core_view(&mut t);
+    let cfg = t.app.cfg.clone();
+    let d = t.app.doc_mut().unwrap();
+    let last = d.trace.core_names.last().unwrap().clone();
+    d.core_filter = [last.clone()].into();
+    for start in [None, Some(moving[0].clone())] {
+        (d.locked_task, d.locked_segment) = (start, None);
+        for forward in [true, true, true, false, false] {
+            crate::timeline::cycle_task(d, &cfg, forward);
+            assert_eq!(d.locked_segment.as_ref().map(|s| &s.core), Some(&last));
+        }
+    }
+}
+
+/// The first Tab is for the core in the middle of the view, also when a filter
+/// leaves only some of its tasks.
+#[test]
+fn tab_finds_the_core_in_the_middle() {
+    use crate::timeline::{build_rows, RowKind};
+    let mut t = T::new(1);
+    let moving = core_view(&mut t);
+    let cfg = t.app.cfg.clone();
+    let d = t.app.doc_mut().unwrap();
+    d.heatmap_filter = Some(([moving[0].clone()].into(), "one task".into()));
+    let mut seen = 0;
+    for r in build_rows(d, &cfg).0 {
+        let RowKind::CoreSub { core, .. } = r.kind else { continue };
+        (d.locked_task, d.locked_segment) = (None, None);
+        d.scroll_y = r.y + r.h / 2.0 - d.vp_h / 2.0;
+        crate::timeline::cycle_task(d, &cfg, true);
+        assert_eq!(d.locked_segment.as_ref().map(|s| &s.core), Some(&core));
+        seen += 1;
+    }
+    assert!(seen > 1);
+}
+
+/// A jump to a task shows its row on the first core that the filter leaves.
+#[test]
+fn a_task_is_shown_on_a_core_that_is_shown() {
+    use crate::doc::{Reveal, RevealHow};
+    use crate::timeline::{build_rows, RowKind};
+    let mut t = T::new(1);
+    let moving = core_view(&mut t);
+    t.app.cfg.row_h = 60.0;
+    let d = t.app.doc_mut().unwrap();
+    d.core_filter = d.trace.core_names[1..].iter().cloned().collect();
+    t.settle(2);
+    let cfg = t.app.cfg.clone();
+    let d = t.app.doc().unwrap();
+    let rows = build_rows(d, &cfg).0;
+    let row_of = |mk: &String| rows.iter().find(|r| matches!(&r.kind, RowKind::CoreSub { raw, .. } if btf_core::names::task_merge_key(raw) == *mk)).unwrap().clone();
+    let (mk, row) = moving.iter().map(|mk| (mk, row_of(mk))).max_by(|a, b| a.1.y.total_cmp(&b.1.y)).unwrap();
+    assert!(row.y > d.vp_h, "in view without scrolling");
+    for by_legend in [true, false] {
+        let d = t.app.doc_mut().unwrap();
+        d.scroll_y = 0.0;
+        if by_legend {
+            d.show_task_row(mk, RevealHow::IfCut);
+        } else {
+            d.reveal = Some(Reveal::Task { mk: mk.clone(), core: None });
+        }
+        t.settle(2);
+        let d = t.app.doc().unwrap();
+        assert!(row.y >= d.scroll_y + d.ruler() && row.y + row.h <= d.scroll_y + d.vp_h, "{} at {}", row.y, d.scroll_y);
+    }
+}
+
+/// Shift takes the nearest start or end, however many slices are close.
+#[test]
+fn snapping_finds_the_nearest_boundary() {
+    let mut t = T::new(1);
+    let d = t.app.doc_mut().unwrap();
+    let (lo, span) = (d.trace.time_min, d.trace.time_max - d.trace.time_min);
+    d.tpp = span as f64 / 200.0;
+    let all: Vec<i64> = d.trace.seg_map_by_merge_key.values().flatten().flat_map(|s| [s.start, s.end]).collect();
+    for i in 1..40 {
+        let ns = lo + span * i / 40 + 1;
+        let near = all.iter().map(|b| (b - ns).abs()).min().unwrap();
+        assert!(near as f64 <= 8.0 * d.tpp);
+        assert_eq!((crate::timeline::snap_to_boundary(d, ns) - ns).abs(), near, "at {ns}");
+    }
+}
+
+/// Opening sections shows their kinds again, not only that of the first.
+#[test]
+fn opened_sections_are_not_hidden() {
+    let mut t = T::new(1);
+    let s = &mut t.app.stats;
+    let ids = ["cores".to_string(), "deadline".to_string()];
+    let kinds: Vec<String> = ids.iter().map(|i| crate::stats_catalog::category(i).to_string()).collect();
+    assert_ne!(kinds[0], kinds[1]);
+    s.hidden_cats = kinds.into_iter().collect();
+    s.fold(&ids, false, false);
+    assert_eq!(s.hidden_cats.len(), 2);
+    s.fold(&ids, true, false);
+    assert!(s.hidden_cats.is_empty());
 }
 
 /// A click on a hidden kind of sections, and "Show all" beside the search.
@@ -6318,9 +7168,133 @@ fn fewer_cursors_allowed_are_fewer_cursors() {
         t.settle(3);
         assert_eq!(t.main().cursors, left, "{button}");
     }
+    t.app.doc_mut().unwrap().undo();
+    assert_eq!(t.main().cursors, all, "Undo brings them back");
     t.app.doc_mut().unwrap().cursors = all;
     t.app.doc_mut().unwrap().add_cursor(start, 4);
     assert_eq!(t.main().cursors.len(), 4);
+}
+
+/// What Settings and the theme editor show before OK is not kept.
+#[test]
+fn quitting_with_settings_open_is_like_cancel() {
+    let mut t = T::new(1);
+    let ctx = t.ctx.clone();
+    if t.app.dark {
+        t.app.toggle_theme(&ctx);
+    }
+    t.app.cfg.max_cursors = 6;
+    t.app.cfg.show_grid = !ViewCfg::default().show_grid;
+    t.app.show_marks = false;
+    t.app.stats.pins = vec!["tasks".into()];
+    let kept = |t: &T| (t.app.dark, t.app.cfg.max_cursors, t.app.cfg.show_grid, t.app.show_marks, t.app.stats.pins.clone());
+    let before = kept(&t);
+    t.app.open_settings();
+    t.settle(6);
+    t.click_text("Reset to defaults");
+    assert_ne!(kept(&t), before);
+    t.app.open_theme_editor();
+    t.settle(3);
+    assert!(t.app.settings_ui.is_some() && t.app.theme_editor.is_some());
+    let t = t.restart();
+    assert_eq!(kept(&t), before);
+}
+
+/// A click on a row places C1 and C2; one Undo is enough for the old cursors.
+#[test]
+fn undo_brings_back_the_cursors_a_row_replaced() {
+    let mut t = T::new(1);
+    let start = t.app.doc().unwrap().trace.time_min;
+    let mine: Vec<i64> = (1..=4).map(|i| start + i * 1000).collect();
+    // The second time, the row has its annotation already.
+    for again in [false, true] {
+        t.app.limit_to_cursors = false;
+        t.open_section("sched_load");
+        t.app.doc_mut().unwrap().cursors = mine.clone();
+        t.settle(3);
+        let notes = t.app.doc().unwrap().annotations.len();
+        let head = t.side_text("Busiest core").expect("the table");
+        t.click(head + Vec2::new(0.0, 26.0));
+        let d = t.app.doc_mut().unwrap();
+        assert!(d.cursors.len() == 2 && d.cursors != mine[..2], "{:?}", d.cursors);
+        assert_eq!(d.annotations.len() == notes, again);
+        d.undo();
+        assert_eq!(d.cursors, mine);
+    }
+}
+
+/// A range in an answer of the AI limits Statistics to it, and one Undo is
+/// enough for the cursors it replaced.
+#[test]
+fn an_ai_range_limits_statistics_and_can_be_undone() {
+    let mut t = T::new(1);
+    let start = t.app.doc().unwrap().trace.time_min;
+    let mine: Vec<i64> = (1..=3).map(|i| start + i * 1000).collect();
+    let href = format!("btfrange:{}/{}", start + 5000, start + 9000);
+    // The second time, the range has its annotation already.
+    for _ in 0..2 {
+        t.app.limit_to_cursors = false;
+        t.app.doc_mut().unwrap().cursors = mine.clone();
+        crate::ai_panel::test_link(&mut t.app, &href);
+        t.settle(3);
+        assert!(t.app.limit_to_cursors);
+        let d = t.app.doc_mut().unwrap();
+        assert_eq!(d.cursors, [start + 5000, start + 9000]);
+        d.undo();
+        assert_eq!(d.cursors, mine);
+    }
+}
+
+/// "Where to start?" names the symptom of the most severe finding.
+#[test]
+fn the_symptom_guide_recommends_a_card() {
+    let mut t = T::new(1);
+    t.app.right_tab = RightTab::Stats;
+    t.settle(4);
+    let line = |t: &T| t.texts().iter().find_map(|s| s.strip_prefix("Recommended from Findings: ").map(String::from));
+    assert_eq!(line(&t), None, "the guide is closed");
+    t.app.stats.guide_open = true;
+    t.settle(4);
+    let d = t.app.doc().unwrap();
+    let want = crate::stats_catalog::recommended_symptom(&btf_core::stats::StatsCtx::new(&d.trace, None, 0));
+    assert!(want.is_some(), "a trace with a finding");
+    assert_eq!(line(&t).as_deref(), want);
+}
+
+/// Find searches the annotations, also those that come and go meanwhile.
+#[test]
+fn find_follows_the_annotations() {
+    let mut t = T::new(1);
+    let d = t.app.doc_mut().unwrap();
+    let from = d.trace.time_min;
+    for i in [1000, 5000, 9000] {
+        d.ensure_annotation(from + i, "late answer");
+    }
+    d.find_query = "late".into();
+    crate::panels::recompute_find(d);
+    let hits = |t: &T| t.app.doc().unwrap().find_hits.iter().map(|h| h - from).collect::<Vec<_>>();
+    let at = |t: &T| t.app.doc().map(|d| (d.find_pos, d.find_marker.map(|m| m - from))).unwrap();
+    let delete = |t: &mut T, i: i64| {
+        let d = t.app.doc_mut().unwrap();
+        d.push_undo();
+        d.annotations.retain(|m| m.ns != from + i);
+        t.settle(1);
+    };
+    assert_eq!(hits(&t), [1000, 5000, 9000]);
+    let d = t.app.doc_mut().unwrap();
+    (d.find_pos, d.find_marker) = (Some(1), Some(from + 5000));
+    delete(&mut t, 1000);
+    assert_eq!((hits(&t), at(&t)), (vec![5000, 9000], (Some(0), Some(5000))), "the current hit stays");
+    t.app.find_step(true);
+    assert_eq!(at(&t), (Some(1), Some(9000)));
+    delete(&mut t, 9000);
+    assert_eq!((hits(&t), at(&t)), (vec![5000], (None, None)));
+    t.app.doc_mut().unwrap().undo();
+    t.settle(1);
+    assert_eq!(hits(&t), [5000, 9000]);
+    t.app.doc_mut().unwrap().ensure_annotation(from + 2000, "Late again");
+    t.settle(1);
+    assert_eq!(hits(&t), [2000, 5000, 9000]);
 }
 
 /// The tips of the Settings window, wherever the pointer rests.
@@ -7451,6 +8425,110 @@ fn the_samples_over_time_zoom() {
     t.settle(6);
     assert_eq!(t.zoomed(), None);
     assert!(t.text("Samples over time").is_some());
+}
+
+#[test]
+fn other_samples_drop_the_clicked_one() {
+    let mut t = T::new(1);
+    let task = t.busy_task();
+    t.app.open_plot("exec", &task);
+    t.settle(6);
+    t.app.plot.click_point(4, None);
+    t.app.refresh_plot();
+    assert_eq!(t.app.plot.clicked().0, Some(4), "the same samples");
+    t.app.open_plot("block", &task);
+    assert_eq!(t.app.plot.clicked().0, None);
+    t.app.plot.click_point(4, None);
+    t.app.plot.close();
+    t.app.open_plot("block", &task);
+    assert_eq!(t.app.plot.clicked().0, None, "after the window was closed");
+}
+
+#[test]
+fn an_open_plot_is_empty_in_a_range_without_samples() {
+    let mut t = T::new(1);
+    let trace = t.app.doc().unwrap().trace.clone();
+    let first = trace.migrations.iter().map(|m| m.ns).min().unwrap();
+    let c = &trace.migrations[trace.migrations.len() / 2];
+    let pair = format!("{}{}{}", c.from_core, btf_core::plot::PAIR_PLOT_KEY_SEP, c.to_core);
+    let key = btf_core::plot::PlotRequest::from_action("pair_gap", &pair);
+    t.app.limit_to_cursors = true;
+    let cx = btf_core::stats::StatsCtx::new(&trace, None, 0);
+    assert!(t.app.plot.open_req(&cx, key), "{pair}");
+    let (title, _) = t.app.plot.heading();
+    let all = t.app.plot.clicked().1;
+    assert!(all > 0 && title.contains(" migr · "), "{title}");
+    let d = t.app.doc_mut().unwrap();
+    d.add_cursor(trace.time_min, 4);
+    d.add_cursor(first - 1, 4);
+    t.settle(6);
+    let (title, range) = t.app.plot.heading();
+    assert_eq!((t.app.plot.clicked().1, title), (0, format!("{} → {} — Migration Gap", c.from_core, c.to_core)));
+    assert!(range.starts_with("C1–C2: "), "{range}");
+    assert!(t.text("No data in selected range").is_some());
+    t.app.doc_mut().unwrap().cursors.clear();
+    t.settle(6);
+    assert_eq!(t.app.plot.clicked().1, all);
+}
+
+#[test]
+fn a_plot_is_open_again_with_its_tab() {
+    let mut t = T::new(2);
+    let task = t.busy_task();
+    t.app.open_plot("exec", &task);
+    t.settle(6);
+    let title = t.app.plot.heading().0;
+    t.app.switch_tab(1);
+    t.settle(3);
+    assert!(!t.app.plot.open);
+    // The other tab has one of its own.
+    t.app.open_plot("tick", "__tick_dist__");
+    t.settle(3);
+    let other = t.app.plot.heading().0;
+    assert_ne!(other, title);
+    t.app.switch_tab(0);
+    t.settle(3);
+    assert!(t.app.plot.open);
+    assert_eq!(t.app.plot.heading().0, title);
+    // Closed by hand it stays closed.
+    t.app.plot.close();
+    t.app.switch_tab(1);
+    t.settle(3);
+    assert_eq!((t.app.plot.open, t.app.plot.heading().0), (true, other));
+    t.app.switch_tab(0);
+    t.settle(3);
+    assert!(!t.app.plot.open);
+}
+
+#[test]
+fn the_cursor_scope_of_the_inspector_follows_the_cursors() {
+    let mut t = T::new(1);
+    t.app.doc_mut().unwrap().zoom_fit();
+    t.settle(3);
+    t.app.open_inspector("heatmap");
+    t.settle(20);
+    let (at, span) = {
+        let d = t.app.doc().unwrap();
+        (d.trace.time_min, d.trace.span())
+    };
+    let place = |t: &mut T, parts: &[i64]| {
+        let d = t.app.doc_mut().unwrap();
+        d.cursors.clear();
+        for p in parts {
+            d.add_cursor(at + span * p / 10, 4);
+        }
+        t.settle(20);
+    };
+    place(&mut t, &[2, 4]);
+    assert_eq!(t.app.inspector.scope_range(), (true, None), "another scope stays");
+    t.click_text("Follow zoom");
+    t.click_text("Cursor C1–Cn");
+    assert_eq!(t.app.inspector.scope_range(), (true, Some((at + span * 2 / 10, at + span * 4 / 10))));
+    place(&mut t, &[5, 6]);
+    assert_eq!(t.app.inspector.scope_range(), (true, Some((at + span * 5 / 10, at + span * 6 / 10))));
+    place(&mut t, &[]);
+    assert_eq!(t.app.inspector.scope_range(), (false, None));
+    assert!(t.text("Follow zoom").is_some());
 }
 
 #[test]

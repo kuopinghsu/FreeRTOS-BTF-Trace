@@ -138,7 +138,11 @@ export function toolBriefResult(name, result) {
       const first = arr.find(x => x && typeof x === 'object')
       const label = first ? String(first.label || first.detail || first.kind || '').trim() : ''
       const noun = key === 'rows' ? 'rows' : (key === 'path' ? 'path steps' : `${key === 'events' ? 'events' : 'evidence rows'}`)
-      return label ? `${arr.length} ${noun} · ${firstSentence(label, 80)}` : `${arr.length} ${noun}`
+      // A shortened list says how many there were.
+      const found = data.truncated && Number.isFinite(data.count)
+        ? Math.max(arr.length, data.count)
+        : arr.length
+      return label ? `${found} ${noun} · ${firstSentence(label, 80)}` : `${found} ${noun}`
     }
   }
 

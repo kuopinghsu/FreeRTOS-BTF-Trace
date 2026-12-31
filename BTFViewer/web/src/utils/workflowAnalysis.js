@@ -3,14 +3,15 @@
  * (parity with desktop _build_workflow_analysis_findings).
  */
 
+import { toFixedEven } from './numericFormat.js'
 import { formatTime } from './timeFormat.js'
 import { parseTaskName, taskDisplayName, isIdleTaskName, taskReprGet } from './colors.js'
-import { segFullyInRange, segOverlapsRange } from './statsRange.js'
+import { segFullyInRange, segOverlapNs, segOverlapsRange } from './statsRange.js'
 import { blockingTimeSamples, segOpenAtEnd } from './statsAnalysis.js'
 import { migrationRows, buildCorePairRows } from './migrationAnalysis.js'
 import { priorityStatsRows } from './priorityAnalysis.js'
 import { syncObjectStatsRows, syncObjectIssueRows } from './syncObjectAnalysis.js'
-import { tickHealthReport } from './tickHealth.js'
+import { tickHealthReport, tickHealthSeverity } from './tickHealth.js'
 import { formatInterruptLatencyNs, formatInterruptLatencyRejected, interruptLatencyRejectedCount, interruptLatencyRows, interruptLatencySummary } from './irqLatency.js'
 import { computeDeadlineViolations } from './deadlineAnalysis.js'
 import loadBalanceMetrics from './loadBalanceGauge.js'
@@ -232,6 +233,7 @@ export function buildWorkflowAnalysisFindings({
   }
 
   const thrash = []
+  const thrashNames = new Set()
   const burstRows = []
   for (const r of migRows || []) {
     const nMig = r.migrations ?? 0
@@ -246,6 +248,7 @@ export function buildWorkflowAnalysisFindings({
       || (nMig >= THRASH_MIG_MIN && dwellTu > 0 && primaryPct < 55 && coreCount >= 2)
     )
     if (hot) {
+      thrashNames.add(r.name)
       thrash.push(
         `${r.name} (Migr=${nMig}, Rate=${r.migrRate}, Dwell=${r.avgDwell}, Ping=${ping})`,
       )
@@ -275,7 +278,7 @@ export function buildWorkflowAnalysisFindings({
     const avgGapNs = r.avgGapNs ?? 0
     if (cnt >= PAIR_COUNT_MIN && bouncePct >= PAIR_BOUNCE_PCT) {
       hotPairs.push(
-        `${r.fromCore}→${r.toCore} (Count=${cnt}, Bounce=${bouncePct.toFixed(0)}%, AvgGap=${avgGapNs ? formatTime(avgGapNs, timeScale) : '—'})`,
+        `${r.fromCore}→${r.toCore} (Count=${cnt}, Bounce=${toFixedEven(bouncePct, 0)}%, AvgGap=${avgGapNs ? formatTime(avgGapNs, timeScale) : '—'})`,
       )
     } else if (cnt >= Math.max(PAIR_COUNT_MIN * 2, 20) && !thrash.length) {
       hotPairs.push(`${r.fromCore}→${r.toCore} (Count=${cnt})`)
@@ -315,10 +318,13 @@ export function buildWorkflowAnalysisFindings({
     const health = String(tick.health || '').toLowerCase()
     const missed = tick.missedTicksEstimate ?? tick.missed_estimate ?? 0
     if (health && health !== 'good') {
+      const advice = tick.isTickless
+        ? 'Long gaps are normal while a tickless system idles; investigate those in which tasks ran.'
+        : 'Investigate large TICK gaps and long slices.'
       findings.push(finding(
-        health === 'bad' ? 'error' : 'warning',
+        tickHealthSeverity(tick),
         `Trace Health (TICK) = ${health.toUpperCase()}`,
-        `Mode=${tick.isTickless ? 'TICKLESS' : 'TICK'}, CV=${((tick.tickCv || 0) * 100).toFixed(2)}%, missed≈${missed}. Investigate large TICK gaps and long slices.`,
+        `Mode=${tick.isTickless ? 'TICKLESS' : 'TICK'}, CV=${((tick.tickCv || 0) * 100).toFixed(2)}%, missed≈${missed}. ${advice}`,
         {
           id: 'tick_health',
           inspect: 'Trace Health (TICK)',
@@ -411,7 +417,6 @@ export function buildWorkflowAnalysisFindings({
     ))
   }
 
-  const thrashNames = new Set(thrash.map(t => String(t).split(' ')[0]))
   appendMigrationBurstAnomaly(
     findings,
     burstRows.filter(row => !thrashNames.has(row[0])),
@@ -537,8 +542,8 @@ export function collectTraceAnalysisFindings(trace, lo = null, hi = null, analys
     for (const s of segs) {
       const d = s.end - s.start
       if (d <= 0) continue
+      taskTotal += scoped ? segOverlapNs(s, lo, hi) : d
       if (scoped && !segFullyInRange(s, lo, hi)) continue
-      taskTotal += d
       if (segOpenAtEnd(s, trace)) continue
       runs++
       sumNs += d

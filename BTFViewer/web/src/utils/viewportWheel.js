@@ -96,6 +96,10 @@ export function wheelGesturePlan(e, horizontal, opts = {}) {
     return { doTime: false, timeDelta: 0, doOrth: false, orthDelta: 0 }
   }
 
+  // With Shift held, macOS and some browsers turn the wheel of a mouse into a
+  // sideways movement. The axes are swapped already then: don't swap them back.
+  if (e.shiftKey && dy === 0) return planFromPhysical(horizontal, true, true, dx, dy)
+
   const mapped = mappedWheelDeltas(horizontal, e.shiftKey, dx, dy)
   const { atTraceStart = false, atTraceEnd = false } = opts
   const mt = Math.abs(mapped.time)
@@ -118,7 +122,7 @@ export function applyWheelPlanToViewport(plan, vp, horizontal, rulerH = WHEEL_RU
     if (horizontal) {
       const nsPerPx = span / Math.max(1, next.canvasW)
       const deltaNs = plan.timeDelta * nsPerPx
-      next = { ...next, timeStart: next.timeStart - deltaNs, timeEnd: next.timeEnd - deltaNs }
+      next = { ...next, timeStart: next.timeStart + deltaNs, timeEnd: next.timeEnd + deltaNs }
     } else {
       const bodyH = Math.max(1, (next.canvasH || 1) - rulerH)
       const nsPerPx = span / bodyH
@@ -148,12 +152,16 @@ export function clampViewportScrollX(vp, totalColumnWidth) {
   return { ...vp, scrollX: Math.max(0, Math.min(vp.scrollX || 0, maxScrollX)) }
 }
 
+/** Time range of the whole trace; at least 1 unit, also when all events share one timestamp. */
+export function traceTimeWindow(trace) {
+  const lo = trace.timeMin >= 0 ? Math.max(0, trace.timeMin) : trace.timeMin
+  return { lo, hi: trace.timeMax > lo ? trace.timeMax : lo + 1 }
+}
+
 export function clampPan(trace, newStart, newEnd) {
   const span = newEnd - newStart
-  const lo = trace.timeMin >= 0 ? Math.max(0, trace.timeMin) : trace.timeMin
-  const hi = trace.timeMax
+  const { lo, hi } = traceTimeWindow(trace)
   const range = hi - lo
-  if (range <= 0) return { timeStart: lo, timeEnd: hi }
   if (span >= range) return { timeStart: lo, timeEnd: hi }
   if (newStart < lo) return { timeStart: lo, timeEnd: lo + span }
   if (newEnd > hi) return { timeStart: hi - span, timeEnd: hi }
@@ -198,7 +206,7 @@ export function applyZoomAroundPlotY(vp, trace, plotY, plotHeight, headerH, fact
 export function applyPanPlotX(vp, trace, deltaPx, plotWidth) {
   const span = vp.timeEnd - vp.timeStart
   const deltaNs = deltaPx * span / Math.max(1, plotWidth)
-  const { timeStart: s, timeEnd: e } = clampPan(trace, vp.timeStart - deltaNs, vp.timeEnd - deltaNs)
+  const { timeStart: s, timeEnd: e } = clampPan(trace, vp.timeStart + deltaNs, vp.timeEnd + deltaNs)
   return { ...vp, timeStart: s, timeEnd: e }
 }
 

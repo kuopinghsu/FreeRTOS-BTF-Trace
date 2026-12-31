@@ -51,6 +51,9 @@ test('interrupt latency AI payload keys match desktop', () => {
 test('interrupt latency finding routes by id, not wording', () => {
   assert.equal(findingCategory(IRQ_FINDING), 'general')
   assert.equal(recommendSymptomFromFinding(IRQ_FINDING), 'unknown')
+  for (const id of ['tick_health', 'missed_ticks']) {
+    assert.equal(recommendSymptomFromFinding({ id, title: 'Estimated missed ticks' }), 'unknown')
+  }
 })
 
 test('interrupt latency rows group by core and keep zero samples', () => {

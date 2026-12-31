@@ -2,7 +2,9 @@
 //! heuristic hypotheses / suggested tools / root-cause chain, the evidence
 //! score and `build_investigate_context`.
 use super::case;
+use super::planner::tasks_in_finding_text;
 use super::py::{dict_list, has, int_if_integral, obj, raw, str_or, truthy_get};
+use crate::ai::evidence::pyv::pyrepr;
 use crate::ai::pyjson::py_str;
 use crate::compare::pyfmt::{lower, strip, take_chars, upper};
 use once_cell::sync::Lazy;
@@ -23,8 +25,8 @@ const PLAN_STEPS: [(&str, &str); 7] = [
 static FINDING_ID_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[a-z][a-z0-9_]{0,47}$").unwrap());
 static SLUG_SEP_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[^a-z0-9]+").unwrap());
 static JUMP_IN_TEXT_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)jump:([0-9]+(?:\.[0-9]+)?)").unwrap());
-static BRACKETED_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\b[A-Za-z_][\w]*\[[0-9]+\]").unwrap());
-static INV_TASK_TOKEN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\b([A-Za-z_][\w]*(?:\[[0-9]+\])?)\b").unwrap());
+static BRACKETED_ID_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\[(?:0[xX][0-9A-Fa-f]+|[0-9]+)\]$").unwrap());
+static PROSE_TASK_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[A-Za-z_][\p{L}\p{N}_.-]*\[[^\]]+\]").unwrap());
 
 const ANOMALY_ID_BOOST: [&str; 11] = [
     "wcet_anomaly", "migration_burst_anomaly", "thrashing", "blocking", "priority_inversion", "deadlines",
@@ -230,29 +232,24 @@ pub fn resolve_finding(findings: &[Value], finding_id: &str) -> Option<Value> {
     None
 }
 
-/// `_guess_task_name(text)`: best-effort `Name[id]` token.
+/// `_first_task_name(names)`: the first `Name[id]` that is not a core, else
+/// the first of all.
+fn first_task_name(mut names: Vec<String>) -> String {
+    names.retain(|n| BRACKETED_ID_RE.is_match(n));
+    let i = names.iter().position(|n| !lower(n).starts_with("core")).unwrap_or(0);
+    names.into_iter().nth(i).unwrap_or_default()
+}
+
+/// `_guess_task_name(text)`: best-effort task token from finding text (e.g.
+/// CS[28], Tmr Svc[3]).
 pub fn guess_task_name(text: &str) -> String {
-    let bracketed: Vec<&str> = BRACKETED_RE.find_iter(text).map(|m| m.as_str()).collect();
-    for tok in &bracketed {
-        let low = lower(tok);
-        if low.starts_with("core") || low == "tick" {
-            continue;
-        }
-        return tok.to_string();
-    }
-    const SKIP: [&str; 13] =
-        ["max", "min", "rate", "dwell", "ping", "load", "balance", "score", "tick", "mode", "core", "mutex", "queue"];
-    for m in INV_TASK_TOKEN_RE.captures_iter(text) {
-        let tok = m.get(1).map(|g| g.as_str()).unwrap_or("");
-        let low = lower(tok);
-        if SKIP.contains(&low.as_str()) {
-            continue;
-        }
-        if tok.contains('[') {
-            return tok.to_string();
-        }
-    }
-    bracketed.first().map(|s| s.to_string()).unwrap_or_default()
+    first_task_name(tasks_in_finding_text(text))
+}
+
+/// `_guess_task_in_prose(text)`: task token of a sentence somebody wrote:
+/// "First, pin CS[28]." names CS[28].
+pub(crate) fn guess_task_in_prose(text: &str) -> String {
+    first_task_name(PROSE_TASK_RE.find_iter(text).map(|m| m.as_str().to_string()).collect())
 }
 
 /// `_SEV_RANK.get(sev, 3)`.
@@ -553,10 +550,20 @@ pub fn build_investigate_context(findings: &[Value], finding_id: &str, depth: i6
     let depth = if depth == 0 { 2 } else { depth }.clamp(1, 5);
     let items = enrich_findings_with_ids(findings);
     let Some(focus) = resolve_finding(&items, finding_id) else {
+        let known: Vec<Value> = items
+            .iter()
+            .map(|f| obj(vec![("id", raw(f, "id")), ("severity", raw(f, "severity")), ("title", raw(f, "title"))]))
+            .collect();
+        let message = if known.is_empty() {
+            "No Analysis Findings in scope".to_string()
+        } else {
+            let ids: Vec<String> = known.iter().map(|f| py_str(&f["id"])).collect();
+            format!("No finding matching {} (known: {})", pyrepr(&json!(strip(finding_id))), ids.join(", "))
+        };
         let Value::Object(m) = obj(vec![
             ("ok", json!(false)),
-            ("message", json!("No Analysis Findings in scope")),
-            ("findings", json!([])),
+            ("message", json!(message)),
+            ("findings", Value::Array(known)),
             ("focus", Value::Null),
             ("hypotheses", json!([])),
             ("alternatives", json!([])),

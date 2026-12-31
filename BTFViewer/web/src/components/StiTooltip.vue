@@ -1,11 +1,12 @@
 <template>
   <div
     v-if="stiEvent"
+    ref="boxEl"
     class="sti-tooltip"
-    :style="{ left: x + 'px', top: y + 'px' }"
+    :style="boxStyle"
   >
     <div class="sti-row">
-      <span class="sti-key">Time</span><span class="sti-val">{{ formatTime(stiEvent.time, timeScale) }}</span>
+      <span class="sti-key">Time</span><span class="sti-val">{{ formatTime(stiEvent.time, timeScale, timeDecimals) }}</span>
     </div>
     <div class="sti-row">
       <span class="sti-key">Channel</span><span class="sti-val">{{ stiEvent.target }}</span>
@@ -41,7 +42,8 @@
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
+import { useHoverBox } from '../composables/useHoverBox.js'
 import { formatTime } from '../renderer/TimelineRenderer.js'
 import { tagAlias, formatTagValue, interpretTagValue, isTagChannel, tagRepresentationFor, TAG_REPRESENTATION_OPTIONS } from '../utils/tagAnalysis.js'
 
@@ -50,9 +52,13 @@ const props = defineProps({
   x:         { type: Number, default: 0 },
   y:         { type: Number, default: 0 },
   timeScale: { type: String, default: 'ns' },
+  timeDecimals: { type: Number, default: 3 },
   trace: { type: Object, default: null },
   tagRepresentations: { type: Object, default: () => ({}) },
 })
+
+const boxEl = ref(null)
+const boxStyle = useHoverBox(boxEl, () => [props.x, props.y, props.stiEvent])
 
 const representation = computed(() => tagRepresentationFor(
   props.stiEvent?.target, props.tagRepresentations, props.trace))
@@ -77,7 +83,6 @@ const interpretedValue = computed(() => {
   font-size: var(--type-meta);
   white-space: nowrap;
   box-shadow: 0 4px 16px rgba(0,0,0,0.4);
-  transform: translate(10px, -50%);
 }
 
 .sti-row {

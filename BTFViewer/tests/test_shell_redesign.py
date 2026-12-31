@@ -74,6 +74,15 @@ class ShellRedesignTest(unittest.TestCase):
         _wait_ms(self._app, 200)
         return win
 
+    def test_a_closed_window_leaves_no_widget_behind(self) -> None:
+        before = set(self._app.topLevelWidgets())
+        win = MainWindow()
+        win.show()
+        _wait_ms(self._app, 100)
+        destroy_main_window(win)
+        left = [w for w in self._app.topLevelWidgets() if w not in before]
+        self.assertEqual([w.objectName() or type(w).__name__ for w in left], [])
+
     # ---- Left activity rail -------------------------------------------------
 
     def test_activity_rail_entry_points_dispatch(self) -> None:

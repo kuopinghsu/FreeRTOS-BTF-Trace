@@ -87,6 +87,76 @@ class DemoVoicePackTests(unittest.TestCase):
             self.assertFalse((demo / "attachments" / "text" / "01_title.txt").exists())
             self.assertFalse((demo / "demo" / "voice" / "01_title.mp3").exists())
 
+    def test_script_path_means_the_demo_folder(self) -> None:
+        script = DEMO_DIR / "demo" / "script.xml"
+        self.assertEqual(dv.resolve_demo_dir(script), DEMO_DIR.resolve())
+        self.assertEqual(dv.format_status(script), dv.format_status(DEMO_DIR))
+        with tempfile.TemporaryDirectory() as tmp:
+            flat = Path(tmp).resolve() / "my_demo.xml"
+            flat.write_text("<demo/>", encoding="utf-8")
+            self.assertEqual(dv.resolve_demo_dir(flat), flat.parent)
+
+    def test_normalize_keeps_flat_files_that_differ(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            demo = Path(tmp)
+            text = demo / "attachments" / "text"
+            (text / "en").mkdir(parents=True)
+            (text / "en" / "a.txt").write_text("OLD", encoding="utf-8")
+            (text / "a.txt").write_text("NEW", encoding="utf-8")
+            (text / "en" / "b.txt").write_text("same", encoding="utf-8")
+            (text / "b.txt").write_text("same", encoding="utf-8")
+            stats = dv.normalize_demo(demo, "en")
+            self.assertEqual((stats["moved"], stats["skipped"]), (0, 2))
+            self.assertEqual(stats["kept"], ["attachments/text/a.txt"])
+            self.assertEqual((text / "a.txt").read_text(encoding="utf-8"), "NEW")
+            self.assertEqual((text / "en" / "a.txt").read_text(encoding="utf-8"), "OLD")
+            self.assertFalse((text / "b.txt").exists())
+            stats = dv.normalize_demo(demo, "en", overwrite=True)
+            self.assertEqual((stats["moved"], stats["kept"]), (1, []))
+            self.assertEqual((text / "en" / "a.txt").read_text(encoding="utf-8"), "NEW")
+            self.assertFalse((text / "a.txt").exists())
+
+    def test_install_keeps_the_languages_of_a_pack_apart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pack = Path(tmp) / "pack"
+            for lang in ("en", "ja"):
+                for folder, name in (("text", "01.txt"), ("voice", "01.mp3"), ("voice-male", "01.mp3")):
+                    (pack / folder / lang).mkdir(parents=True)
+                    (pack / folder / lang / name).write_text(f"{folder} {lang}", encoding="utf-8")
+                dv.write_manifest(pack / "voice" / lang / "voice.json", lang, f"Label {lang}")
+            demo = Path(tmp) / "demo"
+            demo.mkdir()
+            info = dv.install_pack(demo, pack)
+            self.assertEqual(info["langs"], ["en", "ja"])
+            self.assertEqual(info["copied"], {"text": 2, "voice": 2})
+            for lang in ("en", "ja"):
+                clips = demo / "demo" / "voice" / lang
+                script = demo / "attachments" / "text" / lang / "01.txt"
+                self.assertEqual(script.read_text(encoding="utf-8"), f"text {lang}")
+                self.assertEqual((clips / "01.mp3").read_text(encoding="utf-8"), f"voice {lang}")
+                self.assertEqual(dv.read_manifest(clips / "voice.json")["label"], f"Label {lang}")
+
+            only = Path(tmp) / "only"
+            only.mkdir()
+            info = dv.install_pack(only, pack, lang="ja")
+            self.assertEqual(info["langs"], ["ja"])
+            self.assertEqual([p.name for p in (only / "attachments" / "text").iterdir()], ["ja"])
+            self.assertEqual(
+                (only / "attachments" / "text" / "ja" / "01.txt").read_text(encoding="utf-8"), "text ja")
+            with self.assertRaisesRegex(ValueError, "no files for de, only for en, ja"):
+                dv.install_pack(only, pack, lang="de")
+
+    def test_install_accepts_a_text_file_under_voice(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pack = Path(tmp) / "pack"
+            (pack / "voice" / "en").mkdir(parents=True)
+            (pack / "voice" / "en" / "01.mp3").write_bytes(b"en")
+            (pack / "voice" / "en" / "credits.txt").write_text("by me", encoding="utf-8")
+            demo = Path(tmp) / "demo"
+            demo.mkdir()
+            info = dv.install_pack(demo, pack)
+            self.assertEqual((info["lang"], info["copied"]), ("en", {"text": 1, "voice": 1}))
+
     def test_export_install_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "src"

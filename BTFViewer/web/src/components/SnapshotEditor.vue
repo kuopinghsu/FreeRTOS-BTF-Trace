@@ -158,7 +158,7 @@
               @mousedown.stop
               @dblclick.stop
               @contextmenu.stop
-              @keydown.enter.exact.prevent="commitText"
+              @keydown.enter.exact="onTextEnter"
               @blur="commitText"
             />
           </div>
@@ -310,7 +310,7 @@
                 :value="(kind === 'text' ? shape.text : shape.label) || ''"
                 :placeholder="kind === 'text' ? '' : 'None'"
                 @input="setWords($event.target.value)"
-                @keydown.enter.prevent="focusWin"
+                @keydown.enter="onWordsEnter"
               >
             </label>
           </template>
@@ -535,6 +535,7 @@ import {
   pixelSizeText, shapeSizeText, sideAnchor, textWidth,
 } from '../utils/snapshotShapes.js'
 import { wheelZoomFactor } from '../utils/zoomPresets.js'
+import { isImeKey, unlessIme } from '../utils/imeKeys.js'
 
 const props = defineProps({
   imageUrl: { type: String, required: true },
@@ -820,6 +821,7 @@ function moveLoupe(e, pos) {
 // ── What is done with a shape ─────────────────────────────────────────────────
 
 function duplicateSelected() {
+  commitText()
   if (!shapes.value[selectedIdx.value]) return
   const copy = cloneShape(shapes.value[selectedIdx.value])
   moveShape(copy, 12, 12)
@@ -829,6 +831,8 @@ function duplicateSelected() {
 }
 
 function reorder(to) {
+  // The text being typed belongs to a shape by its number, which changes here.
+  commitText()
   const i = selectedIdx.value
   const last = shapes.value.length - 1
   if (i < 0 || last < 1) return
@@ -1357,6 +1361,9 @@ function commitText() {
   pushHistory()
 }
 
+const onTextEnter = unlessIme(commitText)
+const onWordsEnter = unlessIme(focusWin)
+
 // ── Keyboard ──────────────────────────────────────────────────────────────────
 
 const isTextField = el => !!el && (el.tagName === 'TEXTAREA' || el.isContentEditable
@@ -1385,6 +1392,7 @@ function onDocKeyDown(e) {
   // The window behind gets no key. What comes from in here goes to its field or
   // button first; the overlay stops it after that.
   if (!winEl.value?.contains(e.target)) e.stopPropagation()
+  if (isImeKey(e)) return
   if (e.key === 'Escape') { e.preventDefault(); onEscape(); return }
   if (discardOpen.value || menu.value) return
   if (isTextField(document.activeElement)) return

@@ -159,6 +159,39 @@ describe('stats HTML helpers', () => {
     assert.match(STATS_HTML_EXTRA_CSS, /\.pct-bar:hover \.fill \{ filter: brightness\(1\.08\); \}/)
   })
 
+  // The same cases as tests/test_stats_html.py.
+  it('heat matrix keeps core names apart', () => {
+    const cores = Array.from({ length: 12 }, (_, i) => `Core_${i}`)
+    const html = htmlMatrixHeatmap(['0 ns'], cores, [cores.map(() => 1)], { title: 'T' })
+    for (const core of cores) assert.ok(html.includes(`title="${core}">${core}</div>`), core)
+    // The columns are wide enough for "Core_10".
+    assert.ok(html.includes('style="--col-count:12;grid-template-columns:minmax(90px, 130px) '
+      + 'repeat(12, minmax(calc(7ch + 16px), 1fr))"'))
+    const short = htmlMatrixHeatmap(['0 ns'], cores.slice(0, 8), [cores.slice(0, 8).map(() => 1)], { title: 'T' })
+    assert.ok(short.includes('class="heat-grid" style="--col-count:8"'))
+  })
+
+  const tagSamples = (...pairs) => pairs.map(([t, v]) => ({
+    channel: 'tag3_event', label: 'Tag 3', timeNs: t, time: `${(t / 1000).toFixed(3)} ms`,
+    value: v.toLocaleString('en-US'), valueNum: v, core: 'Core_0',
+  }))
+
+  it('tag overview lists no sample twice', () => {
+    const count = (html, v) => html.split(`<td>${v}</td>`).length - 1
+    assert.equal(count(htmlTagOverview(tagSamples([1400, 12])), 12), 1)
+    const rising = htmlTagOverview(tagSamples([1100, 5], [1200, 9], [1300, 7]))
+    for (const value of [5, 9, 7]) assert.equal(count(rising, value), 1)
+  })
+
+  it('tag overview shows times and values as the table does', () => {
+    // Timestamps of a trace in µs.
+    const html = htmlTagOverview(tagSamples([1100, 1234567], [1300, 2000000]))
+    assert.ok(html.includes('>1.100 ms</text>'))
+    assert.ok(html.includes('>1.300 ms</text>'))
+    assert.ok(!html.includes('1100 ns'))
+    assert.ok(html.includes('min 1,234,567 / max 2,000,000'))
+  })
+
   it('table rows, heat cells and table tools respond to hover', () => {
     const css = STATS_HTML_EXTRA_CSS
     assert.match(css, /tbody tr:hover td,/)
@@ -293,6 +326,27 @@ describe('anonymized report', () => {
       assert.match(card, /href="#sec-queue">Queue<\/a>/)
       assert.match(card, /Confidence:<\/strong> High/)
       assert.match(card, /Task-1\[2\]/)
+    } finally {
+      setReportTaskNameReplacer(null)
+    }
+  })
+
+  it('keeps the titles of rows, tiles and charts when a task has the same name', () => {
+    setReportTaskNameReplacer(reportTextAnonymizer(
+      buildTaskAliasMap(['Start', 'Duration', 'Load', 'Core', 'Response', 'Sensor'])))
+    try {
+      const scope = htmlScopeIdentityCard({
+        filename: 'Sensor.btf', scopeType: 'Full Trace', start: '0 us', end: '2 s', duration: '2 s',
+        cores: 1, filters: 'None', timestampMode: 'x', taskCount: 6,
+      })
+      assert.match(scope, /<th>Start<\/th>.*<th>Duration<\/th>/)
+      assert.match(scope, /<td>Task-5\.btf<\/td>/)
+      assert.match(htmlKpi('Load balance', '90%', { hint: 'Sensor' }),
+        /<div class="k">Load balance<\/div>.*<div class="s">Task-5<\/div>/)
+      assert.match(htmlMatrixHeatmap(['a'], ['b'], [[1]], { title: 'Core migration count' }),
+        />Core migration count</)
+      assert.match(htmlPercentileBars([{ task: 'Sensor', p50_ns: 1, p95_ns: 2, p99_ns: 3 }]),
+        />Response P50–P99<.*>Task-5</s)
     } finally {
       setReportTaskNameReplacer(null)
     }

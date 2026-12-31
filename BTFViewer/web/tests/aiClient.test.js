@@ -1082,6 +1082,10 @@ describe('AI endpoint helpers', () => {
     assert.match(msg, /C1=jump:1060000/)
     assert.match(msg, /C2=jump:1120000/)
     assert.match(msg, /Cursor region window: jump:1060000 … jump:1120000/)
+    // C1 is the cursor that was placed first, as on the timeline.
+    const placed = buildAiUserMessage('Around C1?', { cursors: [1120000, 1060000, null, null] })
+    assert.match(placed, /Timeline cursors: C1=jump:1120000, C2=jump:1060000\n/)
+    assert.match(placed, /Cursor region window: jump:1060000 … jump:1120000/)
     assert.deepEqual(cursorRegionBounds([1120000, 1060000]), { lo: 1060000, hi: 1120000 })
     assert.match(
       appendExplainRegionBounds('Explain.', [1060000, 1120000]),

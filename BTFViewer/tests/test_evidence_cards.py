@@ -54,6 +54,16 @@ class ProvenanceRuleTests(unittest.TestCase):
         self.assertEqual(card["author"], EV_AUTHOR_AI)
         self.assertNotEqual(card["kind"], EV_KIND_MEASURED)
 
+    def test_ai_provenance_is_kept_and_cleaned(self) -> None:
+        card = normalize_evidence_card({"source": EV_SOURCE_AI, "ai_provenance": {
+            "model": "m1", "provider": None, "source_evidence_ids": ["e1", 2], "api_key": "k"}})
+        self.assertEqual(card["ai_provenance"], {
+            "model": "m1", "provider": "", "source_evidence_ids": ["e1", "2"]})
+        self.assertEqual(normalize_evidence_card(card), card)
+        for raw in ({"source": EV_SOURCE_AI}, {"source": EV_SOURCE_AI, "ai_provenance": "x"},
+                    {"source": EV_SOURCE_USER, "ai_provenance": {"model": "m1"}}):
+            self.assertNotIn("ai_provenance", normalize_evidence_card(raw))
+
     def test_measured_needs_a_measured_ref(self) -> None:
         # No finding/metric/range ref → cannot be measured even if asked.
         card = normalize_evidence_card(

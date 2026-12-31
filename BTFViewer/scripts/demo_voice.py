@@ -45,6 +45,7 @@ Examples::
 from __future__ import annotations
 
 import argparse
+import filecmp
 import json
 import os
 import re
@@ -169,7 +170,9 @@ def voice_path_candidates(
     n = path.as_posix()
     parts = n.split("/")
     try:
-        voice_idx = next(i for i, p in enumerate(parts) if p.lower() == "voice")
+        # The last such folder: one above the demo may be called "voice" too.
+        voice_idx = next(i for i in range(len(parts) - 2, -1, -1)
+                         if parts[i].lower() == "voice")
     except StopIteration:
         return [path]
     prefix = "/".join(parts[: voice_idx + 1])
@@ -183,7 +186,8 @@ def voice_path_candidates(
     out: List[str] = []
 
     def add(item: str) -> None:
-        s = re.sub(r"/{2,}", "/", item)
+        # The two slashes before a server's name (``//server/share``) stay.
+        s = re.sub(r"(?<!^)/{2,}", "/", item)
         if s and s not in out:
             out.append(s)
 
@@ -199,6 +203,9 @@ def voice_path_candidates(
 def resolve_demo_dir(path: Path) -> Path:
     p = Path(path).expanduser().resolve()
     if p.is_file() and p.suffix.lower() == ".xml":
+        # Package-mirror layout: the script lives at <demo>/demo/script.xml.
+        if p.name == "script.xml" and p.parent.name == "demo":
+            return p.parent.parent
         return p.parent
     if p.is_dir():
         return p
@@ -401,11 +408,15 @@ def normalize_demo(
     overwrite: bool = False,
 ) -> Dict[str, Any]:
     """Move legacy flat narration/clips into ``<root>/<lang>/``
-    (``attachments/text/<lang>/`` and ``demo/voice/<lang>/``)."""
+    (``attachments/text/<lang>/`` and ``demo/voice/<lang>/``).
+
+    A flat file that differs from an existing one in ``<lang>/`` stays where it
+    is without ``overwrite``; ``kept`` in the result names it."""
     demo_dir = resolve_demo_dir(demo_dir)
     lang = normalize_voice_lang(default_lang) or "en"
     moved = 0
     skipped = 0
+    kept: List[str] = []
     for _kind, root_name, exts in (
         ("text", TEXT_ROOT, TEXT_EXTS), ("voice", VOICE_ROOT, AUDIO_EXTS),
     ):
@@ -420,6 +431,9 @@ def normalize_demo(
             dest = dest_dir / entry.name
             if dest.exists() and not overwrite:
                 skipped += 1
+                if not filecmp.cmp(entry, dest, shallow=False):
+                    kept.append(posix_rel(entry.relative_to(demo_dir)))
+                    continue
             else:
                 shutil.copy2(entry, dest)
                 moved += 1
@@ -430,7 +444,7 @@ def normalize_demo(
         lang,
         extra={"demo": demo_dir.name},
     )
-    return {"moved": moved, "skipped": skipped, "lang": lang}
+    return {"moved": moved, "skipped": skipped, "lang": lang, "kept": kept}
 
 
 def _iter_source_files(root: Path) -> List[Tuple[str, Path]]:
@@ -448,26 +462,31 @@ def _iter_source_files(root: Path) -> List[Tuple[str, Path]]:
 def detect_pack_files(
     files: Sequence[Tuple[str, Path]],
     lang_hint: str = "",
-) -> Tuple[str, List[Tuple[str, str, Path]]]:
-    """Return (lang, items) where items are (kind, filename, path).
+) -> Tuple[str, List[Tuple[str, str, Path, str]]]:
+    """Return (lang, items) where items are (kind, filename, path, lang).
 
-    ``kind`` is ``text``, ``voice``, or ``manifest``.
+    ``kind`` is ``text``, ``voice``, or ``manifest``. The files of a pack with
+    several languages keep their own; with ``lang_hint`` only that one is
+    returned. All files of any other pack get the language of the pack.
     """
     hint = normalize_voice_lang(lang_hint)
-    items: List[Tuple[str, str, Path]] = []
+    items: List[Tuple[str, str, Path, str]] = []
     langs: List[str] = []
     manifest_lang_id = ""
 
     def consider(kind: str, filename: str, path: Path, lang: str = "") -> None:
-        items.append((kind, filename, path))
         n = normalize_voice_lang(lang)
+        items.append((kind, filename, path, n))
         if n:
             langs.append(n)
 
+    has_live_voice = any("voice" in rel.lower().split("/")[:-1] for rel, _path in files)
     for rel, path in files:
         parts = [p for p in rel.split("/") if p]
         name = parts[-1] if parts else ""
         lower = [p.lower() for p in parts]
+        if has_live_voice and ("voice-male" in lower[:-1] or "voice-female" in lower[:-1]):
+            continue  # a take that is not live has the same file names
         if name.lower() in {MANIFEST_NAME, "manifest.json"}:
             try:
                 data = read_manifest(path)
@@ -482,8 +501,9 @@ def detect_pack_files(
             kind = "voice"
         else:
             continue
-        if "text" in lower[:-1] or "voice" in lower[:-1]:
-            idx = lower.index("text" if kind == "text" else "voice")
+        folder = next((f for f in (kind, "text", "voice") if f in lower[:-1]), "")
+        if folder:
+            idx = lower.index(folder)
             before = parts[idx - 1] if idx > 0 else ""
             after = parts[idx + 1] if idx + 1 < len(parts) - 1 else ""
             lang = ""
@@ -512,7 +532,17 @@ def detect_pack_files(
         raise ValueError(
             "could not detect language id; pass --lang (en, zh-tw, ja, …)"
         )
-    return normalize_voice_lang(lang), items
+    lang = normalize_voice_lang(lang)
+    file_langs = {n for kind, _name, _path, n in items if kind != "manifest" and n}
+    if len(file_langs) < 2:
+        return lang, [(kind, name, path, lang) for kind, name, path, _n in items]
+    items = [(kind, name, path, n or lang) for kind, name, path, n in items]
+    if hint:
+        items = [item for item in items if item[3] == hint]
+        if not any(kind != "manifest" for kind, _name, _path, _n in items):
+            raise ValueError(
+                f"the pack has no files for {hint}, only for {', '.join(sorted(file_langs))}")
+    return lang, items
 
 
 def install_pack(
@@ -546,24 +576,32 @@ def install_pack(
         files = _iter_source_files(root)
         lang_n, items = detect_pack_files(files, lang)
         copied = {"text": 0, "voice": 0}
-        manifest_data: Dict[str, Any] = {}
-        for kind, filename, path in items:
+        labels: Dict[str, str] = {}
+        for kind, filename, path, item_lang in items:
             if kind == "manifest":
                 try:
-                    manifest_data = read_manifest(path)
+                    labels[item_lang] = str(read_manifest(path).get("label") or "")
                 except (OSError, json.JSONDecodeError):
-                    manifest_data = {}
+                    pass
                 continue
-            dest = demo_dir / kind_root(kind) / lang_n / filename
+            dest = demo_dir / kind_root(kind) / item_lang / filename
             if _copy_file(path, dest, overwrite):
                 copied[kind] += 1
-        write_manifest(
-            demo_dir / VOICE_ROOT / lang_n / MANIFEST_NAME,
-            lang_n,
-            label=label or str(manifest_data.get("label") or ""),
-            extra={"demo": demo_dir.name},
-        )
-        return {"lang": lang_n, "copied": copied, "label": voice_label(lang_n, label)}
+        langs = sorted({n for kind, _name, _path, n in items if kind != "manifest"}) or [lang_n]
+        if len(langs) == 1:
+            lang_n = langs[0]
+            labels[lang_n] = label or labels.get(lang_n, "")
+        for n in langs:
+            write_manifest(
+                demo_dir / VOICE_ROOT / n / MANIFEST_NAME,
+                n,
+                label=labels.get(n, ""),
+                extra={"demo": demo_dir.name},
+            )
+        return {
+            "lang": lang_n, "langs": langs, "copied": copied,
+            "label": voice_label(lang_n, label),
+        }
     finally:
         if tmp is not None:
             tmp.cleanup()
@@ -918,7 +956,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     _add_demo_arg(p_inst)
     p_inst.add_argument("source", type=Path, help="zip or directory (uniform pack or loose files)")
-    p_inst.add_argument("--lang", default="", help="language id if the pack does not declare one")
+    p_inst.add_argument(
+        "--lang", default="",
+        help="language id if the pack does not declare one, or the only one to install of several",
+    )
     p_inst.add_argument("--label", default="", help="display label (default from voice.json)")
     p_inst.add_argument("--no-overwrite", action="store_true")
 
@@ -971,6 +1012,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(
             f"normalize lang={stats['lang']} moved={stats['moved']} skipped={stats['skipped']}"
         )
+        for name in stats["kept"]:
+            print(f"  kept {name}: {stats['lang']}/ has another version (--overwrite replaces it)")
         return 0
     if args.cmd == "install":
         info = install_pack(
@@ -981,7 +1024,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             label=args.label,
         )
         print(
-            f"install lang={info['lang']} "
+            f"install lang={','.join(info['langs'])} "
             f"text={info['copied']['text']} voice={info['copied']['voice']}"
         )
         return 0

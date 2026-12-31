@@ -118,6 +118,23 @@ class UxMilestoneAbTests(unittest.TestCase):
     def test_show_on_timeline_label(self) -> None:
         self.assertEqual(SHOW_ON_TIMELINE_LABEL, "Show on timeline")
 
+    def test_category_comes_from_the_rule(self) -> None:
+        load = {
+            "id": "load_imbalance", "severity": "warning",
+            "title": "Load imbalance across cores",
+            "text": "Load Balance Score 41%. Some cores are busier; "
+                    "check Core Affinity and Core Migrations.",
+        }
+        for finding in (load, {**load, "id": "load_imbalance-2"},
+                        {**load, "id": "x", "rule_id": "load_imbalance"}):
+            card = enrich_finding_card(finding)
+            self.assertEqual(card["category"], "load")
+            self.assertIn("Load Balance", card["check_next"])
+        self.assertEqual(finding_filter_facets([load])["categories"], ["load"])
+        self.assertEqual(len(filter_findings_triage([load], category="load")), 1)
+        # Without a known rule the words decide, as before.
+        self.assertEqual(enrich_finding_card({**load, "id": "mine"})["category"], "migration")
+
     def test_findings_sorted_by_severity(self) -> None:
         items = sort_findings_triage([
             {"severity": "info", "title": "a"},

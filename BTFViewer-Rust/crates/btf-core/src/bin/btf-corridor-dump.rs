@@ -29,6 +29,7 @@ fn task_json(t: &CorridorTask) -> Value {
         "mk": t.mk, "label": t.label, "task_id": t.task_id, "count": t.count,
         "bounces": t.bounces, "bounce_pct": t.bounce_pct, "share_pct": t.share_pct,
         "bins": t.bins, "bounce_bins": t.bounce_bins,
+        "ping_pong": t.ping_pong, "dwells": t.dwells, "short_dwells": t.short_dwells,
     })
 }
 

@@ -123,6 +123,7 @@ impl Window {
             annotations: std::mem::take(&mut self.annotations),
             tabs,
             task_deadlines_ns: &deadlines,
+            cpu_budget_pct: 0.0,
             settings: &mut self.settings,
             stores: &mut self.stores,
             effects: vec![],

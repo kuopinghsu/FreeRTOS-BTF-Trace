@@ -162,7 +162,7 @@ void vPortSuppressTicksAndSleep( TickType_t xExpectedIdleTime )
     const uint64_t ullOneTick = ( uint64_t )uxTimerIncrementsForOneTick;
     const TickType_t xMaxSuppress =
         ( TickType_t )( UINT32_MAX / ( uint32_t )uxTimerIncrementsForOneTick );
-    uint64_t ullStart, ullEnd, ullWake, ullElapsed, ullComplete;
+    uint64_t ullLastTick, ullWake, ullNow, ullComplete;
     eSleepModeStatus eSleep;
 
     if( xExpectedIdleTime > xMaxSuppress )
@@ -183,8 +183,10 @@ void vPortSuppressTicksAndSleep( TickType_t xExpectedIdleTime )
      * re-arm a short period. */
     __asm volatile( "csrc mie, %0" :: "r"( 0x80u ) : "memory" ); /* MTIE */
 
-    ullStart = prvReadMtime();
-    ullWake  = ullStart + ( ullOneTick * ( uint64_t )xExpectedIdleTime );
+    /* Count from the last tick, not from now, so that the ticks stay on their
+     * grid and the part of the tick that has passed already is not lost. */
+    ullLastTick = *pullMachineTimerCompareRegister - ullOneTick;
+    ullWake     = ullLastTick + ( ullOneTick * ( uint64_t )xExpectedIdleTime );
     *pullMachineTimerCompareRegister = ullWake;
     ullNextTime = ullWake + ullOneTick;
 
@@ -194,22 +196,25 @@ void vPortSuppressTicksAndSleep( TickType_t xExpectedIdleTime )
     portDISABLE_INTERRUPTS();
     __asm volatile( "csrc mie, %0" :: "r"( 0x80u ) : "memory" );
 
-    ullEnd = prvReadMtime();
-    ullElapsed = ullEnd - ullStart;
-    ullComplete = ullElapsed / ullOneTick;
-    if( ullComplete == 0ULL )
-        ullComplete = 1ULL;
-    if( ullComplete > ( uint64_t )xExpectedIdleTime )
-        ullComplete = ( uint64_t )xExpectedIdleTime;
+    ullNow = prvReadMtime();
+    if( ( *pullMachineTimerCompareRegister != ullWake ) || ( ullNow >= ullWake ) )
+    {
+        /* Slept to the end.  The timer ISR has counted the last tick and moved
+         * the compare register on, or does so when MTIE is enabled below. */
+        ullComplete = ( uint64_t )xExpectedIdleTime - 1ULL;
+    }
+    else
+    {
+        /* Another interrupt ended the sleep: count the whole ticks that have
+         * passed and continue with the next one. */
+        ullComplete = ( ullNow - ullLastTick ) / ullOneTick;
+        ullNextTime = ullLastTick + ( ullOneTick * ( ullComplete + 1ULL ) );
+        *pullMachineTimerCompareRegister = ullNextTime;
+        ullNextTime += ullOneTick;
+    }
 
-    /* One tick is accounted when the wake MTIP is handled after we re-enable
-     * MTIE below; step the rest. */
-    if( ullComplete > 1ULL )
-        vTaskStepTick( ( TickType_t )( ullComplete - 1ULL ) );
-
-    ullNextTime = ullEnd + ullOneTick;
-    *pullMachineTimerCompareRegister = ullNextTime;
-    ullNextTime += ullOneTick;
+    if( ullComplete > 0ULL )
+        vTaskStepTick( ( TickType_t )ullComplete );
 
     __asm volatile( "csrs mie, %0" :: "r"( 0x80u ) : "memory" );
     portENABLE_INTERRUPTS();
@@ -563,7 +568,7 @@ void vPortSuppressTicksAndSleep( TickType_t xExpectedIdleTime )
     const uint64_t ullOneTick = ( uint64_t )uxTimerIncrementsForOneTick;
     const TickType_t xMaxSuppress =
         ( TickType_t )( UINT32_MAX / ( uint32_t )uxTimerIncrementsForOneTick );
-    uint64_t ullStart, ullEnd, ullWake, ullElapsed, ullComplete;
+    uint64_t ullLastTick, ullWake, ullNow, ullComplete;
     eSleepModeStatus eSleep;
     BaseType_t xCore = portGET_CORE_ID();
 
@@ -596,8 +601,9 @@ void vPortSuppressTicksAndSleep( TickType_t xExpectedIdleTime )
 
     __asm volatile( "csrc mie, %0" :: "r"( 0x80u ) : "memory" );
 
-    ullStart = prvReadMtimeSmp();
-    ullWake  = ullStart + ( ullOneTick * ( uint64_t )xExpectedIdleTime );
+    /* Same tick grid as in the single-core version above. */
+    ullLastTick = *pullMachineTimerCompareRegisters[ 0 ] - ullOneTick;
+    ullWake     = ullLastTick + ( ullOneTick * ( uint64_t )xExpectedIdleTime );
     *pullMachineTimerCompareRegisters[ 0 ] = ullWake;
     ullNextTimes[ 0 ] = ullWake + ullOneTick;
 
@@ -607,20 +613,22 @@ void vPortSuppressTicksAndSleep( TickType_t xExpectedIdleTime )
     portDISABLE_INTERRUPTS();
     __asm volatile( "csrc mie, %0" :: "r"( 0x80u ) : "memory" );
 
-    ullEnd = prvReadMtimeSmp();
-    ullElapsed = ullEnd - ullStart;
-    ullComplete = ullElapsed / ullOneTick;
-    if( ullComplete == 0ULL )
-        ullComplete = 1ULL;
-    if( ullComplete > ( uint64_t )xExpectedIdleTime )
-        ullComplete = ( uint64_t )xExpectedIdleTime;
+    ullNow = prvReadMtimeSmp();
+    if( ( *pullMachineTimerCompareRegisters[ 0 ] != ullWake ) || ( ullNow >= ullWake ) )
+    {
+        /* The timer ISR counts the last tick. */
+        ullComplete = ( uint64_t )xExpectedIdleTime - 1ULL;
+    }
+    else
+    {
+        ullComplete = ( ullNow - ullLastTick ) / ullOneTick;
+        ullNextTimes[ 0 ] = ullLastTick + ( ullOneTick * ( ullComplete + 1ULL ) );
+        *pullMachineTimerCompareRegisters[ 0 ] = ullNextTimes[ 0 ];
+        ullNextTimes[ 0 ] += ullOneTick;
+    }
 
-    if( ullComplete > 1ULL )
-        vTaskStepTick( ( TickType_t )( ullComplete - 1ULL ) );
-
-    ullNextTimes[ 0 ] = ullEnd + ullOneTick;
-    *pullMachineTimerCompareRegisters[ 0 ] = ullNextTimes[ 0 ];
-    ullNextTimes[ 0 ] += ullOneTick;
+    if( ullComplete > 0ULL )
+        vTaskStepTick( ( TickType_t )ullComplete );
 
     __asm volatile( "csrs mie, %0" :: "r"( 0x80u ) : "memory" );
     portENABLE_INTERRUPTS();

@@ -19,6 +19,7 @@ install()
 from PySide6.QtGui import QColor  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
+from btf_viewer_pkg.parser import _percentile_sample_index
 from btf_viewer_pkg.stats import (  # noqa: E402
     _HistogramWidget,
     _ScatterWidget,
@@ -111,6 +112,14 @@ class TestStatsVariability(unittest.TestCase):
         self.assertIn("Worker (40.0%)", exec_text)
         self.assertIn("Max 10us", max_text)
         self.assertIn("Max 20us", block_text)
+
+    def test_histogram_percentiles_are_those_of_the_tables(self) -> None:
+        summary = _hist_summarize([10, 20, 30, 40, 50, 60, 70, 80, 90, 1000])
+        self.assertEqual([summary[k] for k in ("p5", "p50", "p95", "p99")], [10, 50, 1000, 1000])
+        for n in (1, 2, 19, 20, 21, 100, 999):
+            summary = _hist_summarize(range(n))
+            for key, p in (("p5", 0.05), ("p50", 0.5), ("p95", 0.95), ("p99", 0.99)):
+                self.assertEqual(summary[key], _percentile_sample_index(n, p))
 
     def test_histogram_variability_overlay_model(self) -> None:
         summary = _hist_summarize([10, 20, 30])

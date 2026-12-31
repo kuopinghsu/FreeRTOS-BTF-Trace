@@ -79,6 +79,9 @@ pub struct PlotDialog {
     data: Option<PlotData>,
     /// (trace ptr, scope, n cursors) the data was built for.
     scope_key: Option<(u64, Option<(i64, i64)>, usize)>,
+    /// The plots of the traces in other tabs, by the trace's uid: open again
+    /// with their tab.
+    kept: std::collections::HashMap<u64, PlotRequest>,
     banner: (bool, String, String),
     hist_mode: usize,
     hist_zoom: PlotZoom,
@@ -116,6 +119,8 @@ impl PlotDialog {
         let Some(d) = plot::build_nonempty(cx, &req) else {
             return false;
         };
+        self.leave_other(cx.t.uid());
+        self.kept.remove(&cx.t.uid());
         self.req = req;
         self.req.preemptor = d.preemptor.clone().or(self.req.preemptor.take());
         self.open = true;
@@ -153,37 +158,68 @@ impl PlotDialog {
             self.hist_mode = 0;
             self.hist_zoom = PlotZoom::default();
             self.time_zoom = PlotZoom::default();
+            self.highlight = None;
         }
         self.model = None;
-        self.highlight = self.highlight.filter(|&i| i < d.points.len());
         self.hover = None;
         self.cross = None;
         self.hist_hover = None;
         self.data = Some(d);
     }
 
-    /// `_refresh_open_plot`: live update when the cursor scope changes.
-    pub fn refresh_if_scope_changed(&mut self, cx: &StatsCtx) {
-        if !self.open || self.scope_key == Some(scope_key(cx)) {
-            return;
-        }
-        // Another trace tab: `clear_plot_session`.
-        if self.scope_key.map(|k| k.0) != Some(scope_key(cx).0) {
+    /// Another trace than `uid` is in front no more: closes its plot, and
+    /// keeps what it was (`capture_plot_session` + `clear_plot_session`).
+    pub fn leave_other(&mut self, uid: u64) {
+        if let Some((of, ..)) = self.scope_key.filter(|k| self.open && k.0 != uid) {
+            self.kept.insert(of, self.req.clone());
             self.close();
+        }
+    }
+
+    /// Is there a plot to show, or to open again, for the trace `uid`?
+    pub fn wanted(&self, uid: u64) -> bool {
+        self.open || self.kept.contains_key(&uid)
+    }
+
+    /// `_refresh_open_plot`: live update when the cursor scope changes, and
+    /// the plot of the tab in front (`restore_plot_session`).
+    pub fn refresh_if_scope_changed(&mut self, cx: &StatsCtx) {
+        let uid = cx.t.uid();
+        self.leave_other(uid);
+        if !self.open {
+            if let Some(req) = self.kept.remove(&uid) {
+                self.open_req(cx, req);
+            }
             return;
         }
-        self.scope_key = Some(scope_key(cx));
-        if let Some(d) = plot::build(cx, &self.req) {
-            self.set_data(cx, d);
+        if self.scope_key != Some(scope_key(cx)) {
+            self.rebuild(cx);
         }
     }
 
     /// `_refresh_open_plot`: the data changed.
     pub fn refresh(&mut self, cx: &StatsCtx) {
-        if !self.open || self.scope_key.map(|k| k.0) != Some(scope_key(cx).0) {
-            return;
+        if self.open && self.scope_key.map(|k| k.0) == Some(cx.t.uid()) {
+            self.rebuild(cx);
         }
-        if let Some(d) = plot::build(cx, &self.req) {
+    }
+
+    /// Without samples in this range an empty chart, not that of the old range.
+    fn rebuild(&mut self, cx: &StatsCtx) {
+        let d = plot::build(cx, &self.req).or_else(|| {
+            let old = self.data.as_ref()?;
+            let mut title = old.title.clone();
+            if old.kind.starts_with("pair_") {
+                // This title counts the migrations of the old range.
+                if let (Some(a), Some(b)) = (title.find(" · "), title.rfind(" — ")) {
+                    if a < b {
+                        title.replace_range(a..b, "");
+                    }
+                }
+            }
+            Some(PlotData { kind: old.kind.clone(), mk: old.mk.clone(), title, color: old.color.clone(), points: vec![], preemptor: old.preemptor.clone() })
+        });
+        if let Some(d) = d {
             self.set_data(cx, d);
         }
     }
@@ -203,6 +239,18 @@ impl PlotDialog {
         self.open = false;
         self.data = None;
         self.scope_key = None;
+        self.highlight = None;
+    }
+
+    /// The number of the clicked point, and of the points.
+    #[cfg(test)]
+    pub fn clicked(&self) -> (Option<usize>, usize) {
+        (self.highlight, self.data.as_ref().map_or(0, |d| d.points.len()))
+    }
+
+    #[cfg(test)]
+    pub fn heading(&self) -> (String, String) {
+        (self.data.as_ref().map_or(String::new(), |d| d.title.clone()), self.banner.2.clone())
     }
 
     fn model(&mut self) -> Option<&hist::HistModel> {
@@ -760,7 +808,7 @@ impl PlotDialog {
                 let pt = &d.points[i];
                 let ts = &self.time_scale;
                 let line1 = if y_time {
-                    btf_core::timefmt::format_time(pt.y.trunc(), ts, 3)
+                    btf_core::timefmt::format_time(pt.y, ts, 3)
                 } else {
                     misc::format_tag_value(pt.y)
                 };

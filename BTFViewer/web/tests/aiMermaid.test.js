@@ -200,6 +200,29 @@ describe('aiMermaid', () => {
     }
   })
 
+  it('reads flowchart shapes, classes and groups', () => {
+    for (const [src, labels, edges] of [
+      ['A((Start)) --> B[Take lock]\nB --> C[Blocked]', ['Start', 'Take lock', 'Blocked'], 2],
+      ['A(((Low (idle)))) --> B([SM[46]]) --> C[(Trace)]', ['Low (idle)', 'SM[46]', 'Trace'], 2],
+      ['A[x] --> B[y]:::hot-red\nB:::hot-->C[z]', ['x', 'y', 'z'], 2],
+      ['A & B[y] -->|n| C & D', ['A', 'y', 'C', 'D'], 4],
+      ['subgraph S["a --> b"]\nA --> B\nend\nclassDef hot fill:#f00\nclass A hot', ['A', 'B'], 1],
+    ]) {
+      const text = `flowchart TD\n${src}`
+      assert.deepEqual(mermaidHitRegions(text).map(h => h.value), labels, src)
+      assert.equal([...mermaidToSvg(text).matchAll(/<line /g)].length, edges, src)
+    }
+  })
+
+  it('shows the source of a flowchart with an unreadable link', () => {
+    for (const line of ['A@{ shape: cyl } --> B', 'A <--> B', 'A ---> B', 'A --x B']) {
+      const src = `graph TD\nX[one] --> Y[two]\n${line}`
+      assert.equal(mermaidToSvg(src), '', line)
+      assert.deepEqual(mermaidHitRegions(src), [], line)
+      assert.match(mermaidBlockHtml(src), /language-mermaid/, line)
+    }
+  })
+
   it('takes prose that starts with "Graph" for prose', () => {
     for (const text of ['Graph shows the load rises.', 'Graph TDMA slots\nnext', 'Flowchart of the boot']) {
       const html = markdownToSafeHtml(text)

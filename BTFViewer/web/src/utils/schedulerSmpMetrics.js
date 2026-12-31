@@ -5,6 +5,8 @@
 
 import { parseTaskName, taskMergeKey, taskDisplayName, isIdleTaskName, taskReprGet } from './colors.js'
 import { formatTime } from './timeFormat.js'
+import { roundHalfEven } from './numericFormat.js'
+import { bisectLeft } from './bisect.js'
 
 const LIFECYCLE_NOTE_RE = /^(create|delete|suspend|resume)\b/i
 
@@ -13,14 +15,14 @@ function summarizeNs(samples, scale) {
   const vals = [...samples].sort((a, b) => a - b)
   const n = vals.length
   const mean = vals.reduce((a, b) => a + b, 0) / n
-  const avg = Math.round(mean)
+  const avg = roundHalfEven(mean)
   const p50Idx = Math.min(n - 1, Math.max(0, Math.ceil(n * 0.50) - 1))
   const p95Idx = Math.min(n - 1, Math.max(0, Math.ceil(n * 0.95) - 1))
   const p99Idx = Math.min(n - 1, Math.max(0, Math.ceil(n * 0.99) - 1))
   const jitter = vals[n - 1] - vals[0]
   let varSum = 0
   for (const v of vals) varSum += (v - mean) ** 2
-  const stddev = Math.round(Math.sqrt(varSum / n))
+  const stddev = roundHalfEven(Math.sqrt(varSum / n))
   return {
     count: n,
     minNs: vals[0],
@@ -93,18 +95,16 @@ export function collectDispatchLatencyByMk(trace, lo, hi) {
     const segs = segsByMk?.get(mk) || []
     if (!segs.length) continue
     events.sort((a, b) => a[0] - b[0] || a[1] - b[1])
+    // The slices of a task are sorted by start.
+    const starts = trace.segStartByMergeKey?.get(mk) || segs.map(s => s.start)
     const used = new Set()
     for (const [readyNs, , source] of events) {
       if (lo != null && hi != null && !(readyNs >= lo && readyNs <= hi)) continue
-      let best = null
-      for (const s of segs) {
-        if (s.start < readyNs) continue
-        if (lo != null && hi != null && !(s.start >= lo && s.start <= hi)) continue
-        if (!best || s.start < best.start) best = s
-      }
-      if (!best) continue
+      const idx = bisectLeft(starts, readyNs)
+      if (idx >= segs.length) continue
+      const best = segs[idx]
+      if (lo != null && hi != null && best.start > hi) continue
       const lat = best.start - readyNs
-      if (lat < 0) continue
       const e = ensure(mk)
       const key = `${best.start}|${best.core}`
       if (used.has(key)) {
@@ -300,23 +300,26 @@ export function concurrencyLevelPlotPoints(trace, activeCores, lo, hi) {
   events.sort((x, y) => x.t - y.t || x.d - y.d)
 
   const points = []
+  const add = (a, b) => {
+    // One task directly after another leaves the level as it was: go on with
+    // the last stretch.
+    const last = points[points.length - 1]
+    if (last && last.xNs + last.yValue === a) last.yValue = b - last.xNs
+    else points.push({ xNs: a, yValue: b - a, payload: null })
+  }
   let active = 0
   let prevT = t0
   for (const ev of events) {
     if (ev.t > prevT) {
       const level = Math.max(0, Math.min(nCores, active))
-      if (level === target) {
-        points.push({ xNs: prevT, yValue: ev.t - prevT, payload: null })
-      }
+      if (level === target) add(prevT, ev.t)
       prevT = ev.t
     }
     active += ev.d
   }
   if (t1 > prevT) {
     const level = Math.max(0, Math.min(nCores, active))
-    if (level === target) {
-      points.push({ xNs: prevT, yValue: t1 - prevT, payload: null })
-    }
+    if (level === target) add(prevT, t1)
   }
   return points
 }

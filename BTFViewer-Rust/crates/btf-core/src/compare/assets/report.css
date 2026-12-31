@@ -552,6 +552,13 @@ details.report-card[open] > :not(summary) { animation: report-content-in 0.24s e
 @media print {
   .theme-toggle, .report-command-bar, .section-link, .back-to-top, .scroll-progress,
   .report-empty-results { display: none !important; }
+  /* What waits for being scrolled into view must be on paper as well. */
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+  .report-card.motion-ready, .kpi.kpi-animate { opacity: 1 !important; transform: none !important; }
+  .metric-animate { opacity: 1 !important; transform: none !important; stroke-dashoffset: 0 !important; }
+  .auto-chart .auto-donut { opacity: 1; transform: rotate(-90deg) scale(1); }
+  .lb-gauge-svg .lb-value-ok, .lb-gauge-svg .lb-value-amber,
+  .lb-gauge-svg .lb-value-red { opacity: 1 !important; transform: none !important; }
 }
 html[data-theme="dark"] body { background: #12161b; }
 html[data-theme="dark"] h2 { color: #cfe1f7; }

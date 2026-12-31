@@ -41,13 +41,16 @@ function normalizeRel(rel) {
  * @param {string} rel
  * @param {string} lang
  * @param {string} [defaultLang]
+ * @param {Map<string, string[]>} [folders]  real folder names of each language
+ *   (voiceLangFolders), for packs that name them ``zh-CN`` or ``pt-BR``
  * @returns {string[]}
  */
-export function voicePathCandidates(rel, lang, defaultLang = 'en') {
+export function voicePathCandidates(rel, lang, defaultLang = 'en', folders = new Map()) {
   const n = normalizeRel(rel)
   if (!n) return []
   const parts = n.split('/')
-  const voiceIdx = parts.findIndex(p => p.toLowerCase() === 'voice')
+  // The last such folder: one above the demo may be called "voice" too.
+  const voiceIdx = parts.slice(0, -1).map(p => p.toLowerCase()).lastIndexOf('voice')
   const out = []
   const add = (p) => {
     const s = normalizeRel(p)
@@ -65,10 +68,43 @@ export function voicePathCandidates(rel, lang, defaultLang = 'en') {
   }
   const langN = normalizeVoiceLang(lang)
   const defN = normalizeVoiceLang(defaultLang) || 'en'
-  if (langN) add(`${prefix}/${langN}/${basename}`)
+  if (langN) {
+    add(`${prefix}/${langN}/${basename}`)
+    for (const name of folders.get(langN) || []) add(`${prefix}/${name}/${basename}`)
+  }
   add(`${prefix}/${basename}`)
-  if (defN && defN !== langN) add(`${prefix}/${defN}/${basename}`)
+  if (defN && defN !== langN) {
+    add(`${prefix}/${defN}/${basename}`)
+    for (const name of folders.get(defN) || []) add(`${prefix}/${name}/${basename}`)
+  }
   add(n)
+  return out
+}
+
+/** In the order in which the desktop app tries them. */
+const CLIP_EXTS = ['mp3', 'aac', 'wav', 'm4a', 'aiff', 'aif', 'ogg', 'flac']
+const NESTED_CLIP_RE = new RegExp(`(?:^|/)voice/([^/]+)/[^/]+\\.(?:${CLIP_EXTS.join('|')})$`, 'i')
+const FLAT_CLIP_RE = new RegExp(`(?:^|/)voice/[^/]+\\.(?:${CLIP_EXTS.join('|')})$`, 'i')
+
+/** A path as in the script, then the same clip in the other formats. */
+export function clipVariants(path) {
+  const stem = String(path).replace(/\.[^./]+$/, '')
+  return [path, ...CLIP_EXTS.map(ext => `${stem}.${ext}`).filter(p => p !== path)]
+}
+
+/** Folder names under ``voice/`` by normalized language: ``zh`` → ``['zh-CN']``. */
+export function voiceLangFolders(files) {
+  const names = new Set()
+  for (const key of files instanceof Map ? files.keys() : Object.keys(files || {})) {
+    const nested = normalizeRel(key).match(NESTED_CLIP_RE)
+    if (nested) names.add(nested[1])
+  }
+  const out = new Map()
+  for (const name of [...names].sort()) {
+    const lang = normalizeVoiceLang(name)
+    if (!out.has(lang)) out.set(lang, [])
+    out.get(lang).push(name)
+  }
   return out
 }
 
@@ -77,12 +113,12 @@ export function discoverVoiceLangs(files) {
   let flatDefault = false
   for (const key of files instanceof Map ? files.keys() : Object.keys(files || {})) {
     const n = normalizeRel(key)
-    const nested = n.match(/(?:^|\/)voice\/([^/]+)\/[^/]+\.(mp3|wav|m4a|ogg|flac|aiff|aif)$/i)
+    const nested = n.match(NESTED_CLIP_RE)
     if (nested) {
       found.add(normalizeVoiceLang(nested[1]))
       continue
     }
-    if (/(?:^|\/)voice\/[^/]+\.(mp3|wav|m4a|ogg|flac|aiff|aif)$/i.test(n)) flatDefault = true
+    if (FLAT_CLIP_RE.test(n)) flatDefault = true
   }
   if (flatDefault) found.add('en')
   return [...found].filter(Boolean)

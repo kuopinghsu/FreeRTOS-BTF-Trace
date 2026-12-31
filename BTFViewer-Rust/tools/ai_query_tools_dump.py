@@ -85,7 +85,8 @@ class Host:
     for _n in ("_ai_execute_tools", "_ai_dispatch_one", "_ai_compare_performance", "_ai_regression_explain",
                "_ai_analyze_traces", "_ai_load_baseline_profile", "_ai_save_baseline_profile",
                "_ai_current_task_metrics_snapshot", "_ai_update_baseline_from_trace", "_ai_resolve_tab_ref",
-               "_ai_list_loaded_tabs", "_ai_trigger_compare", "_ai_build_compare_context", "_ai_build_context"):
+               "_ai_list_loaded_tabs", "_ai_trigger_compare", "_ai_build_compare_context", "_ai_build_context",
+               "_remember_trace_compare", "_ai_current_hypotheses", "_ai_current_investigation"):
         locals()[_n] = getattr(MainWindow, _n)
     del _n
 
@@ -111,6 +112,7 @@ class Host:
         panel._ux_events_cached = None
         panel._export_investigation = None
         self._stats_panel = panel
+        self._ai_panel = types.SimpleNamespace(_evidence_payload=None)
         # A fresh process: the module-level stores start empty.
         ai_planner.set_experiment_outcomes([])
         ai_causal.set_investigation_memory([])
@@ -120,9 +122,6 @@ class Host:
         return None
 
     def _push_undo_snapshot(self):
-        pass
-
-    def _remember_trace_compare(self, *a, **k):
         pass
 
     def _ai_show_trace_compare(self, idx_a, idx_b):

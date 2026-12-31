@@ -11,29 +11,34 @@
 //! Python's (`tools/ai_query_tool_cases/advice.py`).
 //!
 //! Python exceptions that reach the model are returned as `Err(text)`: a
-//! budget that is not an object, a baseline statistic `int()` / `float()`
-//! cannot read, a bookmark time of ±infinity.
-use crate::names::NumOrd;
+//! baseline statistic `int()` / `float()` cannot read, a bookmark time of
+//! ±infinity.
+use crate::names::{task_display_name, task_merge_key, NumOrd};
 use super::findings::{
     build_root_cause_chain, default_investigation_plan, detect_anomalies, enrich_findings_with_ids,
-    guess_task_name, mark_plan_steps_from_tools, resolve_finding,
+    guess_task_in_prose, guess_task_name, mark_plan_steps_from_tools, resolve_finding,
 };
 use super::host::{arg_int_or, arg_list, arg_str, arg_str_list, arg_str_or, Effect, ToolHost};
 use super::py::{py_float, py_float_str, raw};
+use super::tools_compare::{baseline_task_key, upgrade_baseline_profile};
 use super::wrap;
 use crate::ai::evidence::pyv::{get_pystr, py_int_str, pystr, rstrip, s as sv};
-use crate::ai::exec_trace::query_raw_metric;
+use crate::ai::exec_trace::{
+    query_raw_metric, query_raw_metric_rows, resolve_task_key, task_candidates_from_trace,
+};
 use crate::ai::truthy;
-use crate::compare::pyfmt::{fixed, g, lower, py_isspace, str_repr, strip, take_chars};
+use crate::compare::pyfmt::{fixed, g, lower, str_repr, strip, take_chars};
 use crate::stats::common::py_round;
 use crate::stats::findings::finding_section;
 use crate::stats::overview::core_util_pct_rows;
 use crate::stats::triage::round_to;
+use crate::timefmt::{from_ns, to_ns};
 use crate::BtfTrace;
 use indexmap::IndexMap;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeSet, HashSet};
 
 const SIM_DISCLAIMER: &str = "Simulation / estimate — not measured RTOS behavior";
 const REPLAY_DISCLAIMER: &str =
@@ -139,47 +144,58 @@ fn first_int(s: &str) -> Option<i64> {
     Some(digits_int(&cs[start..end]))
 }
 
-/// `_CORE_TOKEN_RE.search(blob)` → `int(m.group(1) or m.group(2) or
-/// m.group(3))`: `core 1` / `c1` / a bare number, never the id inside a
-/// task's `Name[id]`. The pattern needs look-around, so it is matched by
-/// hand: `\bcore[_\s-]*(\d+)\b|\bc(\d+)\b|(?<![\[\w])(\d+)\b(?!\])`.
-fn core_token(blob: &str) -> Option<i64> {
-    let cs: Vec<char> = blob.chars().collect();
-    let n = cs.len();
-    let word_at = |i: usize| i < n && is_word(cs[i]);
-    let digits_end = |i: usize| {
-        let mut j = i;
-        while j < n && is_digit(cs[j]) {
-            j += 1;
-        }
-        j
-    };
-    for i in 0..n {
-        let prev_word = i > 0 && is_word(cs[i - 1]);
-        if !prev_word && cs[i] == 'c' {
-            if cs[i..].starts_with(&['c', 'o', 'r', 'e']) {
-                let mut j = i + 4;
-                while j < n && (cs[j] == '_' || cs[j] == '-' || py_isspace(cs[j])) {
-                    j += 1;
-                }
-                let k = digits_end(j);
-                if k > j && !word_at(k) {
-                    return Some(digits_int(&cs[j..k]));
-                }
-            }
-            let k = digits_end(i + 1);
-            if k > i + 1 && !word_at(k) {
-                return Some(digits_int(&cs[i + 1..k]));
-            }
-        }
-        if is_digit(cs[i]) && !prev_word && !(i > 0 && cs[i - 1] == '[') {
-            let k = digits_end(i);
-            if !word_at(k) && !(k < n && cs[k] == ']') {
-                return Some(digits_int(&cs[i..k]));
-            }
+// `_WHAT_IF_CORE_RES`. The `regex` crate has no look-around: what the first
+// one must not be followed by is `NOT_A_CORE_RE`, and a letter that may not
+// come before a word is matched with it.
+static CORE_TO_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"\b(?:to|on|onto)[\s\x1c-\x1f]+(?:core|cpu|c)?[_\s\x1c-\x1f#-]*(\d+)\b").unwrap()
+});
+static NOT_A_CORE_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^(?:[\s\x1c-\x1f]*(?:%|cores\b)|\.\d)").unwrap());
+static CORE_NAMED_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?:^|[^a-z])(?:core|cpu)[_\s\x1c-\x1f#-]*(\d+)\b").unwrap());
+static CORE_SHORT_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\bc(\d+)\b").unwrap());
+
+/// The core to pin to, the surest wording first ("from core 0 to core 1" → 1).
+/// Any other number is a percentage, a time or a part of a task's name.
+fn what_if_core(words: &str) -> Option<i64> {
+    let hit = CORE_TO_RE
+        .captures_iter(words)
+        .find(|m| !NOT_A_CORE_RE.is_match(&words[m.get(0).unwrap().end()..]))
+        .or_else(|| CORE_NAMED_RE.captures(words))
+        .or_else(|| CORE_SHORT_RE.captures(words))?;
+    Some(digits_int(&hit[1].chars().collect::<Vec<_>>()))
+}
+
+static TASK_WITH_ID_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[\w&&[^\d]][\w.\-]*\[[^\]]+\]").unwrap());
+
+/// `_what_if_words(change, task)`: *change* in lower case without the names of
+/// tasks: "Ping[5]" is not "pin".
+fn what_if_words(change: &str, task: &str) -> String {
+    let low = lower(strip(change));
+    let name = lower(strip(task));
+    let named = if name.contains('[') { low.replace(&name, " ") } else { low.clone() };
+    let out = TASK_WITH_ID_RE.replace_all(&named, " ").into_owned();
+    let base = strip(name.split('[').next().unwrap_or(""));
+    if out != low || base.is_empty() || base.chars().all(is_digit) {
+        return out;
+    }
+    // Named without its id. The first word is the verb: "pin to core 1".
+    let apart = |c: Option<char>| !c.map_or(false, is_word);
+    let (mut at, mut last) = (0, None);
+    while let Some(i) = low[at..].find(base) {
+        let (start, end) = (at + i, at + i + base.len());
+        if apart(low[..start].chars().next_back()) && apart(low[end..].chars().next()) {
+            last = Some((start, end));
+            at = end;
+        } else {
+            at = start + low[start..].chars().next().map_or(1, char::len_utf8);
         }
     }
-    None
+    match last {
+        Some((start, end)) if start > 0 => format!("{} {}", &low[..start], &low[end..]),
+        _ => out,
+    }
 }
 
 // ------------------------------------------------------------ generate_report
@@ -325,33 +341,100 @@ const BUDGET_KEYS: [(&str, &str); 5] = [
     ("blocking_max_us", "Blocking Max"),
 ];
 
-/// `bud.get(key) if key in bud else bud.get(key.replace("_max", ""))` for
-/// the budget entry Python found (`None`: the `{}` default). A truthy entry
-/// that is not an object raises there.
-fn budget_limit<'a>(bud: Option<&'a Value>, key: &str) -> Result<Option<&'a Value>, String> {
-    match bud {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Object(b)) => Ok(match b.get(key) {
-            Some(v) => Some(v),
-            None => b.get(&key.replace("_max", "")),
-        }),
-        Some(Value::String(_)) => Err("'str' object has no attribute 'get'".into()),
-        Some(Value::Array(_)) => Err("'list' object has no attribute 'get'".into()),
-        Some(Value::Bool(_)) => Err("argument of type 'bool' is not a container or iterable".into()),
-        Some(Value::Number(n)) => Err(format!(
-            "argument of type '{}' is not a container or iterable",
-            if n.is_i64() || n.is_u64() { "int" } else { "float" }
-        )),
+/// `budgets.get(task) or budgets.get(task.split("[", 1)[0]) or {}`; an entry
+/// that is not an object counts as empty.
+fn budget_of<'a>(budgets: &'a Map<String, Value>, task: &str) -> Option<&'a Map<String, Value>> {
+    let base = task.split('[').next().unwrap_or("");
+    let bud = budgets.get(task).filter(|v| truthy(v)).or_else(|| budgets.get(base).filter(|v| truthy(v)));
+    bud.and_then(Value::as_object)
+}
+
+/// The limit for *key*: `bud.get(key) if key in bud else
+/// bud.get(key.replace("_max", ""))`, when it is a positive number.
+fn budget_limit(bud: &Map<String, Value>, key: &str) -> Option<f64> {
+    let limit = bud.get(key).or_else(|| bud.get(&key.replace("_max", "")))?;
+    Some(limit).filter(|v| !v.is_null()).and_then(py_float).filter(|l| *l > 0.0)
+}
+
+/// `_measured_budget_rows(trace, rows, budgets, lo=, hi=)`: longest slice and
+/// wait of the tasks in *budgets* and of bare *rows*. Returns the rows,
+/// *budgets* also under the names of the rows, and what no measurement was
+/// found for.
+fn measured_budget_rows(
+    t: &BtfTrace,
+    rows: &[Value],
+    budgets: &Map<String, Value>,
+    range: Option<(i64, i64)>,
+) -> (Vec<Value>, Map<String, Value>, Vec<String>) {
+    let (lo, hi) = (range.map(|r| r.0), range.map(|r| r.1));
+    let candidates = task_candidates_from_trace(t);
+    let label_of = |key: &str| {
+        let mk = task_merge_key(key);
+        task_display_name(t.task_repr.get(&mk).filter(|s| !s.is_empty()).unwrap_or(&mk))
+    };
+    let (given, bare): (Vec<Value>, Vec<Value>) =
+        rows.iter().cloned().partition(|r| BUDGET_KEYS.iter().any(|(k, _)| r.get(*k).map_or(false, |v| !v.is_null())));
+    let mut have: HashSet<String> = given.iter().map(|r| strip(&sv(r, "task")).to_string()).collect();
+    let mut out = given;
+    let mut all = budgets.clone();
+    let mut names: Vec<String> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    for (key, bud) in budgets {
+        // A bare name is the budget of all tasks that have it.
+        let labels: Vec<String> = match resolve_task_key(key, &candidates) {
+            Some(hit) => vec![label_of(&hit)],
+            None => {
+                let named: BTreeSet<String> = candidates
+                    .iter()
+                    .map(|c| label_of(c))
+                    .filter(|l| l.split('[').next() == Some(strip(key)))
+                    .collect();
+                named.into_iter().collect()
+            }
+        };
+        if labels.is_empty() && !have.contains(strip(key)) {
+            missing.push(format!("{key} (no such task)"));
+        }
+        for label in labels {
+            all.entry(label.clone()).or_insert_with(|| bud.clone());
+            names.push(label);
+        }
     }
+    names.extend(bare.iter().filter_map(|r| resolve_task_key(&sv(r, "task"), &candidates)).map(|hit| label_of(&hit)));
+    let us_per_unit = to_ns(1.0, &t.time_scale) / 1000.0;
+    for label in names {
+        if !have.insert(label.clone()) {
+            continue;
+        }
+        let bud = budget_of(&all, &label);
+        let wants = |k: &str| bud.map_or(false, |b| b.contains_key(k));
+        let mut row = dict(vec![("task", json!(label))]);
+        let longest = |metric: &str| {
+            let d = query_raw_metric(t, &label, metric, lo, hi, "");
+            let max = d["data"].get("max").and_then(py_float).unwrap_or(0.0);
+            (d["data"].get("count").map_or(false, truthy), max * us_per_unit)
+        };
+        if let (true, wcet) = longest("execution") {
+            row.insert("wcet_us".into(), json!(wcet));
+            if wants("exec_max_us") || wants("exec_us") {
+                row.insert("exec_max_us".into(), json!(wcet));
+            }
+            row.insert("blocking_max_us".into(), json!(longest("blocking").1));
+        }
+        // Response and deadline are not guessed: a wait may just be the period.
+        for k in bud.into_iter().flat_map(Map::keys) {
+            let stem: String = k.chars().take(k.chars().count().saturating_sub(3)).collect();
+            if !row.contains_key(k) && !row.contains_key(&format!("{stem}_max_us")) {
+                missing.push(format!("{label} {k}"));
+            }
+        }
+        out.push(Value::Object(row));
+    }
+    (out, all, missing)
 }
 
 /// `check_task_budgets(metrics_by_task, budgets)`.
-fn check_task_budgets(metrics_by_task: &[Value], budgets: Option<&Value>) -> Result<Map<String, Value>, String> {
-    let empty = Map::new();
-    let budgets = match budgets {
-        Some(Value::Object(m)) => m,
-        _ => &empty,
-    };
+fn check_task_budgets(metrics_by_task: &[Value], budgets: &Map<String, Value>) -> Map<String, Value> {
     let mut rows: Vec<Value> = Vec::new();
     let mut violations = 0i64;
     for item in metrics_by_task {
@@ -362,15 +445,13 @@ fn check_task_budgets(metrics_by_task: &[Value], budgets: Option<&Value>) -> Res
         if task.is_empty() {
             continue;
         }
-        let base = task.split('[').next().unwrap_or("");
-        let bud = budgets.get(&task).filter(|v| truthy(v)).or_else(|| budgets.get(base).filter(|v| truthy(v)));
+        let bud = budget_of(budgets, &task);
         let mut checks: Vec<Value> = Vec::new();
         for (key, label) in BUDGET_KEYS {
-            let limit = budget_limit(bud, key)?;
             let Some(mval) = item.get(key).filter(|v| !v.is_null()).and_then(py_float) else { continue };
             let mut status = "info";
             let mut detail = format!("{} µs", g(mval));
-            if let Some(lim) = limit.filter(|v| !v.is_null()).and_then(py_float).filter(|l| *l > 0.0) {
+            if let Some(lim) = bud.and_then(|b| budget_limit(b, key)) {
                 let pct = 100.0 * (mval - lim) / lim;
                 if mval > lim {
                     status = "fail";
@@ -392,22 +473,52 @@ fn check_task_budgets(metrics_by_task: &[Value], budgets: Option<&Value>) -> Res
     } else {
         format!("{} task budget row(s), {violations} violation(s)", rows.len())
     };
-    Ok(dict(vec![
+    dict(vec![
         ("ok", json!(true)),
         ("message", json!(message)),
         ("tasks", Value::Array(rows)),
         ("violations", json!(violations)),
         ("budgets_applied", json!(!budgets.is_empty())),
-    ]))
+    ])
 }
 
-/// `check_budget_finding(tasks, budgets, findings=findings)` before the wrap.
-fn check_budget(tasks: &[Value], budgets: Option<&Value>, findings: &[Value]) -> Result<Map<String, Value>, String> {
-    if tasks.is_empty() {
-        check_task_budgets(&budget_task_rows_from_findings(findings), budgets)
-    } else {
-        check_task_budgets(tasks, budgets)
+/// `check_budget_finding(tasks, budgets, findings=, trace=, lo=, hi=)` before
+/// the wrap: the trace gives the measured values the rows lack.
+fn check_budget(
+    tasks: &[Value],
+    budgets: Option<&Value>,
+    findings: &[Value],
+    trace: &BtfTrace,
+    range: Option<(i64, i64)>,
+) -> Map<String, Value> {
+    let mut rows: Vec<Value> = tasks.iter().filter(|r| r.is_object()).cloned().collect();
+    if rows.is_empty() {
+        rows = budget_task_rows_from_findings(findings);
     }
+    let empty = Map::new();
+    let asked = budgets.and_then(Value::as_object).unwrap_or(&empty);
+    let has_limit = |bud: &Value| {
+        bud.as_object().map_or(false, |b| BUDGET_KEYS.iter().any(|(k, _)| budget_limit(b, k).is_some()))
+    };
+    let no_limit: Vec<&str> = asked.iter().filter(|(_, bud)| !has_limit(bud)).map(|(k, _)| k.as_str()).collect();
+    let (rows, budgets, missing) = measured_budget_rows(trace, &rows, asked, range);
+    let mut out = check_task_budgets(&rows, &budgets);
+    let mut message = pystr(&out["message"]);
+    if !missing.is_empty() {
+        message.push_str(&format!("; not measured: {}", missing.join(", ")));
+        out.insert("not_measured".into(), json!(missing));
+    }
+    if !no_limit.is_empty() {
+        out.insert("budgets_applied".into(), json!(no_limit.len() < asked.len()));
+        out.insert("budgets_without_limit".into(), json!(no_limit));
+        message.push_str(&format!(
+            "; not checked, no limit given: {} (a budget is an object with {})",
+            no_limit.join(", "),
+            BUDGET_KEYS.map(|(k, _)| k).join(", ")
+        ));
+    }
+    out.insert("message".into(), json!(message));
+    out
 }
 
 // ------------------------------------------------------------ optimize
@@ -607,12 +718,33 @@ impl Action {
 static DIR_UP_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"raise|increase|higher|boost|\bup\b").unwrap());
 static DIR_DOWN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"lower|decrease|reduce|\bdown\b").unwrap());
 static PERCENT_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(\d+(?:\.\d+)?)[\s\x1c-\x1f]*%").unwrap());
+// `_WHAT_IF_PIN_RE` / `_WHAT_IF_LOCK_RE`, whole words: "spinlock" is not
+// "pin", "clock" is not "lock".
+static PIN_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"affin|(?:^|[^a-z])(?:(?:re)?pin(?:s|ned|ning)?|bind(?:s|ing)?|stick(?:s|ing|y)?)(?:$|[^a-z])",
+    )
+    .unwrap()
+});
+static LOCK_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"mutex|contention|critical|(?:^|[^a-z])(?:spin|dead|rw|b)?lock(?:s|ed|ing)?(?:$|[^a-z])").unwrap()
+});
+static CORE_WORD_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?:^|[^a-z])cores?(?:$|[^a-z])").unwrap());
+
+/// `_what_if_factor(words)`: the reduction that a change names in %, as a
+/// fraction; 50% without one.
+fn what_if_factor(words: &str) -> f64 {
+    let Some(m) = PERCENT_RE.captures(words) else { return 0.5 };
+    let ascii: String =
+        m[1].chars().map(|c| if c == '.' { c } else { char::from(b'0' + digit_value(c) as u8) }).collect();
+    py_float_str(&ascii).map_or(0.5, |pct| py_max(0.05, py_min(0.95, pct / 100.0)))
+}
 
 /// `parse_what_if_change(change, task)`: a natural-language change as a
 /// structured action.
 fn parse_what_if_change(change: &str, task: &str) -> Action {
     let text = strip(change);
-    let blob = lower(text);
+    let blob = what_if_words(text, task);
     let has = |k: &str| blob.contains(k);
     let mut action = Action {
         kind: "unknown",
@@ -622,9 +754,9 @@ fn parse_what_if_change(change: &str, task: &str) -> Action {
         direction: None,
         factor: None,
     };
-    if has("pin") || has("affin") || has("bind") || has("stick") {
+    if PIN_RE.is_match(&blob) {
         action.kind = "pin";
-        action.core = Some(core_token(&blob));
+        action.core = Some(what_if_core(&blob));
     } else if has("priorit") {
         action.kind = "priority";
         action.direction = Some(if DIR_UP_RE.is_match(&blob) {
@@ -634,22 +766,15 @@ fn parse_what_if_change(change: &str, task: &str) -> Action {
         } else {
             "up"
         });
-    } else if has("mutex") || has("lock") || has("contention") || has("critical") {
+    } else if LOCK_RE.is_match(&blob) {
         action.kind = "reduce_contention";
-        action.factor = Some(0.5);
-        if let Some(m) = PERCENT_RE.captures(&blob) {
-            let ascii: String =
-                m[1].chars().map(|c| if c == '.' { c } else { char::from(b'0' + digit_value(c) as u8) }).collect();
-            if let Some(pct) = py_float_str(&ascii) {
-                action.factor = Some(py_max(0.05, py_min(0.95, pct / 100.0)));
-            }
-        }
+        action.factor = Some(what_if_factor(&blob));
     } else if has("migrat") {
         action.kind = "reduce_migration";
-        action.factor = Some(0.5);
+        action.factor = Some(what_if_factor(&blob));
     }
     if action.task.is_empty() {
-        action.task = guess_task_name(text);
+        action.task = guess_task_in_prose(text);
     }
     action
 }
@@ -741,10 +866,10 @@ struct SimInputs {
     core_utils: Vec<(String, f64)>,
 }
 
-/// `gather_simulation_inputs(trace, task, lo=, hi=, findings_text=)`: the
-/// task's execution slices, migrations and off-CPU gaps as
-/// `query_raw_metric` lists them (40 rows at most each), and the per-core
-/// utilisation of the scope.
+/// `gather_simulation_inputs(trace, task, lo=, hi=, findings_text=)`: all of
+/// the task's execution slices, migrations and off-CPU gaps, and the per-core
+/// utilisation of the scope. The gaps are given in ns; everything else keeps
+/// the unit of the trace.
 fn gather_simulation_inputs(
     trace: &BtfTrace,
     task: &str,
@@ -761,11 +886,11 @@ fn gather_simulation_inputs(
     };
     if !out.task.is_empty() {
         for (metric, key) in [("execution", "slices"), ("migrations", "events"), ("blocking", "gaps")] {
-            let res = query_raw_metric(trace, &out.task, metric, lo, hi, findings_text);
+            let res = query_raw_metric_rows(trace, &out.task, metric, lo, hi, findings_text, usize::MAX);
             if !res.get("ok").map(truthy).unwrap_or(false) {
                 continue;
             }
-            let rows = match res["data"].get(key) {
+            let mut rows = match res["data"].get(key) {
                 Some(Value::Array(a)) => a.clone(),
                 _ => Vec::new(),
             };
@@ -778,7 +903,12 @@ fn gather_simulation_inputs(
                     }
                 }
                 "events" => out.migrations = rows,
-                _ => out.gaps = rows,
+                _ => {
+                    for r in &mut rows {
+                        r["gap"] = json!(to_ns(py_float(&r["gap"]).unwrap_or(0.0), &trace.time_scale));
+                    }
+                    out.gaps = rows;
+                }
             }
         }
     }
@@ -795,10 +925,10 @@ fn task_args(task: &str) -> Value {
 fn estimate_what_if(change: &str, task: &str, findings: &[Value]) -> Map<String, Value> {
     let change = strip(change);
     let task = strip(task);
-    let blob = lower(&format!("{change} {task}"));
+    let blob = what_if_words(change, task);
     let has = |k: &str| blob.contains(k);
     let focus = if findings.is_empty() { None } else { resolve_finding(&enrich_findings_with_ids(findings), "") };
-    let (effect, reason, confidence) = if has("pin") || has("affin") || has("core") {
+    let (effect, reason, confidence) = if PIN_RE.is_match(&blob) || CORE_WORD_RE.is_match(&blob) {
         (
             "↓ migrations / cache miss risk",
             "Affinity reduces cross-core bounce when thrashing dominates",
@@ -810,7 +940,7 @@ fn estimate_what_if(change: &str, task: &str, findings: &[Value]) -> Map<String,
             "Priority changes alter preemption and inherit geometry",
             "Medium",
         )
-    } else if has("mutex") || has("lock") || has("contention") {
+    } else if LOCK_RE.is_match(&blob) {
         ("↓ blocking Max / response", "Shorter hold times cut waiters' off-CPU gaps", "Medium")
     } else if has("migrat") {
         ("↓ migration rate; ≈ WCET if CPU-bound", "Migration cost is overhead, not always payload", "Medium")
@@ -880,6 +1010,17 @@ fn simulate_what_if(change: &str, task: &Value, sim: &SimInputs, findings: &[Val
     let confidence;
     match action.kind {
         "pin" => {
+            if let Some(core) = action.core.flatten().filter(|c| !util_map.is_empty() && !util_map.contains_key(c)) {
+                let mut cores: Vec<i64> = util_map.keys().copied().collect();
+                cores.sort_unstable();
+                let cores: Vec<String> = cores.iter().map(i64::to_string).collect();
+                return dict(vec![
+                    ("ok", json!(false)),
+                    ("message", json!(format!("No core {core} in this trace (cores: {})", cores.join(", ")))),
+                    ("change", json!(change)),
+                    ("task", json!(task)),
+                ]);
+            }
             let core = action
                 .core
                 .flatten()
@@ -1034,9 +1175,6 @@ fn what_if(a: &Value, h: &ToolHost) -> Map<String, Value> {
     let change = arg_str(a, "change");
     if task.is_empty() {
         task = strip(&parse_what_if_change(&change, "").task).to_string();
-        if task.is_empty() {
-            task = guess_task_name(&change);
-        }
     }
     let sim = gather_simulation_inputs(h.trace, &task, h.stats_range, h.findings_text);
     let task = if sim.task.is_empty() { task } else { sim.task.clone() };
@@ -1121,7 +1259,7 @@ fn run_optimization_experiments(task: &str, sim: &SimInputs, findings: &[Value],
     for c in propose_optimization_experiments(task, sim, findings, limit) {
         let cand_task = if truthy(&c.task) { c.task.clone() } else { json!(task) };
         let res = simulate_what_if(&c.change, &cand_task, sim, findings);
-        if res.get("simulator").and_then(Value::as_str) == Some("none") {
+        if res.get("ok") != Some(&json!(true)) || res.get("simulator").and_then(Value::as_str) == Some("none") {
             continue;
         }
         let get = |k: &str| res.get(k).cloned().unwrap_or(Value::Null);
@@ -1238,6 +1376,8 @@ fn py_float_checked(v: &Value) -> Result<f64, String> {
 
 /// `score_against_baseline(profile, snapshot)`: per-task / metric z-scores of
 /// the snapshot against a running-mean baseline profile (|z| > 2 is flagged).
+/// If all baseline samples were equal, a different value has no z-score, but
+/// it is flagged.
 fn score_against_baseline(profile: &Value, snapshot: &Value) -> Result<Map<String, Value>, String> {
     let z_threshold = 2.0f64;
     let empty = Map::new();
@@ -1245,12 +1385,14 @@ fn score_against_baseline(profile: &Value, snapshot: &Value) -> Result<Map<Strin
     let tasks_in = snapshot.get("tasks").and_then(Value::as_object).unwrap_or(&empty);
     let mut scores: Vec<Value> = Vec::new();
     let mut flagged: Vec<(f64, Value)> = Vec::new();
+    let mut constant = false;
     for (task, metrics) in tasks_in {
         if !metrics.is_object() {
             continue;
         }
         let task = strip(task);
-        let base_bucket = tasks_profile.get(task).filter(|b| b.is_object());
+        let base_bucket =
+            baseline_task_key(task, tasks_profile).and_then(|k| tasks_profile.get(&k)).filter(|b| b.is_object());
         for key in BASELINE_METRIC_KEYS {
             let Some(x) = metrics.get(key).filter(|v| !v.is_null()).and_then(py_float) else { continue };
             let stat = base_bucket.and_then(|b| b.get(key)).filter(|s| s.is_object());
@@ -1291,8 +1433,12 @@ fn score_against_baseline(profile: &Value, snapshot: &Value) -> Result<Map<Strin
                         z_v = json!(round_to(z, 3));
                         z_abs = round_to(z, 3).abs();
                         flag = z.abs() > z_threshold;
-                    } else {
+                    } else if (x - mean).abs() <= 1e-9 * py_max(1.0, mean.abs()) {
                         z_v = json!(0.0);
+                    } else {
+                        z_abs = f64::INFINITY;
+                        flag = true;
+                        constant = true;
                     }
                 }
             }
@@ -1312,7 +1458,7 @@ fn score_against_baseline(profile: &Value, snapshot: &Value) -> Result<Map<Strin
             scores.push(row);
         }
     }
-    // `flagged.sort(key=lambda r: -abs(r.get("z") or 0.0))`, stable.
+    // Changes from a constant baseline (no z) first, then by |z|; stable.
     flagged.sort_by(|a, b| b.0.num_cmp(&a.0));
     let flagged: Vec<Value> = flagged.into_iter().map(|(_, row)| row).collect();
     let suggested = if flagged.is_empty() {
@@ -1325,10 +1471,11 @@ fn score_against_baseline(profile: &Value, snapshot: &Value) -> Result<Map<Strin
         (
             "message",
             json!(format!(
-                "{} metric score(s); {} flagged (|z|>{})",
+                "{} metric score(s); {} flagged (|z|>{}{})",
                 scores.len(),
                 flagged.len(),
-                g(z_threshold)
+                g(z_threshold),
+                if constant { ", or changed from a constant baseline" } else { "" }
             )),
         ),
         ("scores", Value::Array(scores)),
@@ -1340,16 +1487,23 @@ fn score_against_baseline(profile: &Value, snapshot: &Value) -> Result<Map<Strin
 }
 
 /// `baseline_score_finding(snapshot, profile=, task=)` before the wrap: with
-/// a task, only the snapshot entry whose key is exactly that text is scored.
+/// a task, only its entry of the snapshot is scored.
 fn baseline_score(snapshot: &Value, profile: &Value, task: &str) -> Result<Map<String, Value>, String> {
     let task = strip(task);
     if task.is_empty() {
         return score_against_baseline(profile, snapshot);
     }
-    let mut only = Map::new();
-    if let Some(v) = snapshot.get("tasks").and_then(Value::as_object).and_then(|t| t.get(task)) {
-        only.insert(task.to_string(), v.clone());
-    }
+    let empty = Map::new();
+    let tasks = snapshot.get("tasks").and_then(Value::as_object).unwrap_or(&empty);
+    // The model may give an id, a bare name or "[core/id]name".
+    let key = if tasks.contains_key(task) {
+        Some(task.to_string())
+    } else {
+        let names: Vec<String> = tasks.keys().cloned().collect();
+        resolve_task_key(task, &names).or_else(|| resolve_task_key(&task_display_name(task), &names))
+    };
+    let only: Map<String, Value> =
+        tasks.iter().filter(|(k, _)| Some(*k) == key.as_ref()).map(|(k, v)| (k.clone(), v.clone())).collect();
     score_against_baseline(profile, &json!({"tasks": only}))
 }
 
@@ -1383,21 +1537,21 @@ pub(crate) fn current_task_metrics_snapshot(trace: &BtfTrace, findings: &[Value]
         res.get("ok").map(truthy).unwrap_or(false).then(|| res.get("data").cloned().unwrap_or(Value::Null))
     };
     let number = |d: &Value, key: &str| d.get(key).filter(|v| !v.is_null()).and_then(py_float);
+    // query_raw_metric gives durations in the unit of the trace.
+    let us_per_unit = to_ns(1.0, &trace.time_scale) / 1000.0;
     let mut tasks = Map::new();
     for t in names.iter().take(12) {
         let mut metrics = Map::new();
         let mut label = t.clone();
         if let Some(d) = data_of("execution", t) {
             if let Some(max) = number(&d, "max") {
-                metrics.insert("wcet_us".into(), json!(max / 1000.0));
+                metrics.insert("wcet_us".into(), json!(max * us_per_unit));
             }
             let named = sv(&d, "task");
-            if !named.is_empty() {
-                label = named;
-            }
+            label = task_display_name(if named.is_empty() { t } else { &named });
         }
         if let Some(max) = data_of("blocking", t).and_then(|d| number(&d, "max")) {
-            metrics.insert("blocking_us".into(), json!(max / 1000.0));
+            metrics.insert("blocking_us".into(), json!(max * us_per_unit));
         }
         if let Some(count) = data_of("migrations", t).and_then(|d| number(&d, "count")) {
             metrics.insert("migrations".into(), json!(count));
@@ -1417,15 +1571,16 @@ fn load_baseline_profile(h: &ToolHost) -> Value {
 
 /// `json.loads(raw)`, kept when it is an object. Python reads the integer
 /// literal `-0` as `0`, serde_json as the float `-0.0`, so that literal is
-/// rewritten first (only in text serde_json has already accepted).
+/// rewritten first (only in text serde_json has already accepted). A profile
+/// of an older version loses its durations ([`upgrade_baseline_profile`]).
 fn parse_baseline_profile(raw: &str) -> Value {
     match serde_json::from_str::<Value>(raw) {
         Ok(v) if v.is_object() => {
-            if raw.contains("-0") {
+            upgrade_baseline_profile(&if raw.contains("-0") {
                 serde_json::from_str::<Value>(&unsigned_integer_zeros(raw)).unwrap_or(v)
             } else {
                 v
-            }
+            })
         }
         _ => json!({}),
     }
@@ -1841,7 +1996,9 @@ pub(super) fn dispatch(name: &str, a: &Value, h: &mut ToolHost) -> Option<Result
             &arg_str_or(a, "report_type", "performance"),
             &arg_str(a, "finding_id"),
         ))),
-        "check_budget" => check_budget(&arg_list(a, "tasks"), a.get("budgets"), h.findings).map(wrap),
+        "check_budget" => {
+            Ok(wrap(check_budget(&arg_list(a, "tasks"), a.get("budgets"), h.findings, h.trace, h.stats_range)))
+        }
         "optimize" => Ok(wrap(build_optimization_advice(h.findings, arg_int_or(a, "limit", 5)))),
         "bookmark_finding" => bookmark_finding(a, h),
         "investigation_replay" => Ok(wrap(investigation_replay(
@@ -1876,7 +2033,8 @@ pub(super) fn dispatch(name: &str, a: &Value, h: &mut ToolHost) -> Option<Result
             &arg_str(a, "finding_id"),
             &arg_str(a, "task"),
             &arg_str(a, "metric"),
-            a.get("window").filter(|w| !w.is_null()).and_then(py_float),
+            // In ns; the evidence times are in the unit of the trace.
+            a.get("window").filter(|w| !w.is_null()).and_then(py_float).map(|ns| from_ns(ns, &h.trace.time_scale)),
             arg_int_or(a, "limit", 10),
         ))),
         _ => return None,
@@ -1887,21 +2045,40 @@ pub(super) fn dispatch(name: &str, a: &Value, h: &mut ToolHost) -> Option<Result
 mod tests {
     use super::*;
 
+    fn trace(rows: &str) -> BtfTrace {
+        crate::parse_btf_text(&format!("#timeScale us\n{rows}"), &mut |_, _| {}).unwrap()
+    }
+
+    /// CS[14] runs 300 µs; Runner[1] runs 100 µs twice with a wait of 300 µs.
+    fn small_trace() -> BtfTrace {
+        trace(
+            "0,Core_0,0,T,CS[14],0,resume,\n300,Core_0,0,T,CS[14],0,preempt,\n\
+             300,Core_0,0,T,Runner[1],0,resume,\n400,Core_0,0,T,Runner[1],0,preempt,\n\
+             700,Core_0,0,T,Runner[1],0,resume,\n800,Core_0,0,T,Runner[1],0,preempt,\n",
+        )
+    }
+
     #[test]
-    fn core_token_follows_the_python_pattern() {
-        assert_eq!(core_token("pin cs[7] to core 1"), Some(1));
-        assert_eq!(core_token("pin cs[7] to core_12"), Some(12));
-        assert_eq!(core_token("bind runner[3] c2"), Some(2));
-        assert_eq!(core_token("pin 5 to preferred core"), Some(5));
-        // The id inside Name[id] never counts; nor a number glued to a word.
-        assert_eq!(core_token("pin cs[7] to preferred core"), None);
-        assert_eq!(core_token("pin task7 somewhere"), None);
-        assert_eq!(core_token("pin x to core12a"), None);
-        assert_eq!(core_token("reduce mutex contention 50% for spinner[3]"), Some(50));
-        // `scores` is not `\bcore`, `abc3` is not `\bc3`.
-        assert_eq!(core_token("stick to scores abc3"), None);
-        assert_eq!(core_token("pin to core - 3]"), Some(3));
-        assert_eq!(core_token("pin to 3]"), None);
+    fn what_if_takes_the_core_and_no_other_number() {
+        for (text, core) in [
+            ("pin Worker-2 to core 1", Some(1)),
+            ("pin X from core 0 to core 1", Some(1)),
+            ("pin CS[7] to Core_3", Some(3)),
+            ("pin CS[7] on c3", Some(3)),
+            ("pin to 2", Some(2)),
+            ("bind CS[7] to CPU1", Some(1)),
+            ("bind runner[3] c2", Some(2)),
+            ("pin CS[7] to core ٣", Some(3)),
+            ("pin 9 to preferred core", None),
+            ("pin CS[7] and cut its load to 50%", None),
+            ("pin CS[7] to 2 cores", None),
+            ("pin CS[7] to 1.5", None),
+            ("pin x to core12a", None),
+            ("stick to scores abc3", None),
+        ] {
+            let a = parse_what_if_change(text, "");
+            assert_eq!((a.kind, a.core), ("pin", Some(core)), "{text}");
+        }
         assert_eq!(first_int("Core_10x7"), Some(10));
         assert_eq!(first_int("none"), None);
         assert_eq!(digit_value('٣'), 3);
@@ -1942,6 +2119,111 @@ mod tests {
     }
 
     #[test]
+    fn what_if_does_not_mistake_names_and_parts_of_words() {
+        for (text, task, kind, factor) in [
+            ("reduce spinlock contention 50% for Net[3]", "", "reduce_contention", Some(0.5)),
+            ("reduce spinlock wait 30%", "", "reduce_contention", Some(0.3)),
+            ("reduce blocking by 30%", "", "reduce_contention", Some(0.3)),
+            ("raise priority of Ping[5]", "", "priority", None),
+            ("raise priority of Pin", "Pin[5]", "priority", None),
+            ("reduce migrations 50% for Block[4]", "", "reduce_migration", Some(0.5)),
+            ("reduce migrations of Lock", "Lock", "reduce_migration", Some(0.5)),
+            ("reduce migrations by 80%", "", "reduce_migration", Some(0.8)),
+            ("raise the clock speed", "", "unknown", None),
+        ] {
+            let a = parse_what_if_change(text, task);
+            assert_eq!((a.kind, a.factor), (kind, factor), "{text}");
+        }
+        for text in ["pin Pin[3] to core 1", "pin to core 1"] {
+            assert_eq!(parse_what_if_change(text, "Pin[3]").core, Some(Some(1)), "{text}");
+        }
+    }
+
+    fn two_cores() -> SimInputs {
+        SimInputs {
+            task: "Ping[5]".into(),
+            slices: vec![json!({"start": 0, "stop": 100, "duration": 100, "core": "Core_0"})],
+            migrations: (0..4).map(|t| json!({"time": t})).collect(),
+            gaps: vec![json!({"gap": 1000})],
+            core_utils: vec![("Core_0".into(), 40.0), ("Core_1".into(), 60.0)],
+        }
+    }
+
+    #[test]
+    fn what_if_rejects_a_core_that_the_trace_does_not_have() {
+        let run = |change: &str| simulate_what_if(change, &json!(""), &two_cores(), &[]);
+        let r = run("pin CS[7] to core 50");
+        assert_eq!((&r["ok"], &r["message"]), (&json!(false), &json!("No core 50 in this trace (cores: 0, 1)")));
+        assert_eq!(run("pin CS[7] to core 1")["ok"], json!(true));
+    }
+
+    #[test]
+    fn experiments_for_a_task_named_ping() {
+        let r = run_optimization_experiments("Ping[5]", &two_cores(), &[], 5);
+        let of = |change: &str| {
+            let all = r["experiments"].as_array().unwrap();
+            all.iter().find(|e| e["change"] == json!(change)).cloned().unwrap_or_else(|| panic!("{change}"))
+        };
+        let cut = of("reduce mutex contention 50% for Ping[5]");
+        assert_eq!((&cut["simulated"]["blocking_ns"], &cut["deltas"]["load_balance_score"]), (&json!(500.0), &json!(0.0)));
+        assert_eq!(of("reduce migrations 50% for Ping[5]")["simulated"]["migrations"], json!(2));
+    }
+
+    /// More rows than the 40 that a tool result shows; the trace is in µs.
+    #[test]
+    fn what_if_baseline_counts_everything_in_ns() {
+        let rows: String = (0..200)
+            .map(|i| {
+                let (at, core) = (i * 1000, i % 2);
+                format!("{at},Core_{core},0,T,Runner[1],0,resume,\n{},Core_{core},0,T,Runner[1],0,preempt,\n", at + 100)
+            })
+            .collect();
+        let t = trace(&rows);
+        let sim = gather_simulation_inputs(&t, "Runner[1]", None, "");
+        let r = what_if_estimate("pin Runner[1] to core 1", &sim.task, &[], &sim);
+        assert_eq!((&r["baseline"]["migrations"], &r["baseline"]["slices"]), (&json!(199), &json!(200)));
+        assert_eq!(r["baseline"]["blocking_ns"], json!(199.0 * 900.0 * 1000.0));
+        // What the model is shown stays short.
+        let shown = query_raw_metric(&t, "Runner[1]", "execution", None, None, "");
+        assert_eq!(shown["data"]["slices"].as_array().unwrap().len(), 40);
+        assert_eq!(shown["data"]["truncated"], json!(true));
+    }
+
+    #[test]
+    fn budgets_are_checked_against_the_trace() {
+        let check = |t: &BtfTrace, tasks: &[Value], budgets: Value| check_budget(tasks, Some(&budgets), &[], t, None);
+        let t = small_trace();
+        for name in ["CS[14]", "cs[14]", "CS", "14"] {
+            let r = check(&t, &[], json!({name: {"wcet_us": 250}}));
+            assert_eq!((&r["violations"], &r["tasks"][0]["task"]), (&json!(1), &json!("CS[14]")), "{name}");
+        }
+        let r = check(&t, &[], json!({"Runner[1]": {"wcet_us": 100, "blocking_us": 299}}));
+        let checks: Vec<(&Value, &Value)> =
+            r["tasks"][0]["checks"].as_array().unwrap().iter().map(|c| (&c["metric"], &c["status"])).collect();
+        assert_eq!(checks, [(&json!("wcet_us"), &json!("pass")), (&json!("blocking_max_us"), &json!("fail"))]);
+        // What the model measured itself is kept.
+        let r = check(&t, &[json!({"task": "CS[14]", "wcet_us": 7})], json!({"CS[14]": {"wcet_us": 8}}));
+        assert_eq!((&r["violations"], r["tasks"].as_array().unwrap().len()), (&json!(0), 1));
+        let r = check(&t, &[], json!({"CS[14]": {"response_us": 5}, "Nope": {"wcet_us": 1}}));
+        assert_eq!(r["not_measured"], json!(["Nope (no such task)", "CS[14] response_us"]));
+        assert!(r["message"].as_str().unwrap().ends_with("; not measured: Nope (no such task), CS[14] response_us"));
+        // A budget without a limit is no budget that was kept.
+        for bad in [json!(100), json!({"wcet": 100}), json!({"wcet_us": "fast"}), json!({})] {
+            let r = check(&t, &[], json!({"CS[14]": bad}));
+            assert_eq!((&r["budgets_without_limit"], &r["budgets_applied"]), (&json!(["CS[14]"]), &json!(false)), "{bad}");
+            let message = r["message"].as_str().unwrap();
+            assert!(message.contains("not checked, no limit given: CS[14] (a budget is an object with wcet_us, "), "{message}");
+        }
+        let r = check(&t, &[], json!({"CS[14]": {"wcet_us": 250}, "Runner[1]": 100}));
+        assert_eq!((&r["budgets_without_limit"], &r["budgets_applied"]), (&json!(["Runner[1]"]), &json!(true)));
+        assert_eq!(r["violations"], json!(1));
+        assert!(!check(&t, &[], json!({"Runner[1]": {"blocking_us": 299}})).contains_key("budgets_without_limit"));
+        let mut ms = small_trace();
+        ms.time_scale = "ms".into();
+        assert_eq!(check(&ms, &[], json!({"CS[14]": {"wcet_us": 299_000}}))["violations"], json!(1));
+    }
+
+    #[test]
     fn bookmark_labels() {
         assert_eq!(format_bookmark_label("root-cause", " held 3 ms "), "🔴 Root cause: held 3 ms");
         assert_eq!(format_bookmark_label("", ""), "🟠 Important evidence");
@@ -1952,9 +2234,10 @@ mod tests {
     }
 
     #[test]
-    fn budgets_and_their_python_errors() {
+    fn budgets_of_given_rows() {
         let rows = vec![json!({"task": "CS[7]", "wcet_us": 150, "exec_max_us": "80", "response_us": null})];
-        let r = check_task_budgets(&rows, Some(&json!({"CS": {"wcet_us": 100, "exec_us": 80.0}}))).unwrap();
+        let check = |budgets: Value| check_task_budgets(&rows, budgets.as_object().unwrap());
+        let r = check(json!({"CS": {"wcet_us": 100, "exec_us": 80.0}}));
         assert_eq!(r["message"], json!("1 task budget row(s), 1 violation(s)"));
         assert_eq!(
             r["tasks"][0]["checks"],
@@ -1963,12 +2246,12 @@ mod tests {
                 {"metric": "exec_max_us", "label": "Exec Max", "status": "pass", "detail": "80 / 80 µs"},
             ])
         );
-        let err = |b: Value| check_task_budgets(&rows, Some(&json!({"CS[7]": b}))).unwrap_err();
-        assert_eq!(err(json!(5)), "argument of type 'int' is not a container or iterable");
-        assert_eq!(err(json!(1.5)), "argument of type 'float' is not a container or iterable");
-        assert_eq!(err(json!("x")), "'str' object has no attribute 'get'");
-        assert_eq!(err(json!([1])), "'list' object has no attribute 'get'");
-        let none = check_task_budgets(&[], None).unwrap();
+        // An entry that is not an object sets no limit.
+        for bad in [json!(5), json!("x"), json!([1]), json!(true)] {
+            let r = check(json!({"CS[7]": bad}));
+            assert_eq!((&r["violations"], &r["tasks"][0]["checks"][0]["status"]), (&json!(0), &json!("info")), "{bad}");
+        }
+        let none = check_task_budgets(&[], &Map::new());
         assert_eq!(none["message"], json!("No budget metrics to check"));
         assert_eq!(none["budgets_applied"], json!(false));
     }
@@ -2000,23 +2283,72 @@ mod tests {
         );
         assert_eq!(err(json!({"n": 3, "m2": "x"})), "could not convert string to float: 'x'");
         assert_eq!(err(json!({"n": 3, "m2": -8})), "type complex doesn't define __round__ method");
-        // With a task, only the snapshot key that is exactly the task is scored.
-        let only = baseline_score(&snap, &profile, "A").unwrap();
-        assert_eq!(only["message"], json!("0 metric score(s); 0 flagged (|z|>2)"));
-        assert_eq!(only["has_baseline"], json!(true));
+        // With a task, only that one is scored.
+        let snap = json!({"tasks": {" A ": {"wcet_us": 20}, "B": {"wcet_us": 1, "migrations": 3}}});
+        for (task, scores) in [("A", 1), ("a", 1), ("B", 2), ("Z", 0)] {
+            let only = baseline_score(&snap, &profile, task).unwrap();
+            assert_eq!(only["scores"].as_array().unwrap().len(), scores, "{task}");
+            assert_eq!(only["has_baseline"], json!(true));
+        }
+    }
+
+    /// Equal samples have no spread, so any other value is a change.
+    #[test]
+    fn a_change_from_a_constant_baseline_is_flagged() {
+        let profile = json!({"tasks": {
+            "A": {"wcet_us": {"n": 3, "mean": 0.1, "m2": 0.0}, "migrations": {"n": 3, "mean": 3.0, "m2": 0.0}},
+            "B": {"wcet_us": {"n": 5, "mean": 10.0, "m2": 16.0}}}});
+        let score = |tasks: Value| score_against_baseline(&profile, &json!({"tasks": tasks})).unwrap();
+        let same = score(json!({"A": {"wcet_us": 0.1, "migrations": 3}}));
+        assert_eq!(same["message"], json!("2 metric score(s); 0 flagged (|z|>2)"));
+        assert_eq!((&same["scores"][0]["z"], &same["scores"][1]["z"]), (&json!(0.0), &json!(0.0)));
+        let worse = score(json!({"B": {"wcet_us": 90}, "A": {"wcet_us": 0.1, "migrations": 500}}));
+        assert_eq!(
+            worse["message"],
+            json!("3 metric score(s); 2 flagged (|z|>2, or changed from a constant baseline)")
+        );
+        let flagged = &worse["flagged"];
+        assert_eq!((&flagged[0]["metric"], &flagged[0]["z"], &flagged[0]["flag"]), (&json!("migrations"), &Value::Null, &json!(true)));
+        assert_eq!(flagged[1]["z"], json!(40.0));
+    }
+
+    #[test]
+    fn baseline_finds_the_task_by_any_name() {
+        let t = trace("0,Core_0,0,T,[0/14]CS,0,resume,\n300,Core_0,0,T,[0/14]CS,0,preempt,\n");
+        for name in ["CS[14]", "cs[14]", "14", "[0/14]CS"] {
+            let snap = current_task_metrics_snapshot(&t, &[], name);
+            assert_eq!(snap["tasks"].as_object().unwrap().keys().collect::<Vec<_>>(), ["CS[14]"], "{name}");
+            // A profile stored by an older version has the raw name.
+            let old = json!({"tasks": {"[0/14]CS": {"wcet_us": {"n": 2, "mean": 10.0, "m2": 2.0}}}});
+            let r = baseline_score(&snap, &old, name).unwrap();
+            assert_eq!((r["scores"].as_array().unwrap().len(), r["flagged"].as_array().unwrap().len()), (3, 1), "{name}");
+        }
     }
 
     #[test]
     fn stored_profile_reads_as_python_json() {
         assert_eq!(unsigned_integer_zeros(r#"{"a-0": "x\"-0", "b": [-0, -0.0, -0e1, -0], "c\\": -0}"#),
                    r#"{"a-0": "x\"-0", "b": [0, -0.0, -0e1, 0], "c\\": 0}"#);
-        let p = parse_baseline_profile(r#" {"tasks": {"A": {"wcet_us": {"n": 3, "mean": -0, "m2": -0.0}}}} "#);
+        let old = parse_baseline_profile(r#"{"tasks": {"A": {"wcet_us": {"n": 3}, "migrations": {"n": 3}}}}"#);
+        assert_eq!(old, json!({"tasks": {"A": {"migrations": {"n": 3}}}, "version": 2}), "durations of an older version");
+        let p = parse_baseline_profile(r#" {"version": 2, "tasks": {"A": {"wcet_us": {"n": 3, "mean": -0, "m2": -0.0}}}} "#);
         let stat = &p["tasks"]["A"]["wcet_us"];
         assert_eq!(stat["mean"], json!(0));
         assert!(stat["mean"].is_i64() || stat["mean"].is_u64());
         assert!(stat["m2"].as_f64().unwrap().is_sign_negative());
         for bad in ["", " ", "[1, 2]", "5", "null", "{not json", "{'tasks': {}}", r#"{"a": --0}"#, "\u{feff}{}"] {
             assert_eq!(parse_baseline_profile(bad), json!({}), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn baseline_durations_are_microseconds_in_every_unit() {
+        for (unit, want) in [("ns", 0.3), ("us", 300.0), ("ms", 300_000.0)] {
+            let text = format!("#timeScale {unit}\n0,Core_0,0,T,A[1],0,resume,\n300,Core_0,0,T,A[1],0,preempt,\n");
+            let trace = crate::parse_btf_text(&text, &mut |_, _| {}).unwrap();
+            let snap = current_task_metrics_snapshot(&trace, &[], "A[1]");
+            let got = snap["tasks"]["A[1]"]["wcet_us"].as_f64().unwrap();
+            assert!((got - want).abs() < 1e-9, "{unit}: {got}");
         }
     }
 

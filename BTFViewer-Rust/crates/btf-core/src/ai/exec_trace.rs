@@ -28,13 +28,14 @@ use crate::stats::common::{int_mean, nearest_rank_index, py_fsum, py_round};
 use crate::stats::triage::round_to;
 
 /// `_MAX_RAW_METRIC_ROWS`
-const MAX_RAW_METRIC_ROWS: usize = 40;
+pub(crate) const MAX_RAW_METRIC_ROWS: usize = 40;
 /// `_MAX_SEARCH_HITS`
-const MAX_SEARCH_HITS: usize = 40;
+pub(crate) const MAX_SEARCH_HITS: usize = 40;
 /// `config._MAX_FIND_REGEX_LEN`
 const MAX_FIND_REGEX_LEN: usize = 200;
 
 static TASK_ID_SUFFIX_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\[(\d+)\]\s*$").unwrap());
+static BRACKET_ID_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\A\[\d+\]\z").unwrap());
 static TASK_EMBEDDED_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"([A-Za-z_][\w]*\[\d+\])").unwrap());
 static CORE_SUFFIX_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)\s*\((?:core\s*)?\d+\)\s*$").unwrap());
@@ -207,6 +208,14 @@ pub fn resolve_task_key(task_name_or_id: &str, candidates: &[String]) -> Option<
             }
         }
     }
+    // A trace lists a task under several spellings (merge key, display name).
+    let only_task = |hits: &[&str]| -> Option<String> {
+        let mk = task_merge_key(hits.first()?);
+        if hits.iter().any(|h| task_merge_key(h) != mk) {
+            return None;
+        }
+        Some(hits.iter().find(|h| !h.starts_with('\0')).unwrap_or(&hits[0]).to_string())
+    };
     for want in &queries {
         if exact.contains(want.as_str()) {
             return Some(want.clone());
@@ -216,36 +225,52 @@ pub fn resolve_task_key(task_name_or_id: &str, candidates: &[String]) -> Option<
             return Some(n.to_string());
         }
         if let Some(hits) = by_alias.get(&want_l) {
-            if hits.len() == 1 || (!hits.is_empty() && py_isdigit(want)) {
+            if let Some(only) = only_task(hits) {
+                return Some(only);
+            }
+            if py_isdigit(want) {
                 return Some(hits[0].to_string());
             }
+        }
+        if super::tools::CORE_NUM_RE.is_match(want) || super::tools::CORE_SHORT_RE.is_match(want) {
+            continue; // an id or a core, not a part of some task's name
         }
         let mut prefix: Vec<&str> = vec![];
         let mut contains: Vec<&str> = vec![];
         for (alias, origs) in &by_alias {
             if alias.starts_with(&want_l) {
-                for o in origs {
-                    if !prefix.contains(o) {
-                        prefix.push(o);
-                    }
-                }
+                prefix.extend(origs);
             }
             if alias.contains(&want_l) {
-                for o in origs {
-                    if !contains.contains(o) {
-                        contains.push(o);
-                    }
-                }
+                contains.extend(origs);
             }
         }
-        if prefix.len() == 1 {
-            return Some(prefix[0].to_string());
-        }
-        if contains.len() == 1 {
-            return Some(contains[0].to_string());
+        if let Some(only) = only_task(&prefix).or_else(|| only_task(&contains)) {
+            return Some(only);
         }
     }
     None
+}
+
+/// `_task_mention_re`: matches text that mentions a task by label, name or
+/// `tid:<id>`. The bare id is no mention: it is also a part of pointers and
+/// other numbers. `None`: nothing to look for.
+fn task_mention_re(labels: &[&str]) -> Option<Regex> {
+    let mut parts: Vec<String> = vec![];
+    for alias in labels.iter().flat_map(|l| task_match_aliases(l)) {
+        if py_isdigit(&alias) {
+            let Ok(id) = alias.parse::<u128>() else { continue };
+            push_unique(&mut parts, format!(r"\btid:(?:0*{alias}|0x0*{id:x})(?:[^0-9a-z]|$)"));
+        } else if !alias.starts_with('\0') && !BRACKET_ID_RE.is_match(&alias) {
+            // CS is not a mention of CS[4] in "CS[14]".
+            let after = r"(?:[^A-Za-z0-9_\[]|$|\[(?:\D|$|\d+(?:[^\d\]]|$)))";
+            push_unique(&mut parts, format!("(?:^|[^A-Za-z0-9_]){}{after}", regex::escape(&alias)));
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Regex::new(&format!("(?i){}", parts.join("|"))).ok()
 }
 
 /// `_task_candidates_from_trace`: task list, segment-map keys, then the
@@ -346,11 +371,11 @@ fn irq_latency_metric(t: &BtfTrace, metric_id: &str, lo: Option<i64>, hi: Option
 }
 
 /// Rows / count / truncated tail shared by the list-shaped metrics.
-fn put_rows(data: &mut Map<String, Value>, key: &str, rows: Vec<Value>) -> usize {
+fn put_rows(data: &mut Map<String, Value>, key: &str, rows: Vec<Value>, max_rows: usize) -> usize {
     let n = rows.len();
-    data.insert(key.into(), Value::Array(rows.into_iter().take(MAX_RAW_METRIC_ROWS).collect()));
+    data.insert(key.into(), Value::Array(rows.into_iter().take(max_rows).collect()));
     data.insert("count".into(), json!(n));
-    data.insert("truncated".into(), json!(n > MAX_RAW_METRIC_ROWS));
+    data.insert("truncated".into(), json!(n > max_rows));
     n
 }
 
@@ -364,6 +389,20 @@ pub fn query_raw_metric(
     hi: Option<i64>,
     findings_text: &str,
 ) -> Value {
+    query_raw_metric_rows(t, task, metric, lo, hi, findings_text, MAX_RAW_METRIC_ROWS)
+}
+
+/// [`query_raw_metric`] with the lists cut to *max_rows* (Python's `max_rows=`):
+/// `usize::MAX` is for callers that calculate with them.
+pub(crate) fn query_raw_metric_rows(
+    t: &BtfTrace,
+    task: &str,
+    metric: &str,
+    lo: Option<i64>,
+    hi: Option<i64>,
+    findings_text: &str,
+    max_rows: usize,
+) -> Value {
     let metric_id = normalize_raw_metric(metric);
     if metric_id.is_empty() {
         return tool_result_payload(
@@ -373,6 +412,20 @@ pub fn query_raw_metric(
     }
     if metric_id == "interrupt_latency" {
         return irq_latency_metric(t, &metric_id, lo, hi);
+    }
+    if metric_id == "findings" && strip(task) == "*" {
+        // Suggested for a finding that names no task.
+        let lines: Vec<Value> = super::prompt::py_splitlines(findings_text)
+            .into_iter()
+            .filter(|line| !strip(line).is_empty())
+            .map(|line| json!(line))
+            .collect();
+        let mut data = Map::new();
+        data.insert("task".into(), json!("*"));
+        data.insert("metric".into(), json!(metric_id));
+        data.insert("scope".into(), scope_value(lo, hi));
+        let n = put_rows(&mut data, "rows", lines, MAX_RAW_METRIC_ROWS);
+        return payload(true, &format!("{n} finding line(s)"), data);
     }
     let Some(resolved) = resolve_task_key(strip(task), &task_candidates_from_trace(t)) else {
         return tool_result_payload(false, &format!("Unknown task {}", js_quote(task)));
@@ -393,20 +446,13 @@ pub fn query_raw_metric(
 
     match metric_id.as_str() {
         "findings" => {
-            let mut aliases: Vec<String> = task_lookup_keys(task);
-            aliases.extend(task_lookup_keys(&label));
-            aliases.push(label.clone());
-            aliases.push(resolved.clone());
-            let aliases: Vec<String> = aliases.iter().filter(|a| !a.is_empty()).map(|a| lower(a)).collect();
+            let mention = task_mention_re(&[&label, &resolved, &task_display_name(&label)]);
             let hits: Vec<Value> = super::prompt::py_splitlines(findings_text)
                 .into_iter()
-                .filter(|line| {
-                    let low = lower(line);
-                    aliases.iter().any(|a| low.contains(a.as_str()))
-                })
+                .filter(|line| mention.as_ref().is_some_and(|m| m.is_match(line)))
                 .map(|line| json!(line))
                 .collect();
-            let n = put_rows(&mut data, "rows", hits);
+            let n = put_rows(&mut data, "rows", hits, MAX_RAW_METRIC_ROWS);
             payload(true, &format!("{n} finding line(s) mentioning {label}"), data)
         }
         "priority_inheritance" => {
@@ -435,7 +481,7 @@ pub fn query_raw_metric(
                     })
                 })
                 .collect();
-            let n = put_rows(&mut data, "episodes", rows);
+            let n = put_rows(&mut data, "episodes", rows, max_rows);
             payload(true, &format!("{n} priority inheritance episode(s) for {label}"), data)
         }
         "execution" => {
@@ -469,8 +515,8 @@ pub fn query_raw_metric(
                 "mean".into(),
                 if n > 0 { json!(total as f64 / n as f64) } else { json!(0) },
             );
-            data.insert("slices".into(), Value::Array(samples.into_iter().take(MAX_RAW_METRIC_ROWS).collect()));
-            data.insert("truncated".into(), json!(n > MAX_RAW_METRIC_ROWS));
+            data.insert("slices".into(), Value::Array(samples.into_iter().take(max_rows).collect()));
+            data.insert("truncated".into(), json!(n > max_rows));
             payload(true, &format!("{n} execution slice(s) for {label}"), data)
         }
         "migrations" => {
@@ -487,7 +533,7 @@ pub fn query_raw_metric(
                 .filter(|m| in_time_range(m.ns, lo, hi))
                 .map(|m| json!({"time": m.ns, "from": m.from_core, "to": m.to_core}))
                 .collect();
-            let n = put_rows(&mut data, "events", rows);
+            let n = put_rows(&mut data, "events", rows, max_rows);
             payload(true, &format!("{n} migration(s) for {label}"), data)
         }
         "blocking" => {
@@ -513,12 +559,12 @@ pub fn query_raw_metric(
                 "gaps".into(),
                 Value::Array(
                     gaps.iter()
-                        .take(MAX_RAW_METRIC_ROWS)
-                        .map(|(at, gap)| json!({"time": at, "gap": gap}))
+                        .take(max_rows)
+                        .map(|(at, gap)| json!({"time": at, "start": at - gap, "gap": gap}))
                         .collect(),
                 ),
             );
-            data.insert("truncated".into(), json!(n > MAX_RAW_METRIC_ROWS));
+            data.insert("truncated".into(), json!(n > max_rows));
             payload(true, &format!("{n} off-CPU gap(s) for {label}"), data)
         }
         "activation" => activation_metric(t, &mk, &label, lo, hi, data),
@@ -544,7 +590,7 @@ pub fn query_raw_metric(
             }
         }
         "switch_reason" => switch_reason_metric(t, &mk, &label, lo, hi, data),
-        _ => sync_sti_metric(t, task, &label, lo, hi, data),
+        _ => sync_sti_metric(t, &resolved, &label, lo, hi, data, max_rows),
     }
 }
 
@@ -659,22 +705,21 @@ fn switch_reason_metric(
 /// event mentions the task.
 fn sync_sti_metric(
     t: &BtfTrace,
-    task: &str,
+    resolved: &str,
     label: &str,
     lo: Option<i64>,
     hi: Option<i64>,
     mut data: Map<String, Value>,
+    max_rows: usize,
 ) -> Value {
-    let mut keys = task_lookup_keys(task);
-    keys.extend(task_lookup_keys(label));
-    let aliases: Vec<String> = keys.iter().filter(|a| !a.is_empty()).map(|a| lower(a)).collect();
+    let mention = task_mention_re(&[label, resolved, &task_display_name(label)]);
     let mut rows: Vec<Value> = vec![];
     for ev in &t.sti_events {
         if !in_time_range(ev.time, lo, hi) {
             continue;
         }
-        let blob = lower(&format!("{} {} {}", ev.note, ev.target, ev.event));
-        if !aliases.iter().any(|a| blob.contains(a.as_str())) {
+        let blob = format!("{} {} {}", ev.note, ev.target, ev.event);
+        if !mention.as_ref().is_some_and(|m| m.is_match(&blob)) {
             continue;
         }
         rows.push(json!({
@@ -685,7 +730,7 @@ fn sync_sti_metric(
             "note": &*ev.note,
         }));
     }
-    let n = put_rows(&mut data, "events", rows);
+    let n = put_rows(&mut data, "events", rows, max_rows);
     payload(true, &format!("{n} sync STI event(s) for {label}"), data)
 }
 
@@ -1454,6 +1499,10 @@ pub fn recompute_find_hits(
         let disp = task_display_name(raw);
         let matched = if mode_key == "exact" {
             ql == lower(mk) || ql == lower(raw) || ql == lower(&disp)
+        } else if let Some(re) = &re {
+            // One name at a time, so that ^ and $ mean its start and end.
+            let name = mk.rsplit('\0').next().unwrap_or("");
+            [raw, disp.as_str(), name].iter().any(|n| re.is_match(n))
         } else {
             haystack_matches(&ql, mode_key, &format!("{mk} {raw} {disp}"), re.as_ref())
         };
@@ -1478,6 +1527,20 @@ pub fn recompute_find_hits(
 /// `search_timeline_hits(trace, query, mode, annotations)`: Find-panel search
 /// for the AI `search_timeline` tool (annotations are `(ns, note)` pairs).
 pub fn search_timeline_hits(t: &BtfTrace, query: &str, mode: &str, annotations: &[(i64, String)]) -> Value {
+    search_timeline_hits_max(t, query, mode, annotations, None, MAX_SEARCH_HITS)
+}
+
+/// [`search_timeline_hits`] with only the hits in *range* (Python's `lo=`,
+/// `hi=`; the tool itself searches the whole trace, like the Find panel), cut
+/// to *max_hits* (`max_hits=`); `usize::MAX` returns all of them.
+pub(crate) fn search_timeline_hits_max(
+    t: &BtfTrace,
+    query: &str,
+    mode: &str,
+    annotations: &[(i64, String)],
+    range: Option<(i64, i64)>,
+    max_hits: usize,
+) -> Value {
     let q = strip(query);
     if q.is_empty() {
         return tool_result_payload(false, "query must be a non-empty string");
@@ -1489,13 +1552,14 @@ pub fn search_timeline_hits(t: &BtfTrace, query: &str, mode: &str, annotations: 
     } else {
         mode.to_string()
     };
-    let (hits, status) = match recompute_find_hits(t, q, &find_mode, annotations) {
+    let (mut hits, status) = match recompute_find_hits(t, q, &find_mode, annotations) {
         Ok(r) => r,
         Err(exc) => return tool_result_payload(false, &format!("Find engine error: {exc}")),
     };
     if status == "Regex error" || status == "Regex too long" {
         return tool_result_payload(false, &status);
     }
+    hits.retain(|&at| in_time_range(at, range.map(|r| r.0), range.map(|r| r.1)));
     let mut tag_channels: Vec<Value> = vec![];
     if matches!(find_mode.as_str(), "contains" | "exact" | "regex" | "sti") {
         let cx = crate::stats::StatsCtx::new(t, None, 0);
@@ -1524,10 +1588,10 @@ pub fn search_timeline_hits(t: &BtfTrace, query: &str, mode: &str, annotations: 
     let n = hits.len();
     let mut data = Map::new();
     data.insert("tag_channels".into(), Value::Array(tag_channels));
-    data.insert("times".into(), json!(hits.iter().take(MAX_SEARCH_HITS).collect::<Vec<_>>()));
+    data.insert("times".into(), json!(hits.iter().take(max_hits).collect::<Vec<_>>()));
     data.insert("count".into(), json!(n));
     data.insert("mode".into(), json!(find_mode));
-    data.insert("truncated".into(), json!(n > MAX_SEARCH_HITS));
+    data.insert("truncated".into(), json!(n > max_hits));
     payload(true, &format!("{n} match(es) for {} ({find_mode})", js_quote(q)), data)
 }
 
@@ -1551,6 +1615,83 @@ mod tests {
         assert!(matches!(tr("x{4294967295}"), Err(PyReError::Exception(_))));
     }
 
+    /// What `investigate` suggests for a finding that names no task.
+    #[test]
+    fn findings_of_every_task() {
+        let t = BtfTrace::default();
+        let text = format!("Findings\n\n1. [INFO] Load\n{}", "x\n".repeat(50));
+        let r = query_raw_metric(&t, "*", "findings", None, None, &text);
+        assert_eq!(r["message"], json!("52 finding line(s)"));
+        let rows = r["data"]["rows"].as_array().unwrap();
+        assert_eq!((rows.len(), &rows[0], &rows[1]), (40, &json!("Findings"), &json!("1. [INFO] Load")));
+        assert_eq!((&r["data"]["count"], &r["data"]["truncated"]), (&json!(52), &json!(true)));
+        assert_eq!(query_raw_metric(&t, "*", "execution", None, None, &text)["ok"], json!(false));
+    }
+
+    /// Runner[1] and CS[14] with these sync events (time, note, event).
+    fn two_tasks(events: &[(i64, &str, &str)]) -> BtfTrace {
+        let mut t = BtfTrace::default();
+        for (mk, name) in [("\u{0}1\u{0}Runner".to_string(), "Runner[1]"), ("\u{0}14\u{0}CS".to_string(), "CS[14]")] {
+            let seg = crate::model::TaskSegment { task: name.into(), start: 5, end: 9, core: "Core_0".into() };
+            t.tasks.push(mk.clone());
+            t.task_repr.insert(mk.clone(), name.to_string());
+            t.seg_map_by_merge_key.insert(mk, vec![seg]);
+        }
+        t.sti_events = events
+            .iter()
+            .map(|&(time, note, event)| crate::model::StiEvent {
+                time,
+                core: "Core_0".into(),
+                target: "x".into(),
+                event: event.into(),
+                note: note.into(),
+                runner: Default::default(),
+            })
+            .collect();
+        t
+    }
+
+    #[test]
+    fn sync_events_and_findings_of_a_small_id() {
+        let t = two_tasks(&[
+            (1, "create 0x800148b1", "trigger"),
+            (2, "7 tid:1", "interval_start"),
+            (3, "7 tid:11", "interval_start"),
+            (4, "suspend Runner[1]", "task"),
+            (5, "delete CS[14]", "task"),
+            (6, "7 tid:0x1", "interval_stop"),
+        ]);
+        let times = |task: &str| {
+            let r = query_raw_metric(&t, task, "sync", None, None, "");
+            r["data"]["events"].as_array().unwrap().iter().map(|e| e["time"].as_i64().unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!((times("Runner[1]"), times("Runner"), times("14")), (vec![2, 4, 6], vec![2, 4, 6], vec![5]));
+        let lines = ["Runner[1] is slow", "took 1100 us", "CS[14] fine", "jump:1013290", "task runner waits", "Runner[12] too"];
+        let r = query_raw_metric(&t, "Runner[1]", "findings", None, None, &lines.join("\n"));
+        assert_eq!(r["data"]["rows"], json!([lines[0], lines[4]]));
+    }
+
+    #[test]
+    fn regex_anchors_mean_the_name() {
+        let t = two_tasks(&[]);
+        for (q, n) in [("^Runner", 1), (r"^Runner\[1\]$", 1), ("^runner$", 1), ("^1", 0), ("^CS", 1), ("Runner", 1), ("^unner", 0)] {
+            assert_eq!(recompute_find_hits(&t, q, "regex", &[]).unwrap().1, format!("{n} matches"), "{q}");
+        }
+    }
+
+    #[test]
+    fn bare_name_of_a_unique_task() {
+        let mut c: Vec<String> = ["\u{0}1\u{0}Runner", "\u{0}10\u{0}Sync0", "Runner[1]", "Sync0[10]"].map(String::from).to_vec();
+        assert_eq!(resolve_task_key("Runner", &c).as_deref(), Some("Runner[1]"));
+        assert_eq!(resolve_task_key("runn", &c).as_deref(), Some("Runner[1]"));
+        // A core or an id is not looked for inside the names of tasks.
+        for want in ["C0", "Core_0", "0"] {
+            assert_eq!(resolve_task_key(want, &c), None, "{want}");
+        }
+        c.extend(["CS[4]".to_string(), "CS[14]".into()]);
+        assert_eq!(resolve_task_key("CS", &c), None);
+    }
+
     #[test]
     fn task_resolution() {
         let c: Vec<String> = ["\u{0}7\u{0}CS", "\u{0}8\u{0}CS", "CS[7]", "CS[8]", "\u{0}1\u{0}Runner", "Runner[1]"]
@@ -1559,7 +1700,7 @@ mod tests {
             .collect();
         assert_eq!(resolve_task_key("Runner[1]", &c).as_deref(), Some("Runner[1]"));
         assert_eq!(resolve_task_key("runner[1] (Core 0)", &c).as_deref(), Some("Runner[1]"));
-        assert_eq!(resolve_task_key("8", &c).as_deref(), Some("\u{0}8\u{0}CS"));
+        assert_eq!(resolve_task_key("8", &c).as_deref(), Some("CS[8]"));
         assert_eq!(resolve_task_key("CS", &c), None);
         assert_eq!(normalize_task_lookup_query("Low[266] (Core 0)"), "Low[266]");
         assert_eq!(task_lookup_keys("Low[266]"), ["Low[266]", "low[266]", "266", "Low", "low"]);

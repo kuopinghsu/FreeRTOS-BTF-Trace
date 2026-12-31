@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { describe, it } from 'node:test'
 
+import { InteractionHandler } from '../src/renderer/InteractionHandler.js'
 import {
   ZOOM_PRESET_PERCENTAGES,
   buildZoomPresetOptions,
@@ -45,6 +46,36 @@ describe('zoomPresets', () => {
     near(wheelZoomFactor({ deltaY: -10 * Math.log(2), deltaMode: 0 }) ** 10, 2)
   })
 
+  it('zooms the timeline as far as the fingers move', () => {
+    const el = { style: {}, addEventListener() {}, removeEventListener() {}, getBoundingClientRect: () => ({ left: 0, top: 0 }) }
+    const raf = globalThis.requestAnimationFrame
+    globalThis.requestAnimationFrame = (fn) => { fn(); return 0 }
+    try {
+      for (const orientation of ['h', 'v']) {
+        let vp = { timeStart: 0, timeEnd: 1e9, canvasW: 1000, canvasH: 500 }
+        const handler = new InteractionHandler(el, {
+          getTrace: () => ({ timeMin: 0, timeMax: 1e9 }),
+          getViewport: () => vp,
+          getOptions: () => ({ orientation, vertHeaderH: 0 }),
+          onViewportChange: (v) => { vp = v },
+        })
+        const wheel = deltaY => handler._onWheel({
+          preventDefault() {}, ctrlKey: true, deltaY, deltaMode: 0, clientX: 500, clientY: 250,
+        })
+        for (let i = 0; i < 20; i++) wheel(-5 * Math.log(1.2))
+        assert.ok(Math.abs(1e9 / (vp.timeEnd - vp.timeStart) - 1.2) < 1e-6)
+        wheel(0)
+        assert.ok(Math.abs(1e9 / (vp.timeEnd - vp.timeStart) - 1.2) < 1e-6)
+        wheel(-120)
+        assert.ok(Math.abs(1e9 / (vp.timeEnd - vp.timeStart) - 1.2 * 1.15) < 1e-6)
+      }
+    } finally {
+      globalThis.requestAnimationFrame = raf
+    }
+    const src = readFileSync(new URL('../src/components/CpuLoadPanel.vue', import.meta.url), 'utf8')
+    assert.match(src, /const factor = 1 \/ wheelZoomFactor\(e\)/)
+  })
+
   it('takes the 1:1 zoom level in ns/px in every trace, as the desktop', () => {
     assert.equal(oneToOneTpp(2, 'ns'), 2)
     assert.equal(oneToOneTpp(2, 'us'), 0.002)
@@ -56,6 +87,8 @@ describe('zoomPresets', () => {
       src('TimelinePanel').match(/timescalePerPxDefault/g).length,
       src('TimelinePanel').match(/oneToOneTpp\(layout\(\)\.timescalePerPxDefault, props\.trace\.timeScale\)/g).length)
     assert.match(src('Toolbar'), /formatTimescalePerPx\(tspx, 'ns'\)/)
+    // The tooltip follows the setting: getTimelineLayout() is not reactive.
+    assert.match(src('Toolbar'), /const tspx = props\.timescalePerPxDefault/)
     assert.match(src('SettingsDialog'), />ns\/px</)
   })
 })

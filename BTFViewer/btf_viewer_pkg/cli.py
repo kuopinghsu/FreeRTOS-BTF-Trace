@@ -17,6 +17,7 @@ from .btf_slice import filter_btf_file_to_range, reconstruct_btf_slice, write_bt
 from .staged_traces import clean_stages
 from .platform import *  # noqa: F403,F401
 from .ai_case import (
+    apply_cloud_privacy,
     format_benchmark_markdown,
     load_benchmark_suite_xml,
     merge_benchmark_report,
@@ -37,6 +38,7 @@ from .demo_api import ignore_sigint_for_demo
 from .ai_assistant import (
     DEFAULT_AI_RESPONSE_LANGUAGE,
     ai_chat_completion,
+    is_local_ai_host,
     parse_ai_mcp_log,
     parse_ai_tls_verify,
     resolve_ai_settings,
@@ -52,9 +54,11 @@ def _cli_ai_rc_cfg() -> Dict[str, str]:
     return cfg
 
 
-def _cli_validate_range_pair(lo: Optional[int], hi: Optional[int], label: str) -> Optional[str]:
+def _cli_validate_range_pair(lo: Optional[int], hi: Optional[int], label: str,
+                             suffix: str = "") -> Optional[str]:
+    """*suffix* ends the option names: ``-a`` for ``--lo-a`` and ``--hi-a``."""
     if (lo is None) ^ (hi is None):
-        return f"error: {label} requires both endpoints (e.g. --{label}-lo and --{label}-hi)"
+        return f"error: {label} requires both endpoints (--lo{suffix} and --hi{suffix})"
     if lo is not None and hi is not None and hi <= lo:
         return f"error: {label} end must be greater than start"
     return None
@@ -161,10 +165,10 @@ def _cli_dual_ranges(args: argparse.Namespace) -> Tuple[Optional[int], Optional[
         if err:
             return None, None, None, None, err
         return args.lo, args.hi, args.lo, args.hi, None
-    err = _cli_validate_range_pair(args.lo_a, args.hi_a, "lo-a/hi-a")
+    err = _cli_validate_range_pair(args.lo_a, args.hi_a, "lo-a/hi-a", "-a")
     if err:
         return None, None, None, None, err
-    err = _cli_validate_range_pair(args.lo_b, args.hi_b, "lo-b/hi-b")
+    err = _cli_validate_range_pair(args.lo_b, args.hi_b, "lo-b/hi-b", "-b")
     if err:
         return None, None, None, None, err
     return args.lo_a, args.hi_a, args.lo_b, args.hi_b, None
@@ -181,7 +185,7 @@ def _trace_info_payload(trace: "BtfTrace", path: str,
         "time_scale": scale,
         "time_min": trace.time_min,
         "time_max": trace.time_max,
-        "span_ns": span_ns,
+        "span_ns": _to_ns(span_ns, scale),
         "span": _format_time(span_ns, scale),
         "cores": list(trace.core_names),
         "multi_core": _trace_is_multi_core(trace),
@@ -1125,11 +1129,11 @@ def _cli_report_run(args: argparse.Namespace) -> int:
     panel._ux_events_cached = None
     panel._export_investigation = None
     if getattr(args, "investigation", None):
-        from .investigation_notebook import load_investigation
+        from .investigation_notebook import parse_investigation_file
         try:
-            panel._export_investigation = load_investigation(
+            panel._export_investigation = parse_investigation_file(
                 Path(args.investigation).read_text(encoding="utf-8"))
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             print(f"error: cannot read investigation: {exc}", file=sys.stderr)
             return 1
     if args.lo is not None and args.hi is not None:
@@ -1141,7 +1145,7 @@ def _cli_report_run(args: argparse.Namespace) -> int:
             # The HTML report renders SVG charts and measures text, which needs
             # a QGuiApplication. Headless CLI commands dispatch before the GUI
             # bootstrap, so create one here (idempotent — reuses any instance).
-            _bootstrap_qt_app()
+            _bootstrap_qt_app(headless=True)
             panel.write_statistics_html_report(html_path)
             written.append(html_path)
         if fmt in ("csv", "both", "all"):
@@ -1254,18 +1258,22 @@ def _cli_report_run(args: argparse.Namespace) -> int:
         rng = None
         if args.lo is not None and args.hi is not None:
             rng = {"start": args.lo, "end": args.hi}
+        from .verify_rules import snapshot_in_ns
         package = build_evidence_package(
             question=str(getattr(args, "question", "") or ""),
             scope=str(scope_title or "").strip(),
             analysis_range=rng,
             trace_name=os.path.basename(trace_path),
-            trace_summary=_trace_summary_snapshot(trace, args.lo, args.hi),
+            trace_summary=snapshot_in_ns(
+                _trace_summary_snapshot(trace, args.lo, args.hi), trace.time_scale),
             health=pkg_health,
             findings=pkg_findings,
             investigation=getattr(panel, "_export_investigation", None),
-            entities=[str(t) for t in list(getattr(trace, "tasks", []))[:40]],
+            entities=[_task_display_name(trace.task_repr.get(mk, mk))
+                      for mk in trace.tasks[:40]],
             cores=[str(c) for c in getattr(trace, "core_names", [])],
             redact_names=bool(getattr(args, "redact_names", False)),
+            task_names=trace_task_names(trace),
         )
         try:
             with open(args.ai_package, "w", encoding="utf-8") as fh:
@@ -1475,7 +1483,7 @@ def _cli_analyze_run(args: argparse.Namespace) -> int:
     if err:
         print(err, file=sys.stderr)
         return 1
-    err_b = _cli_validate_range_pair(args.lo_b, args.hi_b, "baseline range")
+    err_b = _cli_validate_range_pair(args.lo_b, args.hi_b, "baseline range", "-b")
     if err_b:
         print(err_b, file=sys.stderr)
         return 1
@@ -1547,6 +1555,16 @@ def _cli_analyze_run(args: argparse.Namespace) -> int:
         try:
             cfg = _cli_ai_rc_cfg()
             active = resolve_ai_settings(cfg)
+            # The same two switches as in the chat panel.
+            if str(cfg.get("enabled") or "true").lower() in ("0", "false", "no", "off"):
+                raise RuntimeError("AI is disabled in Settings → AI.")
+            privacy = apply_cloud_privacy(
+                endpoint_is_local=is_local_ai_host(active.get("base_url", "")),
+                sensitive=str(cfg.get("trace_sensitive", "")).lower()
+                in ("1", "true", "yes", "on"),
+            )
+            if privacy["blocked"]:
+                raise RuntimeError(privacy["note"])
             narrative = ai_chat_completion(
                 "Summarise this CI regression gate for an engineer. "
                 "Classify each check as Regression / Improvement / Neutral "
@@ -1557,6 +1575,7 @@ def _cli_analyze_run(args: argparse.Namespace) -> int:
                 model=active.get("model", ""),
                 api_key=active.get("api_key", ""),
                 api_key_env=active.get("api_key_env", ""),
+                auth_mode=active.get("auth_mode", ""),
                 preset=active.get("preset", ""),
                 response_language=(
                     cfg.get("response_language") or DEFAULT_AI_RESPONSE_LANGUAGE),
@@ -2223,7 +2242,7 @@ def _cli_snapshot_run(args: argparse.Namespace) -> int:
     fmt, out_path = _cli_snapshot_output_path(args.output, args.format)
 
     _platform_preflight()
-    app = _bootstrap_qt_app()
+    app = _bootstrap_qt_app(headless=True)
     _cli_apply_theme_chrome(app, args.theme != "light")
 
     cpu_graph = None
@@ -2395,7 +2414,7 @@ def _cli_ai_test_run(args: argparse.Namespace) -> int:
         if suite is not None:
             from .ai_assistant import (
                 AI_CHAT_TIMEOUT_S,
-                is_local_ai_host,
+                _ai_key_missing,
                 live_benchmark_chat,
                 normalize_ai_base_url,
             )
@@ -2456,7 +2475,7 @@ def _cli_ai_test_run(args: argparse.Namespace) -> int:
                 tls_ok = False if insecure else bool(spec.get("tls_verify", True))
                 key = str(spec.get("api_key") or "")
                 env_name = str(spec.get("api_key_env") or "")
-                if not is_local_ai_host(url) and not key:
+                if _ai_key_missing(key, url, "", str(spec.get("preset") or "")):
                     hint = env_name or "OPENAI_API_KEY / GEMINI_API_KEY / OLLAMA_API_KEY or <api-key> in the XML"
                     print(
                         f"error: API key missing for {mid}. Set {hint}.",

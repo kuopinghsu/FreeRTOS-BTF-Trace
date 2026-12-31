@@ -354,8 +354,11 @@ fn health(cx: &StatsCtx) -> Vec<Block> {
                     time_cell(cx, g.gap),
                     count(g.missed as usize),
                 ],
-                None,
+                Some(StatsAction::JumpNs(g.start)),
             );
+            if let Some(tip) = tb.row_tips.last_mut() {
+                *tip = Some("Click to jump to this gap in the timeline".into());
+            }
         }
         out.push(Block::Table(tb));
     }

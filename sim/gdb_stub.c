@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -20,6 +21,11 @@
 #include <inttypes.h>
 
 #define GDB_STUB_PID 1
+#define GDB_MAX_FAILURES 50
+
+#ifndef MSG_NOSIGNAL
+    #define MSG_NOSIGNAL 0  // macOS: SO_NOSIGPIPE does it
+#endif
 
 #if GDB_STUB_XLEN == 32
     #define GDB_REG_HEX_BYTES 4
@@ -206,7 +212,7 @@ static int write_all(int fd, const void *buf, size_t len) {
     size_t written = 0;
 
     while (written < len) {
-        ssize_t n = write(fd, p + written, len - written);
+        ssize_t n = send(fd, p + written, len - written, MSG_NOSIGNAL);
         if (n <= 0) {
             return -1;
         }
@@ -233,7 +239,7 @@ static int receive_packet(gdb_stub_t *stub) {
     char c;
     int state = 0; // 0: wait for $, 1: read data, 2: read checksum
     int index = 0;
-    uint8_t checksum_expected = 0;
+    uint8_t checksum_expected = 0;  // Over all bytes, also those that don't fit
     uint8_t checksum_received = 0;
 
     while (1) {
@@ -248,6 +254,7 @@ static int receive_packet(gdb_stub_t *stub) {
             if (c == '$') {
                 state = 1;
                 index = 0;
+                checksum_expected = 0;
             } else if (c == 0x03) { // Ctrl-C
                 stub->packet_buffer[0] = 0x03;
                 stub->packet_size = 1;
@@ -259,10 +266,10 @@ static int receive_packet(gdb_stub_t *stub) {
             if (c == '#') {
                 stub->packet_buffer[index] = '\0';
                 stub->packet_size = index;
-                checksum_expected = calculate_checksum(stub->packet_buffer, index);
                 state = 2;
                 index = 0;
             } else {
+                checksum_expected += (uint8_t)c;
                 if (index < GDB_BUFFER_SIZE - 1) {
                     stub->packet_buffer[index++] = c;
                 }
@@ -272,26 +279,20 @@ static int receive_packet(gdb_stub_t *stub) {
         case 2: // Read checksum (2 hex digits)
             checksum_received = (checksum_received << 4) | hex_to_int(c);
             if (++index == 2) {
-                // Verify checksum
-                if (checksum_received != checksum_expected) {
-                    // Send NACK if not in no-ack mode
-                    if (!stub->no_ack_mode) {
-                        c = '-';
-                        ssize_t result = write(stub->client_fd, &c, 1);
-                        if (result < 0) {
-                            stub->consecutive_failures++;
-                            return -1;
-                        }
+                // Verify checksum. Without acks nobody would send it again.
+                if (checksum_received != checksum_expected && !stub->no_ack_mode) {
+                    // Ask for it once more
+                    if (++stub->consecutive_failures >= GDB_MAX_FAILURES ||
+                        write_all(stub->client_fd, "-", 1) < 0) {
+                        return -1;
                     }
-                    stub->consecutive_failures++;
-                    return -1;
+                    state = 0;
+                    break;
                 }
 
                 // Send ACK if not in no-ack mode
                 if (!stub->no_ack_mode) {
-                    c = '+';
-                    ssize_t result = write(stub->client_fd, &c, 1);
-                    if (result < 0) {
+                    if (write_all(stub->client_fd, "+", 1) < 0) {
                         stub->consecutive_failures++;
                         return -1;
                     }
@@ -307,7 +308,7 @@ static int receive_packet(gdb_stub_t *stub) {
 }
 
 // Initialize GDB stub
-int gdb_stub_init(gdb_context_t *ctx, uint16_t port) {
+int gdb_stub_init(gdb_context_t *ctx, const char *address, uint16_t port) {
     memset(ctx, 0, sizeof(*ctx));
     ctx->stub.port = port;
     ctx->stub.socket_fd = -1;
@@ -332,8 +333,12 @@ int gdb_stub_init(gdb_context_t *ctx, uint16_t port) {
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
     addr.sin_port = htons(port);
+    if (inet_pton(AF_INET, address, &addr.sin_addr) != 1) {
+        fprintf(stderr, "GDB stub: '%s' is not an IPv4 address\n", address);
+        close(ctx->stub.socket_fd);
+        return -1;
+    }
 
     if (bind(ctx->stub.socket_fd, (struct sockaddr *)&addr, sizeof(addr)) <
         0) {
@@ -369,6 +374,11 @@ int gdb_stub_accept(gdb_context_t *ctx) {
         return -1;
     }
 
+#ifdef SO_NOSIGPIPE
+    int opt = 1;
+    setsockopt(ctx->stub.client_fd, SOL_SOCKET, SO_NOSIGPIPE, &opt, sizeof(opt));
+#endif
+
     ctx->stub.connected = true;
     printf("GDB connected from %s:%d\n", inet_ntoa(client_addr.sin_addr),
            ntohs(client_addr.sin_port));
@@ -382,6 +392,7 @@ static void handle_query(gdb_context_t *ctx, void *simulator,
     char *packet = ctx->stub.packet_buffer;
 
     if (strncmp(packet, "qSupported", 10) == 0) {
+        char response[128];
         const char *client_caps = packet + 10;
         if (*client_caps == ':') {
             client_caps++;
@@ -390,9 +401,10 @@ static void handle_query(gdb_context_t *ctx, void *simulator,
             client_caps++;
         }
         ctx->multiprocess_active = (strstr(client_caps, "multiprocess+") != NULL);
-        send_packet(&ctx->stub,
-                    "PacketSize=4096;swbreak+;multiprocess+;vContSupported+;"
-                    "qXfer:features:read+;QStartNoAckMode+");
+        snprintf(response, sizeof(response),
+                 "PacketSize=%x;swbreak+;multiprocess+;vContSupported+;"
+                 "qXfer:features:read+;QStartNoAckMode+", GDB_PACKET_SIZE);
+        send_packet(&ctx->stub, response);
     } else if (strncmp(packet, "qAttached", 9) == 0) {
         send_packet(&ctx->stub, "1");
     } else if (strncmp(packet, "qC", 2) == 0) {
@@ -509,16 +521,21 @@ static void handle_read_memory(gdb_context_t *ctx, void *simulator,
     gdb_addr_t addr = parse_hex(packet, comma - packet);
     gdb_addr_t len = parse_hex(comma + 1, strlen(comma + 1));
 
-    if ((uint64_t)len > (uint64_t)(GDB_BUFFER_SIZE / 2)) {
-        send_packet(&ctx->stub, "E02");
-        return;
+    // A reply may be shorter than what was asked for; GDB then asks for the rest.
+    if (len > GDB_PACKET_SIZE / 2) {
+        len = GDB_PACKET_SIZE / 2;
     }
 
     char response[GDB_BUFFER_SIZE];
     char *p = response;
 
     for (gdb_addr_t i = 0; i < len; i++) {
-        uint8_t byte = callbacks->read_mem(simulator, addr + i, 1) & 0xFF;
+        gdb_reg_t value = 0;
+        if (!callbacks->read_mem(simulator, addr + i, &value, 1)) {
+            send_packet(&ctx->stub, "E14");
+            return;
+        }
+        uint8_t byte = value & 0xFF;
         *p++ = int_to_hex(byte >> 4);
         *p++ = int_to_hex(byte & 0xF);
     }
@@ -546,9 +563,17 @@ static void handle_write_memory(gdb_context_t *ctx, void *simulator,
     gdb_addr_t len = parse_hex(comma + 1, colon - comma - 1);
     char *data = colon + 1;
 
+    if (len > strlen(data) / 2) { // Also a packet that was too long for the buffer
+        send_packet(&ctx->stub, "E02");
+        return;
+    }
+
     for (gdb_addr_t i = 0; i < len; i++) {
         uint8_t byte = (hex_to_int(data[i * 2]) << 4) | hex_to_int(data[i * 2 + 1]);
-        callbacks->write_mem(simulator, addr + i, byte, 1);
+        if (!callbacks->write_mem(simulator, addr + i, byte, 1)) {
+            send_packet(&ctx->stub, "E14");
+            return;
+        }
     }
 
     send_packet(&ctx->stub, "OK");
@@ -584,14 +609,14 @@ static void handle_breakpoint(gdb_context_t *ctx, bool insert) {
         if (insert) {
             result = gdb_stub_add_breakpoint(ctx, addr);
         } else {
-            result = gdb_stub_remove_breakpoint(ctx, addr);
+            (void)gdb_stub_remove_breakpoint(ctx, addr); // No error if it is gone
         }
     } else if (type >= 2 && type <= 4) {
         // Watchpoints: 2=write, 3=read, 4=access
         if (insert) {
             result = gdb_stub_add_watchpoint(ctx, addr, len, (watchpoint_type_t)type);
         } else {
-            result = gdb_stub_remove_watchpoint(ctx, addr, len, (watchpoint_type_t)type);
+            (void)gdb_stub_remove_watchpoint(ctx, addr, len, (watchpoint_type_t)type);
         }
     } else {
         // Unsupported type
@@ -663,14 +688,14 @@ static void handle_write_single_register(gdb_context_t *ctx, void *simulator,
 }
 
 // Decode RSP binary payload (} escape and * run-length encoding)
-static int decode_rsp_binary(const char *src, uint8_t *dst, uint32_t dst_len) {
+static int decode_rsp_binary(const char *src, const char *end, uint8_t *dst, uint32_t dst_len) {
     uint32_t di = 0;
     const char *p = src;
 
-    while (di < dst_len && *p != '\0') {
+    while (di < dst_len && p < end) {
         char c = *p++;
         if (c == '*') {
-            if (di == 0 || *p == '\0') {
+            if (di == 0 || p == end) {
                 return -1;
             }
             uint8_t count = (uint8_t)*p++;
@@ -679,7 +704,7 @@ static int decode_rsp_binary(const char *src, uint8_t *dst, uint32_t dst_len) {
                 dst[di++] = prev;
             }
         } else if (c == '}') {
-            if (*p == '\0') {
+            if (p == end) {
                 return -1;
             }
             dst[di++] = (uint8_t)(*p++ ^ 0x20);
@@ -710,19 +735,23 @@ static void handle_write_memory_binary(gdb_context_t *ctx, void *simulator,
     uint32_t len = (uint32_t)parse_hex(comma + 1, colon - comma - 1);
     char *data = colon + 1;
 
-    if (len == 0 || len > GDB_BUFFER_SIZE) {
+    if (len > GDB_BUFFER_SIZE) {
         send_packet(&ctx->stub, "E02");
         return;
     }
 
     uint8_t bytes[GDB_BUFFER_SIZE];
-    if (decode_rsp_binary(data, bytes, len) < 0) {
+    const char *end = ctx->stub.packet_buffer + ctx->stub.packet_size;
+    if (decode_rsp_binary(data, end, bytes, len) < 0) {
         send_packet(&ctx->stub, "E03");
         return;
     }
 
     for (gdb_addr_t i = 0; i < len; i++) {
-        callbacks->write_mem(simulator, addr + i, bytes[i], 1);
+        if (!callbacks->write_mem(simulator, addr + i, bytes[i], 1)) {
+            send_packet(&ctx->stub, "E14");
+            return;
+        }
     }
 
     send_packet(&ctx->stub, "OK");
@@ -749,7 +778,7 @@ static void handle_reset(gdb_context_t *ctx, void *simulator,
     gdb_stub_clear_breakpoints(ctx);
     gdb_stub_clear_watchpoints(ctx);
 
-    ctx->should_stop = true;
+    ctx->running = false;
     ctx->single_step = false;
     ctx->last_stop_signal = 5; // SIGTRAP
     ctx->breakpoint_hit = false;
@@ -800,11 +829,12 @@ static void handle_set_thread(gdb_context_t *ctx, void *simulator,
             callbacks->set_focus_hart(simulator, tid - 1);
         }
     } else {
-        ctx->continue_thread = resolve_continue_thread(pid, tid);
-        if (ctx->continue_thread == -2) {
+        int ct = resolve_continue_thread(pid, tid);
+        if (ct == -2 || ct > num_harts) {
             send_packet(&ctx->stub, "E01");
             return;
         }
+        ctx->continue_thread = ct;
     }
 
     send_packet(&ctx->stub, "OK");
@@ -855,12 +885,36 @@ static void handle_halt_reason(gdb_context_t *ctx, void *simulator,
     send_packet(&ctx->stub, response);
 }
 
+// Give an action to one thread, or to all with tid -1. The first action for a thread counts.
+static void set_thread_action(char *thread_action, int num_threads, int tid, char action) {
+    for (int t = 1; t <= num_threads; t++) {
+        if ((tid == -1 || tid == t) && thread_action[t] == 0) {
+            thread_action[t] = action;
+        }
+    }
+}
+
+// Let the program run with the actions in ctx->thread_action
+static void resume_program(gdb_context_t *ctx, void *simulator,
+                           const gdb_callbacks_t *callbacks) {
+    ctx->running = true;
+    ctx->single_step = memchr(ctx->thread_action, 's', sizeof(ctx->thread_action)) != NULL;
+    ctx->stop_thread = 0;
+    ctx->breakpoint_hit = false;
+    ctx->last_watchpoint_addr = 0;
+    if (callbacks->resume) {
+        callbacks->resume(simulator);
+    }
+}
+
 static void handle_vcont(gdb_context_t *ctx, void *simulator,
                          const gdb_callbacks_t *callbacks, int *run_cpu) {
     char *packet = ctx->stub.packet_buffer;
+    int num_harts = callbacks->get_num_harts ? callbacks->get_num_harts(simulator) : 1;
+    char thread_action[GDB_MAX_THREADS + 1] = {0};
 
     if (strcmp(packet, "vCont?") == 0) {
-        send_packet(&ctx->stub, "vCont;c;C; s;S");
+        send_packet(&ctx->stub, "vCont;c;C;s;S");
         return;
     }
 
@@ -878,9 +932,6 @@ static void handle_vcont(gdb_context_t *ctx, void *simulator,
         return;
     }
 
-    bool any_step = false;
-    int step_tid = -1;
-    int continue_tid = -1;
     bool have_action = false;
 
     while (*actions) {
@@ -921,11 +972,11 @@ static void handle_vcont(gdb_context_t *ctx, void *simulator,
         case 'c':
         case 'C': {
             int ct = resolve_continue_thread(pid, tid);
-            if (ct == -2) {
+            if (ct == -2 || ct > num_harts) {
                 send_packet(&ctx->stub, "E01");
                 return;
             }
-            continue_tid = ct;
+            set_thread_action(thread_action, num_harts, ct, 'c');
             have_action = true;
             break;
         }
@@ -934,12 +985,11 @@ static void handle_vcont(gdb_context_t *ctx, void *simulator,
         case 't':
         case 'T': {
             int st = resolve_step_thread(ctx, pid, tid);
-            if (st == -2) {
+            if (st == -2 || st > num_harts) {
                 send_packet(&ctx->stub, "E01");
                 return;
             }
-            any_step = true;
-            step_tid = st;
+            set_thread_action(thread_action, num_harts, st, 's');
             have_action = true;
             break;
         }
@@ -958,19 +1008,8 @@ static void handle_vcont(gdb_context_t *ctx, void *simulator,
         return;
     }
 
-    if (any_step) {
-        ctx->single_step = true;
-        ctx->continue_thread = step_tid;
-    } else {
-        ctx->single_step = false;
-        ctx->continue_thread = continue_tid;
-    }
-
-    ctx->should_stop = false;
-    ctx->stop_thread = 0;
-    if (callbacks->resume) {
-        callbacks->resume(simulator);
-    }
+    memcpy(ctx->thread_action, thread_action, sizeof(thread_action));
+    resume_program(ctx, simulator, callbacks);
     *run_cpu = 1;
 }
 
@@ -1005,7 +1044,12 @@ static void handle_search_memory(gdb_context_t *ctx, void *simulator,
         bool match = true;
         for (int i = 0; i < pattern_len; i++) {
             uint8_t pattern_byte = (hex_to_int(pattern[i * 2]) << 4) | hex_to_int(pattern[i * 2 + 1]);
-            uint8_t mem_byte = callbacks->read_mem(simulator, addr + i, 1) & 0xFF;
+            gdb_reg_t value = 0;
+            if (!callbacks->read_mem(simulator, addr + i, &value, 1)) {
+                send_packet(&ctx->stub, "E14");
+                return;
+            }
+            uint8_t mem_byte = value & 0xFF;
             if (pattern_byte != mem_byte) {
                 match = false;
                 break;
@@ -1022,6 +1066,23 @@ static void handle_search_memory(gdb_context_t *ctx, void *simulator,
     send_packet(&ctx->stub, "0"); // Not found
 }
 
+bool gdb_stub_has_packet(gdb_context_t *ctx) {
+    struct pollfd input = { .fd = ctx->stub.client_fd, .events = POLLIN, .revents = 0 };
+
+    while (poll(&input, 1, 0) > 0) {
+        char c;
+        ssize_t n = recv(ctx->stub.client_fd, &c, 1, MSG_PEEK);
+        if (n <= 0 || c == '$' || c == 0x03) {
+            return true;
+        }
+        // An acknowledgement: waiting for a packet behind it would stop the program
+        if (read(ctx->stub.client_fd, &c, 1) <= 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Process GDB commands
 int gdb_stub_process(gdb_context_t *ctx, void *simulator,
                      const gdb_callbacks_t *callbacks) {
@@ -1030,7 +1091,7 @@ int gdb_stub_process(gdb_context_t *ctx, void *simulator,
     }
 
     // Check for too many consecutive failures (DoS protection)
-    if (ctx->stub.consecutive_failures >= 50) {
+    if (ctx->stub.consecutive_failures >= GDB_MAX_FAILURES) {
         fprintf(stderr, "GDB stub: Too many consecutive failures, disconnecting\n");
         return -1;
     }
@@ -1043,7 +1104,9 @@ int gdb_stub_process(gdb_context_t *ctx, void *simulator,
 
     switch (cmd) {
     case 0x03: // Ctrl-C (interrupt)
-        ctx->should_stop = true;
+        if (!ctx->running) {
+            break; // It crossed the report of another stop
+        }
         if (callbacks->halt_cpus) {
             callbacks->halt_cpus(simulator);
         }
@@ -1118,26 +1181,16 @@ int gdb_stub_process(gdb_context_t *ctx, void *simulator,
         break;
 
     case 'c': // Continue
-        ctx->should_stop = false;
-        ctx->single_step = false;
-        ctx->stop_thread = 0;
-        ctx->continue_thread = -1;
-        if (callbacks->resume) {
-            callbacks->resume(simulator);
+    case 's': { // Single step
+        int tid = ctx->continue_thread;
+        if (cmd == 's' && tid < 0) {
+            tid = ctx->current_thread;
         }
+        memset(ctx->thread_action, 0, sizeof(ctx->thread_action));
+        set_thread_action(ctx->thread_action, GDB_MAX_THREADS, tid, cmd);
+        resume_program(ctx, simulator, callbacks);
         return 1;
-
-    case 's': // Single step
-        ctx->should_stop = false;
-        ctx->single_step = true;
-        ctx->stop_thread = 0;
-        if (ctx->continue_thread < 0) {
-            ctx->continue_thread = ctx->current_thread;
-        }
-        if (callbacks->resume) {
-            callbacks->resume(simulator);
-        }
-        return 1;
+    }
 
     case 'Z': // Insert breakpoint
         handle_breakpoint(ctx, true);
@@ -1167,16 +1220,16 @@ int gdb_stub_process(gdb_context_t *ctx, void *simulator,
 
 // Breakpoint management
 int gdb_stub_add_breakpoint(gdb_context_t *ctx, gdb_addr_t addr) {
-    if (ctx->breakpoint_count >= MAX_BREAKPOINTS) {
-        return -1;
-    }
-
     // Check if already exists
     for (int i = 0; i < ctx->breakpoint_count; i++) {
         if (ctx->breakpoints[i].addr == addr) {
             ctx->breakpoints[i].enabled = true;
             return 0;
         }
+    }
+
+    if (ctx->breakpoint_count >= MAX_BREAKPOINTS) {
+        return -1;
     }
 
     ctx->breakpoints[ctx->breakpoint_count].addr = addr;
@@ -1188,7 +1241,8 @@ int gdb_stub_add_breakpoint(gdb_context_t *ctx, gdb_addr_t addr) {
 int gdb_stub_remove_breakpoint(gdb_context_t *ctx, gdb_addr_t addr) {
     for (int i = 0; i < ctx->breakpoint_count; i++) {
         if (ctx->breakpoints[i].addr == addr) {
-            ctx->breakpoints[i].enabled = false;
+            // Free the place: GDB sets temporary ones all the time
+            ctx->breakpoints[i] = ctx->breakpoints[--ctx->breakpoint_count];
             return 0;
         }
     }
@@ -1214,9 +1268,6 @@ int gdb_stub_add_watchpoint(gdb_context_t *ctx, gdb_addr_t addr, gdb_addr_t len,
     if (len == 0) {
         len = 4;
     }
-    if (ctx->watchpoint_count >= MAX_WATCHPOINTS) {
-        return -1;
-    }
 
     // Check if already exists
     for (int i = 0; i < ctx->watchpoint_count; i++) {
@@ -1226,6 +1277,10 @@ int gdb_stub_add_watchpoint(gdb_context_t *ctx, gdb_addr_t addr, gdb_addr_t len,
             ctx->watchpoints[i].enabled = true;
             return 0;
         }
+    }
+
+    if (ctx->watchpoint_count >= MAX_WATCHPOINTS) {
+        return -1;
     }
 
     ctx->watchpoints[ctx->watchpoint_count].addr = addr;
@@ -1241,7 +1296,7 @@ int gdb_stub_remove_watchpoint(gdb_context_t *ctx, gdb_addr_t addr, gdb_addr_t l
         if (ctx->watchpoints[i].addr == addr &&
             ctx->watchpoints[i].len == len &&
             ctx->watchpoints[i].type == type) {
-            ctx->watchpoints[i].enabled = false;
+            ctx->watchpoints[i] = ctx->watchpoints[--ctx->watchpoint_count];
             return 0;
         }
     }
@@ -1312,15 +1367,30 @@ void gdb_stub_set_stop_thread(gdb_context_t *ctx, int thread_id) {
 }
 
 bool gdb_stub_should_run_thread(gdb_context_t *ctx, int thread_id) {
-    if (ctx->continue_thread < 0) {
-        return true;
+    return thread_id >= 1 && thread_id <= GDB_MAX_THREADS && ctx->thread_action[thread_id] != 0;
+}
+
+bool gdb_stub_should_step_thread(gdb_context_t *ctx, int thread_id) {
+    return thread_id >= 1 && thread_id <= GDB_MAX_THREADS && ctx->thread_action[thread_id] == 's';
+}
+
+int gdb_stub_send_exit(gdb_context_t *ctx, int code) {
+    char response[32];
+
+    ctx->running = false;
+    if (ctx->multiprocess_active) {
+        snprintf(response, sizeof(response), "W%02x;process:%x", (unsigned)code & 0xFF, GDB_STUB_PID);
+    } else {
+        snprintf(response, sizeof(response), "W%02x", (unsigned)code & 0xFF);
     }
-    return ctx->continue_thread == thread_id;
+    return send_packet(&ctx->stub, response);
 }
 
 int gdb_stub_send_stop_reason(gdb_context_t *ctx, int signal, gdb_addr_t addr) {
     char response[128];
     int tid = ctx->stop_thread ? ctx->stop_thread : ctx->current_thread;
+
+    ctx->running = false;
 
     if (ctx->breakpoint_hit) {
         format_stop_reply(ctx, response, sizeof(response), signal, tid, true, 0, 0);

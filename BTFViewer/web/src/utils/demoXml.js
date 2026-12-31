@@ -10,15 +10,26 @@ const VAR_RE = /\$\{([A-Za-z0-9_./-]+)\}/g
 const ATTR_RE = /([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g
 
 export function stripXmlComments(text) {
-  return String(text || '').replace(/<!--[\s\S]*?-->/g, '')
+  return String(text || '').replace(/<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>/g, m => (m[2] === '[' ? m : ''))
 }
 
+// What the variables may add to one text. Variables made of variables grow by a
+// factor per level: a few hundred bytes of script could fill the memory.
+const VARS_MAX_CHARS = 64 * 1024
+
+/** `text` with its `${name}`; throws when the variables grow out of hand. */
 export function expandVars(text, vars = {}) {
   let out = String(text ?? '')
+  let left = VARS_MAX_CHARS
+  const valueOf = (m, key) => {
+    if (!Object.prototype.hasOwnProperty.call(vars, key)) return m
+    const value = String(vars[key])
+    left -= value.length
+    if (left < 0) throw new Error('Demo failed: the variables of the demo script are too long')
+    return value
+  }
   for (let i = 0; i < 8; i++) {
-    const nxt = out.replace(VAR_RE, (m, key) => (
-      Object.prototype.hasOwnProperty.call(vars, key) ? String(vars[key]) : m
-    ))
+    const nxt = out.replace(VAR_RE, valueOf)
     if (nxt === out) break
     out = nxt
   }
@@ -32,11 +43,21 @@ export function truthy(value, defaultValue = false) {
   return !['0', 'false', 'no', 'off'].includes(String(value).trim().toLowerCase())
 }
 
+const XML_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }
+
+function decodeEntities(text) {
+  return text.replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|(amp|lt|gt|quot|apos));/g, (raw, hex, dec, name) => {
+    if (name) return XML_ENTITIES[name]
+    const code = hex ? parseInt(hex, 16) : Number(dec)
+    return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : raw
+  })
+}
+
 function parseAttrs(raw) {
   const out = {}
   ATTR_RE.lastIndex = 0
   let m
-  while ((m = ATTR_RE.exec(raw || ''))) out[m[1]] = m[2] ?? m[3] ?? ''
+  while ((m = ATTR_RE.exec(raw || ''))) out[m[1]] = decodeEntities(m[2] ?? m[3] ?? '')
   return out
 }
 
@@ -58,12 +79,13 @@ export function parseXmlRoot(xml) {
   const src = stripXmlComments(xml).replace(/<\?xml[\s\S]*?\?>/i, '').trim()
   const root = { tag: '#doc', attrib: {}, children: [], text: '', tail: '' }
   const stack = [root]
-  const re = /<(\/)?([A-Za-z_][\w:.-]*)([^>]*?)(\/)?>|([^<]+)/g
+  // A quoted attribute value may contain `>`.
+  const re = /<(\/)?([A-Za-z_][\w:.-]*)((?:[^>"']|"[^"]*"|'[^']*')*?)(\/)?>|([^<]+)|<!\[CDATA\[([\s\S]*?)\]\]>/g
   let m
   while ((m = re.exec(src))) {
     const parent = stack[stack.length - 1]
-    if (m[5] != null) {
-      const chunk = m[5]
+    if (m[5] != null || m[6] != null) {
+      const chunk = m[6] ?? decodeEntities(m[5])
       if (parent.children.length) {
         const last = parent.children[parent.children.length - 1]
         last.tail = (last.tail || '') + chunk

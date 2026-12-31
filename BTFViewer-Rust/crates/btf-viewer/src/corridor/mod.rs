@@ -45,6 +45,8 @@ const ROW_H: f32 = 24.0;
 const LABEL_W: f32 = 78.0;
 const HEAD_H: f32 = 28.0;
 const FOOT_H: f32 = 16.0;
+/// Before the selected time in the line above the heatmap.
+const SELECTED: &str = "Selected: ";
 const FOCUS_WINDOW_TIP: &str = "Focus this window — places cursors C1–C2 on the selected bin, zooms the timeline to it, sets Statistics scope to the cursor range, opens the CPU Load pane, and opens the Core Pair Summary statistics section.";
 /// `_WF_PAIR_BOUNCE_PCT` / `_WF_PAIR_COUNT_MIN`.
 pub const PAIR_BOUNCE_PCT: f64 = 25.0;
@@ -129,11 +131,20 @@ pub struct Inspector {
     /// (debounced 120 ms like `_inspector_vp_timer`).
     last_vp: Option<Vp>,
     pending_vp: Option<(Vp, f64)>,
+    /// The same for the cursors.
+    last_cursors: Vec<i64>,
+    pending_cursors: Option<(Vec<i64>, f64)>,
     scope: AnalysisScope,
     model: InspectorModel,
     selected: Option<Corridor>,
     selected_task: Option<CorridorTask>,
+    /// The merge key of the selected task, also while the scope has nothing
+    /// of it.
+    selected_mk: Option<String>,
     highlight_bin: Option<usize>,
+    /// The time that was selected in another scope; else it is that of
+    /// `highlight_bin`.
+    chosen_window: Option<(i64, i64)>,
     display: Vec<Corridor>,
     groups: Vec<CorridorGroup>,
     direction: String,
@@ -185,11 +196,15 @@ impl Default for Inspector {
             built: false,
             last_vp: None,
             pending_vp: None,
+            last_cursors: vec![],
+            pending_cursors: None,
             scope: AnalysisScope::default(),
             model: InspectorModel::default(),
             selected: None,
             selected_task: None,
+            selected_mk: None,
             highlight_bin: None,
+            chosen_window: None,
             display: vec![],
             groups: vec![],
             direction: "all".into(),
@@ -317,6 +332,7 @@ impl Inspector {
         );
         self.tl_filter = inp.tl_filter.clone();
         self.last_vp = Some((inp.viewport, inp.fit));
+        self.last_cursors = inp.cursors.clone();
         self.refresh_scope(inp);
     }
 
@@ -402,6 +418,7 @@ impl Inspector {
 
     /// `_rebuild`.
     fn rebuild(&mut self, t: &BtfTrace) {
+        let (old, window) = ((self.model.t_min, self.model.t_max), self.selected_window());
         self.model = cor::build_inspector_model(
             t,
             self.scope_lo,
@@ -411,7 +428,83 @@ impl Inspector {
             32,
         );
         self.built = true;
+        self.keep_selected_window(old, window);
         self.refresh_filtered_view(t);
+    }
+
+    /// `_keep_selected_window`: in another scope the same bin is another time.
+    /// Keeps the time, and marks the bin it is in now.
+    fn keep_selected_window(&mut self, old: (i64, i64), window: Option<(i64, i64)>) {
+        let m = &self.model;
+        if self.selected.is_none() || old == (m.t_min, m.t_max) {
+            return;
+        }
+        self.chosen_window = self.chosen_window.or(window);
+        self.highlight_bin = self.chosen_window.and_then(|_| self.selected_window()).map(|(lo, hi)| {
+            let m = &self.model;
+            cor::heatmap_bin_index_for_ns(m.t_min, m.bin_w, m.time_bins, m.t_max, lo + (hi - lo) / 2)
+        });
+    }
+
+    /// `_selected_window`: (lo, hi) of the selected bin. After a change of the
+    /// scope still the time that was selected, as far as the scope has it.
+    fn selected_window(&self) -> Option<(i64, i64)> {
+        self.selected.as_ref()?;
+        let Some((lo, hi)) = self.chosen_window else {
+            return self.highlight_bin.map(|bi| self.bin_range(bi));
+        };
+        let (lo, hi) = (lo.max(self.model.t_min), hi.min(self.model.t_max));
+        (lo < hi).then_some((lo, hi))
+    }
+
+    /// `_action_window`: the window for Focus and Filter, the selected one,
+    /// else the peak.
+    fn action_window(&self, c: &Corridor) -> (i64, i64) {
+        self.selected_window().unwrap_or_else(|| {
+            if c.peak_count > 0 { self.bin_range(c.peak_bin) } else { (self.model.t_min, self.model.t_max) }
+        })
+    }
+
+    /// `_chosen_window_counts`: migrations and handoff suspects of a path from
+    /// `lo` to `hi`, a time that is not one of the bins.
+    fn chosen_window_counts(&self, c: &Corridor, lo: i64, hi: i64, t: &BtfTrace) -> (i64, i64) {
+        let mks: HashSet<&str> = c.tasks.iter().map(|x| x.mk.as_str()).collect();
+        let (mut n, mut suspects) = (0, 0);
+        for m in btf_core::stats::sched::migrations_in_range(t, Some(lo), Some(hi)) {
+            if m.from_core != c.from_core
+                || m.to_core != c.to_core
+                || (!m.merge_key.is_empty() && !mks.contains(m.merge_key.as_str()))
+                // The end belongs to the next bin, except in the last one.
+                || (m.ns == hi && hi < self.model.t_max)
+            {
+                continue;
+            }
+            let suspect = t.is_lock_bounce(&m.merge_key, m.ns);
+            if self.bounce_only && !suspect {
+                continue;
+            }
+            n += 1;
+            suspects += i64::from(suspect);
+        }
+        (n, suspects)
+    }
+
+    /// `_resolve_selection`: the selected path and task with the numbers of
+    /// the current model.
+    fn resolve_selection(&mut self, shown: &[Corridor]) {
+        let Some(sel) = &self.selected else { return };
+        let now = shown.iter().chain(&self.model.all_corridors).find(|c| c.from_core == sel.from_core && c.to_core == sel.to_core);
+        // No migrations here: the path stays selected for the next scope.
+        let now = now.cloned().unwrap_or_else(|| Corridor {
+            from_core: sel.from_core.clone(),
+            to_core: sel.to_core.clone(),
+            label: sel.label.clone(),
+            bins: vec![0; self.model.time_bins],
+            bounce_bins: vec![0; self.model.time_bins],
+            ..Default::default()
+        });
+        self.selected_task = self.selected_mk.as_ref().and_then(|mk| now.tasks.iter().find(|x| &x.mk == mk)).cloned();
+        self.selected = Some(now);
     }
 
     /// `_refresh_filtered_view`.
@@ -432,6 +525,7 @@ impl Inspector {
         }
         vis = cor::filter_by_direction(&vis, &self.direction, self.selected.as_ref());
         vis = cor::sort_corridors(&vis, &self.sort_by, Some(self.sort_desc));
+        self.resolve_selection(&vis);
         self.groups = if self.model.group_by_source {
             cor::groups_by_source(&vis)
         } else {
@@ -493,8 +587,7 @@ impl Inspector {
         }
         if let Some(s) = sel {
             self.reveal_tree = true;
-            let task = self.selected_task.clone();
-            self.fill_evidence(&s, self.highlight_bin, task.as_ref(), t);
+            self.fill_evidence(&s, self.highlight_bin, t);
         } else {
             self.bin_summary = "Empty bins: no migrations in that interval".into();
         }
@@ -546,7 +639,7 @@ impl Inspector {
             Some(&self.scope),
             self.selected.as_ref(),
             task.as_ref(),
-            None,
+            self.bin_summary.strip_prefix(SELECTED),
             Some(&overview),
             Some(&filters),
             Some(&t.time_scale),
@@ -579,8 +672,23 @@ impl Inspector {
         task: Option<CorridorTask>,
         t: &BtfTrace,
     ) {
+        self.select_window(c, bin, reveal_tree, task, None, t);
+    }
+
+    /// The same, with a time that is not one of the bins.
+    fn select_window(
+        &mut self,
+        c: &Corridor,
+        bin: Option<usize>,
+        reveal_tree: bool,
+        task: Option<CorridorTask>,
+        window: Option<(i64, i64)>,
+        t: &BtfTrace,
+    ) {
         self.selected = Some(c.clone());
-        self.selected_task = task.clone();
+        self.selected_mk = task.as_ref().map(|x| x.mk.clone());
+        self.selected_task = task;
+        self.chosen_window = window;
         self.card = None;
         self.locked_cores.clear();
         if self.direction != "all" {
@@ -592,31 +700,28 @@ impl Inspector {
         self.chord
             .set_focus_pair(Some(&c.from_core), Some(&c.to_core));
         self.chord.set_focus_cores(&[]);
-        self.fill_evidence(c, bi, task.as_ref(), t);
+        self.fill_evidence(c, bi, t);
         if reveal_tree {
             self.reveal_tree = true;
         }
     }
 
     /// `_fill_evidence` (the bin summary line; the card is built at paint).
-    fn fill_evidence(
-        &mut self,
-        c: &Corridor,
-        bin: Option<usize>,
-        _task: Option<&CorridorTask>,
-        _t: &BtfTrace,
-    ) {
-        match bin {
-            Some(bi) => {
-                let (lo, hi) = self.bin_range(bi);
-                let n = c.bins.get(bi).copied().unwrap_or(0);
-                let bv = c.bounce_bins.get(bi).copied().unwrap_or(0);
+    fn fill_evidence(&mut self, c: &Corridor, bin: Option<usize>, t: &BtfTrace) {
+        let shown = if self.chosen_window.is_some() {
+            self.selected_window().map(|(lo, hi)| ((lo, hi), self.chosen_window_counts(c, lo, hi, t)))
+        } else {
+            let at = |v: &[i64], bi: usize| v.get(bi).copied().unwrap_or(0);
+            bin.map(|bi| (self.bin_range(bi), (at(&c.bins, bi), at(&c.bounce_bins, bi))))
+        };
+        match shown {
+            Some(((lo, hi), (n, bv))) => {
                 let mut extra = format!("{n} migration{}", if n == 1 { "" } else { "s" });
                 if bv != 0 {
                     extra += &format!(", {bv} handoff");
                 }
                 self.bin_summary = format!(
-                    "Selected: jump:{lo}–jump:{hi} · {}–{} · {extra}",
+                    "{SELECTED}jump:{lo}–jump:{hi} · {}–{} · {extra}",
                     format_time(lo as f64, &self.time_scale, 3),
                     format_time(hi as f64, &self.time_scale, 3)
                 );
@@ -627,12 +732,11 @@ impl Inspector {
 
     fn evidence(&self) -> Option<cor::Evidence> {
         let c = self.selected.as_ref()?;
-        let bin = self.highlight_bin.map(|bi| self.bin_range(bi));
         cor::build_evidence(
             Some(c),
             &self.time_scale,
             self.selected_task.as_ref(),
-            bin,
+            self.selected_window(),
             Some(&self.scope.label),
         )
     }
@@ -641,7 +745,9 @@ impl Inspector {
         self.card = None;
         self.selected = None;
         self.selected_task = None;
+        self.selected_mk = None;
         self.highlight_bin = None;
+        self.chosen_window = None;
         self.bin_summary = "Empty bins: no migrations in that interval".into();
     }
 
@@ -650,11 +756,7 @@ impl Inspector {
         let Some(c) = self.selected.clone() else {
             return;
         };
-        let bi = self.highlight_bin.or(Some(c.peak_bin));
-        let (lo, hi) = match bi {
-            Some(b) => self.bin_range(b),
-            None => (self.model.t_min, self.model.t_max),
-        };
+        let (lo, hi) = self.action_window(&c);
         let lock_mk = self
             .selected_task
             .as_ref()
@@ -668,8 +770,7 @@ impl Inspector {
         let Some(c) = self.selected.clone() else {
             return;
         };
-        let bi = self.highlight_bin.unwrap_or(c.peak_bin);
-        let (lo, hi) = self.bin_range(bi);
+        let (lo, hi) = self.action_window(&c);
         let mut mks: Vec<String> = vec![];
         for t in &c.tasks {
             if !mks.contains(&t.mk) {
@@ -716,6 +817,12 @@ impl Inspector {
         }
     }
 
+    /// Can the cursors be the scope, and the range of the scope.
+    #[cfg(test)]
+    pub fn scope_range(&self) -> (bool, Option<(i64, i64)>) {
+        (self.scope.can_cursor, self.scope_lo.zip(self.scope_hi))
+    }
+
     /// Test hook: run a selection action (`jump` = Focus this window,
     /// `spotlight` = Filter timeline).
     pub fn test_action(&mut self, what: &str) -> Vec<InspectorEvent> {
@@ -759,6 +866,37 @@ impl Inspector {
         }
     }
 
+    /// `refresh_cursor_scope`, 120 ms after the last change of the cursors.
+    /// Another scope than Cursor C1–Cn stays as it is: Focus places cursors
+    /// without moving the scope.
+    fn track_cursors(&mut self, ctx: &egui::Context, inp: &InspectorInput) {
+        if self.last_cursors == inp.cursors {
+            self.pending_cursors = None;
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let since = match &self.pending_cursors {
+            Some((c, t)) if *c == inp.cursors => *t,
+            _ => {
+                self.pending_cursors = Some((inp.cursors.clone(), now));
+                now
+            }
+        };
+        if now - since < 0.12 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(0.125 - (now - since)));
+            return;
+        }
+        self.last_cursors = inp.cursors.clone();
+        self.pending_cursors = None;
+        if self.analysis_mode == "cursor" {
+            self.refresh_scope(inp);
+        } else {
+            let scope = self.current_scope(inp, &self.analysis_mode);
+            self.scope.can_cursor = scope.can_cursor;
+            self.scope.cursor_disabled_reason = scope.cursor_disabled_reason;
+        }
+    }
+
     // ------------------------------------------------------------------ UI
 
     pub fn show(
@@ -777,6 +915,7 @@ impl Inspector {
             .clone()
             .filter(|(l, n)| !l.is_empty() && *n > 0);
         self.track_scope(ctx, inp);
+        self.track_cursors(ctx, inp);
         let mut open = true;
         let id = egui::Id::unique("corridor_inspector");
         let size = self.test_size.unwrap_or(Vec2::new(1280.0, 720.0));
@@ -1909,7 +2048,9 @@ impl Inspector {
                 if !self.expanded.remove(&key) {
                     self.expanded.insert(key);
                 }
-                self.select_corridor(&c, self.highlight_bin, true, None, t);
+                let same = self.highlight_bin.is_some() && self.selected.as_ref().is_some_and(|s| s.key() == c.key());
+                let window = self.chosen_window.filter(|_| same);
+                self.select_window(&c, self.highlight_bin, true, None, window, t);
                 return;
             }
             _ => {}
@@ -1941,7 +2082,10 @@ impl Inspector {
             ));
         }
         if n != 0 {
-            if let Some(t) = c.tasks.first() {
+            // The task that moved most in this cell, not on the path as a
+            // whole; the first one of equals.
+            let moved = |t: &CorridorTask| t.bins.get(bi).copied().unwrap_or(0);
+            if let Some(t) = c.tasks.iter().rev().max_by_key(|t| moved(t)).filter(|t| moved(t) > 0) {
                 lines.push(format!("top task: {}", t.label));
             }
             lines.push("click to select bin · double-click to show events".into());
@@ -2416,7 +2560,7 @@ pub fn pair_bounce_prefer(
     }
     let n = migs
         .iter()
-        .filter(|m| t.lock_bounce_migration_ns.contains(&m.ns))
+        .filter(|m| t.is_lock_bounce(&m.merge_key, m.ns))
         .count();
     100.0 * n as f64 / migs.len() as f64 >= PAIR_BOUNCE_PCT
 }
@@ -2437,6 +2581,148 @@ mod tests {
             scale_split_sizes([1.0, 2.0, 1.0], 480.0),
             [160.0, 160.0, 160.0]
         );
+    }
+
+    /// The Inspector on a trace, with nothing selected.
+    struct Page {
+        trace: Arc<BtfTrace>,
+        dlg: Inspector,
+    }
+
+    impl Page {
+        fn new() -> Page {
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tracedata/example-4cores.btf.gz");
+            let trace = Arc::new(btf_core::parser::parse_btf(path, None).unwrap());
+            let mut p = Page { dlg: Inspector { open: true, ..Default::default() }, trace };
+            p.show_range(p.trace.time_min, p.trace.time_max);
+            p
+        }
+
+        fn show_range(&mut self, lo: i64, hi: i64) {
+            let fit = (lo, hi) == (self.trace.time_min, self.trace.time_max);
+            let inp = InspectorInput { trace: &self.trace, cursors: vec![], viewport: Some((lo, hi)), fit, tl_filter: None };
+            self.dlg.refresh_scope(&inp);
+        }
+
+        fn volume(&self) -> String {
+            self.dlg.evidence().unwrap().lines[0].1.clone()
+        }
+
+        fn total(&self) -> i64 {
+            self.dlg.model.all_corridors.iter().map(|c| c.count).sum()
+        }
+
+        /// Where "Focus this window" and "Filter timeline" go.
+        fn actions(&mut self) -> Vec<(i64, i64)> {
+            let mut ev = self.dlg.test_action("jump");
+            ev.extend(self.dlg.test_action("spotlight"));
+            ev.iter()
+                .filter_map(|e| match e {
+                    InspectorEvent::Jump { lo, hi, .. } | InspectorEvent::Spotlight { lo, hi, .. } => Some((*lo, *hi)),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn path_info_follows_the_scope() {
+        let mut p = Page::new();
+        let t = p.trace.clone();
+        let c = p.dlg.model.all_corridors[0].clone();
+        let task = c.tasks.last().unwrap().clone();
+        p.dlg.select_corridor(&c, None, true, Some(task.clone()), &t);
+        let (lo, hi) = p.dlg.selected_window().unwrap();
+        p.show_range(lo, lo + 2 * (hi - lo));
+        let now = p.dlg.model.all_corridors.iter().find(|x| x.label == c.label).unwrap().clone();
+        assert!(now.count < c.count);
+        assert_eq!(p.dlg.selected.as_ref(), Some(&now));
+        assert_eq!(p.volume(), now.count.to_string());
+        p.show_range(t.time_min, t.time_max);
+        assert_eq!(p.dlg.selected.as_ref().unwrap().count, c.count);
+        assert_eq!(p.dlg.selected_task.as_ref().unwrap().mk, task.mk);
+        // The handoff suspects only, and all of them again.
+        let all = p.total();
+        p.dlg.bounce_only = true;
+        p.dlg.rebuild(&t);
+        assert!(p.total() < all);
+        assert_eq!(p.volume(), p.dlg.model.all_corridors.iter().find(|x| x.label == c.label).map_or(0, |x| x.count).to_string());
+    }
+
+    #[test]
+    fn a_path_without_migrations_in_the_scope_stays_selected() {
+        let mut p = Page::new();
+        let t = p.trace.clone();
+        let c = p.dlg.model.all_corridors[0].clone();
+        p.dlg.select_corridor(&c, None, true, None, &t);
+        let first = t.migrations.iter().map(|m| m.ns).min().unwrap();
+        p.show_range(t.time_min, first - 1);
+        assert_eq!(p.volume(), "0");
+        assert_eq!(p.dlg.selected_window(), None);
+        assert_eq!(p.actions(), [(t.time_min, first - 1)]);
+        p.show_range(t.time_min, t.time_max);
+        assert_eq!(p.dlg.selected.as_ref().unwrap().count, c.count);
+    }
+
+    #[test]
+    fn the_selected_time_stays_in_another_scope() {
+        let mut p = Page::new();
+        let t = p.trace.clone();
+        let c = p.dlg.model.all_corridors[0].clone();
+        p.dlg.select_corridor(&c, Some(c.peak_bin), true, None, &t);
+        let (lo, hi) = p.dlg.selected_window().unwrap();
+        let width = hi - lo;
+        for (a, b) in [(lo - width, hi + 5 * width), (lo, hi)] {
+            p.show_range(a, b);
+            assert_eq!(p.dlg.selected_window(), Some((lo, hi)));
+            assert!(p.dlg.bin_summary.starts_with(&format!("Selected: jump:{lo}–jump:{hi} ")), "{}", p.dlg.bin_summary);
+            assert_eq!(p.actions(), [(lo, hi); 2]);
+        }
+        p.show_range(lo - width, hi + 5 * width);
+        assert!(p.dlg.bin_summary.contains(&format!("· {} migration", c.peak_count)), "{}", p.dlg.bin_summary);
+        // The marked bin is one of that time.
+        let (a, b) = p.dlg.bin_range(p.dlg.highlight_bin.unwrap());
+        assert!(lo <= a && b <= hi);
+        // Another scope that has no part of it: there is no selected time.
+        p.show_range(hi + width, hi + 9 * width);
+        assert_eq!((p.dlg.selected_window(), p.dlg.highlight_bin), (None, None));
+        assert!(p.dlg.ai_query_extra(&t, "burst").contains("Selected time bin: none"));
+        // Choosing a bin replaces it.
+        p.show_range(lo - width, hi + 5 * width);
+        assert_eq!(p.dlg.selected_window(), Some((lo, hi)));
+        let c = p.dlg.selected.clone().unwrap();
+        p.dlg.select_corridor(&c, Some(0), true, None, &t);
+        assert_eq!(p.dlg.selected_window(), Some(p.dlg.bin_range(0)));
+    }
+
+    #[test]
+    fn the_ai_is_told_the_selected_bin() {
+        let mut p = Page::new();
+        let t = p.trace.clone();
+        assert!(p.dlg.ai_query_extra(&t, "burst").contains("Selected time bin: none"));
+        let c = p.dlg.display[0].clone();
+        let bi = c.bins.iter().position(|n| *n > 0).unwrap();
+        p.dlg.select_corridor(&c, Some(bi), true, None, &t);
+        let (lo, hi) = p.dlg.bin_range(bi);
+        let text = p.dlg.ai_query_extra(&t, "burst");
+        assert!(text.contains(&format!("Selected time bin: jump:{lo}–jump:{hi} · ")), "{text}");
+        assert!(text.contains(&format!("· {} migration", c.bins[bi])), "{text}");
+        p.dlg.clear_selection();
+        assert!(p.dlg.ai_query_extra(&t, "burst").contains("Selected time bin: none"));
+    }
+
+    #[test]
+    fn the_tip_names_the_top_task_of_the_cell() {
+        let dlg = Inspector { model: InspectorModel { time_bins: 4, t_max: 4, bin_w: 1.0, ..Default::default() }, ..Default::default() };
+        let task = |label: &str, bins: Vec<i64>| CorridorTask { label: label.into(), bins, ..Default::default() };
+        let c = Corridor {
+            bins: vec![9, 3, 3, 2],
+            tasks: vec![task("Often[1]", vec![9, 0, 2, 1]), task("Seldom[2]", vec![0, 3, 1, 1])],
+            ..Default::default()
+        };
+        for (bi, name) in ["Often[1]", "Seldom[2]", "Often[1]", "Often[1]"].iter().enumerate() {
+            assert!(dlg.bin_tip(&c, bi).contains(&format!("top task: {name}")), "{bi}");
+        }
     }
 
     #[test]

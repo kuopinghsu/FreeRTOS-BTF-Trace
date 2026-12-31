@@ -2,10 +2,13 @@
 use super::*;
 use crate::ai::context::finding_value;
 use crate::ai::pyjson::py_str;
+use crate::ai::task_alias::trace_task_names;
 use crate::ai::truthy;
 use crate::compare::export::APP_VERSION;
 use crate::compare::pyfmt::int_commas;
-use crate::evidence_package::{build_evidence_package, estimate_tokens, file_json, format_evidence_package_preview, PackageInput};
+use crate::evidence_package::{
+    build_evidence_package, estimate_tokens, file_json, format_evidence_package_preview, package_entities, PackageInput,
+};
 use crate::export::anonymize::AliasMap;
 use crate::export::workspace::{self as ws, WorkspaceInput};
 use crate::export::basename;
@@ -110,9 +113,10 @@ pub(super) fn report(a: &Args, host: &dyn Host, io: &mut Io) -> Run {
             health: Some(&build_trace_health_result(Some(&t), lo, hi, None)),
             findings: &findings(),
             investigation: investigation.as_ref(),
-            entities: &t.tasks[..t.tasks.len().min(40)],
+            entities: &package_entities(&t),
             cores: &t.core_names,
             redact_names: a.flag("redact_names"),
+            task_names: &trace_task_names(&t),
             statistics: &[],
             event_context: &[],
         });

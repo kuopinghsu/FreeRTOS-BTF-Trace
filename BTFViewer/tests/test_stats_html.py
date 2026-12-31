@@ -23,11 +23,13 @@ from btf_viewer_pkg.stats_html import (  # noqa: E402
     html_investigate_anomalies,
     html_health_bars,
     html_kpi,
+    html_matrix_heatmap,
     html_rank_bars,
     html_report_verdict,
     html_response_p99_chart,
     html_scheduling_balance_chart,
     html_scope_identity_card,
+    html_tag_overview,
     html_util_bar_row,
     html_util_section,
 )
@@ -276,6 +278,36 @@ class StatsHtmlHelpersTest(unittest.TestCase):
         # Light ends on Corporate Sky, dark on Vibrant Azure.
         self.assertIn("--data-5-bg: #0284C7;", REPORT_THEME_CSS)
         self.assertIn("--data-5-bg: #38BDF8;", REPORT_THEME_CSS)
+
+    def test_heat_matrix_keeps_core_names_apart(self):
+        cores = [f"Core_{i}" for i in range(12)]
+        html = html_matrix_heatmap(["0 ns"], cores, [[1.0] * 12], title="T")
+        for core in cores:
+            self.assertIn(f'title="{core}">{core}</div>', html)
+        # The columns are wide enough for "Core_10".
+        self.assertIn("repeat(12, minmax(calc(7ch + 16px), 1fr))", html)
+        short = html_matrix_heatmap(["0 ns"], cores[:8], [[1.0] * 8], title="T")
+        self.assertIn('class="heat-grid" style="--col-count:8"', short)
+
+    @staticmethod
+    def _tag_samples(*pairs):
+        return [{"channel": "tag3_event", "label": "Tag 3", "time_ns": t, "time": f"{t / 1000:.3f} ms",
+                 "value": f"{v:,}", "value_num": v, "core": "Core_0"} for t, v in pairs]
+
+    def test_tag_overview_lists_no_sample_twice(self):
+        one = html_tag_overview(self._tag_samples((1400, 12)), time_fmt=None)
+        self.assertEqual(one.count("<td>12</td>"), 1)
+        rising = html_tag_overview(self._tag_samples((1100, 5), (1200, 9), (1300, 7)), time_fmt=None)
+        for value in (5, 9, 7):
+            self.assertEqual(rising.count(f"<td>{value}</td>"), 1)
+
+    def test_tag_overview_shows_times_and_values_as_the_table_does(self):
+        # Timestamps of a trace in µs.
+        html = html_tag_overview(self._tag_samples((1100, 1234567), (1300, 2000000)), time_fmt=None)
+        self.assertIn(">1.100 ms</text>", html)
+        self.assertIn(">1.300 ms</text>", html)
+        self.assertNotIn("1100 ns", html)
+        self.assertIn("min 1,234,567 / max 2,000,000", html)
 
     def test_util_section_places_lead_html_after_the_heading(self):
         html = html_util_section(

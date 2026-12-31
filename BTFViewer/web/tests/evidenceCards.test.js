@@ -56,6 +56,42 @@ describe('evidence card provenance', () => {
     assert.equal(c.kind, '')
     assert.equal(c.source, EV_SOURCE_USER)
   })
+
+  it('AI provenance is kept and cleaned', () => {
+    const card = normalizeEvidenceCard({
+      source: EV_SOURCE_AI,
+      ai_provenance: { model: 'm1', provider: null, source_evidence_ids: ['e1', 2], api_key: 'k' },
+    })
+    assert.deepEqual(card.ai_provenance, { model: 'm1', provider: '', source_evidence_ids: ['e1', '2'] })
+    assert.deepEqual(normalizeEvidenceCard(card), card)
+    for (const raw of [
+      { source: EV_SOURCE_AI }, { source: EV_SOURCE_AI, ai_provenance: 'x' },
+      { source: EV_SOURCE_USER, ai_provenance: { model: 'm1' } },
+    ]) {
+      assert.ok(!('ai_provenance' in normalizeEvidenceCard(raw)))
+    }
+  })
+})
+
+describe('explanation status', () => {
+  it('an open check does not support an explanation', () => {
+    const status = (...links) => {
+      const secs = investigationSections({
+        schema: 'btf-viewer-investigation/2',
+        bookmarks: [
+          { id: 's1', type: 'supporting', title: 'measured' },
+          { id: 'h1', type: 'hypothesis', title: 'a guess' },
+          { id: 'v1', type: 'verification', title: 'measure it' },
+        ],
+        links: links.map(([from, relation]) => ({ from, to: 'h1', relation })),
+      })
+      return secs.find(s => s.id === 'hypotheses').items[0].status
+    }
+    assert.equal(status(['v1', 'verifies']), 'open')
+    assert.equal(status(['v1', 'verifies'], ['s1', 'supports']), 'supported')
+    assert.equal(status(['s1', 'verifies']), 'supported')
+    assert.equal(status(['v1', 'contradicts']), 'contradicted')
+  })
 })
 
 describe('protected fields', () => {

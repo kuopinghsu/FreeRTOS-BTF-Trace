@@ -7,10 +7,9 @@
 //! include_variability=True)`: the task / count / avg / jitter / σ cells
 //! open the metric plot, Min jumps to the shortest sample and Max / p50 /
 //! p95 / p99 (marked `↗`) jump to the evidence slice (`plot_point_clicked`
-//! → `_scroll_to_segment`, here `JumpTask` on the segment start). Python
-//! wires each cell separately, so a link cell whose target is missing (or
-//! the dispatch percentiles, which `_on_percentile_click` ignores) is a
-//! no-op rather than falling back to the row's plot.
+//! → `_scroll_to_segment`, here `Point`). Python wires each cell separately,
+//! so a link cell whose target is missing is a no-op rather than falling back
+//! to the row's plot.
 
 use super::common::*;
 use crate::stats_panel::{Block, STable, StatsAction, TCell};
@@ -76,6 +75,17 @@ impl Pick {
             Pick::P50 => 0.50,
             Pick::P95 => 0.95,
             _ => 0.99,
+        }
+    }
+
+    /// As the annotation of a click calls it.
+    fn name(self) -> &'static str {
+        match self {
+            Pick::Min => "min",
+            Pick::Max => "max",
+            Pick::P50 => "p50",
+            Pick::P95 => "p95",
+            Pick::P99 => "p99",
         }
     }
 }
@@ -259,10 +269,11 @@ fn segs_of<'a>(cx: &StatsCtx<'a>, mk: &str) -> &'a [TaskSegment] {
 }
 
 /// `plot_point_clicked(seg, seg.start, note)` → `_scroll_to_segment(seg)`.
-fn seg_jump(mk: &str, seg: &TaskSegment) -> StatsAction {
-    StatsAction::JumpTask {
-        mk: mk.to_string(),
+fn seg_jump(seg: &TaskSegment, note: String) -> StatsAction {
+    StatsAction::Point {
+        payload: btf_core::plot::seg_payload(seg),
         ns: seg.start,
+        note,
     }
 }
 
@@ -310,7 +321,7 @@ fn exec(cx: &StatsCtx) -> Vec<Block> {
             Pick::Max => tm::find_wcet_segment(segs, lo, hi, t),
             _ => tm::find_percentile_exec_segment(segs, p.p(), lo, hi, t),
         };
-        seg.map(|s| seg_jump(mk, s))
+        seg.map(|s| seg_jump(s, tm::segment_note(cx.t, mk, "exec", s, p.name())))
     };
     let mut out = var_table(&spec, &vr, Some(&jump));
     push_res_note(
@@ -353,7 +364,7 @@ fn block(cx: &StatsCtx) -> Vec<Block> {
             Pick::Max => tm::find_extreme_blocking_segment(segs, cx.lo, cx.hi, true),
             _ => tm::find_percentile_blocking_segment(segs, p.p(), cx.lo, cx.hi),
         };
-        seg.map(|s| seg_jump(mk, s))
+        seg.map(|s| seg_jump(s, tm::segment_note(cx.t, mk, "block", s, p.name())))
     };
     let mut out = var_table(&spec, &vr, Some(&jump));
     push_res_note(
@@ -390,28 +401,16 @@ fn dispatch(cx: &StatsCtx) -> Vec<Block> {
             "No dispatch samples — needs STI task resume Name[id] (vTaskResume) or create→first-run pairs".into()
         },
     };
-    // `_on_dispatch_extreme_click`: Min / Max jump to the first min / max
-    // latency's switch-in; `_on_percentile_click(kind="dispatch")` is a no-op.
-    let ext: HashMap<&str, (Option<&TaskSegment>, Option<&TaskSegment>)> = rows
-        .iter()
-        .map(|r| {
-            (
-                r.mk.as_str(),
-                (
-                    r.min_seg.as_ref().filter(|_| r.min_ns.is_some()),
-                    r.max_seg.as_ref().filter(|_| r.max_ns.is_some()),
-                ),
-            )
-        })
-        .collect();
+    // `_on_dispatch_extreme_click`, `_on_percentile_click(kind="dispatch")`:
+    // to the switch-in of the first sample with that latency.
     let jump = |mk: &str, p: Pick| -> Option<StatsAction> {
-        let (mn, mx) = ext.get(mk).copied()?;
-        let seg = match p {
-            Pick::Min => mn,
-            Pick::Max => mx,
-            _ => None,
+        let d = by_mk.get(mk)?;
+        let (latency, seg) = match p {
+            Pick::Min => (d.min_ns?, d.min_seg.as_ref()?),
+            Pick::Max => (d.max_ns?, d.max_seg.as_ref()?),
+            _ => d.at_percentile(p.p())?,
         };
-        seg.map(|s| seg_jump(mk, s))
+        Some(seg_jump(seg, tm::dispatch_note(cx.t, mk, latency, p.name())))
     };
     let mut out = var_table(&spec, &vr, Some(&jump));
     push_res_note(&mut out, tm::dispatch_source_note(cx.t, &by_mk));
@@ -447,7 +446,7 @@ fn inter(cx: &StatsCtx) -> Vec<Block> {
             Pick::Max => tm::find_extreme_inter_arrival_segment(segs, cx.lo, cx.hi, true),
             _ => tm::find_percentile_inter_arrival_segment(segs, p.p(), cx.lo, cx.hi),
         };
-        seg.map(|s| seg_jump(mk, s))
+        seg.map(|s| seg_jump(s, tm::segment_note(cx.t, mk, "inter", s, p.name())))
     };
     var_table(&spec, &vr, Some(&jump))
 }
@@ -608,7 +607,6 @@ fn distrib_sample_maps(
         }
     };
     let resp = triage::analyze_response_times(evs);
-    let pairs = syncs::preemption_pairs(evs);
     DISTRIBUTION_KINDS
         .iter()
         .map(|(kind, _)| {
@@ -632,9 +630,11 @@ fn distrib_sample_maps(
                     }
                 }
                 "preempt" => {
-                    for p in pairs.iter().filter(|p| p.duration > 0) {
-                        m.entry(p.victim_mk.clone()).or_default().push(p.duration);
+                    let mut of: HashMap<&str, Vec<i64>> = HashMap::new();
+                    for p in syncs::PreemptionPairs::new(evs).iter().filter(|p| p.duration > 0) {
+                        of.entry(p.victim_mk).or_default().push(p.duration);
                     }
+                    m.extend(of.into_iter().map(|(mk, v)| (mk.to_string(), v)));
                 }
                 _ => {
                     for e in evs.iter().filter(|e| e.kind == *kind && e.duration > 0) {
@@ -655,7 +655,7 @@ fn distrib(cx: &StatsCtx) -> Vec<Block> {
     let disp = tm::dispatch_sample_map(cx.t, cx.lo, cx.hi);
     let mut seen = HashSet::new();
     let mut names: Vec<(String, String)> = vec![];
-    for r in triage::unified_jitter(cx.ux_events(), &disp) {
+    for r in triage::unified_jitter(cx.ux_events(), &disp, &cx.t.task_repr) {
         if !r.mk.is_empty() && seen.insert(r.mk.clone()) {
             let lab = if r.task.is_empty() {
                 r.mk.clone()

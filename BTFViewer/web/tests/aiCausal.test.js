@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { describe, it, beforeEach } from 'node:test'
+import { gunzipSync } from 'node:zlib'
+import { parseBtf } from '../src/parser/btfParser.js'
+import { summarizeNumericSamples } from '../src/utils/histogramModel.js'
 import {
   analyzeDistribution,
   analyzePeriodicity,
@@ -18,7 +21,36 @@ import {
   summarizeInvestigationContext,
   verifyClaim,
 } from '../src/utils/aiCausal.js'
-import { dependencyTraceContext } from '../src/utils/aiTools.js'
+import {
+  analyzePeriodicityTool, dependencyTraceContext, periodicityTraceContext,
+} from '../src/utils/aiTools.js'
+
+describe('periodicity of a task', () => {
+  const seg = start => ({ start, end: start + 1 })
+  const trace = {
+    tasks: ['CS[22]'],
+    tickStiTimes: [0, 1000, 2000, 3000],
+    taskRepr: new Map([['CS[22]', 'CS[22]']]),
+    segByMergeKey: new Map([['CS[22]', [0, 300, 600, 900].map(seg)]]),
+  }
+  const run = (task, opts = {}) => {
+    const { ok, message, data } = analyzePeriodicityTool(
+      [], { ...periodicityTraceContext(trace, task), ...opts })
+    return { ok, message, ...data }
+  }
+
+  it('is not that of the tick', () => {
+    const facts = out => [out.p50, out.source, out.task]
+    assert.deepEqual(facts(run('CS[22]')), [300, 'release', 'CS[22]'])
+    assert.deepEqual(facts(run('CS[22]', { source: 'tick' })), [1000, 'tick', ''])
+    assert.deepEqual(facts(run('')), [1000, 'tick', ''])
+    // Too few releases in the window, or an unknown task: no answer, not the tick's.
+    assert.equal(run('CS[22]', { lo: 500, hi: 5000 }).ok, false)
+    const out = run('Nope[9]')
+    assert.equal(out.ok, false)
+    assert.match(out.message, /Nope\[9\]/)
+  })
+})
 
 const findings = [
   {
@@ -39,6 +71,37 @@ const findings = [
 
 describe('aiCausal engines', () => {
   beforeEach(() => setInvestigationMemory([]))
+
+  it('leaves the times of other tasks out of the response time of a task', () => {
+    const list = [
+      { title: 'Largest execution-time maxima',
+        text: 'Longest observed slices: Runner[1] (Max 839.000 µs), Low[63] (Max 125.000 µs).' },
+      { title: 'Off-CPU gaps',
+        text: 'blocked: Med[64] (n=228, Max 9.000 ms), Low[63] (n=117, Max 6.969 ms)' },
+      { title: 'Excessive core migration',
+        text: 'High: Med[64] (Migr=30, Dwell=99.000 ms); Low[63] (Migr=22, Dwell=—)' },
+      { title: 'Mutex wait', text: 'Low[63] waits 2 ms for Med[64]' },
+    ]
+    const split = opts => Object.fromEntries(
+      decomposeResponseTime(list, opts).parts.map(p => [p.bucket, p.ms]))
+    for (const task of ['Low[63]', 'low']) {
+      assert.deepEqual(split({ task }), { mutex_blocking: 8.969, execution: 0.125 })
+    }
+    // Without a task the longest of all counts.
+    assert.deepEqual(split(), { mutex_blocking: 11, execution: 0.839, migration: 99 })
+  })
+
+  it('knows the own times of a task with a space in its name', () => {
+    const list = [
+      { title: 'Off-CPU gaps', text: 'blocked: Med[64] (n=9, Max 9.000 ms), Tmr Svc[3] (n=5, Max 2.000 ms)' },
+      { title: 'Largest execution-time maxima',
+        text: 'Longest observed slices: Tmr Svc[3] (Max 500.000 µs), Net Svc[4] (Max 800.000 µs).' },
+    ]
+    for (const task of ['Tmr Svc[3]', 'Tmr Svc', 'tmr svc']) {
+      assert.deepEqual(decomposeResponseTime(list, { task }).parts.map(p => [p.bucket, p.ms]),
+        [['mutex_blocking', 2], ['execution', 0.5]], task)
+    }
+  })
 
   it('orders a temporal chain and dependency graph', () => {
     const chain = analyzeTemporalCausality(findings, { task: 'CS[22]' })
@@ -70,7 +133,7 @@ describe('aiCausal engines', () => {
       { task: 'Waiter[2]', from_core: 'Core_0', to_core: 'Core_1' },
     ]
     const priorityEpisodes = [
-      { task: 'Waiter[2]', inherited: true, medium_tasks: ['Holder[1]'] },
+      { task: 'Holder[1]', inherited: true, start: 50, medium_tasks: ['Hog[3]'] },
     ]
     const kinds = new Set(collectDependencyEdges({
       syncHolds, preemptions, migrations, priorityEpisodes,
@@ -80,7 +143,8 @@ describe('aiCausal engines', () => {
     assert.ok(kinds.has('Holder[1]|Waiter[2]|blocks'))
     assert.ok(kinds.has('Hog[3]|Waiter[2]|preempts'))
     assert.ok(kinds.has('Waiter[2]|Core_1|migrates-to'))
-    assert.ok(kinds.has('Waiter[2]|Holder[1]|inherits-priority-from'))
+    assert.ok(kinds.has('Holder[1]|Waiter[2]|inherits-priority-from'))
+    assert.ok(!kinds.has('Holder[1]|Hog[3]|inherits-priority-from'))
     const graph = buildTaskDependencyGraph([], {
       syncHolds, preemptions, migrations, priorityEpisodes, task: 'Waiter[2]',
     })
@@ -88,6 +152,105 @@ describe('aiCausal engines', () => {
     assert.ok(graph.responsible.includes('Holder[1]'))
     assert.ok(graph.responsible.includes('Hog[3]'))
     assert.ok(graph.disclaimer.includes('BTF'))
+  })
+
+  it('counts the preemptions of a preempts edge', () => {
+    const edges = collectDependencyEdges({
+      preemptions: [{ preemptor: 'Hog[3]', victim: 'Low[2]', count: 200, weight: 80 }],
+    })
+    assert.deepEqual(edges.map(e => [e.count, e.weight]), [[200, 80]])
+  })
+
+  it('inherits a priority from the waiter, only if it is known', () => {
+    const donors = (syncHolds, episode) => collectDependencyEdges({
+      syncHolds,
+      priorityEpisodes: [{ task: 'Low[1]', inherited: true, medium_tasks: ['Med[2]'], ...episode }],
+    }).filter(e => e.kind === 'inherits-priority-from').map(e => e.to)
+    const hold = (key, holder, start, stop) => ({
+      kind: 'mutex', key, holder, start_ns: start, duration_ns: stop - start,
+    })
+    const one = [hold('mutex:A', 'Low[1]', 0, 100), hold('mutex:A', 'High[3]', 100, 120)]
+    const two = [...one, hold('mutex:B', 'Low[1]', 10, 90), hold('mutex:B', 'Med[2]', 95, 99)]
+    assert.deepEqual(donors(one, { start: 50 }), ['High[3]'])
+    assert.deepEqual(donors(one, { start: 200 }), ['priority'])
+    assert.deepEqual(donors(one, {}), ['priority'])
+    assert.deepEqual(donors(two, { start: 50 }), ['priority'])
+    // A boost by vTaskPrioritySet() is not inheritance.
+    assert.deepEqual(donors(one, { start: 50, inherited: false, inversion_suspect: true }), [])
+  })
+
+  it('finds the waiting tasks of the example trace', async () => {
+    const file = new URL('../../../tracedata/example.btf.gz', import.meta.url)
+    const trace = await parseBtf(gunzipSync(readFileSync(file)).toString())
+    const edges = collectDependencyEdges(dependencyTraceContext(trace))
+    assert.deepEqual(
+      edges.filter(e => e.kind === 'inherits-priority-from').map(e => [e.from, e.to, e.count]),
+      [['Low[63]', 'High[65]', 3], ['Med[64]', 'Low[63]', 3]])
+    const pair = edges.find(e => e.kind === 'preempts' && e.from === 'Med[64]' && e.to === 'Low[63]')
+    assert.equal(pair.count, 228)
+  })
+
+  it('takes shares from times, not from task ids', () => {
+    for (const id of [3, 9000]) {
+      const list = [
+        { title: 'Highest CPU consumers', text: `Largest share of active CPU time: Med[${id}] (20.0%).` },
+        { title: 'Largest execution-time maxima', text: `Longest observed slices: Med[${id}] (Max 500.000 µs).` },
+        {
+          title: 'Off-CPU gaps',
+          text: `blocked: Med[${id}] (n=228, Max 0.500 ms), Low[1] (n=9, Max 1.500 ms)`,
+        },
+        { title: 'Excessive core migration', text: `Med[${id}] (Migr=595)`, value: null },
+      ]
+      const split = decomposeResponseTime(list)
+      assert.deepEqual(split.parts.map(p => [p.bucket, p.ms, p.pct]),
+        [['mutex_blocking', 1.5, 75], ['execution', 0.5, 25]])
+      assert.equal(split.findings_used, 2)
+      const { ranked } = rankRootCauses(list)
+      assert.deepEqual(ranked.map(r => [r.id, r.score]),
+        [['mutex_blocking', 0.75], ['execution', 0.25], ['migration', 0]])
+      assert.ok('note' in ranked[2])
+      assert.ok(!('note' in ranked[0]))
+      const dist = analyzeDistribution([], { findings: list })
+      assert.deepEqual([dist.n, dist.min, dist.max], [2, 0.5, 1.5])
+      const guess = rankRootCauses([], { hypotheses: [{ hypothesis: `Med[${id}] starves` }] })
+      assert.equal(guess.ranked[0].score, 0.55)
+    }
+    // Without any time, each finding counts the same.
+    assert.deepEqual(rankRootCauses(findings).ranked.map(r => r.score), [0.5, 0.5])
+  })
+
+  it('leaves a claim open that cannot be looked up', () => {
+    for (const claim of ['中斷導致延遲', 'CS[22] 被互斥鎖阻塞', 'CS[22] wird zu oft verschoben']) {
+      for (const extra of [{}, { evidence: ['jump:100'] }, { subject: 'CS[22]' }]) {
+        assert.equal(verifyClaim(claim, { findings, ...extra }).verdict, 'inconclusive', claim)
+      }
+    }
+    const checks = claim => Object.fromEntries(
+      verifyClaim(claim, { findings }).checks.map(c => [c.check, c.ok]))
+    assert.deepEqual(checks('CS[22] 被互斥鎖阻塞'), { evidence_lookup: false, tasks: true })
+    assert.deepEqual(checks('XY[99] 被互斥鎖阻塞'), { evidence_lookup: false, tasks: false })
+    assert.equal(verifyClaim('CS[22] blocked on mutex', { findings }).verdict, 'confirmed')
+    assert.equal(verifyClaim('mutex contention', {
+      findings: [{ title: 'Excessive core migration' }],
+    }).verdict, 'rejected')
+  })
+
+  it('counts a jump time once as evidence', () => {
+    const out = verifyClaim('mutex', { evidence: ['jump:100', '200', 300, ''], findings })
+    assert.deepEqual(out.evidence_times, [100, 200, 300])
+  })
+
+  it('has the percentiles and the sigma of the Statistics tables', () => {
+    for (const n of [1, 2, 4, 12, 20, 21, 1000]) {
+      const values = Array.from({ length: n }, (_, i) => (i + 1) ** 2)
+      const table = summarizeNumericSamples(values)
+      const dist = analyzeDistribution(values)
+      for (const key of ['p50', 'p95', 'p99', 'stddev']) {
+        assert.ok(Math.abs(dist[key] - table[key]) < 1e-5, `${n} ${key}`)
+      }
+    }
+    assert.equal(analyzeDistribution(Array.from({ length: 1000 }, (_, i) => i + 1))['p99.9'], 999)
+    assert.equal(analyzePeriodicity([0, 10, 30, 60, 100]).p50, 20)
   })
 
   it('knows every preemption of the task asked about, however rare', () => {
@@ -163,7 +326,7 @@ describe('aiCausal engines', () => {
     const dist = analyzeDistribution([1, 2, 3, 10], { metric: 'ms' })
     assert.equal(dist.n, 4)
     assert.equal(dist.source, 'values')
-    assert.equal(dist.p50, 3)
+    assert.equal(dist.p50, 2)
     assert.equal(dist.p90, 10)
     assert.equal(dist['p99.9'], 10)
     assert.ok(dist.stddev > 0)

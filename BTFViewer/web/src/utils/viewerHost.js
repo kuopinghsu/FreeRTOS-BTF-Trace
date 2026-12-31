@@ -16,6 +16,11 @@ function eclipseBridge() {
   return typeof bridge === 'function' ? bridge : null
 }
 
+/** True inside an Eclipse trace editor, also before the host API is installed. */
+export function isEclipseHost() {
+  return !!eclipseBridge()
+}
+
 function notify(type, payload = {}) {
   const bridge = eclipseBridge()
   if (!bridge) return false

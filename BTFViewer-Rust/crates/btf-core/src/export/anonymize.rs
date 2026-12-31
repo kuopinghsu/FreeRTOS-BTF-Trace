@@ -19,8 +19,8 @@ const FIXED_META: [&str; 10] = [
 ];
 const FIXED_CHANNELS: [&str; 8] =
     ["mutex", "sem", "queue", "task", "tick", "interval_start", "interval_stop", "interrupt_latency"];
-/// Perfetto fields that hold a code, not a name.
-pub(super) const FIXED_JSON_KEYS: [&str; 2] = ["ph", "cat"];
+/// Fields that hold a code or a time unit, not a name (most are Perfetto's).
+pub(super) const FIXED_JSON_KEYS: [&str; 6] = ["ph", "cat", "s", "displayTimeUnit", "timeScale", "time_scale"];
 /// The word a note starts with, when no more of a name follows (group 1).
 static NOTE_VERB: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
@@ -55,9 +55,24 @@ fn escaped_len(s: &str) -> usize {
         .sum()
 }
 
+/// `\w`
+fn word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 /// `[\w.\-]`
 fn token_char(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '_' | '.' | '-')
+    word_char(c) || matches!(c, '.' | '-')
+}
+
+/// Whether a name goes on with `rest`. A dot or hyphen belongs to it only if a
+/// word char follows (`net.rx`, but not `net.` at the end of a sentence).
+fn goes_on(rest: &str) -> bool {
+    let mut next = rest.chars();
+    match next.next() {
+        Some('.' | '-') => next.next().is_some_and(word_char),
+        c => c.is_some_and(word_char),
+    }
 }
 
 impl AliasMap {
@@ -112,10 +127,12 @@ impl AliasMap {
         let mut cells: HashMap<&str, String> = HashMap::new();
         let mut notes: HashMap<&str, String> = HashMap::new();
         let mut out = String::with_capacity(s.len());
-        for (i, line) in s.split('\n').enumerate() {
-            if i > 0 {
-                out.push('\n');
-            }
+        // Lines end at "\n", "\r" or both, as for the parser.
+        let mut end = "";
+        for piece in s.split_inclusive(['\n', '\r']) {
+            out += end;
+            let line = piece.trim_end_matches(['\n', '\r']);
+            end = &piece[line.len()..];
             if let Some(head) = strip(line).strip_prefix('#') {
                 let key = head.split_whitespace().next().unwrap_or("").to_lowercase();
                 out += &if FIXED_META.contains(&key.as_str()) { line.to_string() } else { self.text(line) };
@@ -146,7 +163,7 @@ impl AliasMap {
                 }
             }
         }
-        out
+        out + end
     }
 
     /// The names in the note of an event, without its verb and its numbers.
@@ -208,7 +225,7 @@ impl AliasMap {
                     cands.iter().copied().find(|&k| {
                         let rest = &s[i..];
                         let name = self.pairs[k].0.as_str();
-                        rest.starts_with(name) && !rest[name.len()..].chars().next().is_some_and(token_char)
+                        rest.starts_with(name) && !goes_on(&rest[name.len()..])
                     })
                 });
                 if let Some(k) = hit {
@@ -265,8 +282,33 @@ mod tests {
         assert_eq!(m.pairs().len(), 4);
         assert_eq!(m.text("ControlTaskHelper ControlTask"), "ControlTaskHelper Task-1");
         assert_eq!(m.text("[0/0001]Runner,Runner[1]|Run"), "[0/0001]Task-3,Task-3[1]|Task-2");
-        assert_eq!(m.text("x-Run Run-x Run. .Run a.b (Run)"), "x-Run Run-x Run. .Run Task-4 (Task-2)");
+        assert_eq!(m.text("x-Run Run-x Run. .Run a.b (Run)"), "x-Run Run-x Task-2. .Run Task-4 (Task-2)");
         assert_eq!(m.text("é Run Runé"), "é Task-2 Runé");
+    }
+
+    #[test]
+    fn name_before_punctuation() {
+        let m = AliasMap::build(["Alpha", "Beta"], []);
+        for (text, want) in [
+            ("Tasks: Beta, Alpha. Inspect", "Tasks: Task-2, Task-1. Inspect"),
+            ("Ends with Alpha.", "Ends with Task-1."),
+            ("Alpha... Beta?", "Task-1... Task-2?"),
+            ("Alpha->Beta", "Task-1->Task-2"),
+            ("Alpha.x Alpha-2 x.Alpha x-Alpha", "Alpha.x Alpha-2 x.Alpha x-Alpha"),
+        ] {
+            assert_eq!(m.text(text), want);
+        }
+        assert_eq!(m.html("<p>See Alpha.</p>"), "<p>See Task-1.</p>");
+    }
+
+    #[test]
+    fn a_trace_keeps_its_line_ends() {
+        let m = AliasMap::build(["Runner"], []);
+        for end in ["\r", "\n", "\r\n"] {
+            let text = |name: &str| format!("#version 1{end}{end}5,Core_0,0,T,[0/1]{name},0,resume,{end}#note {name}{end}");
+            assert_eq!(m.btf(&text("Runner")), text("Task-1"), "{end:?}");
+        }
+        assert_eq!(m.btf("#version 1\r5,Core_0,0,T,Runner,0,resume,"), "#version 1\r5,Core_0,0,T,Task-1,0,resume,");
     }
 
     /// Tasks named like words of the formats. Same data in Python and web.
@@ -310,6 +352,19 @@ mod tests {
         assert_eq!(one("amp").html("a &amp; amp"), "a &amp; Task-1");
         assert_eq!(one("R&D").html("<b>R&amp;D</b>"), "<b>Task-1</b>");
         assert_eq!(one("X").json(&serde_json::json!({"ph": "X", "name": "X"})), serde_json::json!({"ph": "X", "name": "Task-1"}));
+    }
+
+    #[test]
+    fn perfetto_codes_stay() {
+        let m = AliasMap::build(["t", "ns", "us"], []);
+        let json = |name: &str| serde_json::json!({"s": "t", "displayTimeUnit": "ns", "timeScale": "us", "time_scale": "us", "name": name});
+        assert_eq!(m.json(&json("t")), json("Task-2"));
+        let text = "#timeScale us\n0,Core_0,0,T,t[1],0,resume,\n5,Core_0,0,STI,Mark,0,trigger,t\n9,Core_0,0,T,t[1],0,preempt,\n";
+        let t = crate::parser::parse_btf_text(text, &mut |_, _| {}).unwrap();
+        let out: Value = serde_json::from_str(&crate::export::perfetto::perfetto_json(&t, None, Some(&m)).unwrap()).unwrap();
+        assert_eq!((&out["displayTimeUnit"], &out["otherData"]["timeScale"]), (&"ns".into(), &"us".into()));
+        let scopes: Vec<&Value> = out["traceEvents"].as_array().unwrap().iter().filter_map(|e| e.get("s")).collect();
+        assert!(!scopes.is_empty() && scopes.iter().all(|s| *s == "t"), "{scopes:?}");
     }
 
     #[test]

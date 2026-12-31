@@ -5,11 +5,12 @@ import { COMPARE_EVIDENCE, buildComparisonEvidence, formatEvidenceCell } from '.
  */
 
 import { NS_PER_UNIT, commonTimeScale, formatTime, formatTimeTrim, traceUnitsToNs } from './timeFormat.js'
+import { roundHalfEven, toFixedEven } from './numericFormat.js'
 import { csvGuard } from './csvGuard.js'
 import { isStiTagChannel } from '../renderer/TimelineRenderer.js'
 import { parseTaskName, taskDisplayName, taskLabelForMergeKey, taskReprGet, isIdleTaskName } from './colors.js'
-import { schedulingStats, blockingTimeSamples, collectPreemptionEvents, coreSegsInRange } from './statsAnalysis.js'
-import { buildLockBounceNsSet, isMigratedTask, migrationRows } from './migrationAnalysis.js'
+import { schedulingStats, blockingTimeSamples, iterPreemptionEvents, coreSegsInRange } from './statsAnalysis.js'
+import { buildLockBounceNsSet, isMigratedTask, lockBounceKeyNs, migrationRows } from './migrationAnalysis.js'
 import { syncObjectStatsRows } from './syncObjectAnalysis.js'
 import { getPlacedCursors, segFullyInRange, segOverlapNs } from './statsRange.js'
 import { tickHealthReport } from './tickHealth.js'
@@ -166,10 +167,10 @@ export function ksStatistic(a, b) {
   let ib = 0
   let d = 0
   while (ia < na && ib < nb) {
-    const va = sa[ia]
-    const vb = sb[ib]
-    if (va <= vb) ia += 1
-    if (vb <= va) ib += 1
+    // Past all samples equal to x on both sides, before the curves are compared.
+    const x = Math.min(sa[ia], sb[ib])
+    while (ia < na && sa[ia] === x) ia += 1
+    while (ib < nb && sb[ib] === x) ib += 1
     d = Math.max(d, Math.abs(ia / na - ib / nb))
   }
   return d
@@ -178,13 +179,12 @@ export function ksStatistic(a, b) {
 /** KS D for a compare row as a 2dp string, or '—' when either side is too small. */
 export function fmtKs(a, b) {
   if (!a?.length || !b?.length || a.length < 3 || b.length < 3) return '—'
-  return ksStatistic(a, b).toFixed(2)
+  return toFixedEven(ksStatistic(a, b), 2)
 }
 
 function taskMetricCompareByName(trace, sampleFn, lo, hi, {
   includeCpu = false,
   includeSystem = false,
-  runsFromStarts = false,
 } = {}) {
   const map = new Map()
   if (!trace?.segByMergeKey) return map
@@ -201,15 +201,12 @@ function taskMetricCompareByName(trace, sampleFn, lo, hi, {
     const summary = summarizeTimeSamples(samples, scale)
     if (!summary) continue
     const name = taskDisplayName(repr)
-    let runs = summary.count
-    if (runsFromStarts) {
-      runs = (lo != null && hi != null)
-        ? segs.filter(s => s.start >= lo && s.start <= hi).length
-        : segs.length
-    }
-    const entry = { ...summary, runs }
+    const entry = { ...summary, runs: summary.count }
     if (includeCpu) {
-      const taskTotal = samples.reduce((a, b) => a + b, 0)
+      let taskTotal = 0
+      for (const s of segs) {
+        taskTotal += (lo != null && hi != null) ? segOverlapNs(s, lo, hi) : s.end - s.start
+      }
       entry.cpuPct = 100.0 * taskTotal / span
     }
     map.set(name, entry)
@@ -228,14 +225,16 @@ export function traceSummarySnapshot(trace, lo = null, hi = null) {
   }).length
   const { contextSwitches, coreGaps, gapMax } = schedulingStats(trace, lo, hi)
   const gapAvgNs = coreGaps.length
-    ? Math.round(coreGaps.reduce((a, b) => a + b, 0) / coreGaps.length)
+    ? roundHalfEven(coreGaps.reduce((a, b) => a + b, 0) / coreGaps.length)
     : 0
   const gapMaxNs = coreGaps.length ? gapMax : 0
   let migrations = trace.migrations?.length ?? 0
   let migratedTasks = (trace.tasks || []).filter(mk => isMigratedTask(trace, mk)).length
   if (lo != null && hi != null) {
-    migrations = (trace.migrations || []).filter(m => m.ns >= lo && m.ns <= hi).length
-    migratedTasks = migrationRows(trace, lo, hi).length
+    const inRange = (trace.migrations || []).filter(m => m.ns >= lo && m.ns <= hi)
+    const moved = new Set(inRange.map(m => m.mergeKey))
+    migrations = inRange.length
+    migratedTasks = (trace.tasks || []).filter(mk => moved.has(mk)).length
   }
 
   const coreRows = coreUtilPctRows(trace, lo, hi)
@@ -264,6 +263,18 @@ export function traceSummarySnapshot(trace, lo = null, hi = null) {
     tickCount: tick.tickCount,
     missedTicks: tick.missedTicksEstimate,
   }
+}
+
+/** A summary snapshot under the desktop's names (`gap_avg_ns`), its times in ns
+ *  whatever unit the trace has. */
+export function summaryInNs(snap) {
+  if (!snap) return null
+  const out = {}
+  for (const [key, value] of Object.entries(snap)) {
+    out[key.replace(/[A-Z]/g, c => `_${c.toLowerCase()}`)] = value != null && key.endsWith('Ns')
+      ? traceUnitsToNs(value, snap.timeScale) : value
+  }
+  return out
 }
 
 /** Per-open-tab summary rows; the spans are in the finest unit of all rows. */
@@ -333,7 +344,7 @@ function fmtSignedInt(delta) {
 function fmtSignedPct(delta) {
   if (Math.abs(delta) < 0.05) return '0.0 pp'
   const sign = delta >= 0 ? '+' : '−'
-  return `${sign}${Math.abs(delta).toFixed(1)} pp`
+  return `${sign}${toFixedEven(Math.abs(delta), 1)} pp`
 }
 
 function fmtSignedRate(rateA, rateB) {
@@ -341,7 +352,7 @@ function fmtSignedRate(rateA, rateB) {
   const d = rateA - rateB
   if (Math.abs(d) < 0.005) return '0'
   const sign = d >= 0 ? '+' : '−'
-  return `${sign}${Math.abs(d).toFixed(2)}/s`
+  return `${sign}${toFixedEven(Math.abs(d), 2)}/s`
 }
 
 /** The unit of all times shown for two traces, and the factor of each side. */
@@ -371,7 +382,7 @@ function perSecond(count, span, scale) {
 function fmtRatePerS(rate) {
   if (rate == null) return '—'
   if (Math.abs(rate) < 0.005) return '0/s'
-  return `${rate.toFixed(2)}/s`
+  return `${toFixedEven(rate, 2)}/s`
 }
 
 function blockingTotalNs(trace, lo, hi) {
@@ -388,14 +399,14 @@ function blockingTotalNs(trace, lo, hi) {
 
 function fmtBlockingPerS(blockNs, spanNs, scale) {
   if (spanNs <= 0) return '—'
-  const perS = Math.round(perSecond(blockNs, spanNs, scale))
+  const perS = roundHalfEven(perSecond(blockNs, spanNs, scale))
   return `${formatTimeTrim(perS, scale)}/s`
 }
 
 function fmtBlockingPerSDelta(ba, bb, sa, sb, scale) {
   if (sa <= 0 || sb <= 0) return '—'
-  const ra = Math.round(perSecond(ba, sa, scale))
-  const rb = Math.round(perSecond(bb, sb, scale))
+  const ra = roundHalfEven(perSecond(ba, sa, scale))
+  const rb = roundHalfEven(perSecond(bb, sb, scale))
   const d = ra - rb
   if (d === 0) return '0'
   return `${fmtSignedTime(d, scale)}/s`
@@ -407,11 +418,11 @@ function rangeForTab(tab, scopeEnabled) {
 }
 
 function fmtLbScore(v) {
-  return v == null ? '—' : `${Number(v).toFixed(1)}%`
+  return v == null ? '—' : `${toFixedEven(v, 1)}%`
 }
 
 function fmtLbSigma(v) {
-  return v == null ? '—' : `${Number(v).toFixed(1)}%`
+  return v == null ? '—' : `${toFixedEven(v, 1)}%`
 }
 
 export function buildSummaryCompareRows(traceA, traceB, tabA = null, tabB = null, scopeEnabled = false, deadlines = null) {
@@ -633,8 +644,8 @@ export function buildTopTasksCompareRows(traceA, traceB, tabA = null, tabB = nul
       const bVal = cpuB ?? 0
       return {
         name,
-        cpuA: cpuA != null ? cpuA.toFixed(1) : '—',
-        cpuB: cpuB != null ? cpuB.toFixed(1) : '—',
+        cpuA: cpuA != null ? toFixedEven(cpuA, 1) : '—',
+        cpuB: cpuB != null ? toFixedEven(cpuB, 1) : '—',
         delta: fmtSignedPct(aVal - bVal),
       }
     })
@@ -659,31 +670,25 @@ export function buildCoreUtilCompareRows(traceA, traceB, tabA = null, tabB = nul
     const bVal = pb ?? 0
     return {
       core,
-      utilA: pa != null ? pa.toFixed(1) : '—',
-      utilB: pb != null ? pb.toFixed(1) : '—',
+      utilA: pa != null ? toFixedEven(pa, 1) : '—',
+      utilB: pb != null ? toFixedEven(pb, 1) : '—',
       delta: (pa != null || pb != null) ? fmtSignedPct(aVal - bVal) : '—',
     }
   })
 }
 
 function signedRateDelta(rateA, rateB) {
-  if (rateA < 0 || rateB < 0) return '—'
-  const d = rateA - rateB
-  if (Math.abs(d) < 0.005) return '0'
-  return (d >= 0 ? '+' : '') + d.toFixed(2) + '/s'
+  return fmtSignedRate(rateA, rateB)
 }
 
 function signedDwellDelta(dwellA, dwellB, timeScale) {
   if (dwellA < 0 || dwellB < 0) return '—'
-  const d = dwellA - dwellB
-  if (d === 0) return '0'
-  const sign = d > 0 ? '+' : '−'
-  return sign + formatTime(Math.abs(d), timeScale)
+  return fmtSignedTime(dwellA - dwellB, timeScale)
 }
 
 function fmtPrimary(row) {
   if (!row || row.primary == null) return '—'
-  const pct = row.primaryPct != null ? ` ${Math.round(row.primaryPct)}%` : ''
+  const pct = row.primaryPct != null ? ` ${roundHalfEven(row.primaryPct)}%` : ''
   return `${row.primary}${pct}`
 }
 
@@ -859,8 +864,8 @@ export function buildInterArrivalCompareRows(traceA, traceB, tabA = null, tabB =
   const ra = rangeForTab(tabA, scopeEnabled)
   const rb = rangeForTab(tabB, scopeEnabled)
   const { scale, ka, kb } = unitsOf(traceA, traceB)
-  const mapA = scaledTimes(taskMetricCompareByName(traceA, interArrivalSamples, ra.lo, ra.hi, { runsFromStarts: true }), ka)
-  const mapB = scaledTimes(taskMetricCompareByName(traceB, interArrivalSamples, rb.lo, rb.hi, { runsFromStarts: true }), kb)
+  const mapA = scaledTimes(taskMetricCompareByName(traceA, interArrivalSamples, ra.lo, ra.hi), ka)
+  const mapB = scaledTimes(taskMetricCompareByName(traceB, interArrivalSamples, rb.lo, rb.hi), kb)
   const sampA = taskSamplesByName(traceA, interArrivalSamples, ra.lo, ra.hi, ka)
   const sampB = taskSamplesByName(traceB, interArrivalSamples, rb.lo, rb.hi, kb)
   return buildNamedMetricCompareRows(mapA, mapB, scale, limit, {
@@ -873,7 +878,7 @@ export function buildInterArrivalCompareRows(traceA, traceB, tabA = null, tabB =
 function preemptionTotalsByVictim(trace, lo, hi) {
   const map = new Map()
   // Every event: the rows of the preemption chain table are capped.
-  for (const ev of collectPreemptionEvents(trace, lo, hi)) {
+  for (const ev of iterPreemptionEvents(trace, lo, hi)) {
     const victim = taskDisplayName(taskReprGet(trace, ev.mk) || ev.mk)
     const cur = map.get(victim) || { count: 0, totalNs: 0 }
     cur.count++
@@ -928,7 +933,8 @@ function syncSummary(trace, lo, hi) {
     else if (row.kind === 'mutex') out.mutex++
     else if (row.kind === 'sem') out.sem++
   }
-  for (const ns of buildLockBounceNsSet(trace)) {
+  for (const key of buildLockBounceNsSet(trace)) {
+    const ns = lockBounceKeyNs(key)
     if (lo == null || hi == null || (ns >= lo && ns <= hi)) out.lockBounceMigrations++
   }
   return out
@@ -1033,7 +1039,7 @@ function trendCells(row) {
   }
   const lb = row?.loadBalance ?? row?.load_balance
   let lbText = '—'
-  if (typeof lb === 'number') lbText = `${Math.round(lb)}%`
+  if (typeof lb === 'number') lbText = `${roundHalfEven(lb)}%`
   else if (lb != null && lb !== '') lbText = String(lb)
   return {
     name: row?.name || '',
@@ -1127,8 +1133,9 @@ export function compareTraceShapeInfo(traceA, traceB, tabA = null, tabB = null, 
   const names = trace => [...new Set(
     (trace?.tasks || []).map(mk => taskDisplayName(taskReprGet(trace, mk) || mk)),
   )].sort()
-  const { ka, kb } = unitsOf(traceA, traceB)
+  const { scale, ka, kb } = unitsOf(traceA, traceB)
   return {
+    time_scale: scale,
     cores_a: (traceA?.coreNames || []).length,
     cores_b: (traceB?.coreNames || []).length,
     task_names_a: names(traceA),
@@ -1138,9 +1145,17 @@ export function compareTraceShapeInfo(traceA, traceB, tabA = null, tabB = null, 
   }
 }
 
-/** Build CSV text for a trace-compare export. */
-export function buildCompareCsv(nameA, nameB, scopeEnabled, tables = {}) {
+/** Build CSV text for a trace-compare export. `listLimit` cuts the long tables;
+ *  the Overview still counts all rows of `tables`. */
+export function buildCompareCsv(nameA, nameB, scopeEnabled, tables = {}, listLimit = null) {
   const t = normalizeCompareTables(tables)
+  const listed = rows => (listLimit == null ? rows : rows.slice(0, listLimit))
+  const endList = (rows) => {
+    if (listLimit != null && rows.length > listLimit) {
+      lines.push(`… ${rows.length - listLimit} more row(s) not listed`)
+    }
+    lines.push('')
+  }
   const notable = compareNotableChanges(t, 8, nameA, nameB) || {}
   const ident = notable.identity || {}
   const identA = ident.a || {}
@@ -1222,11 +1237,11 @@ export function buildCompareCsv(nameA, nameB, scopeEnabled, tables = {}) {
   lines.push('')
   lines.push('Top Tasks')
   lines.push('Task,CPU A (%),CPU B (%),Δ (pp)')
-  for (const row of t.top) {
+  for (const row of listed(t.top)) {
     lines.push([csvCell(row.name), csvCell(row.cpuA), csvCell(row.cpuB), csvCell(row.delta)].join(','))
   }
 
-  lines.push('')
+  endList(t.top)
   lines.push('Core Utilization')
   lines.push('Core,Util A (%),Util B (%),Δ (pp)')
   for (const row of t.coreUtil) {
@@ -1260,7 +1275,7 @@ export function buildCompareCsv(nameA, nameB, scopeEnabled, tables = {}) {
   lines.push('')
   lines.push('Execution Time')
   lines.push('Task,Runs A,Runs B,Avg A,Avg B,Max A,Max B,Δ max,Shape Δ')
-  for (const row of t.execution) {
+  for (const row of listed(t.execution)) {
     lines.push([
       csvCell(row.name), csvCell(row.runsA), csvCell(row.runsB),
       csvCell(row.avgA), csvCell(row.avgB), csvCell(row.maxA), csvCell(row.maxB),
@@ -1268,10 +1283,10 @@ export function buildCompareCsv(nameA, nameB, scopeEnabled, tables = {}) {
     ].join(','))
   }
 
-  lines.push('')
+  endList(t.execution)
   lines.push('Off-CPU Gap')
   lines.push('Task,Gaps A,Gaps B,Avg A,Avg B,Max A,Max B,Δ avg,Shape Δ')
-  for (const row of t.blocking) {
+  for (const row of listed(t.blocking)) {
     lines.push([
       csvCell(row.name), csvCell(row.gapsA), csvCell(row.gapsB),
       csvCell(row.avgA), csvCell(row.avgB), csvCell(row.maxA), csvCell(row.maxB),
@@ -1279,10 +1294,10 @@ export function buildCompareCsv(nameA, nameB, scopeEnabled, tables = {}) {
     ].join(','))
   }
 
-  lines.push('')
+  endList(t.blocking)
   lines.push('Inter-Arrival Time')
   lines.push('Task,Runs A,Runs B,Avg A,Avg B,Max A,Max B,Δ avg,Shape Δ')
-  for (const row of t.interArrival) {
+  for (const row of listed(t.interArrival)) {
     lines.push([
       csvCell(row.name), csvCell(row.runsA), csvCell(row.runsB),
       csvCell(row.avgA), csvCell(row.avgB), csvCell(row.maxA), csvCell(row.maxB),
@@ -1290,17 +1305,17 @@ export function buildCompareCsv(nameA, nameB, scopeEnabled, tables = {}) {
     ].join(','))
   }
 
-  lines.push('')
+  endList(t.interArrival)
   lines.push('Preemption Chains')
   lines.push('Victim,Count A,Count B,Δ,Total A,Total B')
-  for (const row of t.preemption) {
+  for (const row of listed(t.preemption)) {
     lines.push([
       csvCell(row.name), csvCell(row.countA), csvCell(row.countB), csvCell(row.delta),
       csvCell(row.totalA), csvCell(row.totalB),
     ].join(','))
   }
 
-  lines.push('')
+  endList(t.preemption)
   lines.push('Sync Objects')
   lines.push('Metric,Baseline A,Candidate B,Δ')
   for (const row of t.sync) {
@@ -1310,26 +1325,26 @@ export function buildCompareCsv(nameA, nameB, scopeEnabled, tables = {}) {
   lines.push('')
   lines.push('Response P99')
   lines.push('Task,P99 A,P99 B,Δ')
-  for (const row of t.response) {
+  for (const row of listed(t.response)) {
     lines.push([csvCell(row.name), csvCell(row.a), csvCell(row.b), csvCell(row.delta)].join(','))
   }
 
-  lines.push('')
+  endList(t.response)
   lines.push('Mutex Blocking')
   lines.push('Task,Total A,Total B,Δ')
-  for (const row of t.mutex_block) {
+  for (const row of listed(t.mutex_block)) {
     lines.push([csvCell(row.name), csvCell(row.a), csvCell(row.b), csvCell(row.delta)].join(','))
   }
 
-  lines.push('')
+  endList(t.mutex_block)
   lines.push('Shared Patterns')
   lines.push('Task,Kind,Count A,Count B,Description')
-  for (const row of t.shared_patterns) {
+  for (const row of listed(t.shared_patterns)) {
     const c = sharedPatternCells(row)
     lines.push([csvCell(c.task), csvCell(c.kind), csvCell(c.countA), csvCell(c.countB), csvCell(c.reason)].join(','))
   }
 
-  lines.push('')
+  endList(t.shared_patterns)
   lines.push('Trends')
   lines.push('Trace,Tasks,Migrations,Load balance,Tick health,Span')
   for (const row of t.trends) {
@@ -1815,7 +1830,9 @@ export function buildCompareHtml(nameA, nameB, scopeEnabled, tables = {}) {
   const p99Svg = compareP99DeltaChartSvg(compareP99DeltaChartRows(t, 12))
   const sumSvg = compareSummaryChangeBarsSvg(compareSummaryChangeBarRows(t, 8))
   const decisionHtml = compareSummaryDecisionHtml(t, nameA, nameB, { includeContext: false })
-  const pairedLead = (key, rows, title, subtitle, opts) => comparePairedBarsHtml(t.evidence._charts?.[key] || rows || [], { title, subtitle, ...opts, ...(t.evidence._charts?.[key] ? { aKey: 'a', bKey: 'b', labelKey: 'label' } : {}) })
+  // The values of these are times, in the unit of both traces; the others are percent.
+  const chartUnit = key => (['coreUtil', 'top'].includes(key) ? '' : t.shape?.time_scale || '')
+  const pairedLead = (key, rows, title, subtitle, opts) => comparePairedBarsHtml(t.evidence._charts?.[key] || rows || [], { title, subtitle, ...opts, ...(t.evidence._charts?.[key] ? { aKey: 'a', bKey: 'b', labelKey: 'label', timeScale: chartUnit(key) } : {}) })
   const utilLead = pairedLead('coreUtil', t.coreUtil, 'Core utilization',
     'Per-core busy share for Baseline A and Candidate B on one scale.',
     { aKey: 'utilA', bKey: 'utilB', labelKey: 'core', limit: 16 })
@@ -1851,7 +1868,8 @@ export function buildCompareHtml(nameA, nameB, scopeEnabled, tables = {}) {
       + '<h3 class="overview-sub">All columns</h3>'
   }
 
-  const evidenceCards = (page, keys = null) => (keys ? keys.map(key => COMPARE_EVIDENCE.find(spec => spec.key === key)) : COMPARE_EVIDENCE.filter(spec => spec.page === page)).map(spec => _cardHtml(spec.title, spec.columns.map(c => `<th>${htmlCell(c)}</th>`).join(''), _rowsOrEmpty(t.evidence[spec.key] || [], spec.columns.length, row => `<tr>${row.map((v, i) => `<td>${htmlCell(formatEvidenceCell(spec.key, v, i))}</td>`).join('')}</tr>`, 'No differences to show'), '', 'Timing values are ns. Relative and timing Δ = B − A; migration count Δ = A − B. Direction is quantitative, not a verdict.')).join('')
+  const evidenceUnit = t.shape?.time_scale || 'in the time unit of the trace'
+  const evidenceCards = (page, keys = null) => (keys ? keys.map(key => COMPARE_EVIDENCE.find(spec => spec.key === key)) : COMPARE_EVIDENCE.filter(spec => spec.page === page)).map(spec => _cardHtml(spec.title, spec.columns.map(c => `<th>${htmlCell(c)}</th>`).join(''), _rowsOrEmpty(t.evidence[spec.key] || [], spec.columns.length, row => `<tr>${row.map((v, i) => `<td>${htmlCell(formatEvidenceCell(spec.key, v, i))}</td>`).join('')}</tr>`, 'No differences to show'), '', `Timing values are ${evidenceUnit}. Relative and timing Δ = B − A; migration count Δ = A − B. Direction is quantitative, not a verdict.`)).join('')
   const report = btfHtmlReportDocument('Trace Compare', [
     '<!--TOC-->',
     _cardHtml('Summary', '<th>Metric</th><th>Baseline A</th><th>Candidate B</th><th>Δ</th>', summaryHtml, sumLead,

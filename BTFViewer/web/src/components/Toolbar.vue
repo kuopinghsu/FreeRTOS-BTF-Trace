@@ -643,7 +643,7 @@
 import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import DomSelect from './DomSelect.vue'
 import { IC } from '../utils/toolbarIcons.js'
-import { getTimelineLayout } from '../utils/timelineLayout.js'
+import { TIMESCALE_PER_PX_DEFAULT } from '../config.js'
 import { formatTimescalePerPx } from '../utils/timeFormat.js'
 import { supportsFileHandles, pickAndReadOpen, OPEN_FILE_ACCEPT } from '../utils/fileOpen.js'
 import { classifyPickedOpen } from '../utils/demoPack.js'
@@ -667,10 +667,12 @@ const props = defineProps({
   limitOn: { type: Boolean, default: false },
   filterActive: { type: Boolean, default: false },
   filterLabel: { type: String, default: '' },
+  coresExpanded: { type: Boolean, default: true },
+  timescalePerPxDefault: { type: Number, default: TIMESCALE_PER_PX_DEFAULT },
 })
 
 const emit = defineEmits([
-  'update:modelValue', 'trace-file', 'loadDemo', 'demoPack',
+  'update:modelValue', 'trace-files', 'loadDemo', 'demoPack',
   'demoFolder',
   'toggleRecord', 'zoom', 'fit', 'zoomPreset',
   'zoom1to1', 'zoomRange', 'showFind',
@@ -689,17 +691,15 @@ const limitBadgeTitle = computed(() => {
 })
 
 const useFsaOpen = supportsFileHandles()
-const coresExpanded = ref(true)
 
 function toggleExpandAll() {
   if (props.modelValue.viewMode !== 'core') return
-  coresExpanded.value = !coresExpanded.value
-  if (coresExpanded.value) emit('expandAll')
-  else emit('collapseAll')
+  if (props.coresExpanded) emit('collapseAll')
+  else emit('expandAll')
 }
 
 const zoom1to1Title = computed(() => {
-  const tspx = getTimelineLayout().timescalePerPxDefault
+  const tspx = props.timescalePerPxDefault
   // Desktop _refresh_zoom_ui_unit: "Zoom to 10.0 ns/pixel".
   return `Zoom to ${formatTimescalePerPx(tspx, 'ns').replace('/px', '/pixel')}`
 })
@@ -724,7 +724,7 @@ async function emitPickedOpen(picked) {
     emit('workspace-file', picked.file)
     return
   }
-  if (picked.kind === 'btf' && picked.file) emit('trace-file', picked.file)
+  if (picked.kind === 'btf') emit('trace-files', picked.files)
 }
 
 async function onOpenClick() {
@@ -822,6 +822,9 @@ watch(
   () => [
     props.modelValue.viewMode, !!props.traceInfo, props.taskFilterActive,
     props.zoomPresetOptions?.length,
+    // The badges on the right take their width from the groups.
+    props.limitOn, props.filterActive,
+    props.loading, props.loadingMsg, props.loadingPct > 0,
   ],
   queueRecompute,
 )

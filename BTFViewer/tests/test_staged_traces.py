@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -66,6 +67,22 @@ class StageTests(unittest.TestCase):
         old = time.time() - 8 * 24 * 3600
         os.utime(Path(path).with_name(".use-other"), (old, old))
         self.assertEqual(st.clean_stages(self.rc, []), [os.path.dirname(path)])
+
+    def test_stays_while_the_program_runs_for_weeks(self) -> None:
+        path = self.stage()
+        old = time.time() - 8 * 24 * 3600
+        folder = os.path.dirname(path)
+        own = os.path.join(folder, st._STAGE_USE_NAME)
+        os.utime(own, (old, old))
+        with self.as_another_program():
+            self.assertEqual(st.clean_stages(self.rc, []), [])
+            self.assertTrue(os.path.isfile(path))
+            # The program with this number has ended.
+            ended = subprocess.Popen([sys.executable, "-c", ""])
+            ended.wait()
+            mark = os.path.join(folder, f"{st._STAGE_USE_PREFIX}{ended.pid}-0")
+            os.rename(own, mark)
+            self.assertEqual(st.clean_stages(self.rc, []), [folder])
 
     def test_the_end_keeps_what_the_next_start_opens(self) -> None:
         kept, gone = self.stage(), self.stage()

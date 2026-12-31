@@ -1,8 +1,8 @@
 <template>
   <div
+    v-backdrop-close="onOverlayBackdropClick"
     class="compare-dialog-overlay"
     :class="{ 'compare-dialog-overlay-free': dialogPos }"
-    @click.self="onOverlayBackdropClick"
   >
     <div
       ref="dialogEl"
@@ -212,6 +212,7 @@
               :key="key"
               :spec="COMPARE_EVIDENCE.find(s => s.key === key)"
               :rows="focusedEvidence[key] || []"
+              :unit="evidenceUnit"
             />
             <div
               v-if="summaryChartModel.length"
@@ -248,6 +249,7 @@
             <CompareEvidenceTable
               :spec="COMPARE_EVIDENCE.find(s => s.key === 'relative_changes')"
               :rows="focusedEvidence.relative_changes || []"
+              :unit="evidenceUnit"
             />
             <details
               class="compare-allmetrics"
@@ -1196,6 +1198,7 @@
             :key="spec.key"
             :spec="spec"
             :rows="focusedEvidence[spec.key] || []"
+            :unit="evidenceUnit"
           />
         </div>
       </div>
@@ -1298,9 +1301,11 @@ import ComparePairedChart from './ComparePairedChart.vue'
 import CompareEvidenceTable from './CompareEvidenceTable.vue'
 import { COMPARE_EVIDENCE } from '../utils/compareEvidence.js'
 import { buildFocusedCompareEvidence } from '../utils/traceCompare.js'
+import { commonTimeScale } from '../utils/timeFormat.js'
 import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import DomSelect from './DomSelect.vue'
 import AnalysisContextStrip from './AnalysisContextStrip.vue'
+import { vBackdropClose } from '../utils/backdropClose.js'
 import {
   buildSummaryCompareRows,
   buildTopTasksCompareRows,
@@ -1658,22 +1663,30 @@ function migCellClass(ci, row) {
   }
   return classes
 }
-const executionRows = computed(() =>
-  buildExecutionCompareRows(traceA.value, traceB.value, tabA.value, tabB.value, scopeToCursors.value))
-const blockingRows = computed(() =>
-  buildBlockingCompareRows(traceA.value, traceB.value, tabA.value, tabB.value, scopeToCursors.value))
-const interArrivalRows = computed(() =>
-  buildInterArrivalCompareRows(traceA.value, traceB.value, tabA.value, tabB.value, scopeToCursors.value))
+// The verdict and its cards look at every task, as in the exported report; the
+// tables on the pages show the first rows of the same lists.
+const SHOWN_ROWS = 15
+const allExecutionRows = computed(() =>
+  buildExecutionCompareRows(traceA.value, traceB.value, tabA.value, tabB.value, scopeToCursors.value, 0))
+const executionRows = computed(() => allExecutionRows.value.slice(0, SHOWN_ROWS))
+const allBlockingRows = computed(() =>
+  buildBlockingCompareRows(traceA.value, traceB.value, tabA.value, tabB.value, scopeToCursors.value, 0))
+const blockingRows = computed(() => allBlockingRows.value.slice(0, SHOWN_ROWS))
+const allInterArrivalRows = computed(() =>
+  buildInterArrivalCompareRows(traceA.value, traceB.value, tabA.value, tabB.value, scopeToCursors.value, 0))
+const interArrivalRows = computed(() => allInterArrivalRows.value.slice(0, SHOWN_ROWS))
 const preemptionCompareRows = computed(() =>
   buildPreemptionCompareRows(traceA.value, traceB.value, tabA.value, tabB.value, scopeToCursors.value))
 const syncCompareRows = computed(() =>
   buildSyncCompareRows(traceA.value, traceB.value, tabA.value, tabB.value, scopeToCursors.value))
-const responseCompareRows = computed(() =>
-  buildResponseCompareRows(traceA.value, traceB.value, tabA.value, tabB.value, scopeToCursors.value, deadlines.value))
+const allResponseCompareRows = computed(() =>
+  buildResponseCompareRows(traceA.value, traceB.value, tabA.value, tabB.value, scopeToCursors.value, deadlines.value, 0))
+const responseCompareRows = computed(() => allResponseCompareRows.value.slice(0, SHOWN_ROWS))
 const p99ChartModel = computed(() =>
   divergingBarModel(compareP99DeltaChartRows({ response: responseCompareRows.value }, 12)))
-const mutexBlockCompareRows = computed(() =>
-  buildMutexBlockCompareRows(traceA.value, traceB.value, tabA.value, tabB.value, scopeToCursors.value, deadlines.value))
+const allMutexBlockCompareRows = computed(() =>
+  buildMutexBlockCompareRows(traceA.value, traceB.value, tabA.value, tabB.value, scopeToCursors.value, deadlines.value, 0))
+const mutexBlockCompareRows = computed(() => allMutexBlockCompareRows.value.slice(0, SHOWN_ROWS))
 const trendRows = computed(() => {
   const rows = []
   for (const tab of props.tabs || []) {
@@ -1703,7 +1716,7 @@ const sortedMutexBlockCompareRows = computed(() =>
 const sortedTrendRows = computed(() =>
   sortStatsRows(trendRows.value, tableSort.value.trends, TREND_SORT_ACCESSORS))
 const sharedPatternRows = computed(() =>
-  buildSharedPatternCompareRows(traceA.value, traceB.value, tabA.value, tabB.value, scopeToCursors.value, deadlines.value))
+  buildSharedPatternCompareRows(traceA.value, traceB.value, tabA.value, tabB.value, scopeToCursors.value, deadlines.value, 0))
 
 const compareFormula = COMPARE_DELTA_FORMULA
 // Metric shorthand shown under the specific table it applies to, not the
@@ -1716,11 +1729,11 @@ const noteP99 = COMPARE_NOTE_P99
 const compareDecision = computed(() => {
   const data = compareSummaryStrip({
     summary: summaryRows.value,
-    execution: executionRows.value,
-    blocking: blockingRows.value,
-    interArrival: interArrivalRows.value,
-    response: responseCompareRows.value,
-    mutex_block: mutexBlockCompareRows.value,
+    execution: allExecutionRows.value,
+    blocking: allBlockingRows.value,
+    interArrival: allInterArrivalRows.value,
+    response: allResponseCompareRows.value,
+    mutex_block: allMutexBlockCompareRows.value,
     shared_patterns: sharedPatternRows.value,
     shape: compareTraceShapeInfo(
       traceA.value, traceB.value, tabA.value, tabB.value, scopeToCursors.value),
@@ -1795,9 +1808,12 @@ const pairedChart = computed(() => {
   }[activePage.value]
   if (!spec) return null
   const tables = buildAllCompareTables(traceA.value, traceB.value, tabA.value, tabB.value, scopeToCursors.value, deadlines.value, 0)
-  return { rows: tables.evidence._charts[spec[0]], options: { title: spec[1], aKey: 'a', bKey: 'b', sortByDelta: spec[4], limit: spec[5] || tables[spec[0]].length, labelKey: 'label' } }
+  const percent = spec[0] === 'top' || spec[0] === 'coreUtil'
+  const timeScale = percent ? '' : commonTimeScale(traceA.value?.timeScale, traceB.value?.timeScale).scale
+  return { rows: tables.evidence._charts[spec[0]], options: { title: spec[1], aKey: 'a', bKey: 'b', sortByDelta: spec[4], limit: spec[5] || tables[spec[0]].length, labelKey: 'label', timeScale } }
 })
 const focusedEvidence = computed(() => buildFocusedCompareEvidence(traceA.value, traceB.value, tabA.value, tabB.value, scopeToCursors.value, deadlines.value))
+const evidenceUnit = computed(() => commonTimeScale(traceA.value?.timeScale, traceB.value?.timeScale).scale)
 const evidenceSpecs = computed(() => COMPARE_EVIDENCE.filter(spec => spec.page === activePage.value))
 
 function exportTables() {

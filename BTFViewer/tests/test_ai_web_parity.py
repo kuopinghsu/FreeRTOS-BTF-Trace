@@ -347,6 +347,8 @@ class AiWebParityTests(unittest.TestCase):
             ("def analyze_task_periods", "export function analyzeTaskPeriods"),
             ("def task_core_matrix", "export function taskCoreMatrix"),
             ("def pair_mutex_waits", "export function pairMutexWaits"),
+            ("def mutex_waits_in_range", "export function mutexWaitsInRange"),
+            ("def harvest_cpu_slices", "export function harvestCpuSlices"),
             ("def waiter_owner_matrix", "export function waiterOwnerMatrix"),
             ("def task_health_scores", "export function taskHealthScores"),
             ("def harvest_mutex_holds", "export function harvestMutexHolds"),
@@ -1406,7 +1408,7 @@ class AiWebParityTests(unittest.TestCase):
         self.assertIn("toggleAiModelMenu", vue)
         self.assertIn("ai-model-listbox", vue)
         self.assertIn("_ai_model_combo.showPopup", stats)
-        self.assertIn("aiModelMenuOpen.value = true", vue)
+        self.assertIn("aiModelMenuOpen.value = activeTab.value === 'ai'", vue)
         self.assertIn("AbortSignal.timeout(timeoutMs)", client)
         self.assertIn("AbortSignal.any(", client)
         self.assertNotIn("<datalist", vue)

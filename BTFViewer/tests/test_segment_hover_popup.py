@@ -85,6 +85,22 @@ class SegmentHoverPopupTests(unittest.TestCase):
         self.assertFalse(tip.isVisible())
         view.close()
 
+    def test_popup_stays_inside_the_timeline(self) -> None:
+        view = TimelineView()
+        view.resize(640, 480)
+        view.show()
+        self.app.processEvents()
+        area = view.viewport().rect()
+        tip = _get_popup()
+        for x in (5, area.width() // 2, area.width() - 5):
+            for y in (5, area.height() // 2, area.height() - 5):
+                at = QPoint(x, y)
+                tip.show_at(view.viewport().mapToGlobal(at),
+                            "<b>Task[1]</b><br>Start: 1 us<br>End: 2 us", host=view.viewport())
+                self.assertTrue(area.contains(tip.geometry()), (at, tip.geometry()))
+                self.assertFalse(tip.geometry().contains(at))
+        view.close()
+
     def test_parented_popup_is_not_tooltip_window(self) -> None:
         view = TimelineView()
         view.show()

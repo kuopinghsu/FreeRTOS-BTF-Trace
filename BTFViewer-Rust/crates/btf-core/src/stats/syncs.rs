@@ -2,10 +2,10 @@
 //! bounce / pairing issues), wait_owner, mutex_block, queue, sync_level,
 //! intervals, tags.
 //!
-//! Ports of `parser._preemption_chain_rows` / `_collect_preemption_events`,
+//! Ports of `parser._preemption_chain_rows` / `_iter_preemption_events`,
 //! `_priority_stats_rows` / `_priority_inversion_time`,
 //! `_sync_object_stats_rows`, `_sync_level_rows`, `_interval_stats_rows`,
-//! `_tag_stats_rows` and of `ux_explore.preemption_pairs`,
+//! `_tag_stats_rows` and of `ux_explore.PreemptionPairs`,
 //! `preemptor_ranking`, `preemption_matrix`, `harvest_mutex_holds`,
 //! `pair_mutex_waits`, `waiter_owner_matrix`, `mutex_blocking_table`, plus the
 //! matching blocks of `_StatsPanel.write_statistics_csv_report`.
@@ -136,28 +136,31 @@ fn or_str<'a>(a: &'a str, b: &'a str) -> &'a str {
 /// `PREEMPTION_CHAIN_MAX_ROWS`
 pub const PREEMPTION_CHAIN_MAX_ROWS: usize = 2000;
 
-/// One raw preemption event (`_collect_preemption_events` tuple).
-#[derive(Clone, Debug)]
-pub struct PreemptionEvent {
-    pub victim_mk: String,
+/// One raw preemption event (`_iter_preemption_events` tuple).
+#[derive(Clone, Copy, Debug)]
+pub struct PreemptionEvent<'a> {
+    pub victim_mk: &'a str,
     /// Preemptor display name (`_task_display_name`).
-    pub preemptor: String,
+    pub preemptor: &'a str,
     /// Overlap start (plot x / jump time).
     pub time_ns: i64,
     pub duration_ns: i64,
     /// The preemptor's core segment.
-    pub preemptor_seg: TaskSegment,
+    pub preemptor_seg: &'a TaskSegment,
 }
 
-/// `_collect_preemption_events(trace, lo, hi)`.
-pub fn collect_preemption_events(
+/// `_iter_preemption_events(trace, lo, hi)`: hands the events to `f` one at a
+/// time. Nearly every slice lies in a gap of every other task, so a long trace
+/// with many tasks has millions of them.
+pub fn for_each_preemption_event(
     t: &BtfTrace,
     lo: Option<i64>,
     hi: Option<i64>,
-) -> Vec<PreemptionEvent> {
+    mut f: impl FnMut(PreemptionEvent),
+) {
     let mut starts_cache: HashMap<&str, Vec<i64>> = HashMap::new();
-    let mut mk_cache = MkCache::default();
-    let mut events = Vec::new();
+    // Raw task name -> merge key and display name (none for an idle task).
+    let mut preemptors: HashMap<&str, (String, Option<String>)> = HashMap::new();
     for (mk, segs) in &t.seg_map_by_merge_key {
         if segs.len() < 2 {
             continue;
@@ -203,36 +206,35 @@ pub fn collect_preemption_events(
                 if cs.end <= gap_start {
                     continue;
                 }
-                let pre_mk = mk_cache.get(&cs.task).to_string();
-                if &pre_mk == mk {
+                let (pre_mk, pre_name) = preemptors.entry(&cs.task).or_insert_with(|| {
+                    let pre_mk = task_merge_key(&cs.task);
+                    let pre_raw = t.task_repr.get(&pre_mk).map_or(&*cs.task, |s| s.as_str());
+                    let idle = is_idle_task_name(&parse_task_name(pre_raw).2);
+                    let name = (!idle).then(|| task_display_name(pre_raw));
+                    (pre_mk, name)
+                });
+                if pre_mk == mk {
                     continue;
                 }
-                let pre_raw = t
-                    .task_repr
-                    .get(&pre_mk)
-                    .map(|s| s.as_str())
-                    .unwrap_or(&*cs.task);
-                let pre_tname = parse_task_name(pre_raw).2;
-                if is_idle_task_name(&pre_tname) {
+                let Some(preemptor) = pre_name else {
                     continue;
-                }
+                };
                 let ov_lo = cs.start.max(gap_start);
                 let ov_hi = cs.end.min(gap_end);
                 let overlap = ov_hi - ov_lo;
                 if overlap <= 0 {
                     continue;
                 }
-                events.push(PreemptionEvent {
-                    victim_mk: mk.clone(),
-                    preemptor: task_display_name(pre_raw),
+                f(PreemptionEvent {
+                    victim_mk: mk,
+                    preemptor,
                     time_ns: ov_lo,
                     duration_ns: overlap,
-                    preemptor_seg: cs.clone(),
+                    preemptor_seg: cs,
                 });
             }
         }
     }
-    events
 }
 
 /// One Preemption Chain row (victim × preemptor).
@@ -264,28 +266,31 @@ pub struct PreemptionChain {
 pub fn preemption_rows(cx: &StatsCtx) -> PreemptionChain {
     let t = cx.t;
     let ts = cx.ts();
-    let mut data: IndexMap<String, IndexMap<String, Vec<i64>>> = IndexMap::new();
-    for ev in collect_preemption_events(t, cx.lo, cx.hi) {
-        data.entry(ev.victim_mk)
-            .or_default()
-            .entry(ev.preemptor)
-            .or_default()
-            .push(ev.duration_ns);
-    }
+    // Victim -> preemptor -> (count, total, longest).
+    let mut data: IndexMap<String, IndexMap<String, (usize, i64, i64)>> = IndexMap::new();
+    for_each_preemption_event(t, cx.lo, cx.hi, |ev| {
+        if !data.contains_key(ev.victim_mk) {
+            data.insert(ev.victim_mk.to_string(), IndexMap::new());
+        }
+        let pres = &mut data[ev.victim_mk];
+        if !pres.contains_key(ev.preemptor) {
+            pres.insert(ev.preemptor.to_string(), (0, 0, 0));
+        }
+        let rec = &mut pres[ev.preemptor];
+        *rec = (rec.0 + 1, rec.1 + ev.duration_ns, rec.2.max(ev.duration_ns));
+    });
     let mut rows: Vec<(PreemptionChainRow, String, String)> = Vec::new();
     for (mk, pres) in &data {
         let raw = t.task_repr.get(mk).map(|s| s.as_str()).unwrap_or(mk);
         let victim = task_display_name(raw);
-        for (pre, durs) in pres {
-            let total: i64 = durs.iter().sum();
-            let avg = py_round(total as f64 / durs.len() as f64);
-            let mx = *durs.iter().max().unwrap();
+        for (pre, &(count, total, mx)) in pres {
+            let avg = py_round(total as f64 / count as f64);
             rows.push((
                 PreemptionChainRow {
                     victim_mk: mk.clone(),
                     victim: victim.clone(),
                     preemptor: pre.clone(),
-                    count: durs.len(),
+                    count,
                     total_ns: total,
                     avg_ns: avg,
                     max_ns: mx,
@@ -330,92 +335,108 @@ pub fn csv_preemption(cx: &StatsCtx, w: &mut Csv) {
 // Preemption Matrix (ux_explore)
 // ---------------------------------------------------------------------------
 
-/// One victim-block × overlapping-exec pair (`preemption_pairs` dict).
-#[derive(Clone, Debug)]
-pub struct PreemptPair {
-    pub victim: String,
-    pub victim_mk: String,
-    pub preemptor: String,
-    pub preemptor_mk: String,
-    pub core: String,
+/// One victim-block × overlapping-exec pair (`PreemptionPairs` dict).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PreemptPair<'a> {
+    pub victim: &'a str,
+    pub victim_mk: &'a str,
+    pub preemptor: &'a str,
+    pub preemptor_mk: &'a str,
+    pub core: &'a str,
     pub start: i64,
     pub stop: i64,
     pub duration: i64,
     pub jump_ns: i64,
 }
 
-/// `ux_explore.preemption_pairs(events)`.
-pub fn preemption_pairs(events: &[UxEvent]) -> Vec<PreemptPair> {
-    // _index_execs: same-core exec slices, start-sorted (stable).
-    let mut by_core: IndexMap<&str, Vec<&UxEvent>> = IndexMap::new();
-    for ev in events {
-        if ev.kind == "exec" && !ev.core.is_empty() {
-            by_core.entry(ev.core.as_str()).or_default().push(ev);
+/// Exec slices of a core, start-sorted, and their starts.
+type CoreExecs<'a> = (Vec<&'a UxEvent>, Vec<i64>);
+
+/// `ux_explore.PreemptionPairs(events)`: makes the pairs anew each time it is
+/// read and keeps none. Nearly every slice lies in a gap of every other task,
+/// so there can be millions.
+pub struct PreemptionPairs<'a> {
+    by_core: IndexMap<&'a str, CoreExecs<'a>>,
+    blocks: Vec<&'a UxEvent>,
+    by_victim: HashMap<&'a str, Vec<&'a UxEvent>>,
+}
+
+impl<'a> PreemptionPairs<'a> {
+    pub fn new(events: &'a [UxEvent]) -> Self {
+        // _index_execs: same-core exec slices, start-sorted (stable).
+        let mut execs: IndexMap<&str, Vec<&UxEvent>> = IndexMap::new();
+        for ev in events {
+            if ev.kind == "exec" && !ev.core.is_empty() {
+                execs.entry(ev.core.as_str()).or_default().push(ev);
+            }
         }
+        let by_core = execs
+            .into_iter()
+            .map(|(c, mut rows)| {
+                rows.sort_by_key(|e| e.start);
+                let starts = rows.iter().map(|e| e.start).collect();
+                (c, (rows, starts))
+            })
+            .collect();
+        let blocks: Vec<&UxEvent> = events.iter().filter(|e| e.kind == "block").collect();
+        let mut by_victim: HashMap<&str, Vec<&UxEvent>> = HashMap::new();
+        for &block in &blocks {
+            by_victim.entry(block.mk.as_str()).or_default().push(block);
+        }
+        PreemptionPairs { by_core, blocks, by_victim }
     }
-    let indexed: IndexMap<&str, (Vec<&UxEvent>, Vec<i64>)> = by_core
-        .into_iter()
-        .map(|(c, mut rows)| {
-            rows.sort_by_key(|e| e.start);
-            let starts = rows.iter().map(|e| e.start).collect();
-            (c, (rows, starts))
-        })
-        .collect();
-    let mut pairs = Vec::new();
-    for block in events {
-        if block.kind != "block" {
-            continue;
-        }
+
+    pub fn iter(&self) -> impl Iterator<Item = PreemptPair<'a>> + '_ {
+        self.scan(&self.blocks)
+    }
+
+    /// The pairs of one victim, in the order of `iter`.
+    pub fn for_victim(&self, victim_mk: &str) -> impl Iterator<Item = PreemptPair<'a>> + '_ {
+        self.scan(self.by_victim.get(victim_mk).map_or(&[], |b| b.as_slice()))
+    }
+
+    fn scan<'s>(&'s self, blocks: &'s [&'a UxEvent]) -> impl Iterator<Item = PreemptPair<'a>> + 's {
+        blocks.iter().flat_map(move |block| self.of_block(block))
+    }
+
+    fn of_block<'s>(&'s self, block: &'a UxEvent) -> impl Iterator<Item = PreemptPair<'a>> + 's {
         let blo = block.start;
         let bhi = if block.stop != 0 { block.stop } else { blo };
-        if bhi <= blo {
-            continue;
-        }
-        let vmk = block.mk.as_str();
-        let core = block.core.as_str();
-        let pools: Vec<&(Vec<&UxEvent>, Vec<i64>)> = match (core.is_empty(), indexed.get(core)) {
-            (false, Some(p)) => vec![p],
-            _ => indexed.values().collect(),
-        };
-        for (rows, starts) in pools {
-            if rows.is_empty() {
-                continue;
-            }
+        // The core the victim left, or any core if that is unknown.
+        let core = or_str(&block.prev_core, &block.core);
+        let own = if core.is_empty() { None } else { self.by_core.get(core) };
+        let others = self.by_core.values().filter(move |_| core.is_empty());
+        let pools = own.into_iter().chain(others).filter(move |_| bhi > blo);
+        pools.flat_map(move |(rows, starts)| {
             // _iter_overlapping(rows, starts, blo, bhi)
-            let mut i = bisect_right(starts, blo).saturating_sub(1);
-            while i < rows.len() {
-                let other = rows[i];
-                i += 1;
+            let first = bisect_right(starts, blo).saturating_sub(1);
+            rows[first..].iter().take_while(move |other| other.start < bhi).filter_map(move |other| {
                 let a = other.start;
-                if a >= bhi {
-                    break;
-                }
                 let b = if other.stop != 0 { other.stop } else { a };
-                if b <= blo {
-                    continue;
-                }
-                if other.mk == vmk {
-                    continue;
-                }
                 let overlap = b.min(bhi) - a.max(blo);
-                if overlap <= 0 {
-                    continue;
-                }
-                pairs.push(PreemptPair {
-                    victim: block.task.clone(),
-                    victim_mk: vmk.to_string(),
-                    preemptor: other.task.clone(),
-                    preemptor_mk: other.mk.clone(),
-                    core: or_str(core, &other.core).to_string(),
+                (other.mk != block.mk && overlap > 0).then(|| PreemptPair {
+                    victim: &block.task,
+                    victim_mk: &block.mk,
+                    preemptor: &other.task,
+                    preemptor_mk: &other.mk,
+                    core: or_str(core, &other.core),
                     start: a.max(blo),
                     stop: b.min(bhi),
                     duration: overlap,
                     jump_ns: a.max(blo),
-                });
-            }
-        }
+                })
+            })
+        })
     }
-    pairs
+}
+
+/// Where a pair is: the click / jump target of a ranking row.
+#[derive(Clone, Copy, Debug)]
+pub struct PairSpan {
+    pub start: i64,
+    pub stop: i64,
+    pub duration: i64,
+    pub jump_ns: i64,
 }
 
 /// Per-preemptor tally inside a victim's ranking row.
@@ -436,8 +457,8 @@ pub struct PreemptorRank {
     pub count: usize,
     pub total_ns: i64,
     pub max_ns: i64,
-    /// Longest pair (click / jump target: `start`, `jump_ns`, `duration`).
-    pub worst: PreemptPair,
+    /// Longest pair.
+    pub worst: PairSpan,
     /// Top 4 preemptors by (count, total) desc.
     pub top: Vec<PreemptorTally>,
     /// `"A (3), B (2)"`
@@ -446,10 +467,9 @@ pub struct PreemptorRank {
     pub story: String,
 }
 
-/// `ux_explore.preemption_story(pairs, victim_mk)` over a victim's pairs
-/// (already filtered, in pair order).
-fn preemption_story_of(sel: &[&PreemptPair], vmk: &str) -> String {
-    let mut sel: Vec<&PreemptPair> = sel.to_vec();
+/// `ux_explore.preemption_story(pairs, victim_mk)`.
+fn preemption_story(pairs: &PreemptionPairs, vmk: &str) -> String {
+    let mut sel: Vec<PreemptPair> = pairs.for_victim(vmk).collect();
     sel.sort_by(|a, b| {
         a.start
             .cmp(&b.start)
@@ -457,7 +477,7 @@ fn preemption_story_of(sel: &[&PreemptPair], vmk: &str) -> String {
     });
     let mut names: Vec<&str> = Vec::new();
     for p in &sel {
-        let name = or_str(&p.preemptor, &p.preemptor_mk);
+        let name = or_str(p.preemptor, p.preemptor_mk);
         if !name.is_empty() && names.last() != Some(&name) {
             names.push(name);
         }
@@ -465,7 +485,7 @@ fn preemption_story_of(sel: &[&PreemptPair], vmk: &str) -> String {
             break;
         }
     }
-    let victim = or_str(sel.first().map(|p| p.victim.as_str()).unwrap_or(""), vmk);
+    let victim = or_str(sel.first().map_or("", |p| p.victim), vmk);
     if names.is_empty() {
         return if victim.is_empty() {
             String::new()
@@ -476,49 +496,29 @@ fn preemption_story_of(sel: &[&PreemptPair], vmk: &str) -> String {
     format!("{victim} → {} → resumed", names.join(" → "))
 }
 
-/// `ux_explore.preemption_story(pairs, victim_mk, lo, hi)`.
-pub fn preemption_story(
-    pairs: &[PreemptPair],
-    victim_mk: &str,
-    lo: Option<i64>,
-    hi: Option<i64>,
-) -> String {
-    let sel: Vec<&PreemptPair> = pairs
-        .iter()
-        .filter(|p| p.victim_mk == victim_mk)
-        .filter(|p| {
-            let b = if p.stop != 0 { p.stop } else { p.start };
-            !matches!((lo, hi), (Some(lo), Some(hi)) if b <= lo || p.start >= hi)
-        })
-        .collect();
-    preemption_story_of(&sel, victim_mk)
-}
-
 /// `ux_explore.preemptor_ranking(pairs, limit)`.
-pub fn preemptor_ranking(pairs: &[PreemptPair], limit: usize) -> Vec<PreemptorRank> {
+pub fn preemptor_ranking(pairs: &PreemptionPairs, limit: usize) -> Vec<PreemptorRank> {
     struct Rec<'a> {
-        task: String,
+        task: &'a str,
         count: usize,
         total_ns: i64,
         max_ns: i64,
-        worst: &'a PreemptPair,
+        worst: PreemptPair<'a>,
         pres: IndexMap<&'a str, PreemptorTally>,
-        sel: Vec<&'a PreemptPair>,
     }
     let mut by_v: IndexMap<&str, Rec> = IndexMap::new();
-    for p in pairs {
-        let (vmk, pmk) = (p.victim_mk.as_str(), p.preemptor_mk.as_str());
+    for p in pairs.iter() {
+        let (vmk, pmk) = (p.victim_mk, p.preemptor_mk);
         if vmk.is_empty() || pmk.is_empty() {
             continue;
         }
         let rec = by_v.entry(vmk).or_insert_with(|| Rec {
-            task: p.victim.clone(),
+            task: p.victim,
             count: 0,
             total_ns: 0,
             max_ns: 0,
             worst: p,
             pres: IndexMap::new(),
-            sel: Vec::new(),
         });
         rec.count += 1;
         rec.total_ns += p.duration;
@@ -527,7 +527,7 @@ pub fn preemptor_ranking(pairs: &[PreemptPair], limit: usize) -> Vec<PreemptorRa
             rec.worst = p;
         }
         let pr = rec.pres.entry(pmk).or_insert_with(|| PreemptorTally {
-            task: p.preemptor.clone(),
+            task: p.preemptor.to_string(),
             mk: pmk.to_string(),
             count: 0,
             total_ns: 0,
@@ -535,18 +535,11 @@ pub fn preemptor_ranking(pairs: &[PreemptPair], limit: usize) -> Vec<PreemptorRa
         pr.count += 1;
         pr.total_ns += p.duration;
     }
-    // preemption_story scans every pair with victim_mk == mk (including
-    // pairs with an empty preemptor_mk, which the ranking skips).
-    for p in pairs {
-        if let Some(rec) = by_v.get_mut(p.victim_mk.as_str()) {
-            rec.sel.push(p);
-        }
-    }
     let mut rows: Vec<(&str, Rec)> = by_v.into_iter().collect();
     rows.sort_by(|a, b| {
         b.1.total_ns
             .cmp(&a.1.total_ns)
-            .then_with(|| a.1.task.cmp(&b.1.task))
+            .then_with(|| a.1.task.cmp(b.1.task))
     });
     rows.truncate(limit.clamp(1, 40));
     rows.into_iter()
@@ -563,14 +556,15 @@ pub fn preemptor_ranking(pairs: &[PreemptPair], limit: usize) -> Vec<PreemptorRa
                 .map(|t| format!("{} ({})", t.task, t.count))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let PreemptPair { start, stop, duration, jump_ns, .. } = rec.worst;
             PreemptorRank {
-                story: preemption_story_of(&rec.sel, mk),
-                task: rec.task,
+                story: preemption_story(pairs, mk),
+                task: rec.task.to_string(),
                 mk: mk.to_string(),
                 count: rec.count,
                 total_ns: rec.total_ns,
                 max_ns: rec.max_ns,
-                worst: rec.worst.clone(),
+                worst: PairSpan { start, stop, duration, jump_ns },
                 top: tops.into_iter().cloned().collect(),
                 top_label,
             }
@@ -597,7 +591,9 @@ impl MatrixTask {
 pub struct PreemptCell {
     pub count: usize,
     pub ns: i64,
+    /// The longest overlap.
     pub start: i64,
+    pub stop: i64,
     pub jump_ns: i64,
     pub victim: String,
     pub preemptor: String,
@@ -611,17 +607,17 @@ pub struct PreemptMatrix {
 }
 
 /// `ux_explore.preemption_matrix(pairs, limit)`.
-pub fn preemption_matrix(pairs: &[PreemptPair], limit: usize) -> PreemptMatrix {
+pub fn preemption_matrix(pairs: &PreemptionPairs, limit: usize) -> PreemptMatrix {
     struct Rec<'a> {
         count: usize,
         ns: i64,
-        worst: &'a PreemptPair,
+        worst: PreemptPair<'a>,
     }
     let mut totals: IndexMap<(&str, &str), Rec> = IndexMap::new();
     let mut names: HashMap<&str, &str> = HashMap::new();
     let mut invol: IndexMap<&str, i64> = IndexMap::new();
-    for p in pairs {
-        let (vk, pk) = (p.victim_mk.as_str(), p.preemptor_mk.as_str());
+    for p in pairs.iter() {
+        let (vk, pk) = (p.victim_mk, p.preemptor_mk);
         if vk.is_empty() || pk.is_empty() {
             continue;
         }
@@ -635,8 +631,8 @@ pub fn preemption_matrix(pairs: &[PreemptPair], limit: usize) -> PreemptMatrix {
         if p.duration > rec.worst.duration {
             rec.worst = p;
         }
-        names.insert(vk, or_str(&p.victim, vk));
-        names.insert(pk, or_str(&p.preemptor, pk));
+        names.insert(vk, or_str(p.victim, vk));
+        names.insert(pk, or_str(p.preemptor, pk));
         *invol.entry(vk).or_insert(0) += p.duration;
         *invol.entry(pk).or_insert(0) += p.duration;
     }
@@ -659,6 +655,7 @@ pub fn preemption_matrix(pairs: &[PreemptPair], limit: usize) -> PreemptMatrix {
                 count: rec.count,
                 ns: rec.ns,
                 start: w.start,
+                stop: w.stop,
                 jump_ns: jump,
                 victim: name(vk),
                 preemptor: name(pk),
@@ -688,7 +685,7 @@ pub struct PreemptMatrixData {
 
 /// Preemption Matrix section data from the scope's harvested UX events.
 pub fn preempt_matrix_rows(cx: &StatsCtx) -> PreemptMatrixData {
-    let pairs = preemption_pairs(cx.ux_events());
+    let pairs = PreemptionPairs::new(cx.ux_events());
     PreemptMatrixData {
         ranks: preemptor_ranking(&pairs, 16),
         matrix: preemption_matrix(&pairs, 12),
@@ -696,8 +693,7 @@ pub fn preempt_matrix_rows(cx: &StatsCtx) -> PreemptMatrixData {
 }
 
 pub fn csv_preempt_matrix(cx: &StatsCtx, w: &mut Csv) {
-    let pairs = preemption_pairs(cx.ux_events());
-    let ranks = preemptor_ranking(&pairs, 16);
+    let ranks = preemptor_ranking(&PreemptionPairs::new(cx.ux_events()), 16);
     let ts = cx.ts();
     w.blank();
     w.title(format!("Preemption Matrix{}", cx.scope_suffix));
@@ -1228,6 +1224,16 @@ pub fn sync_issues_in_scope<'a>(cx: &StatsCtx<'a>) -> Vec<&'a SyncIssue> {
         .collect()
 }
 
+/// `_format_sync_issue_note`: the annotation of a click on a pairing issue.
+pub fn sync_issue_note(i: &SyncIssue) -> String {
+    let or = |a: &str, b: &str| if a.is_empty() { b.to_string() } else { a.to_string() };
+    if i.obj_key.as_deref().unwrap_or_default().is_empty() {
+        return or(&or(&i.detail, &i.kind), "sync issue");
+    }
+    let kind = or(&or(&i.kind_label, &i.kind), "sync");
+    format!("{kind} {}: {}", i.ptr, or(&i.detail, &i.kind)).trim().to_string()
+}
+
 /// `_sync_exclusion_note(rows)`: caption for spans left out of hold samples.
 pub fn sync_exclusion_note(rows: &[SyncObjectRow]) -> String {
     let cross: usize = rows.iter().map(|r| r.cross_task).sum();
@@ -1434,6 +1440,21 @@ pub fn pair_mutex_waits(holds: &[MutexHold], slack: i64) -> Vec<MutexWait> {
     waits
 }
 
+/// `ux_explore.mutex_waits_in_range`: the mutex waits of a trace, cut to the
+/// range. The holds are paired before the cut, so that a wait whose handoff is
+/// outside the range counts with its part inside.
+pub fn mutex_waits_in_range(t: &BtfTrace, lo: Option<i64>, hi: Option<i64>) -> Vec<MutexWait> {
+    let mut waits = pair_mutex_waits(&harvest_mutex_holds(t, None, None), mutex_handoff_slack(t));
+    if let (Some(lo), Some(hi)) = (lo, hi) {
+        waits.retain_mut(|w| {
+            (w.start, w.stop) = (w.start.max(lo), w.stop.min(hi));
+            (w.duration, w.jump_ns) = (w.stop - w.start, w.start);
+            w.duration > 0
+        });
+    }
+    waits
+}
+
 /// One waiter × owner cell.
 #[derive(Clone, Debug)]
 pub struct WaitOwnerCell {
@@ -1533,12 +1554,9 @@ pub fn waiter_owner_matrix(waits: &[MutexWait], limit: usize) -> WaitOwnerMatrix
     }
 }
 
-/// Waiter × Owner section data (`waiter_owner_matrix(pair_mutex_waits(...))`).
+/// Waiter × Owner section data (`waiter_owner_matrix(mutex_waits_in_range(...))`).
 pub fn wait_owner_rows(cx: &StatsCtx) -> WaitOwnerMatrix {
-    let waits = pair_mutex_waits(
-        &harvest_mutex_holds(cx.t, cx.lo, cx.hi),
-        mutex_handoff_slack(cx.t),
-    );
+    let waits = mutex_waits_in_range(cx.t, cx.lo, cx.hi);
     waiter_owner_matrix(&waits, 16)
 }
 
@@ -1626,10 +1644,7 @@ pub fn mutex_blocking_table(waits: &[MutexWait], limit: usize) -> Vec<MutexBlock
 
 /// Mutex Blocking section rows (`mutex_blocking_table(..., 24)`).
 pub fn mutex_block_rows(cx: &StatsCtx) -> Vec<MutexBlockRow> {
-    let waits = pair_mutex_waits(
-        &harvest_mutex_holds(cx.t, cx.lo, cx.hi),
-        mutex_handoff_slack(cx.t),
-    );
+    let waits = mutex_waits_in_range(cx.t, cx.lo, cx.hi);
     mutex_blocking_table(&waits, 24)
 }
 
@@ -1672,7 +1687,8 @@ pub struct SyncLevelRow {
     pub first_starve_ns: Option<i64>,
 }
 
-/// `_sync_level_rows(trace, lo, hi)`: highest peak first.
+/// `_sync_level_rows(trace, lo, hi)`: highest peak first. A scope starts with
+/// the level its earlier events left.
 pub fn sync_level_rows(cx: &StatsCtx) -> Vec<SyncLevelRow> {
     let t = cx.t;
     let (lo, hi) = (cx.lo, cx.hi);
@@ -1685,7 +1701,7 @@ pub fn sync_level_rows(cx: &StatsCtx) -> Vec<SyncLevelRow> {
             .map(|v| v.as_slice())
             .unwrap_or(&[])
         {
-            if !in_scope(ev.time, lo, hi) {
+            if hi.is_some_and(|hi| ev.time > hi) {
                 continue;
             }
             let Some((action, ptr)) = parse_sync_object_note(&ev.note) else {
@@ -1707,8 +1723,20 @@ pub fn sync_level_rows(cx: &StatsCtx) -> Vec<SyncLevelRow> {
     let eff_hi = hi.unwrap_or(t.time_max);
     let mut rows = Vec::new();
     for (key, mut evts) in seq {
-        evts.sort();
-        let (mut lvl, mut max_level, mut starved) = (0i64, 0i64, 0i64);
+        // By time only: on one tick the file order says whether the give or the
+        // take came first.
+        evts.sort_by_key(|e| e.0);
+        let mut start_level = 0i64;
+        if let Some(lo) = lo {
+            let n_before = evts.partition_point(|e| e.0 < lo);
+            for (_, d) in evts.drain(..n_before) {
+                start_level = if d == 0 { 0 } else { (start_level + d).max(0) };
+            }
+            if evts.is_empty() {
+                continue;
+            }
+        }
+        let (mut lvl, mut max_level, mut starved) = (start_level, start_level, 0i64);
         let mut first_starve = None;
         for &(tm, d) in &evts {
             if d == 0 {
@@ -1723,10 +1751,10 @@ pub fn sync_level_rows(cx: &StatsCtx) -> Vec<SyncLevelRow> {
                 max_level = max_level.max(lvl);
             }
         }
-        lvl = 0;
+        lvl = start_level;
         let mut time_at_max = 0i64;
-        let mut last_t = evts[0].0;
-        let mut peak_start = None;
+        let mut last_t = lo.unwrap_or(evts[0].0);
+        let mut peak_start = (max_level > 0 && start_level == max_level).then_some(last_t);
         for &(tm, d) in &evts {
             if tm > last_t && lvl == max_level && max_level > 0 {
                 time_at_max += tm - last_t;
@@ -2082,6 +2110,158 @@ pub fn csv_tags(cx: &StatsCtx, w: &mut Csv) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The case of BTFViewer/tests/test_ux_range_accounting.py, also for the
+    /// twin in `triage`.
+    #[test]
+    fn mutex_waits_are_cut_to_the_range() {
+        let text = "#timeScale ns\n0,Core_0,0,T,L[1],0,resume,\n0,Core_1,0,T,H[2],0,resume,\n\
+                    0,Core_0,0,STI,mutex,0,trigger,create 0x10\n0,Core_0,0,STI,mutex,0,trigger,take 0x10\n\
+                    10000000,Core_0,0,STI,mutex,0,trigger,give 0x10\n10000000,Core_1,0,STI,mutex,0,trigger,take 0x10\n\
+                    10000500,Core_1,0,STI,mutex,0,trigger,give 0x10\n\
+                    11000000,Core_0,0,T,L[1],0,preempt,\n11000000,Core_1,0,T,H[2],0,preempt,\n";
+        let t = crate::parser::parse_btf_text(text, &mut |_, _| {}).unwrap();
+        for (range, want) in [
+            (None, vec![(0, 10_000_000, 10_000_000, 0)]),
+            // The handoff inside the range, and after it.
+            (Some((9_999_000, 10_001_000)), vec![(9_999_000, 10_000_000, 1_000, 9_999_000)]),
+            (Some((4_000, 6_000)), vec![(4_000, 6_000, 2_000, 4_000)]),
+            (Some((10_000_000, 10_001_000)), vec![]),
+        ] {
+            let (lo, hi) = (range.map(|r| r.0), range.map(|r| r.1));
+            let here: Vec<_> =
+                mutex_waits_in_range(&t, lo, hi).iter().map(|w| (w.start, w.stop, w.duration, w.jump_ns)).collect();
+            assert_eq!(here, want, "{range:?}");
+            let twin = crate::stats::triage::mutex_waits(&t, lo, hi);
+            let twin: Vec<_> = twin.iter().map(|w| (w.start, w.stop, w.duration, w.jump_ns)).collect();
+            assert_eq!(twin, want, "{range:?}");
+        }
+    }
+
+    /// The case of BTFViewer/tests/test_ux_explore.py.
+    #[test]
+    fn pairs_read_one_at_a_time_give_the_tables() {
+        let ev = |kind, task: String, start: i64, dur: i64, core: &str| UxEvent {
+            kind,
+            mk: task.clone(),
+            task,
+            start,
+            stop: start + dur,
+            duration: dur,
+            jump_ns: start,
+            core: core.to_string(),
+            prev_core: String::new(),
+            section: "",
+            reason: String::new(),
+        };
+        let mut evs = Vec::new();
+        for i in 0..60 {
+            evs.push(ev("exec", format!("P{0}[{0}]", i % 5), i * 10, 10, "Core_0"));
+            evs.push(ev("exec", format!("Q{0}[9{0}]", i % 3), i * 10, 7, "Core_1"));
+        }
+        for v in 0..30 {
+            let core = if v % 2 == 1 { "Core_0" } else { "" }; // without: every core counts
+            evs.push(ev("block", format!("V{v}[{}]", v + 10), v * 15, 140 + v, core));
+            evs.push(ev("block", format!("V{v}[{}]", v + 10), v * 15 + 200, 55, core));
+        }
+        let lazy = PreemptionPairs::new(&evs);
+        let pairs: Vec<PreemptPair> = lazy.iter().collect();
+        assert_eq!(pairs, lazy.iter().collect::<Vec<_>>(), "it can be read again");
+        // Every pair of a gap and a slice that overlaps it, found the long way.
+        let mut want = 0;
+        for b in evs.iter().filter(|e| e.kind == "block") {
+            let on_core = |e: &&UxEvent| e.kind == "exec" && (b.core.is_empty() || e.core == b.core);
+            want += evs.iter().filter(on_core).filter(|e| e.stop.min(b.stop) > e.start.max(b.start)).count();
+        }
+        assert_eq!(pairs.len(), want);
+        let ranks = preemptor_ranking(&lazy, 16);
+        assert_eq!(ranks.len(), 16);
+        for r in &ranks {
+            let of: Vec<&PreemptPair> = pairs.iter().filter(|p| p.victim_mk == r.mk).collect();
+            assert_eq!(of, lazy.for_victim(&r.mk).collect::<Vec<_>>().iter().collect::<Vec<_>>());
+            assert_eq!((r.count, r.total_ns), (of.len(), of.iter().map(|p| p.duration).sum()));
+            assert_eq!(Some(r.max_ns), of.iter().map(|p| p.duration).max());
+            assert_eq!(r.worst.duration, r.max_ns);
+        }
+        let v3 = PreemptionPairs::new(&evs[..]).for_victim("V3[13]").map(|p| p.duration).sum::<i64>();
+        assert_eq!(v3, 143 + 55);
+        assert_eq!(preemption_story(&lazy, "V3[13]"), "V3[13] → P4[4] → P0[0] → P1[1] → P2[2] → P3[3] → P4[4] → resumed");
+        let m = preemption_matrix(&lazy, 12);
+        for (key, cell) in &m.cells {
+            let of = pairs.iter().filter(|p| format!("{}|{}", p.victim_mk, p.preemptor_mk) == *key);
+            assert_eq!((cell.count, cell.ns), of.fold((0, 0), |s, p| (s.0 + 1, s.1 + p.duration)), "{key}");
+        }
+    }
+
+    /// The cases of PreemptorCoreTests in BTFViewer/tests/test_ux_range_accounting.py.
+    #[test]
+    fn preemptors_ran_on_the_core_the_victim_left() {
+        // V leaves Core_0 at 100 for A, and resumes on Core_1, where B ran meanwhile.
+        let text = "#timeScale us\n0,Core_0,0,T,V[1],0,resume,\n0,Core_1,0,T,B[3],0,resume,\n\
+                    100,Core_0,0,T,V[1],0,preempt,\n100,Core_0,0,T,A[2],0,resume,\n\
+                    200,Core_1,0,T,B[3],0,preempt,\n200,Core_1,0,T,V[1],0,resume,\n\
+                    300,Core_1,0,T,V[1],0,preempt,\n400,Core_0,0,T,A[2],0,preempt,\n";
+        let t = crate::parser::parse_btf_text(text, &mut |_, _| {}).unwrap();
+        let mut evs = crate::stats::ux::harvest(&t, None, None);
+        let of_v = |evs: &[UxEvent]| -> Vec<(String, String, i64)> {
+            let own = |p: &PreemptPair| (p.preemptor.to_string(), p.core.to_string(), p.duration);
+            PreemptionPairs::new(evs).iter().filter(|p| p.victim == "V[1]").map(|p| own(&p)).collect()
+        };
+        assert_eq!(of_v(&evs), [("A[2]".to_string(), "Core_0".to_string(), 100)]);
+        // Nothing ran on the known core: tasks of other cores are not to blame.
+        evs.retain(|e| e.task != "A[2]");
+        assert!(of_v(&evs).is_empty());
+    }
+
+    #[test]
+    fn matrix_and_chain_count_the_same_gaps_in_a_range() {
+        let mut text = String::from("#timeScale us\n");
+        for i in 0..8 {
+            let task = ["V[1]", "A[2]"][i % 2];
+            text += &format!("{},Core_0,0,T,{task},0,resume,\n{},Core_0,0,T,{task},0,preempt,\n", i * 100, i * 100 + 100);
+        }
+        let t = crate::parser::parse_btf_text(&text, &mut |_, _| {}).unwrap();
+        // The whole trace; V's slice 0-100 cut; its slice 600-700 cut as well.
+        for (lo, hi, gaps) in [(0, 800, 3), (50, 800, 2), (50, 650, 1)] {
+            let evs = crate::stats::ux::harvest(&t, Some(lo), Some(hi));
+            let pairs: Vec<i64> = PreemptionPairs::new(&evs).iter().filter(|p| p.victim == "V[1]").map(|p| p.start).collect();
+            let mut chain = Vec::new();
+            for_each_preemption_event(&t, Some(lo), Some(hi), |e| {
+                if e.preemptor == "A[2]" {
+                    chain.push(e.time_ns);
+                }
+            });
+            assert_eq!(pairs, chain, "{lo}-{hi}");
+            assert_eq!(pairs.len(), gaps, "{lo}-{hi}");
+        }
+    }
+
+    /// The cases of test_sync_level_* in BTFViewer/tests/test_stats_new_metrics.py:
+    /// peak, time at peak, end level, starved, peak onset, first starve.
+    #[test]
+    fn sync_level_of_one_tick_and_of_a_range() {
+        type Level = (i64, i64, i64, i64, Option<i64>, Option<i64>);
+        let levels = |events: &[(i64, &str)], end: i64, scope| -> Vec<Level> {
+            let mut text = String::from("#timeScale us\n0,Core_0,0,T,A[1],0,resume,\n");
+            for (at, action) in events {
+                text += &format!("{at},Core_0,0,STI,queue,0,trigger,{action} 0x1\n");
+            }
+            text += &format!("{end},Core_0,0,T,A[1],0,preempt,\n");
+            let t = crate::parser::parse_btf_text(&text, &mut |_, _| {}).unwrap();
+            let rows = sync_level_rows(&StatsCtx::new(&t, scope, 2));
+            rows.iter().map(|r| (r.peak, r.time_at_peak_ns, r.end_level, r.starved, r.peak_start_ns, r.first_starve_ns)).collect()
+        };
+        let mut pairs = vec![(0, "create")];
+        pairs.extend((100..600).step_by(100).flat_map(|t| [(t, "send"), (t, "recv")]));
+        assert_eq!(levels(&pairs, 1000, None), [(1, 0, 0, 0, Some(100), None)]);
+
+        let mut queue: Vec<(i64, &str)> = (100..105).map(|t| (t, "send")).collect();
+        queue.extend((600..604).map(|t| (t, "recv")));
+        assert_eq!(levels(&queue, 1000, None), [(5, 496, 1, 0, Some(104), None)]);
+        assert_eq!(levels(&queue, 1000, Some((500, 900))), [(5, 100, 1, 0, Some(500), None)]);
+        assert_eq!(levels(&queue, 1000, Some((602, 900))), [(3, 0, 1, 0, Some(602), None)]);
+        assert_eq!(levels(&queue, 1000, Some((700, 900))), []);
+    }
 
     #[test]
     fn py_g_matches_python() {

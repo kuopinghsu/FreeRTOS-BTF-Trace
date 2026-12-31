@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import io
 import os
+import struct
 import zipfile
+import zlib
 from typing import Dict, List, Union
 
 # Shared limits. A ``.btfw`` package is small; these leave generous headroom.
@@ -27,6 +29,17 @@ CONTAINER_MAX_ENTRIES = 4096
 CONTAINER_MAX_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
 CONTAINER_MAX_COMPRESSION_RATIO = 250
 CONTAINER_BOMB_MIN_SIZE = 64 * 1024
+
+# What ``zipfile`` raises for a damaged, encrypted or unsupported archive. The
+# errors of its optional modules (which it holds as None if they are missing) and
+# struct.error derive from Exception directly; IndexError: an empty entry name.
+ZIP_DAMAGE_ERRORS = (
+    zipfile.BadZipFile, zlib.error, struct.error, EOFError, RuntimeError, OSError,
+    IndexError,
+) + tuple(
+    getattr(getattr(zipfile, module, None), error, zipfile.BadZipFile)
+    for module, error in (("lzma", "LZMAError"), ("zstd", "ZstdError"))
+)
 
 _Source = Union[str, bytes, bytearray]
 
@@ -82,19 +95,23 @@ def validate_zip_container(
         raise ValueError(
             f"archive has too many entries ({len(infos)} > {max_entries})")
     total = 0
-    for zi in infos:
-        if zi.is_dir():
-            continue
-        total += zi.file_size
-        if total > max_uncompressed:
-            raise ValueError("archive decompressed size exceeds the limit")
-        if (zi.file_size > bomb_min_size and zi.compress_size > 0
-                and zi.file_size / zi.compress_size > max_ratio):
-            raise ValueError(
-                f"archive entry {zi.filename!r} looks like a compression bomb")
-        if not is_safe_member(zi.filename):
-            warnings.append(f"skipped unsafe member name: {zi.filename!r}")
-    bad = zf.testzip()
+    try:
+        for zi in infos:
+            if zi.is_dir():
+                continue
+            total += zi.file_size
+            if total > max_uncompressed:
+                raise ValueError("archive decompressed size exceeds the limit")
+            if (zi.file_size > bomb_min_size and zi.compress_size > 0
+                    and zi.file_size / zi.compress_size > max_ratio):
+                raise ValueError(
+                    f"archive entry {zi.filename!r} looks like a compression bomb")
+            if not is_safe_member(zi.filename):
+                warnings.append(f"skipped unsafe member name: {zi.filename!r}")
+        # testzip() reports a wrong CRC, and raises when the data can't be unpacked.
+        bad = zf.testzip()
+    except ZIP_DAMAGE_ERRORS as exc:
+        raise ValueError(f"archive is corrupt or cannot be read: {exc}") from exc
     if bad is not None:
         raise ValueError(f"archive entry {bad!r} is corrupt")
     return warnings
@@ -118,7 +135,11 @@ def read_zip_container(
     if not _is_zip_source(source):
         raise ValueError(f"not a {container_desc} container")
     members: Dict[str, bytes] = {}
-    with _as_zipfile(source) as zf:
+    try:
+        opened = _as_zipfile(source)
+    except ZIP_DAMAGE_ERRORS as exc:
+        raise ValueError(f"archive is corrupt or cannot be read: {exc}") from exc
+    with opened as zf:
         warnings = validate_zip_container(
             zf, max_entries=max_entries, max_uncompressed=max_uncompressed,
             max_ratio=max_ratio, bomb_min_size=bomb_min_size)

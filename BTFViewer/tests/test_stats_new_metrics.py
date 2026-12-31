@@ -136,6 +136,12 @@ class TestKsStatistic(unittest.TestCase):
         self.assertGreater(d, 0.3)
         self.assertLess(d, 1.0)
 
+    def test_ks_equal_samples(self) -> None:
+        self.assertEqual(P._ks_statistic([5] * 100, [5] * 10), 0.0)
+        self.assertEqual(P._ks_statistic([100, 200] * 50, [100, 200] * 5), 0.0)
+        # A: half of the samples are 1; B: three of four.
+        self.assertEqual(P._ks_statistic([1, 1, 2, 2], [1, 1, 1, 2]), 0.25)
+
     def test_ks_empty(self) -> None:
         self.assertEqual(P._ks_statistic([], [1, 2]), 0.0)
         self.assertEqual(P._ks_statistic([1, 2], []), 0.0)
@@ -472,6 +478,12 @@ class TestIdleSyncLevelSections(unittest.TestCase):
         self.assertEqual((span, start), (40, 30))
         self.assertEqual({r[0] for r in rows}, {"C0", "C1"})
 
+        # One idle task directly after another: the core stays idle.
+        _T.core_segs["C0"][1:2] = [_S(30, 50, "C0", "IDLE0"), _S(50, 70, "C0", "IDLE1")]
+        rows, span, start = P._idle_analysis_rows(_T())
+        self.assertEqual((span, start), (40, 30))
+        self.assertEqual({r[0]: r[4] for r in rows}, {"C0": 2, "C1": 1})
+
     def test_sync_level_rows_shape(self) -> None:
         rows = P._sync_level_rows(self.trace)
         for key, kind, ptr, label, peak, tam, endl, starv, pstart, fstarve in rows:
@@ -507,6 +519,32 @@ class TestIdleSyncLevelSections(unittest.TestCase):
         self.assertEqual((kind, peak, endl, starv), ("sem", 2, 0, 1))
         self.assertEqual(pstart, 20)
         self.assertEqual(fstarve, 50)
+
+    @staticmethod
+    def _level_trace(events):
+        class _T:
+            time_scale = "us"
+            time_max = 1000
+            sti_events_by_target = {"queue": [
+                P.StiEvent(t, "Core_0", "queue", "trigger", note) for t, note in events]}
+        return _T()
+
+    def test_sync_level_same_tick_keeps_file_order(self) -> None:
+        events = [(0, "create 0x1")]
+        for t in range(100, 600, 100):
+            events += [(t, "send 0x1"), (t, "recv 0x1")]
+        row = P._sync_level_rows(self._level_trace(events))[0]
+        # peak, time at peak, end level, starved, peak onset, first starve
+        self.assertEqual(row[4:], (1, 0, 0, 0, 100, None))
+
+    def test_sync_level_scope_starts_with_the_level_before(self) -> None:
+        tr = self._level_trace(
+            [(t, "send 0x1") for t in range(100, 105)]
+            + [(t, "recv 0x1") for t in range(600, 604)])
+        self.assertEqual(P._sync_level_rows(tr)[0][4:], (5, 496, 1, 0, 104, None))
+        self.assertEqual(P._sync_level_rows(tr, 500, 900)[0][4:], (5, 100, 1, 0, 500, None))
+        self.assertEqual(P._sync_level_rows(tr, 602, 900)[0][4:], (3, 0, 1, 0, 602, None))
+        self.assertEqual(P._sync_level_rows(tr, 700, 900), [])
 
 
 if __name__ == "__main__":

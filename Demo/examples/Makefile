@@ -200,5 +200,17 @@ $(FREERTOS_PORT_OBJ): $(FREERTOS_PORT_ASM)
 	@mkdir -p $(dir $@)
 	$(CC) $(ARCH_FLAGS) $(CPPFLAGS) $(FREERTOS_CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
 
+# ── Rebuild when MAX_TRACE_EVENTS changes ──────────────────────────────────────
+# The value reaches the compiler only as a -D flag, so keep the last one in a
+# file that is rewritten when it differs.
+EVENTS_STAMP := $(OBJDIR)/max_trace_events
+
+.PHONY: FORCE
+$(EVENTS_STAMP): FORCE
+	@mkdir -p $(dir $@)
+	@[ "$$(cat $@ 2>/dev/null)" = "$(MAX_TRACE_EVENTS)" ] || echo "$(MAX_TRACE_EVENTS)" > $@
+
+$(FREERTOS_OBJS) $(OBJDIR)/freertos_test/main.o $(OBJDIR)/stress_128/main.o: $(EVENTS_STAMP)
+
 # ── Auto-generated header dependencies ────────────────────────────────────────
 -include $(shell find $(OBJDIR) -name '*.d' 2>/dev/null)

@@ -3,6 +3,7 @@ import { describe, it } from 'node:test'
 
 import {
   applyTriageAction,
+  enrichFindingCard,
   findingQueueStatus,
   filterByQueue,
   queueCounts,
@@ -74,6 +75,22 @@ describe('findings triage queue', () => {
     ], { sortBy: SORT_CATEGORY })
     assert.equal(byCat[0].category, 'load')
     assert.equal(byCat[1].category, 'migration')
+  })
+
+  it('a known rule names its category itself', () => {
+    const load = {
+      id: 'load_imbalance', severity: 'warning', title: 'Load imbalance across cores',
+      text: 'Load Balance Score 41%. Some cores are busier; check Core Affinity and Core Migrations.',
+    }
+    for (const finding of [load, { ...load, id: 'load_imbalance-2' }, { ...load, id: 'x', rule_id: 'load_imbalance' }]) {
+      const card = enrichFindingCard(finding)
+      assert.equal(card.category, 'load')
+      assert.match(card.check_next, /Load Balance/)
+    }
+    assert.deepEqual(findingFilterFacets([load]).categories, ['load'])
+    assert.equal(filterFindingsTriage([load], { category: 'load' }).length, 1)
+    // Without a known rule the words decide.
+    assert.equal(enrichFindingCard({ ...load, id: 'mine' }).category, 'migration')
   })
 
   it('filters by category, task, and core', () => {

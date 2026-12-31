@@ -59,5 +59,10 @@ def format_evidence_cell(key, value, column):
         return 'Yes' if value else 'No'
     if isinstance(value, (int, float)):
         percent = (key == 'task_presence' and column in (3, 4)) or (key == 'relative_changes' and column == 4) or (key == 'migration_concentration' and column >= 3)
-        return f'{value:.1f}' if percent else f'{value:g}'
+        if percent:
+            return f'{value:.1f}'
+        # `:g` alone keeps six digits: 1234567 would become 1.23457e+06.
+        if isinstance(value, int) or value.is_integer():
+            return str(int(value))
+        return f'{value:.3f}'.rstrip('0').rstrip('.') if abs(value) >= 1000 else f'{value:g}'
     return str(value)

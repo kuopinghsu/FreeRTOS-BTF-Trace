@@ -19,6 +19,7 @@ from btf_viewer_pkg.anonymize_export import (  # noqa: E402
     anonymize_report_html,
     anonymize_with_map,
     build_task_alias_map,
+    report_text_anonymizer,
 )
 
 _NAMES = ["ControlTask", "IdleHook", "ControlTaskHelper", "Sensor"]
@@ -53,6 +54,18 @@ class SubstitutionTests(unittest.TestCase):
         # "ControlTask" must not be replaced inside "ControlTaskHelper".
         out = anonymize_with_map("ControlTaskHelper ran after ControlTask", self.m)
         self.assertEqual(out, "Task-2 ran after Task-1")
+
+    def test_name_before_punctuation(self):
+        m = {"Alpha": "Task-1", "Beta": "Task-2"}
+        for text, want in (
+            ("Tasks: Beta, Alpha. Inspect", "Tasks: Task-2, Task-1. Inspect"),
+            ("Ends with Alpha.", "Ends with Task-1."),
+            ("Alpha... Beta?", "Task-1... Task-2?"),
+            ("Alpha->Beta", "Task-1->Task-2"),
+            ("Alpha.x Alpha-2 x.Alpha x-Alpha", "Alpha.x Alpha-2 x.Alpha x-Alpha"),
+        ):
+            self.assertEqual(anonymize_with_map(text, m), want)
+        self.assertEqual(anonymize_report_html("<p>See Alpha.</p>", m), "<p>See Task-1.</p>")
 
     def test_btf_csv_line(self):
         line = "1000,Core_0,0,T,ControlTask,0,resume,\n2000,Core_0,0,T,Sensor,0,preempt,"
@@ -125,9 +138,29 @@ class FormatWordTests(unittest.TestCase):
         self.assertEqual(anonymize_report_html("a &amp; amp", {"amp": "Task-1"}), "a &amp; Task-1")
         self.assertEqual(anonymize_report_html("<b>R&amp;D</b>", {"R&D": "Task-1"}), "<b>Task-1</b>")
 
+    def test_statistics_report_names(self):
+        """Names of a Statistics report: ``Name[id]``, or bare without an id."""
+        amap = {"Task": "Task-1", "Run[1]": "Task-2", "Run": "Task-3", "R&D[4]": "Task-4", "th": "Task-5"}
+        swap = report_text_anonymizer(amap)
+        for text, want in (
+            ("Run[1] after Run, Task.", "Task-2 after Task-3, Task-1."),  # no alias is replaced again
+            ("\u7531Run[1]\u5f15\u8d77 Runner Tasks", "\u7531Task-2\u5f15\u8d77 Runner Tasks"),
+            ("Run_loop", "Task-3_loop"),
+            ("", ""),
+        ):
+            self.assertEqual(swap(text), want)
+        page = ('<h2>Task Health</h2><table class="th"><thead><tr><th>Task</th></tr></thead>'
+                '<td title="R&amp;D[4]: 5%">R&amp;D[4] &amp; Task</td></table><h3>Run[1]</h3>')
+        want = ('<h2>Task Health</h2><table class="th"><thead><tr><th>Task</th></tr></thead>'
+                '<td title="Task-4: 5%">Task-4 &amp; Task-1</td></table><h3>Task-2</h3>')
+        self.assertEqual(anonymize_report_html(page, amap, stats_names=True), want)
+
     def test_perfetto_codes_stay(self):
         self.assertEqual(anonymize_json_strings({"ph": "X", "cat": "task", "name": "X"}, {"X": "A", "task": "B"}),
                          {"ph": "X", "cat": "task", "name": "A"})
+        fixed = {"s": "t", "displayTimeUnit": "ns", "timeScale": "us", "time_scale": "us"}
+        self.assertEqual(anonymize_json_strings({**fixed, "name": "t"}, {"t": "A", "ns": "B", "us": "C"}),
+                         {**fixed, "name": "A"})
 
 
 class ParityTests(unittest.TestCase):

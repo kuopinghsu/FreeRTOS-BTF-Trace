@@ -6,6 +6,7 @@
 //!
 //! Findings are JSON objects with the Python dicts' keys
 //! (`ai::context::finding_value`).
+use crate::ai::evidence::pyv::casefold;
 use crate::ai::investigation::py::{py_float, str_or};
 use crate::ai::pyjson::{dumps, py_str, Opts};
 use crate::ai::truthy;
@@ -413,12 +414,22 @@ fn worst_event<'a>(f: &Value, events: &'a [UxEvent]) -> Option<&'a UxEvent> {
 }
 
 /// `incident_overlay_times`: the times the timeline marks, the findings' first,
-/// then those of the Timeline Anomalies table; 120 at most.
-pub fn overlay_times(findings: &[Value], events: &[UxEvent], waits: &[MutexWait], deadlines: &IndexMap<String, i64>, time_scale: &str) -> Vec<f64> {
+/// then those of the Timeline Anomalies table; 120 at most. `cpu_slices` and
+/// `range` are as for `detect_timeline_anomalies`.
+pub fn overlay_times(
+    findings: &[Value],
+    events: &[UxEvent],
+    waits: &[MutexWait],
+    deadlines: &IndexMap<String, i64>,
+    time_scale: &str,
+    cpu_slices: &[UxEvent],
+    range: Option<(i64, i64)>,
+) -> Vec<f64> {
     let mut out = finding_times(findings);
     let untimed = findings.iter().filter(|f| f.is_object() && finding_times(std::slice::from_ref(f)).is_empty());
     out.extend(untimed.filter_map(|f| worst_event(f, events)).map(|e| e.jump_ns as f64));
-    out.extend(detect_timeline_anomalies(events, 12, waits, deadlines, time_scale).iter().map(|e| e.jump_ns as f64));
+    let anomalies = detect_timeline_anomalies(events, Some(12), waits, deadlines, time_scale, cpu_slices, range);
+    out.extend(anomalies.iter().map(|e| e.jump_ns as f64));
     unique(out, 120)
 }
 
@@ -655,18 +666,27 @@ pub fn saved_recipes(saved: &str) -> Vec<Recipe> {
     out
 }
 
-/// The saved recipes with this one added (it replaces one of the same id);
-/// without steps it gets those of a diagnosis.
+/// `add_user_investigation_template`: the saved recipes with this one added,
+/// which replaces one of the same name; without steps it gets those of a
+/// diagnosis. Different names can give the same id (all names without Latin
+/// letters do), so names are compared, and the new one gets an unused id.
 pub fn add_recipe(saved: &str, name: &str, steps: &[&str]) -> String {
     let label = if strip(name).is_empty() { "My Investigation" } else { strip(name) };
-    let id = Some(slug(label)).filter(|s| !s.is_empty()).unwrap_or("user".into());
+    let base = Some(slug(label)).filter(|s| !s.is_empty()).unwrap_or("user".into());
     let mut steps: Vec<String> = steps.iter().map(|s| strip(s).to_string()).filter(|s| !s.is_empty()).collect();
     if steps.is_empty() {
         let plan = crate::ai::evidence::case::investigation_mode_plan("diagnose");
         steps = plan["tools"].as_array().into_iter().flatten().map(py_str).collect();
     }
     let mut out = saved_recipes(saved);
-    out.retain(|r| r.id != id);
+    let same = |s: &str| casefold(&s.split_whitespace().collect::<Vec<_>>().join(" "));
+    out.retain(|r| same(&r.label) != same(label));
+    let mut id = base.clone();
+    let mut n = 2;
+    while out.iter().any(|r| r.id == id) {
+        id = format!("{base}_{n}");
+        n += 1;
+    }
     out.push(Recipe { id, label: label.into(), steps });
     let rows: Vec<Value> = out.into_iter().map(|r| json!({"id": r.id, "label": r.label, "steps": r.steps})).collect();
     dumps(&Value::Array(rows), Opts::DEFAULT_UTF8)
@@ -728,6 +748,7 @@ mod tests {
             duration,
             jump_ns: start,
             core: String::new(),
+            prev_core: String::new(),
             section: "",
             reason: String::new(),
         };
@@ -744,17 +765,17 @@ mod tests {
             json!("not a finding"),
         ];
         let none = IndexMap::new();
-        let times = overlay_times(&findings, &evs, &[], &none, "ns");
+        let times = overlay_times(&findings, &evs, &[], &none, "ns", &evs, None);
         assert_eq!(times[..3], [77.0, 500_100.0, 400_000.0]);
-        let anomalies = detect_timeline_anomalies(&evs, 12, &[], &none, "ns");
+        let anomalies = detect_timeline_anomalies(&evs, Some(12), &[], &none, "ns", &evs, None);
         assert!(times[3..].iter().all(|t| anomalies.iter().any(|a| a.jump_ns as f64 == *t)), "{times:?}");
         assert!(times.contains(&600_000.0) && !times.contains(&0.0), "{times:?}");
-        assert!(overlay_times(&[], &[], &[], &none, "ns").is_empty());
+        assert!(overlay_times(&[], &[], &[], &none, "ns", &[], None).is_empty());
         let wait = MutexWait { waiter: "A[1]".into(), object: "m".into(), start: 42, duration: 9, jump_ns: 42, ..Default::default() };
-        assert_eq!(overlay_times(&[], &[], &[wait], &none, "ns"), [42.0]);
+        assert_eq!(overlay_times(&[], &[], &[wait], &none, "ns", &[], None), [42.0]);
         // 80 of the findings' own times, 120 in all.
         let many = [f("many", "info", "", &(0..100).map(|i| format!("jump:{i} ")).collect::<String>(), None)];
-        assert_eq!(overlay_times(&many, &[], &[], &none, "ns").len(), 80);
+        assert_eq!(overlay_times(&many, &[], &[], &none, "ns", &[], None).len(), 80);
     }
 
     /// The same case as tests/test_evidence_nav.py.
@@ -769,6 +790,7 @@ mod tests {
             duration,
             jump_ns,
             core: String::new(),
+            prev_core: String::new(),
             section: "",
             reason: String::new(),
         };
@@ -825,6 +847,20 @@ mod tests {
         let two = saved_recipes(&add_recipe(&one, "Other", &[]));
         assert_eq!((two.len(), two[1].id.as_str(), two[1].steps.len()), (2, "other", 7));
         assert!(recipe_prompt(&two[0]).starts_with("Run the Analysis recipe. Preferred tools: investigate; correlate; generate_report. Start"));
+    }
+
+    /// The case of test_saved_templates_are_told_apart_by_name in BTFViewer/tests/test_ai_case.py.
+    #[test]
+    fn recipes_with_non_latin_names_are_told_apart() {
+        let mut saved = String::new();
+        for name in ["中斷延遲", "排程分析", "CPU 延遲", "CPU 分析", "cpu  分析"] {
+            saved = add_recipe(&saved, name, &["investigate"]);
+        }
+        let all = saved_recipes(&saved);
+        let labels: Vec<&str> = all.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, ["中斷延遲", "排程分析", "CPU 延遲", "cpu  分析"]);
+        let ids: Vec<&str> = all.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["user", "user_2", "cpu", "cpu_2"]);
     }
 
     #[test]

@@ -24,7 +24,8 @@ export function symptomCard(cardId) {
 
 export function recommendSymptomFromFinding(finding) {
   if (!finding || typeof finding !== 'object') return null
-  if (finding.id === 'irq_latency') return 'unknown'
+  // No card is about these; missed ticks are not a missed deadline.
+  if (['irq_latency', 'tick_health', 'missed_ticks'].includes(finding.id)) return 'unknown'
   const blob = `${finding.title || ''} ${finding.text || ''}`.toLowerCase()
   if (/deadline|budget|miss/.test(blob)) return 'deadline'
   if (/migrat|thrash|bounce|affinity/.test(blob)) return 'migration'

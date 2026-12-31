@@ -4,6 +4,7 @@ import { tagPreferences } from './tagAnalysis.js'
 import { dumpInvestigation, loadInvestigation } from './investigationNotebook.js'
 import { sanitizeMark } from './marks.js'
 import { mergeChanged } from './storedMerge.js'
+import { traceTimeWindow } from './viewportWheel.js'
 
 export function sanitizeTagRepresentations(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
@@ -89,6 +90,19 @@ export function takeTabState(key, name) {
 export function sessionTabs(session) {
   const tabs = session?.openTabs ?? session?.openTabNames?.map?.(name => ({ key: name, name }))
   return Array.isArray(tabs) ? tabs.filter(t => t?.key && t.name) : []
+}
+
+/**
+ * The saved session for an Eclipse trace editor. All editors share the session,
+ * but each shows its own trace only, so the open tabs, the AI case and the
+ * triage of another editor are left out. Marks and views stay: they go by trace.
+ */
+export function sessionForTraceEditor(session) {
+  if (!session) return session
+  const out = { ...session, openTabs: [], activeTabKey: null, aiCase: null, findingsTriage: null }
+  delete out.openTabNames
+  delete out.activeTabName
+  return out
 }
 
 /** Per-tab legend filter fields. Heatmap spotlight is never persisted. */
@@ -278,20 +292,18 @@ export function buildSessionSnapshot({ timelineOptions, layout, tabs, activeTabI
   }
 }
 
+/** True when some of the trace lies in the viewport, however far it is zoomed in. */
+export function viewportOverlapsTrace(vp, trace) {
+  if (!vp || !trace) return false
+  const { lo, hi } = traceTimeWindow(trace)
+  return vp.timeEnd > vp.timeStart && vp.timeStart < hi && vp.timeEnd > lo
+}
+
 /** True when saved viewport has a real zoom/pan window for this trace. */
 export function isRestorableViewport(vp, trace) {
-  if (!vp || !trace) return false
-  const lo = trace.timeMin >= 0 ? Math.max(0, trace.timeMin) : trace.timeMin
-  const hi = trace.timeMax
-  if (hi <= lo) return false
-  const vpSpan = vp.timeEnd - vp.timeStart
-  if (vp.timeStart === 0 && vp.timeEnd === 1 && vpSpan <= 1) return false
-  if (vpSpan <= 0 || vp.timeStart >= hi || vp.timeEnd <= lo) return false
-  const overlapLo = Math.max(vp.timeStart, lo)
-  const overlapHi = Math.min(vp.timeEnd, hi)
-  const overlap = overlapHi - overlapLo
-  const minSpan = Math.max(1000, (hi - lo) * 0.0001)
-  return overlap >= minSpan
+  // 0..1 is the placeholder of a tab whose timeline was never shown.
+  if (vp?.timeStart === 0 && vp.timeEnd === 1) return false
+  return viewportOverlapsTrace(vp, trace)
 }
 
 /** Previous first-run default before the 3-column AI template width. */

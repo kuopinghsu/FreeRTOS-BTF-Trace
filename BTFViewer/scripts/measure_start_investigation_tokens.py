@@ -46,7 +46,6 @@ from btf_viewer_pkg.ai_tools import (  # noqa: E402
     tool_result_message,
 )
 from btf_viewer_pkg.parser import (  # noqa: E402
-    _blocking_time_rows_export_like,
     _core_pair_rows,
     _core_util_pct_for,
     _migration_rows,
@@ -238,13 +237,14 @@ def measure_mode(
             }],
         })
         chat.append(tool_result_message(
-            f"c{i}", name,
-            json.dumps(payload, default=str) if not isinstance(payload, str) else payload,
+            tool_call_id=f"c{i}",
+            name=name,
+            content=json.dumps(payload, default=str) if not isinstance(payload, str) else payload,
         ))
-        # Re-send estimate: system + full chat + tool schemas (provider typically
-        # re-includes tools each round).
+        # Re-send estimate: full chat (starts with the system message) + tool
+        # schemas (provider typically re-includes tools each round).
         body = json.dumps(chat, default=str)
-        req = _est_tok(system) + _est_tok(body) + _est_tok(tool_blob)
+        req = _est_tok(body) + _est_tok(tool_blob)
         cumulative.append({
             "after_tool": name,
             "chat_tok": _est_tok(body),
@@ -366,5 +366,5 @@ def main(argv: List[str]) -> int:
 
 if __name__ == "__main__":
     # Avoid unused import warnings in some linters
-    _ = (_blocking_rows, _exec_rows, _blocking_time_rows_export_like)
+    _ = (_blocking_rows, _exec_rows)
     raise SystemExit(main(sys.argv))

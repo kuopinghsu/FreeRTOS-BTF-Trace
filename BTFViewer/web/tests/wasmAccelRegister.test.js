@@ -9,6 +9,7 @@ import {
   accelVisibleRowRange,
   accelVisibleSegIndices,
   packRowLayoutWasm,
+  wasmGatherStarts,
   wasmPeekF64,
 } from '../src/renderer/wasmAccel.js'
 import { bisectLeft, bisectRight } from '../src/utils/bisect.js'
@@ -78,6 +79,28 @@ describe('accelVisibleRowRange', () => {
     // Rows were hidden; the drawing still has the old layout for one frame.
     const { i0, i1 } = accelVisibleRowRange(layout(5), 0, 2000, 0, band, packed)
     assert.ok(i0 >= 0 && i1 <= 5, `rows ${i0}..${i1} of 5`)
+  })
+
+  it('still knows the rows after a large gather or another upload', async () => {
+    assert.equal(await initWasmAccel(), true)
+    const rows = Array.from({ length: 23 }, (_, i) => ({ y: i * 26 }))
+    const band = () => 22
+    // One small trace, so that the rows lie where the scratch memory begins.
+    registerTraceWasmAccel({ tasks: ['a'], segByMergeKey: new Map([['a',
+      Array.from({ length: 4000 }, (_, i) => ({ start: i, end: i + 1 }))]]) })
+    const packed = packRowLayoutWasm(rows, band)
+    const want = accelVisibleRowRange(rows, 0, 700, 2, band, null)
+    assert.deepEqual(want, { i0: 0, i1: 23 })
+    const range = () => accelVisibleRowRange(rows, 0, 700, 2, band, packed)
+    assert.deepEqual(range(), want)
+
+    const starts = Float64Array.from({ length: 5000 }, (_, i) => 5_000_000 + i * 100)
+    wasmGatherStarts(starts, Uint32Array.from(starts.keys()))
+    assert.deepEqual(wasmPeekF64(packed.ptr, 23), rows.map(r => r.y))
+    assert.deepEqual(range(), want)
+
+    registerTraceWasmAccel(buildTrace())
+    assert.deepEqual(range(), want)
   })
 })
 

@@ -204,8 +204,9 @@ fn lo_hi(a: &Args) -> Result<Option<(i64, i64)>, Fail> {
 
 /// `_cli_validate_range_pair` for the options `lo` and `hi`.
 fn pair(a: &Args, lo: &str, hi: &str, label: &str) -> Result<(Option<i64>, Option<i64>), String> {
+    let suffix = lo.trim_start_matches("lo").replace('_', "-");
     let (lo, hi) = (a.int(lo), a.int(hi));
-    validate_range_pair(lo, hi, label).map_or(Ok((lo, hi)), Err)
+    validate_range_pair(lo, hi, label, &suffix).map_or(Ok((lo, hi)), Err)
 }
 
 /// `_trace_info_payload`
@@ -388,7 +389,7 @@ fn compare(a: &Args, io: &mut Io) -> Run {
         if html {
             write_file(path, crate::compare::build_compare_html(&name_a, &name_b, scoped, &tables))?;
         } else {
-            write_file(path, format!("\u{feff}{}", crate::compare::build_compare_csv(&name_a, &name_b, scoped, &tables)))?;
+            write_file(path, format!("\u{feff}{}", crate::compare::build_compare_csv(&name_a, &name_b, scoped, &tables, None)))?;
         }
     }
     for path in [p.html, p.csv].into_iter().flatten() {

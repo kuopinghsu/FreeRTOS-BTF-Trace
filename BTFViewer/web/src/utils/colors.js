@@ -108,7 +108,10 @@ const CRC32_TABLE = (() => {
 const _utf8Encoder = new TextEncoder()
 
 function crc32(str) {
-  const bytes = _utf8Encoder.encode(str)
+  return crc32Bytes(_utf8Encoder.encode(str))
+}
+
+export function crc32Bytes(bytes) {
   let crc = 0xFFFFFFFF
   for (let i = 0; i < bytes.length; i++) {
     crc = CRC32_TABLE[(crc ^ bytes[i]) & 0xFF] ^ (crc >>> 8)

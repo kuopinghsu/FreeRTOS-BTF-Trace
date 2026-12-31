@@ -3,6 +3,8 @@
  * live in the list of marks, next to bookmarks and annotations.
  */
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import process from 'node:process'
 import { describe, it } from 'node:test'
 import { readFileSync } from 'node:fs'
 
@@ -117,6 +119,24 @@ describe('layoutMeasurements', () => {
     assert.ok(a.x + a.w > b.x, 'wider than the columns')
     assert.ok(Math.abs(a.y - b.y) >= a.h)
     assert.deepEqual([a.lo, a.hi], [b.lo, b.hi])
+  })
+
+  it('ends when badges meet near a power of two, where the sum is rounded', () => {
+    // In a process of its own, so that a loop without an end fails and does not hang.
+    const url = name => JSON.stringify(new URL(`../src/renderer/${name}`, import.meta.url).href)
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', `
+      import { layoutMeasurements } from ${url('measurements.js')}
+      const items = [1, 2, 3].map(id => ({ id, ns: 0, end: 30, label: '', row: 'task:A' }))
+      for (let i = 0; i < 3000; i++) {
+        const tops = layoutMeasurements(items, {
+          vertical: true, rows: [{ type: 'task', key: 'A', x: 60, colWidth: 26 }], trace: { timeScale: 'ns' },
+          rowOffset: 0, timeStart: 0, pxPerNs: 1, timeOffset: 960 + i * 0.01677,
+          viewLo: 0, viewHi: 5000, orthLo: 60, decimals: 3, textWidth: t => t.length * 7,
+        }).map(s => s.y).sort((a, b) => a - b)
+        if (tops.some((y, k) => k && y - tops[k - 1] < 18 - 1e-6)) throw new Error('badges overlap')
+      }
+      console.log('done')`], { timeout: 60_000, encoding: 'utf8' })
+    assert.equal(out.trim(), 'done')
   })
 
   it('still draws one whose row is not shown, at the top of the rows', () => {
@@ -343,6 +363,12 @@ describe('measurements among the marks', () => {
       { timeStart: 0, timeEnd: 1000, scrollY: 0, canvasW: 1000, canvasH: 400 },
       { measurements: [{ ...M, label: 'a < b', row: '' }] })
     assert.match(svg, /Δ 300\.000 ns {2}a &lt; b/)
+  })
+
+  it('stay when Backspace or Delete edits their label', () => {
+    const panel = readFileSync(new URL('../src/components/MarksPanel.vue', import.meta.url), 'utf8')
+    const input = /<input\s+class="mark-label"[\s\S]*?\n {10}>/.exec(panel)[0]
+    assert.match(input, /@keydown\.delete\.stop/)
   })
 
   it('can be deleted and cleared in the Marks panel', () => {

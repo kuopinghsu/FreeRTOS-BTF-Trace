@@ -70,14 +70,14 @@
         </tbody>
       </table>
     </div>
-    <p>{{ filtered.length }} rows. Timing values: ns. Timing/relative Δ = B − A; migration count Δ = A − B.</p>
+    <p>{{ filtered.length }} rows. Timing values: {{ unit }}. Timing/relative Δ = B − A; migration count Δ = A − B.</p>
   </details>
 </template>
 <script setup>
 import { computed, ref } from 'vue'
 import { formatEvidenceCell } from '../utils/compareEvidence.js'
 import { csvGuard } from '../utils/csvGuard.js'
-const props = defineProps({ spec: { type: Object, required: true }, rows: { type: Array, default: () => [] } })
+const props = defineProps({ spec: { type: Object, required: true }, rows: { type: Array, default: () => [] }, unit: { type: String, required: true } })
 const query = ref(''), limit = ref(10), sort = ref(-1), descending = ref(false), selected = ref(null)
 const cell = (value, i) => formatEvidenceCell(props.spec.key, value, i)
 const filtered = computed(() => {

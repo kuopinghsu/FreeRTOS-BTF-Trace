@@ -133,6 +133,8 @@ pub struct Shape {
     pub task_names_b: Vec<String>,
     pub span_a_ns: i64,
     pub span_b_ns: i64,
+    /// Unit of the raw times in the evidence tables (the finer of the two).
+    pub time_scale: String,
 }
 
 /// One `compare_analysis_tables(...)["shared_patterns"]` entry (raw values).
@@ -227,7 +229,14 @@ pub fn format_evidence_cell(key: &str, v: &Cell, column: usize) -> String {
             || (key == "relative_changes" && column == 4)
             || (key == "migration_concentration" && column >= 3);
         if percent {
-            pyfmt::fixed(x, 1)
+            return pyfmt::fixed(x, 1);
+        }
+        // `g` alone keeps six digits: 1234567 would become 1.23457e+06.
+        if x.fract() == 0.0 {
+            pyfmt::fixed(x + 0.0, 0) // "0" for -0.0
+        } else if x.abs() >= 1000.0 {
+            let text = pyfmt::fixed(x, 3);
+            if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').into() } else { text }
         } else {
             pyfmt::g(x)
         }
@@ -333,6 +342,9 @@ pub struct Notable {
     pub identity_b: Identity,
     pub cards: Cards,
     pub rows: Vec<NotableRow>,
+    /// The largest of each kind, also when `rows` has no room for them.
+    pub regressions: Vec<NotableRow>,
+    pub improvements: Vec<NotableRow>,
     pub warnings: Vec<String>,
     pub next_investigation: String,
     pub small_omitted_count: usize,
@@ -419,9 +431,10 @@ pub fn filter_compare_migration_rows(
     ux::filter_compare_migration_rows(rows, view, filt, family, limit, sort_by)
 }
 
-/// `parser._build_compare_csv(name_a, name_b, scope_enabled, tables)`.
-pub fn build_compare_csv(name_a: &str, name_b: &str, scope_enabled: bool, t: &CompareTables) -> String {
-    export::build_compare_csv(name_a, name_b, scope_enabled, t)
+/// `parser._build_compare_csv(name_a, name_b, scope_enabled, tables, list_limit)`:
+/// `list_limit` cuts the long tables; the Overview still counts all rows of `t`.
+pub fn build_compare_csv(name_a: &str, name_b: &str, scope_enabled: bool, t: &CompareTables, list_limit: Option<usize>) -> String {
+    export::build_compare_csv(name_a, name_b, scope_enabled, t, list_limit)
 }
 
 /// `parser._build_compare_html(name_a, name_b, scope_enabled, tables)`.

@@ -25,6 +25,8 @@ import {
   notebookHistoryState,
   notebookRedo,
   notebookUndo,
+  parseInvestigationFile,
+  renamedTraceIdentity,
   moveBookmark,
   pushNotebookState,
   removeBookmark,
@@ -159,6 +161,29 @@ describe('broken references', () => {
     assert.equal(detectBrokenReferences(inv, { currentIdentity: t1 }).stale_trace, false)
   })
 
+  it('a notebook of a desktop app belongs to the same trace', () => {
+    const mine = traceIdentity(fakeTrace(), 'a.btf')
+    const stale = saved => detectBrokenReferences(
+      newInvestigation({ traceIdentity: saved }), { currentIdentity: mine }).stale_trace
+    const desktop = { ...mine, hash: '0123456789abcdef' } // longer
+    assert.equal(stale(desktop), false)
+    for (const other of [{ event_count: 99 }, { span: { start: 0, end: 7 } }, { span: null }, { time_scale: 'ns' }]) {
+      assert.equal(stale({ ...desktop, ...other }), true, JSON.stringify(other))
+    }
+  })
+
+  it('a notebook follows its trace into an anonymized copy', () => {
+    const trace = fakeTrace()
+    const renamed = ['Task-2', 'Task-1']
+    const copy = traceIdentity(fakeTrace({ tasks: renamed }), 'a.btf')
+    const own = traceIdentity(trace, 'old.btf')
+    assert.deepEqual(renamedTraceIdentity(own, trace, renamed, 'a.btf'), copy)
+    assert.deepEqual(renamedTraceIdentity({ ...own, hash: '0123456789abcdef' }, trace, renamed, 'a.btf'), copy)
+    const foreign = { ...own, hash: '00000000' }
+    assert.deepEqual(renamedTraceIdentity(foreign, trace, renamed, 'a.btf'), foreign)
+    assert.deepEqual(renamedTraceIdentity({}, trace, renamed, 'a.btf'), {})
+  })
+
   it('clean investigation has no issues', () => {
     const inv = addBookmark(newInvestigation(), {
       type: BM_SUPPORTING, title: 'ok', refs: [
@@ -221,6 +246,14 @@ describe('undo / redo', () => {
     assert.equal(notebookHistoryState(h).can_undo, false)
     h = notebookRedo(h)
     assert.equal(notebookHistoryState(h).current.conclusion, 'one')
+  })
+
+  it('pushing the current state again keeps what can be redone', () => {
+    const one = newInvestigation({ title: '1' })
+    const h = notebookUndo(pushNotebookState(pushNotebookState(null, one), newInvestigation({ title: '2' })))
+    const again = pushNotebookState(h, one)
+    assert.equal(again.index, 0)
+    assert.ok(notebookHistoryState(again).can_redo)
   })
 
   it('push after undo truncates the redo branch', () => {
@@ -422,6 +455,33 @@ describe('top findings for start (Question screen "Start from a finding")', () =
     assert.deepEqual(topFindingsForStart([null, 'x', 42, {}]), [])
     assert.deepEqual(topFindingsForStart(FINDINGS, 0), [])
     assert.deepEqual(topFindingsForStart(FINDINGS, -1), [])
+  })
+})
+
+describe('imported file', () => {
+  const inv = setConclusion(
+    addBookmark(newInvestigation({ title: 'Mine' }), { type: BM_SUPPORTING, title: 'E one' }), 'done')
+  const text = dumpInvestigation(inv)
+
+  it('exports are read', () => {
+    const old = JSON.stringify({ ...JSON.parse(text), schema: 'btf-viewer-investigation/1' })
+    const byHand = JSON.stringify({ title: 'Mine', bookmarks: [{ type: 'supporting', title: 'E one' }] })
+    for (const data of [text, `\ufeff${text}`, old, byHand]) {
+      const got = parseInvestigationFile(data)
+      assert.equal(got.title, 'Mine')
+      assert.deepEqual(got.bookmarks.map(b => b.title), ['E one'])
+    }
+  })
+
+  it('other files are refused', () => {
+    for (const data of [
+      'not json at all', '', text.slice(0, text.length / 2), '[1, 2]', 'null', '{"cursors": [1, 2]}',
+      '{"schema": "other", "bookmarks": []}', '{"bookmarks": [{"ns": 5, "label": "x"}]}',
+      '{"schema": "btf-viewer-investigation/2", "analysis_range": {"start": 1}}',
+      '{"schema": "btf-viewer-investigation/2", "bookmarks": 5}',
+    ]) {
+      assert.throws(() => parseInvestigationFile(data), /^Error: The (file|investigation)/, data)
+    }
   })
 })
 

@@ -38,6 +38,7 @@ from btf_viewer_pkg.ai_tools import (  # noqa: E402
     dependency_trace_context,
     distribution_trace_context,
     is_query_tool,
+    periodicity_trace_context,
     validate_tool_call,
 )
 from btf_viewer_pkg.cli import _cli_load_trace  # noqa: E402
@@ -101,7 +102,7 @@ class CausalTests(unittest.TestCase):
         dist = analyze_distribution([1, 2, 3, 10], metric="ms")
         self.assertEqual(dist["n"], 4)
         self.assertEqual(dist["source"], "values")
-        self.assertEqual(dist["p50"], 3)
+        self.assertEqual(dist["p50"], 2)
         self.assertEqual(dist["p90"], 10)
         self.assertEqual(dist["p99.9"], 10)
         self.assertGreater(dist["stddev"], 0)
@@ -159,8 +160,8 @@ class CausalTests(unittest.TestCase):
         pre = [{"preemptor": "Hog[3]", "victim": "Waiter[2]", "count": 2, "weight": 80}]
         migs = [{"task": "Waiter[2]", "from_core": "Core_0", "to_core": "Core_1"}]
         pi = [{
-            "task": "Waiter[2]", "inherited": True,
-            "medium_tasks": ["Holder[1]"],
+            "task": "Holder[1]", "inherited": True, "start": 50, "stop": 100,
+            "medium_tasks": ["Hog[3]"],
         }]
         kinds = {(e["from"], e["to"], e["kind"]) for e in collect_dependency_edges(
             sync_holds=holds, preemptions=pre, migrations=migs,
@@ -171,7 +172,8 @@ class CausalTests(unittest.TestCase):
         self.assertIn(("Holder[1]", "Waiter[2]", "blocks"), kinds)
         self.assertIn(("Hog[3]", "Waiter[2]", "preempts"), kinds)
         self.assertIn(("Waiter[2]", "Core_1", "migrates-to"), kinds)
-        self.assertIn(("Waiter[2]", "Holder[1]", "inherits-priority-from"), kinds)
+        self.assertIn(("Holder[1]", "Waiter[2]", "inherits-priority-from"), kinds)
+        self.assertNotIn(("Holder[1]", "Hog[3]", "inherits-priority-from"), kinds)
         graph = build_task_dependency_graph(
             [],
             sync_holds=holds,
@@ -184,6 +186,130 @@ class CausalTests(unittest.TestCase):
         self.assertIn("Holder[1]", graph["responsible"])
         self.assertIn("Hog[3]", graph["responsible"])
         self.assertIn("BTF", graph["disclaimer"])
+
+    def test_a_preempts_edge_counts_the_preemptions(self) -> None:
+        edges = collect_dependency_edges(preemptions=[
+            {"preemptor": "Hog[3]", "victim": "Low[2]", "count": 200, "weight": 80}])
+        self.assertEqual([(e["count"], e["weight"]) for e in edges], [(200, 80.0)])
+
+    def test_priority_is_inherited_from_the_waiter_only_if_it_is_known(self) -> None:
+        def donors(holds, **episode):
+            ep = {"task": "Low[1]", "inherited": True, "medium_tasks": ["Med[2]"], **episode}
+            return [e["to"] for e in collect_dependency_edges(
+                sync_holds=holds, priority_episodes=[ep])
+                if e["kind"] == "inherits-priority-from"]
+
+        def hold(key, holder, start, stop):
+            return {"kind": "mutex", "key": key, "holder": holder,
+                    "start_ns": start, "duration_ns": stop - start}
+
+        one = [hold("mutex:A", "Low[1]", 0, 100), hold("mutex:A", "High[3]", 100, 120)]
+        two = one + [hold("mutex:B", "Low[1]", 10, 90), hold("mutex:B", "Med[2]", 95, 99)]
+        self.assertEqual(donors(one, start=50), ["High[3]"])
+        self.assertEqual(donors(one, start=200), ["priority"])
+        self.assertEqual(donors(one), ["priority"])
+        self.assertEqual(donors(two, start=50), ["priority"])
+        # A boost by vTaskPrioritySet() is not inheritance.
+        self.assertEqual(donors(one, start=50, inherited=False, inversion_suspect=True), [])
+
+    def test_the_example_trace_inherits_from_the_waiting_task(self) -> None:
+        path = BTF_ROOT.parent / "tracedata" / "example.btf.gz"
+        trace, error = _cli_load_trace(str(path))
+        self.assertIsNotNone(trace, error)
+        edges = collect_dependency_edges(**dependency_trace_context(trace))
+        self.assertEqual(
+            {(e["from"], e["to"], e["count"]) for e in edges
+             if e["kind"] == "inherits-priority-from"},
+            {("Low[63]", "High[65]", 3), ("Med[64]", "Low[63]", 3)})
+        counts = {(e["from"], e["to"]): e["count"] for e in edges if e["kind"] == "preempts"}
+        self.assertEqual(counts[("Med[64]", "Low[63]")], 228)
+
+    def test_shares_come_from_times_not_from_task_ids(self) -> None:
+        def findings(tid):
+            return [
+                {"title": "Highest CPU consumers",
+                 "text": f"Largest share of active CPU time: Med[{tid}] (20.0%)."},
+                {"title": "Largest execution-time maxima",
+                 "text": f"Longest observed slices: Med[{tid}] (Max 500.000 µs)."},
+                {"title": "Off-CPU gaps",
+                 "text": f"blocked: Med[{tid}] (n=228, Max 0.500 ms), Low[1] (n=9, Max 1.500 ms)"},
+                {"title": "Excessive core migration", "text": f"Med[{tid}] (Migr=595)"},
+            ]
+        for tid in (3, 9000):
+            parts = decompose_response_time(findings(tid))
+            self.assertEqual(
+                [(p["bucket"], p["ms"], p["pct"]) for p in parts["parts"]],
+                [("mutex_blocking", 1.5, 75.0), ("execution", 0.5, 25.0)])
+            self.assertEqual(parts["findings_used"], 2)
+            ranked = rank_root_causes(findings(tid))["ranked"]
+            self.assertEqual([(r["id"], r["score"]) for r in ranked], [
+                ("mutex_blocking", 0.75), ("execution", 0.25), ("migration", 0.0)])
+            self.assertIn("note", ranked[2])
+            self.assertNotIn("note", ranked[0])
+            dist = analyze_distribution(findings=findings(tid))
+            self.assertEqual((dist["n"], dist["min"], dist["max"]), (2, 0.5, 1.5))
+            hyp = rank_root_causes([], hypotheses=[{"hypothesis": f"Med[{tid}] starves"}])
+            self.assertEqual(hyp["ranked"][0]["score"], 0.55)
+        # Without any time, each finding counts the same.
+        ranked = rank_root_causes(self.findings)["ranked"]
+        self.assertEqual([r["score"] for r in ranked], [0.5, 0.5])
+
+    def test_a_claim_that_cannot_be_looked_up_is_inconclusive(self) -> None:
+        for claim in ("中斷導致延遲", "CS[22] 被互斥鎖阻塞", "CS[22] wird zu oft verschoben"):
+            for kwargs in ({}, {"evidence": ["jump:100"]}, {"subject": "CS[22]"}):
+                out = verify_claim(claim, findings=self.findings, **kwargs)
+                self.assertEqual(out["verdict"], "inconclusive", (claim, kwargs))
+        checks = {c["check"]: c["ok"] for c in verify_claim(
+            "CS[22] 被互斥鎖阻塞", findings=self.findings)["checks"]}
+        self.assertEqual(checks, {"evidence_lookup": False, "tasks": True})
+        checks = {c["check"]: c["ok"] for c in verify_claim(
+            "XY[99] 被互斥鎖阻塞", findings=self.findings)["checks"]}
+        self.assertEqual(checks, {"evidence_lookup": False, "tasks": False})
+        self.assertEqual(verify_claim(
+            "CS[22] blocked on mutex", findings=self.findings)["verdict"], "confirmed")
+        self.assertEqual(verify_claim("mutex contention", findings=[
+            {"title": "Excessive core migration"}])["verdict"], "rejected")
+
+    def test_a_jump_time_counts_once_as_evidence(self) -> None:
+        out = verify_claim("mutex", evidence=["jump:100", "200", 300], findings=self.findings)
+        self.assertEqual(out["evidence_times"], [100.0, 200.0, 300.0])
+
+    def test_percentiles_and_sigma_are_those_of_the_statistics_tables(self) -> None:
+        from btf_viewer_pkg.stats import _hist_summarize
+        for n in (1, 2, 4, 12, 20, 21, 1000):
+            values = [float(v * v) for v in range(1, n + 1)]
+            table, dist = _hist_summarize(values), analyze_distribution(values)
+            for key in ("p50", "p95", "p99", "stddev"):
+                self.assertAlmostEqual(dist[key], table[key], places=5, msg=(n, key))
+        self.assertEqual(analyze_distribution(range(1, 1001))["p99.9"], 999)
+        self.assertEqual(analyze_periodicity([0, 10, 30, 60, 100])["p50"], 20)
+
+    def test_periodicity_of_a_task_is_not_that_of_the_tick(self) -> None:
+        class _Seg:
+            def __init__(self, start):
+                self.start = start
+                self.end = start + 1
+
+        class _Trace:
+            tasks = ["CS[22]"]
+            tick_sti_times = [0, 1000, 2000, 3000]
+            task_repr = {"CS[22]": "CS[22]"}
+            seg_map_by_merge_key = {"CS[22]": [_Seg(t) for t in (0, 300, 600, 900)]}
+
+        def run(task, **kwargs):
+            return analyze_periodicity(**periodicity_trace_context(_Trace(), task), **kwargs)
+
+        out = run("CS[22]")
+        self.assertEqual((out["p50"], out["source"], out["task"]), (300, "release", "CS[22]"))
+        out = run("CS[22]", source="tick")
+        self.assertEqual((out["p50"], out["source"], out["task"]), (1000, "tick", ""))
+        out = run("")
+        self.assertEqual((out["p50"], out["source"], out["task"]), (1000, "tick", ""))
+        # Too few releases in the window, or an unknown task: no answer, not the tick's.
+        self.assertFalse(run("CS[22]", lo=500, hi=5000)["ok"])
+        out = run("Nope[9]")
+        self.assertFalse(out["ok"])
+        self.assertIn("Nope[9]", out["message"])
 
     def test_tool_registration(self) -> None:
         self.assertIn(AI_TOOL_ANALYZE_TEMPORAL_CAUSALITY, AI_VIEWER_TOOL_NAMES)
@@ -241,6 +367,26 @@ class CausalTests(unittest.TestCase):
         self.assertGreaterEqual(len(shown), len(own))
         self.assertEqual(graph["edges"][:len(shown)], shown)
         self.assertEqual(len(graph["edges"]), 40)
+
+    def test_response_time_of_a_task_leaves_out_the_times_of_others(self) -> None:
+        findings = [
+            {"title": "Largest execution-time maxima",
+             "text": "Longest observed slices: Runner[1] (Max 839.000 µs), "
+                     "Low[63] (Max 125.000 µs)."},
+            {"title": "Off-CPU gaps",
+             "text": "blocked: Med[64] (n=228, Max 9.000 ms), Low[63] (n=117, Max 6.969 ms)"},
+            {"title": "Excessive core migration",
+             "text": "High: Med[64] (Migr=30, Dwell=99.000 ms); Low[63] (Migr=22, Dwell=—)"},
+            {"title": "Mutex wait", "text": "Low[63] waits 2 ms for Med[64]"},
+        ]
+        for task in ("Low[63]", "low"):
+            parts = decompose_response_time(findings, task=task)["parts"]
+            self.assertEqual({p["bucket"]: p["ms"] for p in parts},
+                             {"mutex_blocking": 8.969, "execution": 0.125})
+        # Without a task the longest of all counts.
+        parts = decompose_response_time(findings)["parts"]
+        self.assertEqual({p["bucket"]: p["ms"] for p in parts},
+                         {"mutex_blocking": 11.0, "execution": 0.839, "migration": 99.0})
 
     def test_distribution_trace_context_tick_and_execution(self) -> None:
         class _Seg:

@@ -13,11 +13,13 @@ import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.runtime.FileLocator;
@@ -26,17 +28,29 @@ import org.osgi.framework.Bundle;
 
 import com.btfviewer.eclipse.BTFViewerPlugin;
 
-/** Loopback-only server for the single-file viewer and streamed trace. */
+/**
+ * Loopback-only server for the single-file viewer and streamed trace.
+ *
+ * The browser keeps the viewer's settings and marks by address and port. So all
+ * editors share one listener, on the same port each time Eclipse runs; a token
+ * in the path tells the editors apart.
+ */
 public final class ViewerResourceServer implements AutoCloseable {
     private static final long MAX_TRACE_BYTES = 256L * 1024 * 1024;
+    /** The next ports are for the case that another program, or a second Eclipse, has it. */
+    private static final int FIRST_PORT = 28735;
+    private static final int PORT_COUNT = 20;
+
+    private static final Map<String, ViewerResourceServer> OPEN_EDITORS = new ConcurrentHashMap<>();
+    private static ServerSocket listener;
+    private static ExecutorService executor;
 
     private final Bundle bundle;
     private final TraceSource trace;
     private final String token = UUID.randomUUID().toString();
-    private final ServerSocket server;
-    private final ExecutorService executor;
+    private final int port;
     private final Set<Socket> activeSockets = ConcurrentHashMap.newKeySet();
-    private volatile boolean closed;
+    private boolean closed;
 
     public ViewerResourceServer(Bundle bundle, IFile trace) throws IOException {
         this(bundle, workspaceTrace(trace));
@@ -49,13 +63,45 @@ public final class ViewerResourceServer implements AutoCloseable {
     private ViewerResourceServer(Bundle bundle, TraceSource trace) throws IOException {
         this.bundle = bundle;
         this.trace = trace;
-        this.server = new ServerSocket(0, 16, InetAddress.getByAddress(new byte[] { 127, 0, 0, 1 }));
-        this.executor = Executors.newCachedThreadPool(runnable -> {
-            Thread thread = new Thread(runnable, "BTFViewer-resource-server");
-            thread.setDaemon(true);
-            return thread;
-        });
-        executor.execute(this::acceptLoop);
+        this.port = listen();
+        OPEN_EDITORS.put(token, this);
+    }
+
+    /** Start the shared listener unless it runs already, and return its port. */
+    private static synchronized int listen() throws IOException {
+        if (listener == null) {
+            ServerSocket server = bind();
+            ExecutorService workers = Executors.newCachedThreadPool(runnable -> {
+                Thread thread = new Thread(runnable, "BTFViewer-resource-server");
+                thread.setDaemon(true);
+                return thread;
+            });
+            listener = server;
+            executor = workers;
+            workers.execute(() -> acceptLoop(server, workers));
+        }
+        return listener.getLocalPort();
+    }
+
+    private static ServerSocket bind() throws IOException {
+        InetAddress loopback = InetAddress.getByAddress(new byte[] { 127, 0, 0, 1 });
+        for (int candidate = FIRST_PORT; candidate < FIRST_PORT + PORT_COUNT; candidate++) {
+            try {
+                return new ServerSocket(candidate, 16, loopback);
+            } catch (IOException taken) {
+                // Try the next one.
+            }
+        }
+        return new ServerSocket(0, 16, loopback);
+    }
+
+    /** Stop the shared listener when the plug-in stops. */
+    public static synchronized void shutdown() {
+        if (listener == null) return;
+        try { listener.close(); } catch (IOException ignored) {}
+        executor.shutdownNow();
+        listener = null;
+        executor = null;
     }
 
     public URI viewerUri() {
@@ -68,28 +114,34 @@ public final class ViewerResourceServer implements AutoCloseable {
     }
 
     private URI uri(String path) {
-        return URI.create("http://127.0.0.1:" + server.getLocalPort() + path);
+        return URI.create("http://127.0.0.1:" + port + path);
     }
 
-    private void acceptLoop() {
-        while (!closed) {
+    private static void acceptLoop(ServerSocket server, ExecutorService workers) {
+        while (!server.isClosed()) {
             try {
                 Socket socket = server.accept();
-                synchronized (this) {
-                    if (closed) {
-                        socket.close();
-                        return;
-                    }
-                    activeSockets.add(socket);
-                    executor.execute(() -> serve(socket));
+                try {
+                    workers.execute(() -> serve(socket));
+                } catch (RejectedExecutionException stopped) {
+                    socket.close();
                 }
             } catch (IOException error) {
-                if (!closed) BTFViewerPlugin.log("The embedded viewer resource server stopped unexpectedly.", error);
+                if (!server.isClosed()) {
+                    BTFViewerPlugin.log("The embedded viewer resource server stopped unexpectedly.", error);
+                }
             }
         }
     }
 
-    private void serve(Socket socket) {
+    /** Remember the socket so that close() can end the transfer; false if the editor is closed. */
+    private synchronized boolean register(Socket socket) {
+        if (!closed) activeSockets.add(socket);
+        return !closed;
+    }
+
+    private static void serve(Socket socket) {
+        ViewerResourceServer editor = null;
         try (socket;
              InputStream rawIn = new BufferedInputStream(socket.getInputStream());
              OutputStream out = new BufferedOutputStream(socket.getOutputStream())) {
@@ -105,31 +157,41 @@ public final class ViewerResourceServer implements AutoCloseable {
             }
             boolean head = parts[0].equals("HEAD");
             String path = URI.create(parts[1]).getPath();
-            if (path.equals("/viewer/" + token + "/index.html")) {
-                var entry = bundle.getEntry("web/btf_viewer.html");
-                if (entry == null) {
-                    sendStatus(out, 500, "Viewer asset missing");
-                    return;
-                }
-                try (InputStream content = FileLocator.openStream(bundle, new Path("web/btf_viewer.html"), false)) {
-                    sendStream(out, content, "text/html; charset=utf-8", head);
-                }
-            } else if (path.startsWith("/trace/" + token + "/")) {
-                if (trace.size() > MAX_TRACE_BYTES) {
-                    sendStatus(out, 413, "Trace exceeds the 256 MB limit");
-                    return;
-                }
-                try (InputStream content = trace.opener().open()) {
-                    sendStream(out, content, "application/octet-stream", head,
-                            MAX_TRACE_BYTES);
-                }
-            } else {
+            String[] segments = path.split("/", 4);
+            editor = segments.length == 4 ? OPEN_EDITORS.get(segments[2]) : null;
+            if (editor == null || !editor.register(socket)) {
                 sendStatus(out, 404, "Not Found");
+                return;
             }
+            editor.respond(out, path, head);
         } catch (Exception ignored) {
             // Browser cancellation and editor disposal commonly close the socket mid-response.
         } finally {
-            activeSockets.remove(socket);
+            if (editor != null) editor.activeSockets.remove(socket);
+        }
+    }
+
+    private void respond(OutputStream out, String path, boolean head) throws Exception {
+        if (path.equals("/viewer/" + token + "/index.html")) {
+            var entry = bundle.getEntry("web/btf_viewer.html");
+            if (entry == null) {
+                sendStatus(out, 500, "Viewer asset missing");
+                return;
+            }
+            try (InputStream content = FileLocator.openStream(bundle, new Path("web/btf_viewer.html"), false)) {
+                sendStream(out, content, "text/html; charset=utf-8", head);
+            }
+        } else if (path.startsWith("/trace/" + token + "/")) {
+            if (trace.size() > MAX_TRACE_BYTES) {
+                sendStatus(out, 413, "Trace exceeds the 256 MB limit");
+                return;
+            }
+            try (InputStream content = trace.opener().open()) {
+                sendStream(out, content, "application/octet-stream", head,
+                        MAX_TRACE_BYTES);
+            }
+        } else {
+            sendStatus(out, 404, "Not Found");
         }
     }
 
@@ -220,11 +282,10 @@ public final class ViewerResourceServer implements AutoCloseable {
     @Override
     public synchronized void close() {
         closed = true;
-        try { server.close(); } catch (IOException ignored) {}
+        OPEN_EDITORS.remove(token);
         for (Socket socket : activeSockets) {
             try { socket.close(); } catch (IOException ignored) {}
         }
         activeSockets.clear();
-        executor.shutdownNow();
     }
 }

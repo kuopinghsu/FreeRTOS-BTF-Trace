@@ -3,7 +3,8 @@
 //! UI text is set in the font of the desktop ([`SYSTEM_FAMILIES`]: SF on
 //! macOS, Segoe UI on Windows, Noto Sans and others on Linux); Chinese,
 //! Japanese and Korean come from the first installed family of
-//! [`UI_FAMILIES`]. Fixed-pitch text: SF Mono, Cascadia Mono, Consolas, …
+//! [`UI_FAMILIES`], and what it lacks from the next ones, see [`cjk_font`].
+//! Fixed-pitch text: SF Mono, Cascadia Mono, Consolas, …
 //!
 //! Semibold and bold text have faces of their own, as extra families
 //! ([`semibold`], [`bold`], [`mono_bold`]).
@@ -11,8 +12,10 @@
 //! A broad-coverage system fallback (Arial Unicode / DejaVu / Noto) and a
 //! symbol font follow in every family, so Δ … ▾ ⚠ ✓ render.
 
+use egui::epaint::text::{FallbackRequest, FontInsert};
 use egui::{FontData, FontDefinitions, FontFamily, FontId};
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 /// Family name for weight-600 UI text (`font-weight: 600`).
 pub const SEMIBOLD: &str = "ui-semibold";
@@ -150,17 +153,18 @@ const UI_FAMILIES: &[Family] = &[
         semibold: &[f("/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf", 0)],
         bold: &[f("/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf", 0)],
     },
+    // Microsoft YaHei (Windows): it has more of the Chinese characters than
+    // Yu Gothic, so that few words are set in three fonts.
+    Family {
+        regular: &[f("C:\\Windows\\Fonts\\msyh.ttc", 0), f("/mnt/c/Windows/Fonts/msyh.ttc", 0)],
+        semibold: &[f("C:\\Windows\\Fonts\\msyhbd.ttc", 0), f("/mnt/c/Windows/Fonts/msyhbd.ttc", 0)],
+        bold: &[f("C:\\Windows\\Fonts\\msyhbd.ttc", 0), f("/mnt/c/Windows/Fonts/msyhbd.ttc", 0)],
+    },
     // Yu Gothic (Windows).
     Family {
         regular: &[f("C:\\Windows\\Fonts\\YuGothR.ttc", 0), f("/mnt/c/Windows/Fonts/YuGothR.ttc", 0)],
         semibold: &[f("C:\\Windows\\Fonts\\YuGothB.ttc", 0), f("/mnt/c/Windows/Fonts/YuGothB.ttc", 0)],
         bold: &[f("C:\\Windows\\Fonts\\YuGothB.ttc", 0), f("/mnt/c/Windows/Fonts/YuGothB.ttc", 0)],
-    },
-    // Microsoft YaHei (Windows).
-    Family {
-        regular: &[f("C:\\Windows\\Fonts\\msyh.ttc", 0), f("/mnt/c/Windows/Fonts/msyh.ttc", 0)],
-        semibold: &[f("C:\\Windows\\Fonts\\msyhbd.ttc", 0), f("/mnt/c/Windows/Fonts/msyhbd.ttc", 0)],
-        bold: &[f("C:\\Windows\\Fonts\\msyhbd.ttc", 0), f("/mnt/c/Windows/Fonts/msyhbd.ttc", 0)],
     },
 ];
 
@@ -171,8 +175,8 @@ const UI_NAMES: [&str; UI_FAMILIES.len()] = [
     "Noto Sans CJK KR",
     "Noto Sans CJK KR",
     "NanumGothic",
-    "Yu Gothic",
     "Microsoft YaHei",
+    "Yu Gothic",
 ];
 const MONO_NAMES: [&str; MONO_FAMILIES.len()] = [
     "Menlo",
@@ -405,6 +409,33 @@ fn mono_faces() -> Option<(FontData, Option<FontData>)> {
         .find_map(|(reg, bold)| load(reg).map(|r| (r, load(bold))))
 }
 
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32, 0x1100..=0x11FF | 0x2E80..=0x9FFF | 0xA960..=0xA97F | 0xAC00..=0xD7FF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF)
+}
+
+/// A font for a Chinese, Japanese or Korean character that none of the loaded
+/// ones has: the first of `families` has only some of the Chinese characters
+/// (Malgun Gothic those of Korean), and the fixed-pitch fonts have none. The
+/// files are large, so they are read when such a character first shows up.
+fn cjk_font(families: &'static [Family], request: &FallbackRequest<'_>) -> Option<FontInsert> {
+    static READ: Mutex<BTreeMap<(&str, u32), Option<FontData>>> = Mutex::new(BTreeMap::new());
+    let c = request.cluster.chars().next().filter(|c| is_cjk(*c))?;
+    let name = if let FontFamily::Name(n) = request.family { &**n } else { "" };
+    let mut read = READ.lock().unwrap();
+    families.iter().find_map(|fam| {
+        let faces = match name {
+            n if n.contains("semibold") => fam.semibold,
+            n if n.contains("bold") => fam.bold,
+            _ => fam.regular,
+        };
+        faces.iter().chain(fam.regular).find_map(|face| {
+            let data = read.entry((face.path, face.index)).or_insert_with(|| load(&[*face])).as_ref()?;
+            let has = ttf_parser::Face::parse((*data.font).as_ref(), data.index).is_ok_and(|f| f.glyph_index(c).is_some());
+            has.then(|| FontInsert::new(&format!("cjk {} {}", face.path, face.index), data.clone(), vec![]))
+        })
+    })
+}
+
 pub fn install(ctx: &egui::Context) {
     let mut defs = FontDefinitions::default();
     let egui_prop = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
@@ -508,4 +539,65 @@ pub fn install(ctx: &egui::Context) {
     defs.families.insert(FontFamily::Name(DIAGRAM.into()), diagram);
     defs.families.insert(FontFamily::Name(MONO_BOLD.into()), mono_b);
     ctx.set_fonts(defs);
+    ctx.set_font_providers(vec![Arc::new(|r: &FallbackRequest<'_>| cjk_font(UI_FAMILIES, r))]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KOREAN: &str = "/System/Library/Fonts/AppleSDGothicNeo.ttc";
+    const LIGHT: &str = "/System/Library/Fonts/STHeiti Light.ttc";
+    const MEDIUM: &str = "/System/Library/Fonts/STHeiti Medium.ttc";
+    /// As on Windows: first a Korean font, then a Chinese one.
+    const FAMILIES: &[Family] = &[
+        Family { regular: &[f(KOREAN, 0)], semibold: &[f(KOREAN, 4)], bold: &[f(KOREAN, 6)] },
+        Family { regular: &[f(LIGHT, 0)], semibold: &[f(MEDIUM, 0)], bold: &[f(MEDIUM, 0)] },
+    ];
+
+    #[test]
+    fn characters_the_first_font_lacks_come_from_the_next() {
+        if [KOREAN, LIGHT, MEDIUM].iter().any(|p| !std::path::Path::new(p).is_file()) {
+            return;
+        }
+        let font = |cluster: &str, family: FontFamily| cjk_font(FAMILIES, &FallbackRequest { cluster, family: &family }).map(|i| i.name);
+        let named = |n: &str| FontFamily::Name(n.into());
+        assert_eq!(font("传", FontFamily::Proportional), Some(format!("cjk {LIGHT} 0")));
+        assert_eq!(font("线", FontFamily::Monospace), Some(format!("cjk {LIGHT} 0")));
+        assert_eq!(font("传", named(MONO_BOLD)), Some(format!("cjk {MEDIUM} 0")));
+        assert_eq!(font("한", FontFamily::Monospace), Some(format!("cjk {KOREAN} 0")));
+        assert_eq!(font("한", named(SEMIBOLD)), Some(format!("cjk {KOREAN} 4")));
+        assert_eq!(font("é", FontFamily::Proportional), None);
+    }
+
+    /// With no other font than egui's, whose fixed-pitch one has no Chinese.
+    #[test]
+    fn a_context_asks_for_them() {
+        if !std::path::Path::new(LIGHT).is_file() {
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mono = FontId::monospace(12.0);
+        assert!(!ctx.fonts_mut(|f| f.has_glyphs(&mono, "传感器任务")));
+        ctx.set_font_providers(vec![Arc::new(|r: &FallbackRequest<'_>| cjk_font(FAMILIES, r))]);
+        ctx.run_ui(Default::default(), |ui| assert!(ui.fonts_mut(|f| f.has_glyphs(&mono, "传感器任务")))).drop_without_applying_deltas();
+    }
+
+    /// Chinese, Japanese and Korean in every font of the app.
+    #[test]
+    fn every_family_has_chinese_japanese_and_korean() {
+        if !cfg!(any(windows, target_os = "macos")) {
+            return;
+        }
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let output = ctx.run_ui(Default::default(), |ui| {
+            for id in [FontId::proportional(12.0), FontId::monospace(12.0), semibold(12.0), named(12.0, BOLD, false), mono_bold(12.0), page(12.0, false, false)] {
+                for text in ["传感器任务", "电机控制线程", "電機控制執行緒", "モーター制御の畑", "모터 제어"] {
+                    assert!(ui.fonts_mut(|f| f.has_glyphs(&id, text)), "{text} in {id:?}");
+                }
+            }
+        });
+        output.drop_without_applying_deltas();
+    }
 }

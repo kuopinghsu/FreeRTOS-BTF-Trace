@@ -252,6 +252,42 @@ class AiUndoTests(unittest.TestCase):
         self.settle()
         self.assertEqual(self.state(), other)
 
+    def test_tools_do_not_run_on_a_trace_that_was_not_asked_about(self) -> None:
+        self.open(TRACES[1])
+        self.win._tab_widget.setCurrentIndex(0)
+        self.settle()
+        asked = self.win._trace
+        context = self.win._ai_build_context()
+        with patch("threading.Thread.start"):
+            self.panel._send_query("why?", context)
+        self.win._tab_widget.setCurrentIndex(1)
+        self.settle()
+        other = self.state()
+        note = ("add_annotation", {"time": self.at(0.3), "note": "spike"})
+        compare = ("compare_performance", {"tab_a": "0", "tab_b": "1"})
+
+        def results(count: int) -> list:
+            return [json.loads(m["content"]) for m in self.panel._chat_messages
+                    if m.get("role") == "tool"][-count:]
+
+        with patch.object(self.panel, "_export_ai_report") as export:
+            self.reply(("", note, QUERY, ("export_report", {}), compare))
+        export.assert_not_called()
+        self.assertEqual(self.state(), other)
+        self.assertFalse(self.links())
+        done = results(4)
+        self.assertEqual([r["ok"] for r in done], [False, False, False, True])
+        self.assertIn("example-2cores", done[0]["message"])
+        # The answer is checked against the trace that was asked about.
+        self.assertEqual(
+            self.panel._question_context()["time_max"], asked.time_max)
+        # Back on that trace the tools run again.
+        self.win._tab_widget.setCurrentIndex(0)
+        self.settle()
+        self.reply(("", note, QUERY))
+        self.assertEqual([r["ok"] for r in results(2)], [True, True])
+        self.assertEqual([a.note for a in self.win._annotations], ["spike"])
+
     def test_undo_goes_with_its_trace_and_with_the_chat(self) -> None:
         self.ask(("", self.zoom(0.3)), ("Done.",))
         self.open(TRACES[1])

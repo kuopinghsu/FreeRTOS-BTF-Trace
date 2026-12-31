@@ -35,7 +35,7 @@ test('roundHalfEven matches Python round() on ties', () => {
 
 // ---- "Match desktop" follow-up: cursor model, Jump to Time, time text ----
 import { compactCursorSlots, removeCursorSlot } from '../src/utils/cursorSlots.js'
-import { parseTimeInput, JUMP_TIME_ERROR } from '../src/utils/jumpTime.js'
+import { parseJumpTime, parseTimeInput, JUMP_TIME_ERROR } from '../src/utils/jumpTime.js'
 import { formatTime } from '../src/utils/timeFormat.js'
 
 test('removing a cursor closes the gap and renumbers (desktop list model)', () => {
@@ -53,6 +53,19 @@ test('Jump to Time parses like desktop _parse_time_input (bare number = ns)', ()
   }
   for (const [text, want] of Object.entries(cases)) assert.equal(parseTimeInput(text), want, text)
   assert.equal(JUMP_TIME_ERROR, 'Unrecognised format. Try: 1.5 us, 200 ns, 1500000')
+  // Both characters for micro.
+  for (const text of ['1.5 \u00b5s', '1.5 \u03bcs', '1.5\u03bc']) assert.equal(parseTimeInput(text), 1500, text)
+})
+
+test('Jump to Time goes to the typed time in the unit of the trace', () => {
+  for (const [text, scale, want] of [
+    ['1.5 s', 'us', 1_500_000], ['1.5 s', 'ns', 1_500_000_000],
+    ['2 ms', 'ms', 2], ['1.5 ns', 'ps', 1500], ['1500000', 'us', 1_500_000],
+    ['1e3', 'us', 1000], ['-4 us', 'us', -4], ['1.5 \u03bcs', 'ns', 1500], ['abc', 'us', null],
+    ['', 'us', null], ['1e999', 'us', null], ['1e305 s', 'ns', null],
+  ]) {
+    assert.equal(parseJumpTime(text, scale), want, `${text} in ${scale}`)
+  }
 })
 
 test('formatTime pads whole base-unit values like desktop _format_time', () => {

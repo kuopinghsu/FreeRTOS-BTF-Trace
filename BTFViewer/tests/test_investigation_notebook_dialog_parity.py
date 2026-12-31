@@ -290,7 +290,11 @@ class NotebookDialogRuntimeTests(unittest.TestCase):
             on_change=lambda _x: None, on_status=lambda _m: None,
         )
         kw.update(kwargs)
-        return mw._InvestigationNotebookDialog(**kw)
+        dlg = mw._InvestigationNotebookDialog(**kw)
+        # deleteLater() alone deletes nothing here, and Qt crashes at the next
+        # stylesheet after one of these tests emptied it with all of them alive.
+        self.addCleanup(tests.destroy_qt_widget, dlg)
+        return dlg
 
     def test_empty_investigation_starts_on_question_step(self):
         from btf_viewer_pkg.investigation_notebook import new_investigation

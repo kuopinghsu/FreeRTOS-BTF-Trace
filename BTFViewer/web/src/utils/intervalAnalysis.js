@@ -2,6 +2,7 @@
  * Pair interval_start / interval_stop STI events into measurable spans.
  */
 import { formatTime } from './timeFormat.js'
+import { roundHalfEven } from './numericFormat.js'
 import { lighterColor, parseTaskName, tryParseBtfInt, parseIntToken } from './colors.js'
 import { bisectLeft } from './bisect.js'
 import { intervalExecFields } from './latencyMetrics.js'
@@ -275,10 +276,10 @@ export function intervalStatsRows(trace, lo, hi) {
     const count = samples.length
     const min = sorted[0]
     const max = sorted[sorted.length - 1]
-    const avg = Math.round(total / count)
+    const avg = roundHalfEven(total / count)
     const p95 = percentile(sorted, 0.95)
     const v = sampleVariability(sorted)
-    const sigma = Math.round(v.sigma)
+    const sigma = roundHalfEven(v.sigma)
     rows.push({
       id,
       label,

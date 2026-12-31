@@ -222,8 +222,6 @@ fn preempt_matrix(cx: &StatsCtx) -> Vec<Block> {
         );
         for r in &d.ranks {
             let w = &r.worst;
-            // `_activate_ux_event(r["worst"])`: the pair dict carries no
-            // "mk"/"task", so Python highlights nothing (note " — preempt").
             tb.push(
                 vec![
                     TCell::text(&r.task).color(LINK).tip(tip),
@@ -237,9 +235,9 @@ fn preempt_matrix(cx: &StatsCtx) -> Vec<Block> {
                     w.start,
                     w.stop,
                     w.jump_ns,
-                    "",
+                    &r.mk,
                     "preempt_matrix",
-                    " — preempt".into(),
+                    format!("{} — preempt", r.task),
                 )),
             );
         }
@@ -262,7 +260,7 @@ fn preempt_matrix(cx: &StatsCtx) -> Vec<Block> {
                         // main window resolves it to the merge key; use it directly.
                         cells.push(lnum(ft(cx, ns), ns as f64).color(LINK).on_click(explore(
                             rec.start,
-                            0,
+                            rec.stop,
                             rec.jump_ns,
                             &v.mk,
                             "preempt_matrix",
@@ -548,7 +546,11 @@ fn sync(cx: &StatsCtx) -> Vec<Block> {
                 task_cell.tip(&tip),
                 TCell::text(&iss.core).tip(&tip),
             ],
-            Some(sync_issue_action(cx.t, &iss.core, iss.time_ns)),
+            Some(StatsAction::Point {
+                payload: btf_core::plot::Payload::SyncIssue { time_ns: iss.time_ns, core: iss.core.clone() },
+                ns: iss.time_ns,
+                note: sy::sync_issue_note(iss),
+            }),
         );
     }
     out.push(Block::Table(tb));
@@ -556,49 +558,6 @@ fn sync(cx: &StatsCtx) -> Vec<Block> {
         out.push(note(cap_note(cap, issues.len())));
     }
     out
-}
-
-/// `parser._segment_at_core_time`.
-fn segment_at_core_time<'a>(t: &'a BtfTrace, core: &str, time_ns: i64) -> Option<&'a TaskSegment> {
-    let segs = t.core_segs.get(core)?;
-    let lo = segs
-        .partition_point(|s| s.start < time_ns)
-        .saturating_sub(1);
-    for s in &segs[lo.min(segs.len())..] {
-        if s.start > time_ns {
-            break;
-        }
-        if s.end >= time_ns {
-            return Some(s);
-        }
-    }
-    None
-}
-
-/// `_scroll_to_sync_issue`: zoom to the segment running on the issue's core
-/// (10 % margin), else to ±max(1000, span / 200) around the issue time.
-fn sync_issue_action(t: &BtfTrace, core: &str, time_ns: i64) -> StatsAction {
-    let (lo, hi) = match segment_at_core_time(t, core, time_ns) {
-        Some(seg) => {
-            let margin = ((seg.end - seg.start).div_euclid(10)).max(1);
-            (
-                (seg.start - margin).max(t.time_min),
-                (seg.end + margin).min(t.time_max),
-            )
-        }
-        None => {
-            let span = ((t.time_max - t.time_min).div_euclid(200)).max(1000);
-            (
-                (time_ns - span).max(t.time_min),
-                (time_ns + span).min(t.time_max),
-            )
-        }
-    };
-    if hi > lo {
-        StatsAction::Range(lo, hi)
-    } else {
-        StatsAction::JumpNs(time_ns)
-    }
 }
 
 fn queue(cx: &StatsCtx) -> Vec<Block> {
@@ -706,10 +665,7 @@ fn wait_owner(cx: &StatsCtx) -> Vec<Block> {
 // ---------------------------------------------------------------------------
 
 fn mutex_block(cx: &StatsCtx) -> Vec<Block> {
-    let waits = sy::pair_mutex_waits(
-        &sy::harvest_mutex_holds(cx.t, cx.lo, cx.hi),
-        sy::mutex_handoff_slack(cx.t),
-    );
+    let waits = sy::mutex_waits_in_range(cx.t, cx.lo, cx.hi);
     let rows = sy::mutex_blocking_table(&waits, 24);
     let mut out = vec![];
     if rows.is_empty() {
@@ -838,7 +794,7 @@ fn or<'a>(a: &'a str, b: &'a str) -> &'a str {
 fn top_blocking_contributors(cx: &StatsCtx, waits: &[sy::MutexWait], limit: usize) -> Vec<Blocker> {
     let events = cx.ux_events();
     let mut preempt: IndexMap<String, Tally> = IndexMap::new();
-    for p in sy::preemption_pairs(events) {
+    for p in sy::PreemptionPairs::new(events).iter() {
         if p.victim_mk.is_empty() {
             continue;
         }
@@ -849,7 +805,7 @@ fn top_blocking_contributors(cx: &StatsCtx, waits: &[sy::MutexWait], limit: usiz
             duration: p.duration,
             why: "preempt".into(),
         };
-        tally(&mut preempt, &p.victim_mk, or(&p.victim, &p.victim_mk), w);
+        tally(&mut preempt, p.victim_mk, or(p.victim, p.victim_mk), w);
     }
     let mut mutex: IndexMap<String, Tally> = IndexMap::new();
     for m in waits {

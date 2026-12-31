@@ -17,15 +17,16 @@ use crate::names::NumOrd;
 use super::host::{arg_f64_or, arg_str, ToolHost};
 use super::py::{self, obj};
 use crate::ai::exec_trace::{
-    medium_labels, overlaps_range, query_raw_metric, resolve_task_key, search_timeline_hits,
-    task_candidates_from_trace,
+    medium_labels, overlaps_range, query_raw_metric, query_raw_metric_rows, resolve_task_key, search_timeline_hits_max,
+    task_candidates_from_trace, MAX_RAW_METRIC_ROWS, MAX_SEARCH_HITS,
 };
 use crate::ai::pyjson::py_str;
 use crate::ai::tools::{normalize_raw_metric, tool_result_payload};
 use crate::ai::{first_truthy_str, truthy};
 use crate::compare::pyfmt::{lower, strip, take_chars};
-use crate::names::task_merge_key;
+use crate::names::{task_display_name, task_merge_key};
 use crate::stats::triage::round_to;
+use crate::timefmt::from_ns;
 use crate::BtfTrace;
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -54,6 +55,7 @@ pub(super) fn dispatch(name: &str, a: &Value, h: &mut ToolHost) -> Option<Result
             &arg_str(a, "task"),
             &py::raw(a, "around_time"),
             arg_f64_or(a, "window", 0.0),
+            h.stats_range,
             &h.annotations,
         ),
         "find_critical_path" => find_critical_path_task(
@@ -61,6 +63,7 @@ pub(super) fn dispatch(name: &str, a: &Value, h: &mut ToolHost) -> Option<Result
             &arg_str(a, "task"),
             &py::raw(a, "timestamp"),
             arg_f64_or(a, "window", 2000.0),
+            h.stats_range,
             &h.annotations,
         ),
         "detect_priority_inversion" => {
@@ -223,10 +226,10 @@ fn events_from_metric_payload(payload: &Value, metric: &str, task: &str) -> Vec<
         }
         "blocking" => {
             for row in list(data, "gaps") {
-                // `row.get("start") or row.get("time")`
-                let t = match py::truthy_get(row, "start") {
-                    Some(v) => v.clone(),
-                    None => py::raw(row, "time"),
+                // The gap starts where the task stopped; `time` is where it ran again.
+                let t = match py::raw(row, "start") {
+                    Value::Null => py::raw(row, "time"),
+                    start => start,
                 };
                 if t.is_null() {
                     continue;
@@ -272,16 +275,35 @@ fn events_from_metric_payload(payload: &Value, metric: &str, task: &str) -> Vec<
 }
 
 /// The events `correlate_task_events` hands to `build_correlation_timeline`:
-/// the rows of the five metrics, then the Find hits for the task text.
-fn gather_task_events(t: &BtfTrace, task: &str, annotations: &[(i64, String)]) -> Vec<Value> {
+/// the rows of the five metrics, then the Find hits for the task text. *whole*:
+/// all of them, because around a time the first rows of the trace are not the
+/// ones to look at.
+fn gather_task_events(
+    t: &BtfTrace,
+    task: &str,
+    whole: bool,
+    range: Option<(i64, i64)>,
+    annotations: &[(i64, String)],
+) -> Vec<Value> {
+    let (lo, hi) = (range.map(|r| r.0), range.map(|r| r.1));
+    let (max_rows, max_hits) = if whole { (usize::MAX, usize::MAX) } else { (MAX_RAW_METRIC_ROWS, MAX_SEARCH_HITS) };
     let mut events = Vec::new();
     for metric in CORRELATE_METRICS {
-        let payload = query_raw_metric(t, task, metric, None, None, "");
+        let payload = query_raw_metric_rows(t, task, metric, lo, hi, "", max_rows);
         if payload.get("ok").map_or(false, truthy) {
-            events.extend(events_from_metric_payload(&payload, metric, task));
+            let mut found = events_from_metric_payload(&payload, metric, task);
+            if let (Some(lo), "blocking") = (lo, metric) {
+                // The gap may begin before the first cursor; its place in the list may not.
+                for ev in &mut found {
+                    if ev["time"].as_i64().is_some_and(|at| at < lo) {
+                        ev["time"] = json!(lo);
+                    }
+                }
+            }
+            events.extend(found);
         }
     }
-    let search = search_timeline_hits(t, task, "contains", annotations);
+    let search = search_timeline_hits_max(t, task, "contains", annotations, range, max_hits);
     if search.get("ok").map_or(false, truthy) {
         for hit in list(&search["data"], "times") {
             if let Some(x) = py::py_float(hit) {
@@ -297,22 +319,32 @@ fn gather_task_events(t: &BtfTrace, task: &str, annotations: &[(i64, String)]) -
     events
 }
 
-/// `ai_tools.correlate_task_events(trace, task, around_time=, window=,
-/// annotations=)`. `around_time` is the validated argument (`null` or a
+/// `data["scope"]` of an answer that is limited to the cursors.
+fn put_scope(m: &mut Map<String, Value>, range: Option<(i64, i64)>) {
+    if let Some((lo, hi)) = range {
+        m.insert("scope".into(), json!({"lo": lo, "hi": hi}));
+    }
+}
+
+/// `ai_tools.correlate_task_events(trace, task, around_time=, window=, lo=,
+/// hi=, annotations=)`. `around_time` is the validated argument (`null` or a
 /// number) and is echoed as given.
 pub(crate) fn correlate_task_events(
     t: &BtfTrace,
     task: &str,
     around_time: &Value,
     window: f64,
+    range: Option<(i64, i64)>,
     annotations: &[(i64, String)],
 ) -> Value {
     let task = strip(task);
     if task.is_empty() {
         return tool_result_payload(false, "task is required");
     }
-    let events = gather_task_events(t, task, annotations);
-    super::wrap(build_correlation_timeline(&events, task, around_time, window))
+    let events = gather_task_events(t, task, !around_time.is_null(), range, annotations);
+    let mut ctx = build_correlation_timeline(&events, task, around_time, window);
+    put_scope(&mut ctx, range);
+    super::wrap(ctx)
 }
 
 /// One row of `build_correlation_timeline` / `build_critical_path`.
@@ -346,6 +378,12 @@ impl Row {
             stop: stop_or_sum(&py::raw(ev, "stop"), &json!(time), &duration),
             duration,
         })
+    }
+
+    /// `_event_distance`: how far *at* is from the event; 0 inside its interval.
+    fn distance(&self, at: f64) -> f64 {
+        let stop = py::py_float(&self.stop).map_or(self.time, |s| s.max(self.time));
+        (self.time - at).max(at - stop).max(0.0)
     }
 
     fn to_value(&self) -> Value {
@@ -387,12 +425,18 @@ pub(crate) fn build_correlation_timeline(
         })
         .collect();
     rows.sort_by(by_time);
+    let at = py::py_float(around_time);
     // `if around_time is not None and window and window > 0`
-    if let Some(at) = py::py_float(around_time).filter(|_| window > 0.0) {
-        let (lo, hi) = (at - window, at + window);
-        rows.retain(|r| lo <= r.time && r.time <= hi);
+    if let Some(at) = at.filter(|_| window > 0.0) {
+        rows.retain(|r| r.distance(at) <= window);
     }
     let truncated = rows.len() > CORRELATION_LIMIT;
+    if let Some(at) = at.filter(|_| truncated) {
+        // The nearest events are the ones that were asked for.
+        rows.sort_by(|a, b| a.distance(at).num_cmp(&b.distance(at)).then(by_time(a, b)));
+        rows.truncate(CORRELATION_LIMIT);
+        rows.sort_by(by_time);
+    }
     rows.truncate(CORRELATION_LIMIT);
     let kinds = sorted_kinds(rows.iter().map(|r| &r.kind));
     let score = if rows.is_empty() {
@@ -511,13 +555,12 @@ pub(crate) fn build_critical_path(events: &[Value], task: &str, timestamp: &Valu
         return m;
     }
     let by_kind = |a: &Row, b: &Row| kind_order(&a.kind).cmp(&kind_order(&b.kind));
-    match py::py_float(timestamp) {
-        Some(ts) => rows.sort_by(|a, b| {
-            let (da, db) = ((a.time - ts).abs(), (b.time - ts).abs());
-            da.num_cmp(&db).then(by_kind(a, b)).then(by_time(a, b))
-        }),
-        None => rows.sort_by(|a, b| by_time(a, b).then(by_kind(a, b))),
+    if let Some(ts) = py::py_float(timestamp) {
+        // Keep the nearest events; the path itself runs in time order.
+        rows.sort_by(|a, b| a.distance(ts).num_cmp(&b.distance(ts)).then(by_kind(a, b)).then(by_time(a, b)));
+        rows.truncate(CRITICAL_PATH_LIMIT);
     }
+    rows.sort_by(|a, b| by_time(a, b).then(by_kind(a, b)));
     rows.truncate(CRITICAL_PATH_LIMIT);
     let mut path: Vec<Value> = Vec::with_capacity(rows.len());
     for (i, ev) in rows.iter().enumerate() {
@@ -530,7 +573,7 @@ pub(crate) fn build_critical_path(events: &[Value], task: &str, timestamp: &Valu
         let (start, stop) = if has_interval {
             (ev.start.clone(), ev.stop.clone())
         } else {
-            // The next row of the (possibly distance-sorted) list closes the step.
+            // The next row closes the step.
             let next = rows.get(i + 1).map(|r| r.time).filter(|&nt| nt > ev.time);
             (json!(ev.time), json!(next.unwrap_or(ev.time)))
         };
@@ -597,13 +640,14 @@ pub(crate) fn build_critical_path(events: &[Value], task: &str, timestamp: &Valu
     m
 }
 
-/// `ai_tools.find_critical_path_task(trace, task, timestamp=, window=,
-/// annotations=)`.
+/// `ai_tools.find_critical_path_task(trace, task, timestamp=, window=, lo=,
+/// hi=, annotations=)`.
 pub(crate) fn find_critical_path_task(
     t: &BtfTrace,
     task: &str,
     timestamp: &Value,
     window: f64,
+    range: Option<(i64, i64)>,
     annotations: &[(i64, String)],
 ) -> Value {
     let task = strip(task);
@@ -612,38 +656,33 @@ pub(crate) fn find_critical_path_task(
     }
     // `float(window or 2000.0)`
     let window = if window == 0.0 { 2000.0 } else { window };
-    let events = gather_task_events(t, task, annotations);
+    let events = gather_task_events(t, task, !timestamp.is_null(), range, annotations);
     let corr = build_correlation_timeline(&events, task, timestamp, window);
     let corr_events = corr.get("events").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
     let mut ctx = build_critical_path(corr_events, task, timestamp);
     ctx.insert("correlation".into(), corr.get("correlation").cloned().unwrap_or(Value::Null));
+    put_scope(&mut ctx, range);
     super::wrap(ctx)
 }
 
 // ---------------------------------------------- detect_priority_inversion
 
-/// `_gather_priority_episodes(trace, task=, lo=, hi=)`: every (or one
-/// task's) priority-inheritance episode as a raw dict row.
-fn gather_priority_episodes(t: &BtfTrace, task: &str, lo: Option<i64>, hi: Option<i64>) -> Vec<Value> {
-    let task = strip(task);
-    let mut mk_filter: Option<String> = None;
-    if !task.is_empty() {
-        match resolve_task_key(task, &task_candidates_from_trace(t)) {
-            Some(resolved) => mk_filter = Some(task_merge_key(&resolved)),
-            None => return Vec::new(),
-        }
-    }
+/// `_task_label_in_trace(trace, key)` of a merge key: the name that the app shows.
+fn label_in_trace(t: &BtfTrace, mk: &str) -> String {
+    task_display_name(t.task_repr.get(mk).filter(|s| !s.is_empty()).map_or(mk, |s| s.as_str()))
+}
+
+/// `_gather_priority_episodes(trace, lo=, hi=)`: every priority-inheritance
+/// episode as a raw dict row.
+fn gather_priority_episodes(t: &BtfTrace, lo: Option<i64>, hi: Option<i64>) -> Vec<Value> {
     let mut out = Vec::new();
     for ep in &t.priority_episodes {
-        if mk_filter.as_ref().map_or(false, |mk| *mk != ep.mk) {
-            continue;
-        }
         if !overlaps_range(ep.start_ns, ep.stop_ns, lo, hi) {
             continue;
         }
-        let label = t.task_repr.get(&ep.mk).filter(|s| !s.is_empty()).unwrap_or(&ep.mk);
         out.push(json!({
-            "task": label,
+            // As the medium tasks of an episode and the holders of a mutex.
+            "task": label_in_trace(t, &ep.mk),
             "start": ep.start_ns,
             "stop": ep.stop_ns,
             "duration": ep.stop_ns - ep.start_ns,
@@ -823,7 +862,7 @@ pub(crate) fn detect_priority_inversion(
 }
 
 /// `ai_tools.detect_priority_inversion_host(trace, findings, task=, window=,
-/// lo=, hi=)`; `lo` / `hi` are the Statistics range.
+/// lo=, hi=)`; `lo` / `hi` are the Statistics range, `window` is in ns.
 pub(crate) fn detect_priority_inversion_host(
     t: &BtfTrace,
     findings: &[Value],
@@ -832,8 +871,17 @@ pub(crate) fn detect_priority_inversion_host(
     lo: Option<i64>,
     hi: Option<i64>,
 ) -> Value {
-    let episodes = gather_priority_episodes(t, task, lo, hi);
-    super::wrap(detect_priority_inversion(&episodes, findings, task, window))
+    let mut episodes = gather_priority_episodes(t, lo, hi);
+    let mut task = strip(task).to_string();
+    if !task.is_empty() {
+        match resolve_task_key(&task, &task_candidates_from_trace(t)) {
+            Some(resolved) => task = label_in_trace(t, &task_merge_key(&resolved)),
+            None => episodes.clear(),
+        }
+    }
+    // The episodes are in the unit of the trace.
+    let window = json!(py::py_float(window).map(|ns| from_ns(ns, &t.time_scale)));
+    super::wrap(detect_priority_inversion(&episodes, findings, &task, &window))
 }
 
 // ------------------------------------------------------------ compare_tasks

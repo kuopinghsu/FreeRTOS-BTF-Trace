@@ -126,6 +126,8 @@ class TickHealthTests(unittest.TestCase):
         self.assertEqual(report["health"], "good")
         self.assertEqual(report["missed_estimate"], 0)
         self.assertEqual(report["expected_period_source"], "metadata")
+        tr.meta = {"tickRate": "100 Hz"}
+        self.assertEqual(_tick_expected_period(tr), (10_000.0, "metadata"))
         ns = _trace_with_ticks([t * 100 for t in times])
         ns.time_scale = "ns"
         self.assertEqual(_tick_health_report(ns)["health"], "good")

@@ -167,9 +167,13 @@ def tool_brief_result(name: str, result: Any) -> str:
                 "path": "path steps",
                 "events": "events",
             }.get(key, "evidence rows")
+            n_found = len(arr)
+            # A shortened list says how many there were.
+            if data.get("truncated") and isinstance(data.get("count"), int):
+                n_found = max(n_found, data["count"])
             if label:
-                return f"{len(arr)} {noun} · {_first_sentence(label, 80)}"
-            return f"{len(arr)} {noun}"
+                return f"{n_found} {noun} · {_first_sentence(label, 80)}"
+            return f"{n_found} {noun}"
 
     summary = data.get("summary") or data.get("message") or result.get("message")
     if isinstance(summary, str) and summary.strip() and summary.strip().lower() != "ok":

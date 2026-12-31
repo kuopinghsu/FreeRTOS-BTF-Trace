@@ -4,8 +4,11 @@ import { describe, it } from 'node:test'
 import { parseBtf } from '../src/parser/btfParser.js'
 import { marksFromCsv, marksToCsv } from '../src/utils/marksCsv.js'
 import { buildPerfettoChromeEvents, toTraceUs } from '../src/utils/perfettoExport.js'
+import { cursorDeltaFrequency } from '../src/utils/cursorAnalysis.js'
+import { corridorShortDwellThreshold, formatMigrationRate, summarizeMigrations } from '../src/utils/migrationAnalysis.js'
+import { schedLoadOverTimeRows, switchReasonRows } from '../src/utils/schedulingLoad.js'
 import { commonTimeScale, formatTime } from '../src/utils/timeFormat.js'
-import { buildAllCompareTables, crossTraceTrends } from '../src/utils/traceCompare.js'
+import { buildAllCompareTables, buildCompareHtml, crossTraceTrends } from '../src/utils/traceCompare.js'
 
 // One second in ms: A runs, is preempted by B, and moves to the other core.
 const EVENTS = [
@@ -69,6 +72,15 @@ describe('comparing traces', () => {
     }
   })
 
+  it('names the unit of the raw times in the report', async () => {
+    const report = (a, b) => buildCompareHtml('a', 'b', false, buildAllCompareTables(a, b))
+    const us = await trace('us', 1000)
+    const ns = await trace('ns', 1_000_000)
+    assert.match(report(us, us), /Timing values are us\./)
+    assert.match(report(ns, ns), /Timing values are ns\./)
+    assert.match(report(us, await trace('ms')), /Timing values are us\./)
+  })
+
   it('shows the spans of all tabs in one unit', () => {
     const rows = crossTraceTrends([
       { name: 'a', snap: { spanNs: 5, timeScale: 'ms' } },
@@ -77,6 +89,27 @@ describe('comparing traces', () => {
     ])
     assert.deepEqual(rows.map(r => r.spanNs), [5_000_000, 700_000, null])
     assert.deepEqual(commonTimeScale('ms', 'us'), { scale: 'us', ka: 1000, kb: 1 })
+  })
+})
+
+describe('rates per second', () => {
+  it('are the same for a trace in ps', async () => {
+    const rates = async (unit, perMs) => {
+      const t = await trace(unit, perMs)
+      const events = [{ kind: 'exec', core: 'Core_0', start: 0, stop: 30 * perMs }]
+      return [
+        switchReasonRows(t).map(r => r.preemptRate.toFixed(6)),
+        schedLoadOverTimeRows(t, events).map(r => r.ctxPerS.toFixed(6)),
+        summarizeMigrations(t).rateLabel,
+        formatMigrationRate(2, 40 * perMs, 0, unit).ratePerS.toFixed(6),
+        cursorDeltaFrequency(20 * perMs, unit),
+        corridorShortDwellThreshold(unit) / perMs,
+      ]
+    }
+    const ns = await rates('ns', 1e6)
+    assert.equal(ns[4], '50.0 Hz')
+    assert.ok(ns[0].some(Number) && ns[1].some(Number))
+    assert.deepEqual(await rates('ps', 1e9), ns)
   })
 })
 

@@ -86,7 +86,7 @@
             <th>#</th>
             <th>Time</th>
             <th>Task</th>
-            <th>Δ C1</th>
+            <th>Δ {{ comparisonRows[0].label }}</th>
           </tr>
         </thead>
         <tbody>
@@ -146,7 +146,7 @@ const palette = computed(() => cursorColors(props.darkMode))
 const comparisonRows = computed(() => {
   if (!props.trace) return []
   return cursorComparisonRows(
-    props.trace, props.cursors, props.timeScale, props.coreFilterKeys)
+    props.trace, props.cursors, props.timeScale, props.coreFilterKeys, props.timeDecimals)
 })
 
 const deltas = computed(() => {

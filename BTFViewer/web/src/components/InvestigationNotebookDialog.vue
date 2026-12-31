@@ -1,7 +1,7 @@
 <template>
   <div
+    v-backdrop-close="() => emit('close')"
     class="dialog-overlay"
-    @click.self="emit('close')"
   >
     <div
       ref="shellRef"
@@ -139,23 +139,25 @@
           hidden
           @change="onImportFile"
         >
-        <div
-          v-if="historyOpen"
-          class="nb-history"
+      </div>
+
+      <!-- Below the header, not in it: up to 100 snapshots need rows of their own. -->
+      <div
+        v-if="historyOpen"
+        class="nb-history"
+      >
+        <span class="nb-history-label">Restore snapshot</span>
+        <button
+          v-for="n in historyState.count"
+          :key="n"
+          type="button"
+          class="nb-history-dot"
+          :class="{ current: n - 1 === historyState.index }"
+          :title="`Snapshot ${n} of ${historyState.count}`"
+          @click="restoreSnapshot(n - 1)"
         >
-          <span class="nb-history-label">Restore snapshot</span>
-          <button
-            v-for="n in historyState.count"
-            :key="n"
-            type="button"
-            class="nb-history-dot"
-            :class="{ current: n - 1 === historyState.index }"
-            :title="`Snapshot ${n} of ${historyState.count}`"
-            @click="restoreSnapshot(n - 1)"
-          >
-            {{ n }}
-          </button>
-        </div>
+          {{ n }}
+        </button>
       </div>
 
       <!-- Step navigation -->
@@ -240,7 +242,10 @@
           class="nb-chip"
         >{{ header.trace }}</span>
         <span class="nb-chip">Scope: {{ header.scope }}</span>
-        <span class="nb-chip">Filters: None</span>
+        <span
+          class="nb-chip"
+          :title="props.filterLabel || undefined"
+        ><span class="nb-chip-text">Filters: {{ props.filterLabel || 'None' }}</span></span>
         <span
           v-if="brokenCount"
           class="nb-chip warn"
@@ -327,7 +332,7 @@
                     <span class="k">Range</span><span class="v mono">{{ header.scope }}</span>
                   </div>
                   <div class="nb-scope-item">
-                    <span class="k">Filters</span><span class="v">None active</span>
+                    <span class="k">Filters</span><span class="v">{{ props.filterLabel || 'None active' }}</span>
                   </div>
                   <div
                     v-if="brokenCount"
@@ -368,7 +373,7 @@
               </div>
 
               <div
-                v-if="!investigationHasContent"
+                v-if="!investigationHasRecords"
                 class="nb-next-card"
               >
                 <div>
@@ -504,7 +509,7 @@
                   class="nb-input"
                   type="text"
                   placeholder="Evidence title"
-                  @keydown.enter.prevent="addDraft"
+                  @keydown.enter="onDraftEnter"
                 >
                 <button
                   type="button"
@@ -624,6 +629,8 @@
                   <button
                     type="button"
                     class="nb-ev-action"
+                    :disabled="props.aiRequestState.busy"
+                    :title="props.aiRequestState.busy ? 'The AI Assistant is still working on the last question.' : undefined"
                     @click="emit('close'); emit('query-ai', { prompt: buildAskAboutEvidencePrompt(it) })"
                   >
                     Ask AI about this
@@ -695,6 +702,12 @@
                   </div>
                   <div class="detail">
                     <span class="k">Added</span><span class="v">{{ cardAuthor(it) }}</span>
+                  </div>
+                  <div
+                    v-if="cardProposedBy(it)"
+                    class="detail"
+                  >
+                    <span class="k">Proposed by</span><span class="v">{{ cardProposedBy(it) }}</span>
                   </div>
                   <button
                     v-if="restorePlan(it)"
@@ -822,7 +835,7 @@
                   class="nb-input"
                   type="text"
                   placeholder="Explanation title"
-                  @keydown.enter.prevent="addExplanation"
+                  @keydown.enter="onExplanationEnter"
                 >
                 <button
                   type="button"
@@ -1445,7 +1458,7 @@
                 <button
                   type="button"
                   class="nb-btn small"
-                  @click="collaborate('refine_question')"
+                  @click="collaborate('refine_question', { question: typedQuestion() })"
                 >
                   Help refine question
                 </button>
@@ -1483,7 +1496,7 @@
             </template>
             <template v-else-if="view.step === 'conclusion'">
               <p class="nb-assist-body">
-                {{ props.aiRequestState.status || 'Ask for a review to see gaps and contradictions here.' }}
+                {{ (!props.aiRequestState.error && props.aiRequestState.status) || 'Ask for a review to see gaps and contradictions here.' }}
               </p>
               <button
                 type="button"
@@ -1601,6 +1614,8 @@
 
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { vBackdropClose } from '../utils/backdropClose.js'
+import { unlessIme } from '../utils/imeKeys.js'
 import {
   BOOKMARK_TYPE_LABELS,
   EVIDENCE_BOOKMARK_TYPES,
@@ -1616,10 +1631,12 @@ import {
   linkBookmarks,
   loadInvestigation,
   newInvestigation,
+  parseInvestigationFile,
   removeBookmark,
   setConclusion,
   setStatus,
   topFindingsForStart,
+  traceIdentity,
   updateBookmark,
   updateEvidenceExplanation,
   evidenceScopeRestorePlan,
@@ -1641,6 +1658,8 @@ const props = defineProps({
   trace: { type: Object, default: null },
   traceFileName: { type: String, default: '' },
   cursorRange: { type: Object, default: null },
+  // The filters active in the trace; empty: none.
+  filterLabel: { type: String, default: '' },
   formatNs: { type: Function, default: null },
   aiEnabled: { type: Boolean, default: false },
   hasSecondTrace: { type: Boolean, default: false },
@@ -1717,6 +1736,12 @@ const hypDraft = reactive({ title: '', note: '' })
 const linkPicker = reactive({ evidenceId: '', relation: 'supports' })
 
 const inv = computed(() => loadInvestigation(props.investigation))
+// Import, Undo, History and AI proposals can take evidence away.
+watch(() => inv.value.bookmarks, (bookmarks) => {
+  const there = new Set(bookmarks.map((b) => b.id))
+  view.selectedEvidenceIds = view.selectedEvidenceIds.filter((id) => there.has(id))
+  view.expandedCardIds = view.expandedCardIds.filter((id) => there.has(id))
+})
 
 const historyState = computed(() => {
   const stack = props.history?.stack || []
@@ -1742,10 +1767,12 @@ const findingOptions = computed(() => {
 })
 const startFindings = computed(() => topFindingsForStart(props.findings, 3))
 
+const currentIdentity = computed(() => traceIdentity(props.trace, props.traceFileName))
 const broken = computed(() =>
   detectBrokenReferences(props.investigation, {
     trace: props.trace,
     knownRuleIds: findingOptions.value.map((f) => f.rule_id),
+    currentIdentity: currentIdentity.value,
   }))
 const brokenIds = computed(() => new Set(broken.value.issues.map((i) => i.bookmark_id)))
 const brokenCount = computed(() => broken.value.issues.length + (broken.value.stale_trace ? 1 : 0))
@@ -1848,6 +1875,7 @@ function toggleProposalConfirm(i) {
 function proposalSourceRefs(op) {
   const ids = Array.isArray(op.evidence_ids) ? op.evidence_ids : []
   return ids.map(String).map((s) => s.trim()).filter(Boolean)
+    .map((id) => (evidenceIndexById.value[id] ? `E${evidenceIndexById.value[id]}` : id))
 }
 function proposalBmTitle(id) {
   const b = inv.value.bookmarks.find((x) => String(x.id) === String(id))
@@ -1895,10 +1923,18 @@ function submitProposal(acceptAll) {
   }
 }
 
-const investigationHasContent = computed(() =>
+const investigationHasRecords = computed(() =>
   inv.value.bookmarks.length > 0
   || !!String(inv.value.conclusion || '').trim()
   || (inv.value.unresolved_questions || []).length > 0)
+// A new investigation is named after its trace (ensureInvestigation() in
+// App.vue); any other title is a question that the user has recorded.
+const questionRecorded = computed(() => {
+  const title = String(inv.value.title || '').trim()
+  return !!title && ![props.traceFileName, inv.value.trace_identity?.file]
+    .some((name) => String(name || '').trim() === title)
+})
+const investigationHasContent = computed(() => investigationHasRecords.value || questionRecorded.value)
 
 const stepIndex = computed(() => STEP_ORDER.indexOf(view.step))
 const stepDone = computed(() => ({
@@ -1979,10 +2015,12 @@ function startNewInvestigation() {
   if (investigationHasContent.value &&
       !window.confirm('Start a new investigation? The current one will be replaced (Undo restores it).')) return
   emit('dismiss-proposal')
+  // The one it replaces may be an import from another trace.
+  const foreign = broken.value.stale_trace
   commit(newInvestigation({
     title: '',
-    traceIdentity: props.investigation.trace_identity,
-    analysisRange: props.investigation.analysis_range,
+    traceIdentity: foreign ? currentIdentity.value : props.investigation.trace_identity,
+    analysisRange: foreign ? null : props.investigation.analysis_range,
   }))
   view.step = 'question'
   view.selectedEvidenceIds = []
@@ -2014,36 +2052,50 @@ function startEditQuestion() {
   view.draftQuestion = inv.value.title || ''
   questionEditing.value = true
 }
+/** The question as typed but not recorded yet. */
+function typedQuestion() {
+  const boxShown = questionEditing.value || !investigationHasContent.value
+  return boxShown ? view.draftQuestion.trim() : ''
+}
+/** *next* with the finding chosen under "Start from a finding", once. */
+function withChosenFinding(next) {
+  const f = startFindings.value.find(
+    (x) => (x.rule_id || x.ruleId || x.id) === selectedFindingId.value)
+  selectedFindingId.value = ''
+  if (!f) return next
+  const ruleId = String(f.rule_id || f.ruleId || f.id)
+  if (next.bookmarks.some((b) => b.refs.some((r) => r.kind === 'finding' && r.rule_id === ruleId))) return next
+  const refs = [{ kind: 'finding', rule_id: ruleId, label: String(f.title || f.rule_id) }]
+  if (f.affected_range && f.affected_range.start != null) refs.push({ kind: 'range', range: f.affected_range })
+  const metric = String(f.inspect || f.inspect_href || '').trim()
+  if (metric) refs.push({ kind: 'metric', metric })
+  return addBookmark(next, {
+    type: 'observation',
+    title: String(f.title || f.observation || f.rule_id),
+    note: String(f.text || f.impact || ''),
+    refs,
+  })
+}
 function saveEditedQuestion() {
-  commit(loadInvestigation({ ...inv.value, title: view.draftQuestion.trim() }))
+  const had = inv.value.bookmarks.length
+  const next = withChosenFinding(loadInvestigation({ ...inv.value, title: view.draftQuestion.trim() }))
+  commit(next)
   questionEditing.value = false
+  if (next.bookmarks.length > had) goToStep('evidence')
 }
 function startInvestigation() {
   if (!view.draftQuestion.trim()) return
   // §4 — one undoable transaction: title + (optionally) the selected
   // finding as the first evidence, committed in a single emit('update').
-  let next = loadInvestigation({ ...props.investigation, title: view.draftQuestion.trim() })
-  const f = startFindings.value.find(
-    (x) => (x.rule_id || x.ruleId || x.id) === selectedFindingId.value)
-  if (f) {
-    const refs = [{ kind: 'finding', rule_id: String(f.rule_id || f.ruleId || f.id), label: String(f.title || f.rule_id) }]
-    if (f.affected_range && f.affected_range.start != null) refs.push({ kind: 'range', range: f.affected_range })
-    const metric = String(f.inspect || f.inspect_href || '').trim()
-    if (metric) refs.push({ kind: 'metric', metric })
-    next = addBookmark(next, {
-      type: 'observation',
-      title: String(f.title || f.observation || f.rule_id),
-      note: String(f.text || f.impact || ''),
-      refs,
-    })
-  }
-  commit(next)
+  commit(withChosenFinding(loadInvestigation({ ...props.investigation, title: view.draftQuestion.trim() })))
   questionEditing.value = false
   goToStep('evidence')
 }
 function useRefinedQuestion() {
   if (!props.refineSuggestion) return
   commit(loadInvestigation({ ...inv.value, title: props.refineSuggestion }))
+  // An open question box must not put the old wording back.
+  view.draftQuestion = props.refineSuggestion
 }
 
 // --- Evidence step ---------------------------------------------------
@@ -2063,6 +2115,9 @@ function toggleExpanded(id) {
     ? view.expandedCardIds.filter((x) => x !== id)
     : [...view.expandedCardIds, id]
 }
+const onDraftEnter = unlessIme(addDraft)
+const onExplanationEnter = unlessIme(addExplanation)
+
 function addDraft() {
   if (!draft.title.trim()) return
   const refs = []
@@ -2102,6 +2157,10 @@ function cardSource(it) {
 function cardAuthor(it) {
   const a = it.card?.author || 'user'
   return a === 'ai' ? 'AI' : a === 'btfviewer' ? 'BTFViewer' : 'User'
+}
+function cardProposedBy(it) {
+  const prov = it.card?.ai_provenance
+  return [prov?.provider, prov?.model].filter(Boolean).join(' · ')
 }
 function cardMeta(it) {
   const c = it.card || {}
@@ -2192,7 +2251,17 @@ function confirmLinkEvidence(explanationId) {
   linkPicker.relation = 'supports'
 }
 
+// Undo, Redo and History change the question from outside as well. A title
+// that is only the name of the trace is no question.
+watch(() => String(inv.value.title || ''), (title) => {
+  view.draftQuestion = investigationHasContent.value ? title : ''
+  questionEditing.value = !investigationHasContent.value
+})
+
 // --- Conclusion step ---------------------------------------------------
+// Import, Undo/Redo, History and AI suggestions change the conclusion from
+// outside: the box has to follow, or it would write its old text back.
+watch(() => String(inv.value.conclusion || ''), (text) => { view.draftConclusion = text })
 function commitConclusionDraft() {
   const current = String(inv.value.conclusion || '')
   if (view.draftConclusion.trim() === current.trim()) return
@@ -2222,13 +2291,17 @@ async function onImportFile(ev) {
   const file = ev.target.files?.[0]
   ev.target.value = ''
   if (!file) return
+  let next
   try {
-    const text = await file.text()
-    emit('dismiss-proposal')
-    commit(loadInvestigation(text))
-  } catch {
-    /* ignore malformed file */
+    next = parseInvestigationFile(await file.text())
+  } catch (err) {
+    window.alert(`Could not import:\n${err?.message || err}`)
+    return
   }
+  emit('dismiss-proposal')
+  commit(next)
+  // An open question box must not put the old wording back.
+  view.draftQuestion = next.title
 }
 
 // --- step navigation / keyboard -----------------------------------------
@@ -2254,6 +2327,9 @@ function onEscape() {
   if (linkPickerFor.value) { linkPickerFor.value = ''; return }
   if (historyOpen.value) { historyOpen.value = false; return }
   if (restoreConfirmFor.value) { restoreConfirmFor.value = ''; return }
+  // A field saves its text when it loses the focus, and a removed field may not.
+  const field = shellRef.value?.ownerDocument.activeElement
+  if (shellRef.value?.contains(field)) field.blur()
   emit('close')
 }
 defineExpose({ onEscape })
@@ -2313,7 +2389,7 @@ function onHeaderMouseUp() {
   if (moved) {
     // A real mouseup after a drag always fires a trailing `click` at the
     // release point — if that point happens to be the overlay backdrop
-    // (not the shell we just moved there), @click.self would close the
+    // (not the shell we just moved there), v-backdrop-close could close the
     // dialog out from under the user mid-drag. Swallow that one click.
     window.addEventListener('click', suppressTrailingClick, { capture: true, once: true })
   }
@@ -2431,8 +2507,10 @@ onBeforeUnmount(() => {
 .nb-menu-item:disabled { opacity: 0.4; cursor: default; }
 .nb-menu-item.danger { color: var(--semantic-error, #e07070); }
 .nb-history {
-  flex-basis: 100%; display: flex; align-items: center; gap: var(--sp-1h);
-  margin-top: var(--sp-1); font-size: var(--type-meta); color: var(--fg-dim);
+  flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1h);
+  max-height: 25%; overflow-y: auto; padding: var(--sp-2) var(--sp-4h);
+  border-bottom: 1px solid var(--app-border-soft, var(--border));
+  font-size: var(--type-meta); color: var(--fg-dim);
 }
 .nb-history-label { font-weight: 600; }
 .nb-history-dot {
@@ -2491,6 +2569,7 @@ onBeforeUnmount(() => {
   padding: var(--sp-0h) var(--sp-2h); border: 1px solid var(--border); border-radius: var(--app-r-pill);
   background: var(--panel-bg); white-space: nowrap;
 }
+.nb-chip-text { max-width: 26em; overflow: hidden; text-overflow: ellipsis; }
 .nb-chip.warn {
   color: var(--semantic-warning, #e67e22);
   border-color: color-mix(in srgb, var(--semantic-warning, #e67e22) 45%, var(--border));
@@ -2621,6 +2700,7 @@ onBeforeUnmount(() => {
 .nb-ev-actions { display: flex; align-items: center; gap: var(--sp-3); margin-top: var(--sp-0h); flex-wrap: wrap; }
 .nb-ev-action { font-size: var(--type-meta); font-weight: 600; color: var(--accent); background: none; border: none; cursor: pointer; padding: 0; display: inline-flex; align-items: center; gap: var(--sp-1); }
 .nb-ev-action.muted { color: var(--fg-dim); }
+.nb-ev-action:disabled { opacity: 0.4; cursor: default; }
 .nb-ev-delete:hover { color: var(--semantic-error, #e74c3c); }
 .nb-ev-details { margin-top: var(--sp-1h); padding-top: var(--sp-2); border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: var(--sp-1h); font-size: var(--type-meta); }
 .nb-ev-details .detail { display: flex; gap: var(--sp-1h); }

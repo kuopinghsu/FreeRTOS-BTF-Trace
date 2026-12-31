@@ -24,7 +24,7 @@ export function capStatsTableRows(rows, cap = STATS_TABLE_DISPLAY_ROW_CAP) {
   if (n <= cap) return { rows: list, note: null, total: n }
   return {
     rows: list.slice(0, cap),
-    note: `Showing first ${cap.toLocaleString()} of ${n.toLocaleString()} rows — use Export for the full list.`,
+    note: `Showing first ${cap.toLocaleString('en-US')} of ${n.toLocaleString('en-US')} rows — use Export for the full list.`,
     total: n,
   }
 }

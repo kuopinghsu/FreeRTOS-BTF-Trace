@@ -230,13 +230,9 @@ pub fn statistics_html(input: &ReportInput) -> String {
     }
     let has_ticks = tick.tick_count > 0;
     let tick_label = if has_ticks { tick.health.to_uppercase() } else { "No TICK".into() };
-    // Python maps only "bad" to error, a level the tick report never returns,
-    // so a "critical" tick shows as a warning.
-    let tick_kind = match tick.health {
-        _ if !has_ticks => "ok",
-        "bad" => "error",
-        "" | "good" => "ok",
-        _ => "warn",
+    let tick_kind = match overview::tick_health_severity(&tick) {
+        "warning" => "warn",
+        other => other,
     };
     let misses = if sched::deadline_configured(cx) {
         violations.slice_violations.len() + violations.cpu_violations.len()

@@ -181,6 +181,8 @@ function _gaugeSvgBody({
   const redFill = zone === 'red'
   const valueCls = zone === 'red' ? 'lb-value-red' : (zone === 'amber' ? 'lb-value-amber' : 'lb-value-ok')
   const valueY = cy - Math.round(r * 0.28)
+  const legendLines = legend.split('\n').map((line, i) => `
+  <text x="${cx}" y="${cy + 16 + 11 * i}" text-anchor="middle" class="lb-muted" font-family="sans-serif" font-size="9">${line}</text>`).join('')
   return `
   <defs>
     <linearGradient id="${uid}" x1="0%" y1="0%" x2="100%" y2="0%">
@@ -194,8 +196,7 @@ function _gaugeSvgBody({
   <path d="${fill}" fill="none" class="lb-value-arc" pathLength="100" stroke="url(#${uid})" stroke-width="${strokeW}" stroke-linecap="round"/>
   <line x1="${cx}" y1="${cy}" x2="${tip.x.toFixed(2)}" y2="${tip.y.toFixed(2)}" class="lb-needle" style="transform-origin:${cx}px ${cy}px" stroke-width="2" stroke-linecap="round"/>
   <circle cx="${cx}" cy="${cy}" r="3.5" class="lb-hub" stroke-width="1.75"/>
-  <text x="${cx}" y="${valueY}" text-anchor="middle" class="${valueCls}" font-family="sans-serif" font-size="12" font-weight="700">${valueLabel}</text>
-  <text x="${cx}" y="${cy + 16}" text-anchor="middle" class="lb-muted" font-family="sans-serif" font-size="9">${legend}</text>`
+  <text x="${cx}" y="${valueY}" text-anchor="middle" class="${valueCls}" font-family="sans-serif" font-size="12" font-weight="700">${valueLabel}</text>${legendLines}`
 }
 
 /**
@@ -226,7 +227,7 @@ export function loadBalanceGaugeSvg(metrics, opts = {}) {
     zone: scoreZone,
     title: 'Load Balance Score',
     valueLabel: `${score.toFixed(0)}%`,
-    legend: '100 = evenly distributed · 0 = highly uneven',
+    legend: '100 = evenly distributed\n0 = highly uneven',
   })
   const right = _gaugeSvgBody({
     uid: `${uid}D`,

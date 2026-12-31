@@ -215,11 +215,17 @@ switch between light and dark themes, and test any export formats you use.
 
 ## Browser and data path
 
-Each editor owns a tokenized HTTP server bound to `127.0.0.1`. It streams
-the selected trace as bytes to the shared loader. The server caps transferred
-trace bytes at 256 MiB, and the viewer caps decompressed trace data at 256 MiB.
-Closing the editor closes the server and its active connections. The packaged
-HTML matches the standalone [web build](builds/btf_viewer.html) byte for byte.
+All editors share one HTTP server bound to `127.0.0.1`; a token in the address
+tells them apart. It streams the selected trace as bytes to the shared loader.
+The server caps transferred trace bytes at 256 MiB, and the viewer caps
+decompressed trace data at 256 MiB. Closing an editor ends its connections and
+makes its address invalid. The packaged HTML matches the standalone
+[web build](builds/btf_viewer.html) byte for byte.
+
+Settings, marks, and notebooks are kept in the embedded browser's storage for
+`http://127.0.0.1:28735` and shared by all trace editors. If another program or
+a second running Eclipse holds that port, the viewer uses one of the next 19
+ports and has separate settings there.
 
 ## Theme and bridge
 
@@ -231,5 +237,7 @@ The editor acts on `viewerReady`, `traceLoaded`, `traceLoadFailed`, and
 ## Known limitations
 
 - AI network access and export downloads depend on the SWT browser backend.
+- The AI conversation and the triage of findings are not carried over to a new
+  editor.
 - The integration provides manual JAR installation and exposes comparison,
   settings, and reports through the embedded viewer.

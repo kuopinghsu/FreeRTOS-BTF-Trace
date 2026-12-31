@@ -87,6 +87,7 @@
         :x="stiHoverPos.x"
         :y="stiHoverPos.y"
         :time-scale="trace?.timeScale || 'ns'"
+        :time-decimals="timeDecimals"
         :trace="trace"
         :tag-representations="options.tagRepresentations"
       />
@@ -357,11 +358,13 @@ import { markKind } from '../utils/marks.js'
 import { getTimelineLayout, setTimelineLayout } from '../utils/timelineLayout.js'
 import { buildZoomPresetOptions, matchZoomPresetValue, oneToOneTpp } from '../utils/zoomPresets.js'
 import { renderToSvg } from '../renderer/SvgExporter.js'
+import { renderVerticalToSvg } from '../renderer/verticalSvg.js'
 import { captureLabelColumnBlob, captureColumnHeaderBlob } from '../renderer/labelColumnCapture.js'
 import { InteractionHandler } from '../renderer/InteractionHandler.js'
 import { taskMergeKey, taskColor, coreTint, stiNoteColor, stiChannelColor, taskDisplayName, taskReprGet } from '../utils/colors.js'
 import { segmentTooltipLines as buildSegmentTooltipLines } from '../utils/statsAnalysis.js'
-import { isRestorableViewport } from '../utils/sessionStore.js'
+import { isRestorableViewport, viewportOverlapsTrace } from '../utils/sessionStore.js'
+import { clampPan, traceTimeWindow } from '../utils/viewportWheel.js'
 import { lodReduce } from '../utils/lod.js'
 import { collectSegmentStarts } from '../utils/snapBoundary.js'
 import { bisectLeft, bisectRight } from '../utils/bisect.js'
@@ -404,7 +407,7 @@ const emit = defineEmits([
   'beforeCursorChange', 'beforeMarkChange', 'labelWidthChange', 'explainRegion', 'askAiEvent',
   'clearBookmarks', 'clearAnnotations', 'clearMeasurements', 'clearAllMarks',
   'addMeasurement', 'addRegionToInvestigation',
-  'tagRepresentationChange',
+  'tagRepresentationChange', 'coresExpandedChange',
 ])
 
 const aiFeatureEnabled = computed(() => props.aiEnabled !== false)
@@ -471,8 +474,8 @@ const cachedColumnLayout = computed(() => {
 // ---- Scrollbar geometry --------------------------------------------------
 const traceBounds = computed(() => {
   if (!props.trace) return null
-  const lo = props.trace.timeMin >= 0 ? Math.max(0, props.trace.timeMin) : props.trace.timeMin
-  return { lo, hi: props.trace.timeMax, span: props.trace.timeMax - lo }
+  const { lo, hi } = traceTimeWindow(props.trace)
+  return { lo, hi, span: hi - lo }
 })
 
 const totalRowHeight = computed(() => {
@@ -646,9 +649,7 @@ function useWebGLRenderer() {
 }
 
 function traceTimeBounds() {
-  if (!props.trace) return null
-  const lo = props.trace.timeMin >= 0 ? Math.max(0, props.trace.timeMin) : props.trace.timeMin
-  return { lo, hi: props.trace.timeMax }
+  return props.trace ? traceTimeWindow(props.trace) : null
 }
 
 /** Fraction of trace span visible; 1 = fit-to-window. */
@@ -903,7 +904,7 @@ function paintHoverOverlay() {
     const hh = vertCanvasHeaderH
     const bodyH   = canvasH
     const pxPerNs = bodyH / (timeEnd - timeStart)
-    drawMarksVertical(ctx, marks, props.trace, timeStart, pxPerNs, canvasW, canvasH, hh, darkMode, props.options.selectedMarkId ?? null)
+    drawMarksVertical(ctx, marks, props.trace, timeStart, pxPerNs, canvasW, canvasH, hh, darkMode, props.options.selectedMarkId ?? null, props.timeDecimals)
     drawCursorsVertical(ctx, props.cursors, props.trace, timeStart, pxPerNs, canvasW, canvasH, hh, darkMode, props.timeDecimals)
     drawFindHitsVertical(ctx, props.findHits, props.findMarkerNs, props.trace, timeStart, pxPerNs, canvasW, canvasH, hh, darkMode)
     drawFindingHitsVertical(ctx, props.findingHits, props.trace, timeStart, pxPerNs, canvasW, canvasH, hh, darkMode)
@@ -913,7 +914,7 @@ function paintHoverOverlay() {
       drawHoverLineVertical(ctx, hoverTime.value, props.trace, timeStart, pxPerNs, canvasW, canvasH, hh, darkMode, props.timeDecimals)
   } else {
     const pxPerNs = canvasW / (timeEnd - timeStart)
-    drawMarksHorizontal(ctx, marks, props.trace, timeStart, pxPerNs, canvasW, canvasH, darkMode, props.options.selectedMarkId ?? null)
+    drawMarksHorizontal(ctx, marks, props.trace, timeStart, pxPerNs, canvasW, canvasH, darkMode, props.options.selectedMarkId ?? null, props.timeDecimals)
     drawCursors(ctx, props.cursors, props.trace, timeStart, pxPerNs, canvasW, canvasH, darkMode, props.timeDecimals)
     drawFindHits(ctx, props.findHits, props.findMarkerNs, props.trace, timeStart, pxPerNs, canvasW, canvasH, darkMode)
     drawFindingHits(ctx, props.findingHits, props.trace, timeStart, pxPerNs, canvasW, canvasH, darkMode)
@@ -1273,8 +1274,41 @@ function onCopyScreenshot() {
   emit('copyScreenshot')
 }
 
+/** The vertical layout: what the canvas shows, and the column names above it. */
+function captureVerticalSvg() {
+  const { timeStart, timeEnd, scrollX, canvasW, canvasH } = viewport
+  const measureCtx = document.createElement('canvas').getContext('2d')
+  const svgStr = renderVerticalToSvg(props.trace, { timeStart, timeEnd, scrollX, canvasW, canvasH }, {
+    viewMode: props.options.viewMode,
+    expanded,
+    stiExpanded,
+    columnLayout: cachedColumnLayout.value,
+    headerH: headerRowRef.value?.rowEl?.clientHeight ?? vertLabelHeaderH.value,
+    darkMode: props.options.darkMode,
+    showGrid: props.options.showGrid,
+    showSti: props.options.showSti !== false,
+    migratedOnlyFilter: !!props.options.migratedOnlyFilter,
+    taskFilterKeys: props.options.taskFilterKeys || null,
+    taskFilterText: props.options.taskFilterText || '',
+    lockedTaskKey: props.options.lockedTaskKey ?? null,
+    highlightSegment: props.options.highlightSegment ?? null,
+    highlightInterval: props.options.highlightInterval ?? null,
+    tagRepresentations: props.options.tagRepresentations || {},
+    cursors: props.cursors || [],
+    marks: props.options.marks || [],
+    measurements: measurements.value,
+    timeDecimals: props.timeDecimals,
+    measureText: (text, font) => {
+      measureCtx.font = font
+      return measureCtx.measureText(text).width
+    },
+  })
+  return svgStr ? new Blob([svgStr], { type: 'image/svg+xml' }) : null
+}
+
 function captureAsSvg() {
   if (!props.trace) return null
+  if (orientation.value === 'v') return captureVerticalSvg()
   const { canvasW, canvasH } = viewport
   const svgStr = renderToSvg(props.trace, {
     timeStart: viewport.timeStart,
@@ -1285,6 +1319,10 @@ function captureAsSvg() {
   }, {
     viewMode: props.options.viewMode,
     expanded,
+    rowLayout: cachedRowLayout.value,
+    migratedOnlyFilter: !!props.options.migratedOnlyFilter,
+    taskFilterKeys: props.options.taskFilterKeys || null,
+    taskFilterText: props.options.taskFilterText || '',
     darkMode: props.options.darkMode,
     showGrid: props.options.showGrid,
     showSti:     props.options.showSti !== false,
@@ -1372,6 +1410,7 @@ async function captureCompositeScreenshotBlob(captureW, _captureH) {
       darkMode: props.options.darkMode,
       expanded,
       stiExpanded,
+      tagRepresentations: props.options.tagRepresentations || {},
       pixelRatio: 1,
     })
     if (!labelBlob) return timelineBlob
@@ -1394,6 +1433,7 @@ async function captureCompositeScreenshotBlob(captureW, _captureH) {
     headerH,
     darkMode: props.options.darkMode,
     expanded,
+    tagRepresentations: props.options.tagRepresentations || {},
     pixelRatio: 1,
   })
   if (!headerBlob) return timelineBlob
@@ -1413,27 +1453,32 @@ async function captureScreenshotBlob() {
   const { captureW, captureH } = getCaptureSize()
   if (!captureW || !captureH) return null
 
-  await prepareCanvasForCapture()
+  try {
+    await prepareCanvasForCapture()
 
-  const composite = await captureCompositeScreenshotBlob(captureW, captureH)
-  if (composite) return composite
+    const composite = await captureCompositeScreenshotBlob(captureW, captureH)
+    if (composite) return composite
 
-  if (root) {
-    try {
-      const blob = await domToBlob(root, {
-        cacheBust: true,
-        pixelRatio: window.devicePixelRatio || 1,
-        width: captureW,
-        height: captureH,
-        filter: captureDomFilter,
-      })
-      if (blob) return blob
-    } catch {
-      // Fall through to canvas-only fallback.
+    if (root) {
+      try {
+        const blob = await domToBlob(root, {
+          cacheBust: true,
+          pixelRatio: window.devicePixelRatio || 1,
+          width: captureW,
+          height: captureH,
+          filter: captureDomFilter,
+        })
+        if (blob) return blob
+      } catch {
+        // Fall through to canvas-only fallback.
+      }
     }
-  }
 
-  return await captureCanvasViewportBlob(captureW, captureH)
+    return await captureCanvasViewportBlob(captureW, captureH)
+  } finally {
+    // The capture painted at pixel ratio 1: back to the one of the screen.
+    scheduleRender()
+  }
 }
 
 function getCaptureSize() {
@@ -1445,14 +1490,7 @@ function getCaptureSize() {
   if (!props.trace) return { captureW: panelW, captureH: panelH }
 
   if (orientation.value === 'v') {
-    const { totalWidth } = buildColumnLayout(
-      props.trace,
-      props.options.viewMode,
-      expanded,
-      viewport.scrollX || 0,
-      props.options.showSti !== false,
-    )
-    const captureW = Math.max(220, Math.min(panelW, Math.ceil(totalWidth)))
+    const captureW = Math.max(220, Math.min(panelW, Math.ceil(totalColumnWidth.value)))
     return { captureW, captureH: panelH }
   }
 
@@ -1526,8 +1564,7 @@ function clampScrollToContent() {
 function fitToTrace() {
   if (!props.trace) return
   _handler?.cancelPendingViewport?.()
-  const lo = props.trace.timeMin >= 0 ? Math.max(0, props.trace.timeMin) : props.trace.timeMin
-  const hi = props.trace.timeMax
+  const { lo, hi } = traceTimeWindow(props.trace)
   viewport.timeStart = lo
   viewport.timeEnd   = hi
   viewport.scrollY   = 0
@@ -1538,37 +1575,29 @@ function fitToTrace() {
 
 function applyViewport(vp) {
   if (!props.trace || !vp) return false
-  if (!isRestorableViewport(vp, props.trace)) {
+  if (!viewportOverlapsTrace(vp, props.trace)) {
     fitToTrace()
     return true
   }
-  const lo = props.trace.timeMin >= 0 ? Math.max(0, props.trace.timeMin) : props.trace.timeMin
-  const hi = props.trace.timeMax
   let timeStart = vp.timeStart
   let timeEnd = vp.timeEnd
-  if (timeEnd <= timeStart) {
-    fitToTrace()
-    return true
-  }
-  const minSpan = Math.max(1, (hi - lo) * 1e-6)
-  if (timeEnd - timeStart < minSpan) {
+  // The deepest zoom of the timeline shows 1 unit (InteractionHandler _minTimeSpan).
+  if (timeEnd - timeStart < 1) {
     const center = (timeStart + timeEnd) / 2
-    timeStart = center - minSpan / 2
-    timeEnd = center + minSpan / 2
+    timeStart = center - 0.5
+    timeEnd = center + 0.5
   }
-  timeStart = Math.max(lo, timeStart)
-  timeEnd = Math.min(hi, timeEnd)
-  if (timeEnd - timeStart < minSpan) {
-    if (timeStart <= lo) timeEnd = Math.min(hi, lo + minSpan)
-    else timeStart = Math.max(lo, hi - minSpan)
-  }
-  viewport.timeStart = timeStart
-  viewport.timeEnd = timeEnd
+  setTimeWindow(timeStart, timeEnd)
   viewport.scrollX = vp.scrollX ?? 0
   viewport.scrollY = vp.scrollY ?? 0
   emitViewportChange()
   scheduleRender()
   return true
+}
+
+/** Show timeStart..timeEnd, moved into the trace where it reaches past an end. */
+function setTimeWindow(timeStart, timeEnd) {
+  Object.assign(viewport, props.trace ? clampPan(props.trace, timeStart, timeEnd) : { timeStart, timeEnd })
 }
 
 // ---- Zoom around center (called from parent via ref) ---------------------
@@ -1588,11 +1617,13 @@ function zoomCenter(factor, centerNs) {
       return
     }
   }
+  // The deepest zoom shows 1 unit, as with the wheel.
+  if (factor < 1 && cur <= 1) return
+  span = Math.max(1, span)
   const center = (centerNs != null && Number.isFinite(centerNs))
     ? centerNs
     : (viewport.timeStart + viewport.timeEnd) / 2
-  viewport.timeStart = center - span / 2
-  viewport.timeEnd   = center + span / 2
+  setTimeWindow(center - span / 2, center + span / 2)
   markInteracting(true)
   emitViewportChange()
   scheduleRender()
@@ -1602,8 +1633,7 @@ function zoomCenter(factor, centerNs) {
 function jumpToNs(ns) {
   // Center the viewport around the given timestamp, preserving current zoom span
   const span = viewport.timeEnd - viewport.timeStart
-  viewport.timeStart = ns - span / 2
-  viewport.timeEnd   = ns + span / 2
+  setTimeWindow(ns - span / 2, ns + span / 2)
   emitViewportChange()
   scheduleRender()
 }
@@ -1634,8 +1664,7 @@ function moveView({ ns, alignLeft, taskKey } = {}) {
   if (alignLeft) {
     const lo = props.trace.timeMin
     const span = Math.max(1, viewport.timeEnd - viewport.timeStart)
-    viewport.timeStart = lo
-    viewport.timeEnd = lo + span
+    setTimeWindow(lo, lo + span)
     if (!taskKey) {
       if (orientation.value === 'v') viewport.scrollX = 0
       else viewport.scrollY = 0
@@ -1656,12 +1685,13 @@ function zoomToTimeRange(lo, hi, paddingFrac = 0.05, opts = {}) {
   const pad = paddingFrac > 0 ? Math.max(1, span * paddingFrac) : 0
   let timeStart = Math.max(tLo, lo - pad)
   let timeEnd = Math.min(tHi, hi + pad)
-  const minSpan = Math.max(1, (tHi - tLo) * 1e-6)
-  if (timeEnd - timeStart < minSpan) {
+  // The deepest zoom shows 1 unit, as with the wheel.
+  if (timeEnd - timeStart < 1) {
     const c = (lo + hi) / 2
-    timeStart = Math.max(tLo, c - minSpan / 2)
-    timeEnd = Math.min(tHi, c + minSpan / 2)
+    timeStart = c - 0.5
+    timeEnd = c + 0.5
   }
+  ;({ timeStart, timeEnd } = clampPan(props.trace, timeStart, timeEnd))
   if (opts.animate) {
     const fromStart = viewport.timeStart
     const fromEnd = viewport.timeEnd
@@ -1697,8 +1727,7 @@ function zoomToCursorRange() {
 function zoom1to1(wasFit = false) {
   if (!props.trace) return
   const tspx = oneToOneTpp(layout().timescalePerPxDefault, props.trace.timeScale)
-  const lo = props.trace.timeMin >= 0 ? Math.max(0, props.trace.timeMin) : props.trace.timeMin
-  const hi = props.trace.timeMax
+  const { lo, hi } = traceTimeWindow(props.trace)
   const centerNs = wasFit ? lo : getViewportCenter()
   applyCenteredSpan(lo, hi, centerNs, Math.max(1, timeAxisPx()) * tspx)
 }
@@ -1795,15 +1824,8 @@ function jumpSegmentBoundary(forward) {
 }
 
 function scrollTimeAxis(fraction) {
-  const span = viewport.timeEnd - viewport.timeStart
-  const delta = span * fraction
-  if (orientation.value === 'v') {
-    viewport.timeStart += delta
-    viewport.timeEnd += delta
-  } else {
-    viewport.timeStart += delta
-    viewport.timeEnd += delta
-  }
+  const delta = (viewport.timeEnd - viewport.timeStart) * fraction
+  setTimeWindow(viewport.timeStart + delta, viewport.timeEnd + delta)
   emitViewportChange()
   scheduleRender()
 }
@@ -1930,7 +1952,9 @@ function findRowForTask(rows, mergeKey) {
   for (const coreName of props.trace.coreNames || []) {
     const taskOrder = props.trace.coreTaskOrder.get(coreName) || []
     if (taskOrder.some(t => taskMergeKey(t) === mergeKey)) {
-      return rows.find(r => r.type === 'core' && r.key === coreName) || null
+      // A core that the Core Filter hides has no row: try the next one.
+      targetRow = rows.find(r => r.type === 'core' && r.key === coreName)
+      if (targetRow) return targetRow
     }
   }
   return null
@@ -1947,7 +1971,8 @@ function findColForTask(cols, mergeKey) {
   for (const coreName of props.trace.coreNames || []) {
     const taskOrder = props.trace.coreTaskOrder.get(coreName) || []
     if (taskOrder.some(t => taskMergeKey(t) === mergeKey)) {
-      return cols.find(c => c.type === 'core' && c.key === coreName) || null
+      targetCol = cols.find(c => c.type === 'core' && c.key === coreName)
+      if (targetCol) return targetCol
     }
   }
   return null
@@ -2115,8 +2140,7 @@ function scrollToSegmentIfNeeded(seg) {
 
   if (!timeVisible) {
     const span = timeEnd - timeStart
-    viewport.timeStart = seg.start - span / 2
-    viewport.timeEnd   = seg.start + span / 2
+    setTimeWindow(seg.start - span / 2, seg.start + span / 2)
   }
   if (isHorizontal && rowOutOfView && targetRow) {
     viewport.scrollY = Math.max(0, RULER_H + targetRow.y + layout().rowH / 2 - canvasH / 2)
@@ -2147,6 +2171,10 @@ defineExpose({
 })
 
 // ---- Expand / collapse core rows -----------------------------------------
+/** What the Expand / collapse button of the toolbar shows. */
+const allCoresExpanded = computed(() =>
+  !props.trace || props.trace.coreNames.every(name => expanded.has(name)))
+watch(allCoresExpanded, v => emit('coresExpandedChange', v), { immediate: true })
 function onExpandToggle(coreName) {
   if (expanded.has(coreName)) expanded.delete(coreName)
   else expanded.add(coreName)
@@ -2312,24 +2340,8 @@ function applyTraceViewport() {
   }
 }
 
-/** True when the local viewport time window overlaps the loaded trace. */
-function viewportOverlapsTrace() {
-  if (!props.trace) return true
-  const lo = props.trace.timeMin >= 0 ? Math.max(0, props.trace.timeMin) : props.trace.timeMin
-  const hi = props.trace.timeMax
-  if (hi <= lo) return false
-  const span = viewport.timeEnd - viewport.timeStart
-  if (span <= 0) return false
-  // Sentinel from _emptyViewport() before fit — segments are outside [0,1].
-  if (viewport.timeStart === 0 && viewport.timeEnd === 1 && span <= 1) return false
-  const overlapLo = Math.max(viewport.timeStart, lo)
-  const overlapHi = Math.min(viewport.timeEnd, hi)
-  // Deep zoom can legitimately show far fewer than 1000 time units; any overlap counts.
-  return overlapHi > overlapLo
-}
-
 function ensureTraceViewport() {
-  if (!props.trace || _interacting || viewportOverlapsTrace()) return false
+  if (!props.trace || _interacting || viewportOverlapsTrace(viewport, props.trace)) return false
   fitToTrace()
   return true
 }
@@ -2489,7 +2501,8 @@ watch(segmentHover, (seg) => {
   if (orientation.value === 'v') {
     const hh = vertCanvasHeaderH
     const pxPerNs = viewport.canvasH / (viewport.timeEnd - viewport.timeStart)
-    segmentHoverPos.y = hh + (seg.start - viewport.timeStart) * pxPerNs
+    // A slice that begins before the view has its box at the edge.
+    segmentHoverPos.y = hh + Math.max(0, seg.start - viewport.timeStart) * pxPerNs
     const cols = cachedColumnLayout.value?.cols
     let col = null
     if (cols) {
@@ -2508,7 +2521,7 @@ watch(segmentHover, (seg) => {
     }
   } else {
     const pxPerNs = viewport.canvasW / (viewport.timeEnd - viewport.timeStart)
-    segmentHoverPos.x = (seg.start - viewport.timeStart) * pxPerNs
+    segmentHoverPos.x = Math.max(0, seg.start - viewport.timeStart) * pxPerNs
     const rows = cachedRowLayout.value?.rows
     let row = null
     if (rows) {
@@ -2700,7 +2713,10 @@ function paintOverview() {
     props.options.migratedOnlyFilter ? '1' : '0',
     (props.options.taskFilterKeys || []).join(','),
     props.options.taskFilterText || '',
+    (props.options.coreFilterKeys || []).join(','),
+    JSON.stringify(props.options.tagRepresentations || {}),
     props.options.darkMode ? '1' : '0',
+    props.colorblindSafe ? '1' : '0',
     orientation.value,
   ].join('|')
   const needsBgRebuild = _ovBgCanvas === null
@@ -3116,10 +3132,7 @@ function onHTrackClick(e) {
     viewport.timeStart = newStart
     viewport.timeEnd   = newStart + visSpan
   } else {
-    const { totalWidth } = buildColumnLayout(
-      props.trace, props.options.viewMode, expanded, 0, props.options.showSti !== false, stiExpanded,
-    )
-    viewport.scrollX = Math.max(0, ratio * Math.max(0, totalWidth - viewport.canvasW))
+    viewport.scrollX = ratio * Math.max(0, totalColumnWidth.value - viewport.canvasW)
   }
   scheduleRender()
   emitViewportChange()

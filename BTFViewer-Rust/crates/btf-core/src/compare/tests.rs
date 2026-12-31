@@ -2,9 +2,10 @@
 
 use super::ux::{
     compare_delta_scale_family, compare_section_for_metric, compare_task_for_row, flip_delta_text, num_magnitude,
-    parse_signed_delta,
+    p99_delta_chart_svg, parse_signed_delta, summary_decision_html,
 };
 use super::*;
+use crate::stats::triage::MutexWait;
 
 fn s(v: &str) -> Cell {
     Cell::s(v)
@@ -91,7 +92,17 @@ fn evidence_cell_formatting() {
     assert_eq!(format_evidence_cell("relative_changes", &Cell::None, 4), "new");
     assert_eq!(format_evidence_cell("relative_changes", &Cell::None, 3), "—");
     assert_eq!(format_evidence_cell("relative_changes", &Cell::Float(12.345), 4), "12.3");
-    assert_eq!(format_evidence_cell("relative_changes", &Cell::Int(1234567), 1), "1.23457e+06");
+    for (value, text) in [
+        (Cell::Int(1234567), "1234567"),
+        (Cell::Int(-297346000), "-297346000"),
+        (Cell::Float(46876123.0), "46876123"),
+        (Cell::Float(1234567.25), "1234567.25"),
+        (Cell::Float(12.5), "12.5"),
+        (Cell::Float(0.000125), "0.000125"),
+        (Cell::Float(-0.0), "0"),
+    ] {
+        assert_eq!(format_evidence_cell("timing_change_candidates", &value, 1), text);
+    }
     assert_eq!(format_evidence_cell("relative_changes", &Cell::Int(-250), 3), "-250");
     assert_eq!(format_evidence_cell("task_presence", &Cell::Bool(false), 2), "No");
     assert_eq!(format_evidence_cell("task_presence", &Cell::Int(0), 3), "0.0");
@@ -217,6 +228,137 @@ fn rates_are_per_second() {
         assert_eq!(cell("Migrations /s"), "1.00/s");
         // B for 10 ms, and 20 ms until A runs on the other core.
         assert_eq!(cell("Blocking time /s"), "30 ms/s");
+    }
+}
+
+/// Each of 20 tasks runs 1 ms in A and 3 ms in B.
+#[test]
+fn ai_context_counts_all_changes() {
+    let [a, b] = [1, 3].map(|step| {
+        let mut text = String::from("#version 2.2.0\n#timeScale ms\n");
+        for i in 0..20 {
+            text += &format!("{},Core_0,0,T,W[{i}],0,resume,\n{},Core_0,0,T,W[{i}],0,preempt,\n", i * step, (i + 1) * step);
+        }
+        crate::parser::parse_btf_text(&text, &mut |_, _| {}).unwrap()
+    });
+    let text = crate::ai::prompt::trace_compare_context(&a, &b, None, None, "A", "B", &IndexMap::new(), "").findings_text;
+    let cards = compare_notable_changes(&all_tables(&a, &b), 8, "A", "B").cards;
+    assert!(cards.regressions >= 20, "{cards:?}");
+    assert!(text.contains(&format!("Status cards,regressions {},", cards.regressions)), "{text}");
+    // The tables stay short, and say so.
+    let table = text.split("\nExecution Time\n").nth(1).unwrap().split("\n\n").next().unwrap();
+    assert_eq!(table.lines().count(), 1 + 15 + 1);
+    assert_eq!(table.lines().last(), Some("… 5 more row(s) not listed"));
+}
+
+#[test]
+fn ks_of_equal_samples() {
+    assert_eq!(build::ks_statistic(&[5; 100], &[5; 10]), 0.0);
+    assert_eq!(build::ks_statistic(&[1, 2, 2, 3], &[1, 1, 2, 2]), 0.25);
+    assert_eq!(build::ks_statistic(&[1, 1, 1], &[2, 2]), 1.0);
+}
+
+/// A task with several mutexes, and more pairs than the table shows.
+#[test]
+fn mutex_totals_count_every_wait() {
+    let mut waits = Vec::new();
+    for t in 0..40 {
+        for m in 0..2 {
+            waits.push(MutexWait {
+                waiter: format!("T{t}[{t}]"),
+                waiter_mk: format!("T{t}[{t}]"),
+                owner: "O[99]".into(),
+                owner_mk: "O[99]".into(),
+                object: format!("mutex:{m}"),
+                start: 0,
+                stop: 100,
+                duration: 100,
+                jump_ns: 0,
+            });
+        }
+    }
+    let totals = build::mutex_wait_ns_by_task(&waits);
+    assert_eq!(totals.len(), 40);
+    assert!(totals.values().all(|ns| *ns == 200), "{totals:?}");
+}
+
+#[test]
+fn largest_regression_is_named_behind_larger_improvements() {
+    let row = |v: [&str; 4]| v.iter().map(|c| s(c)).collect::<Vec<Cell>>();
+    let t = CompareTables {
+        summary: vec![
+            row(["Blocking time /s", "9 ms", "1 ms", "+8 ms"]),
+            row(["Core gap max", "8 ms", "1 ms", "+7 ms"]),
+            row(["Core gap avg", "7 ms", "1 ms", "+6 ms"]),
+            row(["Mutex blocking (total)", "6 ms", "1 ms", "+5 ms"]),
+            row(["Response P99 (worst task)", "1 ms (A[1])", "2 ms (A[1])", "−1 ms"]),
+        ],
+        ..Default::default()
+    };
+    let strip = compare_summary_strip(&t, 4, "", "");
+    assert_eq!(strip.regressions.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["Response P99 (worst task)"]);
+    assert_eq!((strip.improvements.len(), strip.notable.rows.len()), (4, 4));
+    assert_eq!(strip.notable.investigate.section_id, "response");
+    assert_eq!(strip.notable.investigate.task, "A[1]");
+    let html = summary_decision_html(&t, "", "", false);
+    assert!(html.contains("Biggest mover</span><span class=\"compare-card-v\">Response P99 (worst task)"), "{html}");
+}
+
+#[test]
+fn change_bars_of_rates_below_one() {
+    let row = |v: [&str; 4]| v.iter().map(|c| s(c)).collect::<Vec<Cell>>();
+    let t = CompareTables {
+        summary: vec![
+            row(["Migrations /s", "0.10/s", "0.50/s", "−0.40/s"]),
+            row(["Context switches /s", "10/s", "50/s", "−40/s"]),
+        ],
+        ..Default::default()
+    };
+    for r in compare_summary_change_bar_rows(&t, 8) {
+        assert!(r.change.ends_with(" / +80.0%"), "{r:?}");
+    }
+}
+
+#[test]
+fn change_bars_have_whole_labels() {
+    let svg = |names: &[&str]| {
+        let rows: Vec<ChartRow> =
+            names.iter().map(|n| ChartRow { label: n.to_string(), cand: Some(0.5), ..Default::default() }).collect();
+        p99_delta_chart_svg(&rows, "", ("", ""), false, "", 88)
+    };
+    let names =
+        ["Context switches", "Context switches /s", "Mutex blocking (total)", "Mutex blocking /s", "Response P99 (worst task)"];
+    let text = svg(&names);
+    for n in names {
+        assert!(text.contains(&format!(">{n}<")), "{n}: {text}");
+    }
+    // The axis starts behind the longest label: 12 + 6 * 25 + 4.
+    assert!(text.contains("x=\"166.0\" y=\"34\""), "{text}");
+    assert!(svg(&["A[1]"]).contains("x=\"96.0\" y=\"34\""));
+    assert!(svg(&["N".repeat(40).as_str()]).contains(&format!(">{}…<", "N".repeat(25))));
+}
+
+/// Cards and charts are hidden until they are scrolled into view, but not on paper.
+#[test]
+fn print_shows_what_waits_for_its_animation() {
+    let printed = super::export::REPORT_CSS.rsplit("@media print {").next().unwrap().split("\n}\n").next().unwrap();
+    for rule in [
+        "animation: none !important",
+        ".report-card.motion-ready, .kpi.kpi-animate { opacity: 1 !important;",
+        ".metric-animate { opacity: 1 !important;",
+        ".auto-chart .auto-donut { opacity: 1;",
+        ".lb-value-red { opacity: 1 !important;",
+    ] {
+        assert!(printed.contains(rule), "{rule}");
+    }
+}
+
+#[test]
+fn report_names_the_unit() {
+    let (us, ms) = (one_second("us", 1000), one_second("ms", 1));
+    for (a, b, unit) in [(&us, &us, "us"), (&ms, &ms, "ms"), (&ms, &us, "us")] {
+        let html = build_compare_html("a", "b", false, &all_tables(a, b));
+        assert!(html.contains(&format!("Timing values are {unit}. Relative")), "{unit}");
     }
 }
 

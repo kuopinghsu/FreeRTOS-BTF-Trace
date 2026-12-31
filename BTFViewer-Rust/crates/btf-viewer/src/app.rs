@@ -160,6 +160,7 @@ impl RightTab {
 pub struct Tab {
     pub doc: Doc,
     pub ix: Interact,
+    pub(crate) evidence: crate::context_strip::Evidences,
 }
 
 #[derive(PartialEq)]
@@ -179,7 +180,7 @@ pub struct BtfApp {
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub(crate) loading: Option<LoadJob>,
-    queue: Vec<String>,
+    pub(crate) queue: Vec<String>,
     pub dark: bool,
     pub cfg: ViewCfg,
     pub show_cpu_load: bool,
@@ -424,6 +425,7 @@ impl BtfApp {
             let at = |x: f64| d.trace.time_min as f64 + x * d.span();
             d.pending_view = Some((at(lo), at(hi), d.scroll_y));
         }
+        self.stop_demo_off_its_tab();
     }
 
     pub(crate) fn ui_font_pt(&self) -> f32 {
@@ -733,7 +735,6 @@ impl BtfApp {
             if let Some(i) = self.tabs.iter().position(|t| t.doc.path == p) {
                 self.switch_tab(i);
                 self.start_pending_workspace();
-                self.start_pending_demo();
                 ctx.request_repaint();
                 return;
             }
@@ -744,6 +745,7 @@ impl BtfApp {
             if let Some(i) = self.restore_active.take().and_then(|p| self.tabs.iter().position(|t| t.doc.path == p)) {
                 self.active = i;
             }
+            self.start_pending_demo();
         }
         let Some(job) = &mut self.loading else { return };
         if let Some(res) = job.poll() {
@@ -766,6 +768,7 @@ impl BtfApp {
                     self.tabs.push(Tab {
                         doc,
                         ix: Interact::default(),
+                        evidence: Default::default(),
                     });
                     staged_traces::keep_using(&path);
                     self.active = self.tabs.len() - 1;
@@ -780,7 +783,6 @@ impl BtfApp {
                         self.rc.set("files", "last_dir", parent.to_string_lossy());
                     }
                     self.start_pending_workspace();
-                    self.start_pending_demo();
                 }
                 Err(e) => {
                     self.drop_pending_workspace(&path);
@@ -833,14 +835,15 @@ impl BtfApp {
             self.remember_tabs();
             self.rc.flush();
             let path = self.tabs.remove(i).doc.path;
-            if !self.demo.running() && self.tabs.iter().all(|t| t.doc.path != path) {
-                staged_traces::leave(&path, self.rc.path());
-            }
             if self.tabs.is_empty() {
                 self.active = 0;
             } else {
                 // The tab being looked at stays, its place in the row moves.
                 self.active = if i < self.active { self.active - 1 } else { self.active.min(self.tabs.len() - 1) };
+            }
+            self.stop_demo_off_its_tab();
+            if !self.demo.running() && self.tabs.iter().all(|t| t.doc.path != path) {
+                staged_traces::leave(&path, self.rc.path());
             }
         }
     }
@@ -1244,13 +1247,16 @@ impl BtfApp {
     // ------------------------------------------------------------ menu bar
     fn menu_bar(&mut self, ui: &mut Ui) {
         let has = self.has_trace();
+        let w = menu_w(ui);
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
+                ui.set_width(w);
                 if ui.add(egui::Button::new("Open…").shortcut_text(sc_text(ui, Modifiers::COMMAND, Key::O))).clicked() {
                     self.open_dialog();
                     ui.close();
                 }
                 ui.menu_button("Open Recent", |ui| {
+                    ui.set_width(w);
                     let list: Vec<Recent> = serde_json::from_str(&self.rc.get("files", "recent_json")).unwrap_or_default();
                     if list.is_empty() {
                         ui.add_enabled(false, egui::Button::new("No recent files"));
@@ -1292,6 +1298,7 @@ impl BtfApp {
                 }
             });
             ui.menu_button("Edit", |ui| {
+                ui.set_width(w);
                 let (cu, cr) = self.doc().map(|d| (d.can_undo(), d.can_redo())).unwrap_or((false, false));
                 if ui.add_enabled(cu, egui::Button::new("Undo").shortcut_text(sc_text(ui, Modifiers::COMMAND, Key::Z))).clicked() {
                     self.doc_mut().unwrap().undo();
@@ -1303,6 +1310,7 @@ impl BtfApp {
                 }
             });
             ui.menu_button("View", |ui| {
+                ui.set_width(w);
                 for (vertical, name, key) in [(false, "Horizontal layout", "H"), (true, "Vertical layout", "V")] {
                     if ui.add(egui::Button::selectable(self.vertical() == vertical, name).shortcut_text(key)).clicked() {
                         self.set_vertical(vertical);
@@ -1379,6 +1387,7 @@ impl BtfApp {
                 ui.checkbox(&mut self.show_ai, "Show AI Assistant");
             });
             ui.menu_button("Cursors", |ui| {
+                ui.set_width(w);
                 if ui.add(egui::Button::new("Place cursor at pointer").shortcut_text("C")).clicked() {
                     let maxc = self.cfg.max_cursors;
                     if let Some(d) = self.doc_mut() {
@@ -1394,10 +1403,13 @@ impl BtfApp {
                     ui.close();
                 }
                 ui.separator();
-                ui.add_enabled(false, egui::Button::new("Tip: Left-click on timeline to place cursor"));
-                ui.add_enabled(false, egui::Button::new("Right-click on timeline for context menu (Remove nearest cursor)"));
+                // Longer than the entries: they get more lines, not a wider menu.
+                for tip in ["Tip: Left-click on timeline to place cursor", "Right-click on timeline for context menu (Remove nearest cursor)"] {
+                    ui.add_enabled(false, egui::Button::new(tip).wrap());
+                }
             });
             ui.menu_button("Navigate", |ui| {
+                ui.set_width(w);
                 if ui.add(egui::Button::new("Add Bookmark").shortcut_text("Ctrl+B")).clicked() {
                     self.add_mark(true);
                     ui.close();
@@ -1470,6 +1482,7 @@ impl BtfApp {
                 }
             });
             ui.menu_button("Help", |ui| {
+                ui.set_width(w);
                 if ui.add(egui::Button::new("Keyboard & Mouse Shortcuts…").shortcut_text("F1")).clicked() {
                     self.dialog = Dialog::Shortcuts;
                     ui.close();
@@ -2089,6 +2102,17 @@ pub(crate) fn splitter(p: &egui::Painter, tk: &Tokens, r: Rect, hot: bool) {
     p.rect_filled(grip, 1.5, if hot { tk.accent } else { tk.sb_handle });
 }
 
+/// The width of every menu of the menu bar: what the longest entries need, so
+/// that a menu with short ones is not narrower than the others.
+fn menu_w(ui: &Ui) -> f32 {
+    let f = egui::TextStyle::Button.resolve(ui.style());
+    let entries = [("Copy Image to Clipboard", "Ctrl+Shift+C"), ("Keyboard & Mouse Shortcuts…", "F1")];
+    let text = entries.iter().map(|(name, key)| crate::notebook_dialog::adv(ui, name, &f) + crate::notebook_dialog::adv(ui, key, &f)).fold(0.0, f32::max);
+    let sp = ui.spacing();
+    // The gap keeps the shortcut apart from the name.
+    (text + 2.0 * sp.button_padding.x + 2.0 * f.size).ceil()
+}
+
 fn sc_text(ui: &Ui, m: Modifiers, k: Key) -> String {
     ui.ctx().format_shortcut(&KeyboardShortcut::new(m, k))
 }
@@ -2207,9 +2231,13 @@ impl eframe::App for BtfApp {
         self.demo_input(raw);
         self.tab_key(ctx, raw);
         // On a Mac egui zooms with ⌘ and the wheel only. Ctrl does it, too.
+        // Only up and down zoom; egui would add a sideways movement to it.
         for e in &mut raw.events {
-            if let egui::Event::MouseWheel { modifiers, .. } = e {
+            if let egui::Event::MouseWheel { modifiers, delta, .. } = e {
                 modifiers.command |= modifiers.ctrl;
+                if modifiers.command {
+                    delta.x = 0.0;
+                }
             }
         }
         let Some(n) = self.shot.as_ref().map(|s| s.1) else { return };
@@ -2245,6 +2273,12 @@ impl eframe::App for BtfApp {
         self.pump_loading(&ctx);
         self.demo_frame(&ctx);
         crate::ai_panel::tick(self, &ctx);
+        // Not for each step while an annotation is dragged.
+        if !ctx.input(|i| i.pointer.any_down()) {
+            if let Some(d) = self.doc_mut() {
+                panels::sync_find(d);
+            }
+        }
         // drag & drop
         let dropped: Vec<String> = ctx.input(|i| {
             i.raw
@@ -2582,12 +2616,19 @@ impl eframe::App for BtfApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.stop_demo();
+        // What a dialog only previews is not kept without its OK.
+        if let Some(ctx) = self.egui_ctx.clone() {
+            crate::theme_editor::cancel(self, &ctx);
+            crate::settings_dialog::cancel(self, &ctx);
+        }
         self.persist();
         staged_traces::leave_all(self.rc.path(), &self.saved_tab_paths());
     }
 
     fn save(&mut self, _storage: &mut dyn eframe::Storage) {
-        self.persist();
+        if self.settings_ui.is_none() && self.theme_editor.is_none() {
+            self.persist();
+        }
     }
 }
 
@@ -2626,13 +2667,13 @@ impl BtfApp {
     }
 
     fn plot_window(&mut self, ctx: &egui::Context) {
-        if !self.plot.open {
-            return;
-        }
         let Some((trace, scope, n)) = self.stats_scope() else {
             self.plot.close();
             return;
         };
+        if !self.plot.wanted(trace.uid()) {
+            return;
+        }
         let tk = self.tokens();
         let cb = self.cfg.colorblind;
         let cx = btf_core::stats::StatsCtx::new(&trace, scope, n);
@@ -2820,6 +2861,7 @@ impl BtfApp {
     fn compare_event(&mut self, e: crate::compare_dialog::CompareEvent) {
         use crate::compare_dialog::CompareEvent as E;
         match e {
+            E::Compared { a, b, range_a, range_b } => crate::ai_panel::remember_compare(self, (a, range_a), (b, range_b)),
             E::Investigate {
                 tab,
                 section_id,
@@ -2945,7 +2987,6 @@ impl BtfApp {
     /// `_on_corridor_jump` / `_on_heatmap_drill` / `on_clear` / Inspect task.
     fn inspector_event(&mut self, e: crate::corridor::InspectorEvent) {
         use crate::corridor::InspectorEvent as E;
-        let max = self.cfg.max_cursors;
         let ts = self
             .doc()
             .map(|d| d.trace.time_scale.clone())
@@ -2955,9 +2996,7 @@ impl BtfApp {
         // `begin_programmatic_viewport`: the inspector keeps its scope).
         let place = |d: &mut Doc, lo: i64, hi: i64| {
             d.fit_mode = false;
-            d.cursors.clear();
-            d.add_cursor(lo, max);
-            d.add_cursor(hi, max);
+            d.set_range_cursors(lo, hi);
             d.zoom_to_range(lo as f64, hi as f64);
             d.center_on(((lo + hi) / 2) as f64);
         };
@@ -3558,12 +3597,10 @@ pub(crate) fn plot_jump(d: &mut Doc, payload: &btf_core::plot::Payload, mark_ns:
             });
         }
         Payload::SyncIssue { time_ns, core } => {
+            // `_segment_at_core_time`: at a switch, the slice that ends there.
             let seg = d.trace.core_segs.get(core).and_then(|segs| {
-                let i = segs.partition_point(|s| s.start <= *time_ns);
-                i.checked_sub(1)
-                    .map(|i| &segs[i])
-                    .filter(|s| s.start <= *time_ns && *time_ns < s.end)
-                    .cloned()
+                let i = segs.partition_point(|s| s.start < *time_ns).saturating_sub(1);
+                segs[i..].iter().take_while(|s| s.start <= *time_ns).find(|s| s.end >= *time_ns).cloned()
             });
             match seg {
                 Some(s) => {

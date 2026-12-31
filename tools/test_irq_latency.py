@@ -3,6 +3,7 @@ import os
 import shlex
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,7 +12,7 @@ from irq_latency import analyze
 
 
 ROOT = Path(__file__).resolve().parent.parent
-CONVERTER = ROOT / "build/tools/gentrace"
+CONVERTER = Path(os.environ.get("GENTRACE") or ROOT / "build/tools/gentrace")
 
 
 def event(timestamp, core, irq, ticks):
@@ -99,6 +100,17 @@ class InterruptLatencyTests(unittest.TestCase):
             run = subprocess.run([str(executable)], cwd=temp, check=True,
                                  capture_output=True, text=True)
             self.assertIn("trace data wrap", run.stdout)
+
+    def test_task_name_that_is_not_utf8(self):
+        with tempfile.TemporaryDirectory() as temp:
+            trace = Path(temp) / "trace.btf"
+            trace.write_bytes(
+                b"100,Core_0,0,T,K\xfchl[1],0,resume,\n"
+                b"200,Core_0,0,STI,interrupt_latency,0,trigger,irq:7 ticks:12 hz:20000000\n")
+            run = subprocess.run([sys.executable, str(ROOT / "tools/irq_latency.py"), str(trace)],
+                                 capture_output=True, text=True)
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        self.assertIn("600.00", run.stdout)
 
     def test_legacy_and_malformed(self):
         rows, _, rejected = analyze([

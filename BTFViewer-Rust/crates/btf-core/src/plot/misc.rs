@@ -517,8 +517,8 @@ fn sync_hold_plot_points(
         .collect()
 }
 
-/// `_mutex_wait_plot_points(pair_mutex_waits(harvest_mutex_holds(trace, lo,
-/// hi)), waiter_mk, obj_key)`. Wait dicts carry `start` / `stop` (not
+/// `_mutex_wait_plot_points(mutex_waits_in_range(trace, lo, hi), waiter_mk,
+/// obj_key)`. Wait dicts carry `start` / `stop` (not
 /// `start_ns` / `stop_ns`), so they have no endpoints.
 fn mutex_wait_plot_points(
     t: &BtfTrace,
@@ -527,21 +527,17 @@ fn mutex_wait_plot_points(
     lo: Option<i64>,
     hi: Option<i64>,
 ) -> Vec<PlotPoint> {
-    use crate::stats::syncs::{harvest_mutex_holds, mutex_handoff_slack, pair_mutex_waits};
     if waiter_mk.is_empty() || obj.is_empty() {
         return Vec::new();
     }
-    pair_mutex_waits(&harvest_mutex_holds(t, lo, hi), mutex_handoff_slack(t))
+    crate::stats::syncs::mutex_waits_in_range(t, lo, hi)
         .into_iter()
         .filter(|w| w.waiter_mk == waiter_mk && w.object == obj && w.duration > 0)
         .map(|w| {
             point(
                 w.start,
                 w.duration as f64,
-                Payload::Other {
-                    class: "dict",
-                    ends: None,
-                },
+                Payload::Wait { object: w.object.to_string() },
             )
         })
         .collect()

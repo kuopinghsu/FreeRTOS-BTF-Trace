@@ -79,10 +79,16 @@ pub fn sniff_compression(filepath: &str) -> Compression {
     }
 }
 
+/// `_is_zip_companion`: the metadata files macOS adds to a zip (`__MACOSX/._run.btf`).
+fn is_zip_companion(name: &str) -> bool {
+    let mut parts = name.split(['/', '\\']);
+    name.rsplit(['/', '\\']).next().is_some_and(|base| base.starts_with("._")) || parts.any(|p| p == "__MACOSX")
+}
+
 fn zip_file_entries(names: &[String]) -> Vec<String> {
     names
         .iter()
-        .filter(|n| !n.is_empty() && !n.ends_with('/') && !n.ends_with('\\'))
+        .filter(|n| !n.is_empty() && !n.ends_with('/') && !n.ends_with('\\') && !is_zip_companion(n))
         .cloned()
         .collect()
 }
@@ -149,6 +155,47 @@ fn cut_off(e: std::io::Error) -> String {
     }
 }
 
+/// All members of a gzip file, at most `limit` + 1 bytes. Zeros after a member
+/// are padding, as for Python.
+fn read_gzip(mut f: impl BufRead, limit: u64, buf: &mut Vec<u8>) -> std::io::Result<()> {
+    loop {
+        let room = limit + 1 - buf.len() as u64;
+        flate2::bufread::GzDecoder::new(&mut f).take(room).read_to_end(buf)?;
+        if buf.len() as u64 > limit {
+            return Ok(());
+        }
+        loop {
+            let rest = f.fill_buf()?;
+            if rest.is_empty() {
+                return Ok(());
+            }
+            let zeros = rest.iter().take_while(|b| **b == 0).count();
+            let more = zeros < rest.len();
+            f.consume(zeros);
+            if more {
+                break;
+            }
+        }
+    }
+}
+
+/// All streams of a bzip2 file, at most `limit` + 1 bytes. What follows a whole
+/// stream and is not the start of another one is ignored, as Python does.
+fn read_bz2(mut f: impl BufRead, limit: u64, buf: &mut Vec<u8>) -> std::io::Result<()> {
+    let mut first = true;
+    loop {
+        let room = limit + 1 - buf.len() as u64;
+        if let Err(e) = bzip2::bufread::BzDecoder::new(&mut f).take(room).read_to_end(buf) {
+            let no_header = e.get_ref().and_then(|e| e.downcast_ref()) == Some(&bzip2::Error::DataMagic);
+            return if no_header && !first { Ok(()) } else { Err(e) };
+        }
+        if buf.len() as u64 > limit || f.fill_buf()?.is_empty() {
+            return Ok(());
+        }
+        first = false;
+    }
+}
+
 /// `zipfile.ZipFile(path)`
 fn open_zip(f: File) -> Result<zip::ZipArchive<File>, String> {
     zip::ZipArchive::new(f).map_err(|e| match e {
@@ -184,7 +231,9 @@ pub fn expand_open_paths(filepath: &str) -> Result<Vec<String>, String> {
     if members.is_empty() {
         return Err(zip_no_btf_message(&names));
     }
-    if members.len() == 1 {
+    // A trace next to a macOS companion keeps its member path: older versions
+    // took the companion for a second trace and saved the marks under that path.
+    if members.len() == 1 && !names.iter().any(|n| is_zip_companion(n) && n.to_lowercase().ends_with(".btf")) {
         return Ok(vec![abs]);
     }
     Ok(members
@@ -238,16 +287,10 @@ pub fn read_trace_text(filepath: &str) -> Result<String, String> {
                 let head: String = head.iter().take(2).map(|b| b.escape_ascii().to_string()).collect();
                 return Err(format!("Not a gzipped file (b'{head}')"));
             }
-            flate2::read::MultiGzDecoder::new(f)
-                .take(limit + 1)
-                .read_to_end(&mut buf)
-                .map_err(cut_off)?;
+            read_gzip(f, limit, &mut buf).map_err(cut_off)?;
         }
         Compression::Bz2 => {
-            bzip2::read::MultiBzDecoder::new(BufReader::new(f))
-                .take(limit + 1)
-                .read_to_end(&mut buf)
-                .map_err(|e| e.to_string())?;
+            read_bz2(BufReader::new(f), limit, &mut buf).map_err(|e| e.to_string())?;
         }
         Compression::None => {
             BufReader::new(f)
@@ -286,6 +329,83 @@ pub fn fmt_thousands(v: i64) -> String {
         format!("-{out}")
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The Finder adds `__MACOSX/._name` for files with extended attributes.
+    /// The case of BTFViewer/tests/test_btf_compress.py.
+    #[test]
+    fn zip_from_the_mac_finder() {
+        assert_eq!(pick_zip_btf_member(&names(&["__MACOSX/._run.btf", "zz/", "zz/run.btf"])).unwrap(), "zz/run.btf");
+        assert_eq!(
+            list_zip_btf_members(&names(&["a.btf", "__MACOSX/._a.btf", "d/._b.btf", "d/b.btf"])),
+            ["a.btf", "d/b.btf"]
+        );
+        assert!(pick_zip_btf_member(&names(&["notes.txt", "__MACOSX/._a.btf"])).is_err());
+        let path = std::env::temp_dir().join(format!("btf-finder-{}.zip", std::process::id()));
+        let mut z = zip::ZipWriter::new(File::create(&path).unwrap());
+        for (name, body) in [("run1.btf", &b"#version 2.2.0\n"[..]), ("__MACOSX/._run1.btf", &b"\x00\x05\x16\x07"[..])] {
+            z.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(body).unwrap();
+        }
+        z.finish().unwrap();
+        // The member path, under which older versions saved the marks.
+        let p = path.to_string_lossy();
+        let (opened, text) = (expand_open_paths(&p), read_trace_text(&p));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(opened.unwrap(), [format!("{p}::run1.btf")]);
+        assert_eq!(text.unwrap(), "#version 2.2.0\n");
+    }
+
+    fn gz(text: &str) -> Vec<u8> {
+        let mut w = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
+        w.write_all(text.as_bytes()).unwrap();
+        w.finish().unwrap()
+    }
+
+    fn bz(text: &str) -> Vec<u8> {
+        let mut w = bzip2::write::BzEncoder::new(vec![], bzip2::Compression::default());
+        w.write_all(text.as_bytes()).unwrap();
+        w.finish().unwrap()
+    }
+
+    /// Several members, zeros behind them, and the errors Python reports too.
+    #[test]
+    fn padding_after_the_compressed_data() {
+        // A buffer of three bytes splits headers and padding anywhere.
+        let read_gz = |data: &[u8], limit: u64| {
+            let mut buf = vec![];
+            read_gzip(BufReader::with_capacity(3, data), limit, &mut buf).map(|_| String::from_utf8(buf).unwrap())
+        };
+        let read_bz = |data: &[u8], limit: u64| {
+            let mut buf = vec![];
+            read_bz2(BufReader::with_capacity(3, data), limit, &mut buf).map(|_| String::from_utf8(buf).unwrap())
+        };
+        let zeros = vec![0u8; 20_000];
+        for pad in [0, 1, 512, 20_000] {
+            let pad = &zeros[..pad];
+            assert_eq!(read_gz(&[&gz("one "), pad, &gz("two"), pad].concat(), 100).unwrap(), "one two");
+            assert_eq!(read_bz(&[&bz("one "), &bz("two")[..], pad].concat(), 100).unwrap(), "one two");
+        }
+        // Behind a stream: ignored for bzip2, an error for gzip.
+        assert_eq!(read_bz(&[&bz("one"), &b"BZxx"[..]].concat(), 100).unwrap(), "one");
+        assert!(read_gz(&[&gz("one"), &b"xx"[..]].concat(), 100).is_err());
+        // Cut off, not compressed, and longer than allowed.
+        assert!(read_gz(&gz("one")[..12], 100).is_err());
+        assert!(read_bz(&bz("one")[..20], 100).is_err());
+        assert!(read_bz(&[&bz("one"), &bz("two")[..20]].concat(), 100).is_err());
+        assert!(read_bz(b"plain text", 100).is_err());
+        assert_eq!(read_gz(&[gz("one "), gz("two")].concat(), 4).unwrap().len(), 5);
+        assert_eq!(read_bz(&[bz("one "), bz("two")].concat(), 4).unwrap().len(), 5);
     }
 }
 

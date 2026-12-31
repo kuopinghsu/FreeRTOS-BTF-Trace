@@ -852,12 +852,12 @@ export function migrateAiSettings(saved = {}) {
   }
 
   const oldOllamaUrl = String(s.ollamaUrl || '').trim()
-  if (oldOllamaUrl) keep(AI_PRESET_OLLAMA, 'baseUrl', normalizeAiBaseUrl(oldOllamaUrl))
+  if (oldOllamaUrl) keep(AI_PRESET_OLLAMA, 'baseUrl', storableAiBaseUrl(oldOllamaUrl))
   keep(AI_PRESET_OLLAMA, 'model', String(s.ollamaModel || '').trim())
   keep(AI_PRESET_OLLAMA, 'apiKey', String(s.ollamaApiKey || '').trim())
 
   const oldOpenaiUrl = String(s.openaiBaseUrl || '').trim()
-  if (oldOpenaiUrl) keep(openaiTarget, 'baseUrl', normalizeAiBaseUrl(oldOpenaiUrl))
+  if (oldOpenaiUrl) keep(openaiTarget, 'baseUrl', storableAiBaseUrl(oldOpenaiUrl))
   keep(openaiTarget, 'model', String(s.openaiModel || '').trim())
   keep(openaiTarget, 'apiKey', String(s.openaiApiKey || '').trim())
 
@@ -977,7 +977,7 @@ export function parseAiSettingsJson(data) {
       if (!/^https?:\/\//i.test(baseUrl)) {
         throw new Error(`Base URL must start with http:// or https:// (got "${baseUrl}").`)
       }
-      baseUrl = normalizeAiBaseUrl(baseUrl)
+      baseUrl = storableAiBaseUrl(baseUrl)
     }
     const entry = {}
     if (baseUrl) entry.baseUrl = baseUrl
@@ -1110,15 +1110,13 @@ export function normalizeAiBaseUrl(url) {
   let u = String(url || DEFAULT_AI_BASE_URL).trim().replace(/\/+$/, '')
   if (!u) return DEFAULT_AI_BASE_URL
   let low = u.toLowerCase()
-  for (const suffix of ['/chat/completions', '/completions']) {
-    if (low.endsWith(suffix)) {
-      u = u.slice(0, -suffix.length).replace(/\/+$/, '')
-      low = u.toLowerCase()
-      break
-    }
-  }
-  // Ollama's native root (…/api) is not the OpenAI-compatible one.
-  if (low.endsWith('/api')) {
+  const suffix = ['/chat/completions', '/completions'].find(s => low.endsWith(s))
+  if (suffix) {
+    u = u.slice(0, -suffix.length).replace(/\/+$/, '')
+    low = u.toLowerCase()
+  } else if (low.endsWith('/api')) {
+    // Ollama's native root (…/api) is not the OpenAI-compatible one. (With a
+    // chat URL it is: Open WebUI has …/api/chat/completions.)
     u = u.slice(0, -4).replace(/\/+$/, '')
     low = u.toLowerCase()
   }
@@ -1126,6 +1124,12 @@ export function normalizeAiBaseUrl(url) {
   const hostOnly = low.split('://').pop()
   if (!hostOnly.includes('/')) u += '/v1'
   return u
+}
+
+/** *url* normalized, in a form that normalizes to the same root again. */
+export function storableAiBaseUrl(url) {
+  const root = normalizeAiBaseUrl(url)
+  return root.toLowerCase().endsWith('/api') ? `${root}/chat/completions` : root
 }
 
 export function normalizeApiKey(apiKey = '') {
@@ -1257,8 +1261,11 @@ export function normalizeAiContext(ctx = {}) {
     metrics: c.metrics ?? null,
     cursors,
     findings: Array.isArray(c.findings) ? c.findings : [],
+    tasks: (Array.isArray(c.tasks) ? c.tasks : []).filter(Boolean).map(String),
     filters: filters.filter(Boolean).map(String),
     traceTimeUnit: String(unit || '').trim(),
+    timeMin: c.timeMin ?? c.time_min ?? null,
+    timeMax: c.timeMax ?? c.time_max ?? null,
     selection: selection ? String(selection) : null,
     selectedFinding,
     workflowStage,
@@ -1345,8 +1352,9 @@ export function buildAiUserMessage(query, ctx = {}) {
   if (ctx.scope) parts.push(`- Statistics scope: ${ctx.scope}`)
   const placed = placedCursorTimes(ctx.cursors)
   if (placed.length) {
-    const labels = placed
-      .map((t, i) => `C${i + 1}=jump:${formatJumpTimeToken(t)}`)
+    // Numbered by place in the list, as on the timeline, not by time.
+    const labels = ctx.cursors
+      .flatMap((c, i) => placedCursorTimes([c]).map(t => `C${i + 1}=jump:${formatJumpTimeToken(t)}`))
       .join(', ')
     parts.push(`- Timeline cursors: ${labels}`)
     const bounds = cursorRegionBounds(placed)
@@ -1520,26 +1528,76 @@ export function aiAuthStatus({
   }
 }
 
+/** Whether the proxy of this preset forwards to the server of the configured URL. */
+function aiProxyServes(presetId, configured) {
+  if (presetId === AI_PRESET_OLLAMA) {
+    return configured.protocol === 'http:' && configured.port === '11434' && isLocalAiHost(configured.href)
+  }
+  const preset = AI_PRESETS.find((p) => p.id === presetId)
+  return !!preset && configured.origin === new URL(preset.baseUrl).origin
+}
+
 /**
  * Same-origin proxy base for the Ollama / OpenAI / Gemini presets under Vite
- * (`npm run dev` / `preview`). Returns null for Custom, file://, remote hosts.
+ * (`npm run dev` / `preview`). Returns null for Custom, file://, remote hosts,
+ * and for a Base URL on another server than the one the proxy forwards to.
  */
 export function aiSameOriginProxyBase(presetId, configuredUrl) {
   if (typeof window === 'undefined') return null
-  const proxyPath = AI_PRESET_PROXY_PATHS[normalizeAiPreset(presetId)]
+  const preset = normalizeAiPreset(presetId)
+  const proxyPath = AI_PRESET_PROXY_PATHS[preset]
   if (!proxyPath) return null
   const { protocol, hostname, origin } = window.location
   if (protocol !== 'http:' && protocol !== 'https:') return null
   if (hostname !== 'localhost' && hostname !== '127.0.0.1') return null
   // Map the configured upstream root onto the proxy: drop scheme+host, keep /v1…
-  const configured = normalizeAiBaseUrl(configuredUrl)
-  let pathSuffix
+  let configured
   try {
-    pathSuffix = new URL(configured).pathname.replace(/\/+$/, '')
+    configured = new URL(normalizeAiBaseUrl(configuredUrl))
   } catch {
-    pathSuffix = ''
+    return null
   }
-  return `${origin}${proxyPath}${pathSuffix}`
+  if (!aiProxyServes(preset, configured)) return null
+  return `${origin}${proxyPath}${configured.pathname.replace(/\/+$/, '')}`
+}
+
+/**
+ * Whether an answer from the proxy address comes from a web server without the
+ * Vite proxy. Those have no such page (HTML 404), take no POST (405, 501), or
+ * send the start page for every address. An AI server never answers in HTML.
+ */
+function isAnswerWithoutProxy(resp) {
+  const type = resp.headers.get('content-type') || ''
+  if (resp.status === 405 || resp.status === 501) return !type.includes('json')
+  return (resp.ok || resp.status === 404) && type.includes('text/html')
+}
+
+/** The provider's answer, whole: half a JSON text cannot be read. */
+async function aiHttpErrorBody(resp) {
+  return (await resp.text().catch(() => '')).slice(0, 65536)
+}
+
+/**
+ * Take `max_tokens` out of a request that was refused because of it.
+ *
+ * OpenAI's reasoning models know only `max_completion_tokens`. That would count
+ * their hidden reasoning, too, and could leave no room for the answer, so the
+ * request is repeated without a limit.
+ */
+function dropRefusedTokenCap(body, status, detail) {
+  if ((status !== 400 && status !== 422) || !('max_tokens' in body)) return false
+  if (!detail.toLowerCase().includes('max_tokens')) return false
+  delete body.max_tokens
+  return true
+}
+
+/**
+ * True when the endpoint needs a key and there is none. Authentication "None"
+ * also holds for a server on another machine (Ollama in the LAN).
+ */
+function aiKeyMissing(key, urlBase, authMode, presetId) {
+  if (key || isLocalAiHost(urlBase)) return false
+  return normalizeAiAuthMode(authMode, { presetId, baseUrl: urlBase }) !== AI_AUTH_NONE
 }
 
 /**
@@ -1692,7 +1750,18 @@ export function aiReachabilityTip(urlBase) {
       + '`npm run dev` / `preview`, or start Ollama with OLLAMA_ORIGINS="*".'
     )
   }
-  return ' Prefer `npm run dev` / `preview` (CORS).'
+  const proxied = [AI_PRESET_OPENAI, AI_PRESET_GEMINI].some((id) => {
+    try {
+      return aiProxyServes(id, new URL(urlBase))
+    } catch {
+      return false
+    }
+  })
+  if (proxied) return ' Prefer `npm run dev` / `preview` (CORS).'
+  return (
+    ' The server must allow calls from this page (CORS; Ollama: start it with '
+    + 'OLLAMA_ORIGINS="*"), or use the Desktop app.'
+  )
 }
 
 /** Tip when HTTPS to a private / self-signed AI gateway fails in the browser. */
@@ -1738,15 +1807,7 @@ async function aiFetchChat(preset, urlBase, { headers, body, signal, tlsVerify =
         body,
         signal,
       })
-      // Static servers without the Vite proxy answer with an HTML 404.
-      if (
-        proxyBase
-        && base === proxyBase
-        && r.status === 404
-        && (r.headers.get('content-type') || '').includes('text/html')
-      ) {
-        continue
-      }
+      if (proxyBase && base === proxyBase && isAnswerWithoutProxy(r)) continue
       return { resp: r, fetchBase: base }
     } catch (err) {
       if (err?.name === 'AbortError') throw err
@@ -1780,11 +1841,12 @@ export async function aiChatCompletion({
   signal,
   timeoutMs = AI_CHAT_TIMEOUT_MS,
   maxTokens = null,
+  authMode = '',
 } = {}) {
   const urlBase = normalizeAiBaseUrl(baseUrl)
   const chatModel = String(model || DEFAULT_AI_MODEL).trim() || DEFAULT_AI_MODEL
   const key = resolveAiApiKey(apiKey, { presetId: preset, apiKeyEnv })
-  if (!key && !isLocalAiHost(urlBase)) {
+  if (aiKeyMissing(key, urlBase, authMode, preset)) {
     throw new Error(AI_API_KEY_REQUIRED)
   }
   let chatMessages = normalizeToolChatMessages(messages || [
@@ -1837,7 +1899,7 @@ export async function aiChatCompletion({
       tlsVerify,
     })
     if (!resp.ok) {
-      const detail = (await resp.text().catch(() => '')).slice(0, 400)
+      const detail = await aiHttpErrorBody(resp)
       const tip = aiHttpErrorTip(resp.status, detail, urlBase)
       const err = new Error(
         formatAiHttpError(resp.status, detail, resp.statusText, tip),
@@ -1853,34 +1915,28 @@ export async function aiChatCompletion({
   let useToolsActive = useTools
   let turn
   try {
-    try {
-      data = await post(payload)
-    } catch (err) {
-      if (err?.name === 'AbortError') {
-        if (signal?.aborted && !timedOut) throw err
-        throw new Error(
-          `OpenAI-compatible request timed out after ${Math.round(timeoutMs / 1000)}s (${urlBase})`,
-          { cause: err },
-        )
-      }
-      const detail = String(err?.httpDetail || err?.message || '').toLowerCase()
-      const code = Number(err?.httpStatus || 0)
-      const unsupported = [
-        'does not support tools',
-        'does not support function',
-        'tool calling is not supported',
-        'unsupported tool',
-        'unknown field: tools',
-        'unknown field "tools"',
-        "unknown field 'tools'",
-      ].some(s => detail.includes(s))
-      if (useToolsActive && [400, 404, 422].includes(code) && unsupported) {
+    for (;;) {
+      try {
+        data = await post(payload)
+        break
+      } catch (err) {
+        if (err?.name === 'AbortError') throw err
+        const detail = String(err?.httpDetail || err?.message || '').toLowerCase()
+        const code = Number(err?.httpStatus || 0)
+        if (dropRefusedTokenCap(payload, code, detail)) continue
+        const unsupported = [
+          'does not support tools',
+          'does not support function',
+          'tool calling is not supported',
+          'unsupported tool',
+          'unknown field: tools',
+          'unknown field "tools"',
+          "unknown field 'tools'",
+        ].some(s => detail.includes(s))
+        if (!(useToolsActive && [400, 404, 422].includes(code) && unsupported)) throw err
         delete payload.tools
         delete payload.tool_choice
         useToolsActive = false
-        data = await post(payload)
-      } else {
-        throw err
       }
     }
 
@@ -1995,16 +2051,9 @@ export async function aiListModels(baseUrl = DEFAULT_AI_BASE_URL, {
         headers: aiRequestHeaders(key, urlBase),
         signal: combined,
       })
-      if (
-        proxyBase
-        && base === proxyBase
-        && resp.status === 404
-        && (resp.headers.get('content-type') || '').includes('text/html')
-      ) {
-        continue
-      }
+      if (proxyBase && base === proxyBase && isAnswerWithoutProxy(resp)) continue
       if (!resp.ok) {
-        const detail = (await resp.text().catch(() => '')).slice(0, 300)
+        const detail = await aiHttpErrorBody(resp)
         throw new Error(formatAiHttpError(resp.status, detail, resp.statusText))
       }
       const data = await resp.json()
@@ -2070,6 +2119,7 @@ export async function aiTestConnection({
   signal,
   timeoutMs = AI_TEST_TIMEOUT_MS,
   onProgress,
+  authMode = '',
 } = {}) {
   const progress = (msg) => {
     try {
@@ -2082,7 +2132,7 @@ export async function aiTestConnection({
   const modelName = String(model || DEFAULT_AI_MODEL).trim() || DEFAULT_AI_MODEL
   const key = resolveAiApiKey(apiKey, { presetId: preset, apiKeyEnv })
   const local = isLocalAiHost(urlBase)
-  if (!key && !local) {
+  if (aiKeyMissing(key, urlBase, authMode, preset)) {
     throw new Error(AI_API_KEY_REQUIRED)
   }
 
@@ -2090,7 +2140,7 @@ export async function aiTestConnection({
   let served = []
   let listingNote = ''
   try {
-    served = await aiListModels(urlBase, {
+    served = await aiListModels(baseUrl, {
       signal,
       timeoutMs: Math.min(AI_LIST_MODELS_TIMEOUT_MS, timeoutMs),
       apiKey: key,
@@ -2124,19 +2174,24 @@ export async function aiTestConnection({
     else signal.addEventListener('abort', onAbort, { once: true })
   }
   const timer = setTimeout(() => chatCtrl.abort(), timeoutMs)
+  const chatBody = {
+    model: modelName,
+    stream: false,
+    messages: [{ role: 'user', content: CAPABILITY_CHAT_PROBE }],
+    max_tokens: 24,
+  }
   let resp
+  let detail
   try {
-    ;({ resp } = await aiFetchChat(preset, urlBase, {
-      headers: aiRequestHeaders(key, urlBase),
-      signal: chatCtrl.signal,
-      tlsVerify,
-      body: JSON.stringify({
-        model: modelName,
-        stream: false,
-        messages: [{ role: 'user', content: CAPABILITY_CHAT_PROBE }],
-        max_tokens: 24,
-      }),
-    }))
+    do {
+      ;({ resp } = await aiFetchChat(preset, urlBase, {
+        headers: aiRequestHeaders(key, urlBase),
+        signal: chatCtrl.signal,
+        tlsVerify,
+        body: JSON.stringify(chatBody),
+      }))
+      detail = resp.ok ? '' : await aiHttpErrorBody(resp)
+    } while (dropRefusedTokenCap(chatBody, resp.status, detail))
   } catch (err) {
     if (err?.name === 'AbortError') {
       throw new Error(
@@ -2155,7 +2210,6 @@ export async function aiTestConnection({
     if (signal) signal.removeEventListener('abort', onAbort)
   }
   if (!resp.ok) {
-    const detail = (await resp.text().catch(() => '')).slice(0, 300)
     const tip = aiHttpErrorTip(resp.status, detail, urlBase)
     throw new Error(
       formatAiHttpError(resp.status, detail, resp.statusText, tip),
@@ -2171,12 +2225,18 @@ export async function aiTestConnection({
     const probeCtrl = new AbortController()
     const probeTimer = setTimeout(() => probeCtrl.abort(), Math.min(timeoutMs, 20000))
     try {
-      const probed = await aiFetchChat(preset, urlBase, {
+      const toolBody = capabilityProbeBody(modelName)
+      const probe = () => aiFetchChat(preset, urlBase, {
         headers: aiRequestHeaders(key, urlBase),
         signal: probeCtrl.signal,
         tlsVerify,
-        body: JSON.stringify(capabilityProbeBody(modelName)),
+        body: JSON.stringify(toolBody),
       })
+      let probed = await probe()
+      if (!probed.resp.ok
+        && dropRefusedTokenCap(toolBody, probed.resp.status, await aiHttpErrorBody(probed.resp))) {
+        probed = await probe()
+      }
       if (probed.resp.ok) {
         probeBody = await probed.resp.json()
         toolOk = toolCallingFromChatResponse(probeBody)

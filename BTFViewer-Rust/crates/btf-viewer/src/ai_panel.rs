@@ -387,10 +387,13 @@ impl AiPanel {
 /// Viewer state the session reads (`_settings_dict`, cursors, tab count).
 fn host_state(app: &BtfApp) -> HostState {
     HostState {
+        task_names: app.tabs.iter().flat_map(|t| aicore::task_alias::trace_task_names(&t.doc.trace)).collect(),
         cfg: read_ai_settings(&app.rc),
         cursors: app.doc().map(|d| d.cursors.iter().map(|&c| c as f64).collect()).unwrap_or_default(),
         loaded_tabs: app.tabs.len(),
         multi_core: app.doc().map_or(false, |d| d.trace.is_multi_core()),
+        trace: app.doc().map_or(0, |d| d.trace.uid()),
+        trace_name: app.doc().filter(|d| !d.path.is_empty()).map(|d| btf_core::io::trace_display_name(&d.path)).unwrap_or_default(),
     }
 }
 
@@ -439,7 +442,14 @@ pub fn restore_ai_case(app: &mut BtfApp, case: &serde_json::Value) -> bool {
         return false;
     }
     app.ai.undo = None;
-    app.ai.session(&app.rc).restore_workspace_ai_case(case)
+    let host = host_state(app);
+    let session = app.ai.session(&app.rc);
+    let restored = session.restore_workspace_ai_case(case);
+    if restored {
+        // The chat may name them after their trace is closed.
+        session.note_chat_tasks(&host);
+    }
+    restored
 }
 
 /// Persist `[ai]` keys (`_ai_save_settings_patch`).
@@ -555,11 +565,14 @@ fn poll(p: &mut AiPanel, app: &mut BtfApp) {
 /// panel answers the export tools itself. The results are in card order.
 pub(crate) fn execute_batch(p: &mut AiPanel, app: &mut BtfApp, calls: &[ToolCard]) -> Vec<Value> {
     let host_calls: Vec<ToolCard> = calls.iter().filter(|c| !tools::is_export_tool(&c.name)).cloned().collect();
+    app.ai_stores.hypotheses = p.session.as_ref().map(|s| s.evidence.hypotheses()).unwrap_or_default();
     let mut host_results = if host_calls.is_empty() { vec![] } else { execute_tools(app, &host_calls) }.into_iter();
     calls
         .iter()
         .map(|c| {
-            if tools::is_export_tool(&c.name) {
+            if tools::is_export_tool(&c.name) && !c.error.is_empty() {
+                tool_result_payload(false, &c.error)
+            } else if tools::is_export_tool(&c.name) {
                 export_ai_report(p, app, &c.name, &c.arguments)
             } else {
                 host_results.next().unwrap_or_else(|| tool_result_payload(false, "missing tool result"))
@@ -638,7 +651,7 @@ fn ask_export_path(p: &AiPanel, file: &ExportFile) -> Option<String> {
 
 /// `_ai_execute_tools`: run validated viewer tools (undo snapshot first).
 pub fn execute_tools(app: &mut BtfApp, calls: &[ToolCard]) -> Vec<Value> {
-    if calls.iter().any(|c| tools::tool_mutates_gui(&c.name)) {
+    if calls.iter().any(|c| c.error.is_empty() && tools::tool_mutates_gui(&c.name)) {
         if let Some(d) = app.doc_mut() {
             d.push_undo();
         }
@@ -663,7 +676,9 @@ pub fn execute_tools(app: &mut BtfApp, calls: &[ToolCard]) -> Vec<Value> {
                 // findings follow the cursors a tool just moved.
                 ctx = None;
             }
-            host::wrap_result(r)
+            let out = host::wrap_result(r);
+            app.ai_stores.note_result(&out);
+            out
         })
         .collect()
 }
@@ -722,6 +737,7 @@ fn query_tool(app: &mut BtfApp, name: &str, norm: &Value, ctx: &mut Option<AiCon
         annotations,
         tabs,
         task_deadlines_ns: &deadlines,
+        cpu_budget_pct: app.thresholds.cpu_budget_pct,
         settings: &mut settings,
         stores: &mut stores,
         effects: vec![],
@@ -999,17 +1015,15 @@ fn handle_link(p: &mut AiPanel, app: &mut BtfApp, link: Link) {
         }
         Link::Range(a, b) => {
             // `_ai_zoom_range_unit` → `_on_explore_range`.
-            let max = app.cfg.max_cursors;
             if let Some(d) = app.doc_mut() {
                 let (lo, hi) = (time_from(a.min(b)), time_from(a.max(b)));
                 d.ensure_annotation(lo, &format!("AI range:{}/{}", a as i64, b as i64));
                 let hi = hi.max(lo + 1);
-                d.cursors.clear();
-                d.add_cursor(lo, max);
-                d.add_cursor(hi, max);
+                d.set_range_cursors(lo, hi);
                 let pad = ((hi - lo) as f64 * 0.05).max(1.0);
                 let (tmin, tmax) = (d.trace.time_min as f64, d.trace.time_max as f64);
                 d.zoom_to_range((lo as f64 - pad).max(tmin), (hi as f64 + pad).min(tmax));
+                app.limit_to_cursors = true;
             }
         }
         Link::Highlight(n) => highlight(app, &n),
@@ -2008,27 +2022,47 @@ pub fn compare_context(app: &BtfApp, idx_a: usize, idx_b: usize, section: &str) 
     let (Some(ta), Some(tb)) = (app.tabs.get(idx_a), app.tabs.get(idx_b)) else {
         return Err("Invalid tab index for Trace Compare".into());
     };
-    let name = |d: &crate::doc::Doc, i: usize| {
-        if d.path.is_empty() {
-            format!("Tab {}", i + 1)
-        } else {
-            btf_core::io::trace_display_name(&d.path)
-        }
-    };
-    let range = |d: &crate::doc::Doc| {
-        (d.cursors.len() >= 2).then(|| (*d.cursors.iter().min().unwrap(), *d.cursors.iter().max().unwrap()))
-    };
     let (da, db) = (&ta.doc, &tb.doc);
     Ok(aicore::prompt::trace_compare_context(
         &da.trace,
         &db.trace,
-        range(da),
-        range(db),
-        &name(da, idx_a),
-        &name(db, idx_b),
+        compare_range(da),
+        compare_range(db),
+        &compare_name(da, idx_a),
+        &compare_name(db, idx_b),
         &app.thresholds.task_deadlines_ns,
         section,
     ))
+}
+
+fn compare_name(d: &crate::doc::Doc, i: usize) -> String {
+    if d.path.is_empty() {
+        format!("Tab {}", i + 1)
+    } else {
+        btf_core::io::trace_display_name(&d.path)
+    }
+}
+
+/// `_cursor_range_for_tab`.
+fn compare_range(d: &crate::doc::Doc) -> Option<(i64, i64)> {
+    (d.cursors.len() >= 2).then(|| (*d.cursors.iter().min().unwrap(), *d.cursors.iter().max().unwrap()))
+}
+
+/// `_remember_trace_compare(…)`: tabs *a* and *b*, each in its range, are what
+/// `validate_experiment` holds an expected change against.
+pub fn remember_compare(app: &mut BtfApp, a: (usize, Option<(i64, i64)>), b: (usize, Option<(i64, i64)>)) {
+    let (Some(ta), Some(tb)) = (app.tabs.get(a.0), app.tabs.get(b.0)) else { return };
+    let (name_a, name_b) = (compare_name(&ta.doc, a.0), compare_name(&tb.doc, b.0));
+    let last = aicore::investigation::compare_payload((&*ta.doc.trace, a.1, name_a.as_str()), (&*tb.doc.trace, b.1, name_b.as_str()));
+    app.ai_stores.last_compare = Some(last);
+}
+
+/// The tabs whose [`compare_context`] was asked for, compared over their cursors.
+fn remember_context(app: &mut BtfApp, asked: Option<(usize, usize)>) {
+    let Some((a, b)) = asked else { return };
+    let range = |i: usize| app.tabs.get(i).and_then(|t| compare_range(&t.doc));
+    let (range_a, range_b) = (range(a), range(b));
+    remember_compare(app, (a, range_a), (b, range_b));
 }
 
 /// `_run_compare_template(prompt, idx_a, idx_b, section)`.
@@ -2036,8 +2070,14 @@ fn run_compare_template(p: &mut AiPanel, app: &mut BtfApp, prompt: &str, idx: Op
     let host = host_state(app);
     let n = app.tabs.len();
     let Some(s) = p.session.as_mut() else { return Effect::None };
-    let mut build = |a: usize, b: usize| compare_context(app, a, b, section);
-    match s.run_compare_template(prompt, n, idx, &mut build, &host) {
+    let mut asked = None;
+    let mut build = |a: usize, b: usize| {
+        asked = Some((a, b));
+        compare_context(app, a, b, section)
+    };
+    let start = s.run_compare_template(prompt, n, idx, &mut build, &host);
+    remember_context(app, asked);
+    match start {
         CompareStart::Effect(e) => e,
         CompareStart::Pick => {
             p.compare_pick = Some((prompt.to_string(), 0, 1));
@@ -2054,8 +2094,13 @@ pub fn query_trace_compare(app: &mut BtfApp, idx_a: usize, idx_b: usize, section
         let host = host_state(app);
         let n = app.tabs.len();
         let sec = section.trim().to_string();
-        let mut build = |a: usize, b: usize| compare_context(app, a, b, &sec);
+        let mut asked = None;
+        let mut build = |a: usize, b: usize| {
+            asked = Some((a, b));
+            compare_context(app, a, b, &sec)
+        };
         let eff = p.session.as_mut().unwrap().query_trace_compare(idx_a, idx_b, &sec, n, &mut build, &host);
+        remember_context(app, asked);
         drive(&mut p, app, eff);
     }
     app.ai = p;
@@ -2068,8 +2113,13 @@ pub fn query_validate_experiment(app: &mut BtfApp, idx_a: usize, idx_b: usize) {
     if !p.busy() {
         let host = host_state(app);
         let n = app.tabs.len();
-        let mut build = |a: usize, b: usize| compare_context(app, a, b, "");
+        let mut asked = None;
+        let mut build = |a: usize, b: usize| {
+            asked = Some((a, b));
+            compare_context(app, a, b, "")
+        };
         let eff = p.session.as_mut().unwrap().query_validate_experiment(idx_a, idx_b, n, &mut build, &host);
+        remember_context(app, asked);
         drive(&mut p, app, eff);
     }
     app.ai = p;

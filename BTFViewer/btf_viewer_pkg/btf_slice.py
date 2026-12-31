@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import gzip
 import os
-from typing import Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
-from .parser import BtfTrace, _open_btf_text, _task_display_name, _try_parse_btf_int
+from .parser import (
+    _SYNC_OBJECT_TARGETS, BtfTrace, _is_core_entity, _open_btf_text, _parse_task_name,
+    TaskSegment, _try_parse_btf_int)
 
 
 def filter_btf_text_to_range(text: str, lo: int, hi: int,
@@ -30,10 +32,26 @@ def filter_btf_file_to_range(filepath: str, lo: int, hi: int,
 
 def _slice_text(src: Iterable[str], lo: int, hi: int,
                 trace: Optional[BtfTrace]) -> Tuple[str, int]:
-    before, lines, kept = _filter_btf_lines(src, lo, hi)
+    before, lines, kept, sources = _filter_btf_lines(src, lo, hi)
     starts, stops = _edge_lines(trace, lo, hi)
-    lines = before + starts + lines + stops
+    lines = before + _core_lines(trace, lo, sources) + starts + lines + stops
     return "\n".join(lines) + ("\n" if lines else ""), kept + len(starts) + len(stops)
+
+
+def _core_lines(trace: Optional[BtfTrace], lo: int, sources: Set[str]) -> List[str]:
+    """Lines that tell the core of tasks that stopped before the slice.
+
+    A resume can name the task that ran before instead of the core. For the
+    first one of a core that task has no other line in the slice."""
+    last: Dict[str, TaskSegment] = {}
+    if sources:
+        for seg in getattr(trace, "segments", None) or []:
+            if seg.end <= lo and seg.task in sources:
+                old = last.get(seg.task)
+                if old is None or (seg.end, seg.start) >= (old.end, old.start):
+                    last[seg.task] = seg
+    return [f"{min(seg.end, lo - 1)},{seg.core},0,T,{seg.task},0,preempt,"
+            for seg in last.values()]
 
 
 def _edge_lines(trace: Optional[BtfTrace], lo: int, hi: int) -> Tuple[List[str], List[str]]:
@@ -72,13 +90,32 @@ def reconstruct_btf_slice(trace: BtfTrace, lo: int, hi: int) -> Tuple[str, int]:
         lo, hi = hi, lo
     lines: List[str] = []
     for key, val in dict(getattr(trace, "meta", None) or {}).items():
-        lines.append(f"#{key} {val}")
+        if key != "sliced":
+            lines.append(f"#{key} {val}")
     scale = getattr(trace, "time_scale", "") or ""
     if scale and "timeScale" not in (getattr(trace, "meta", None) or {}):
         lines.append(f"#timeScale {scale}")
     lines.append(f"#sliced {lo}-{hi}")
-    events: List[Tuple[int, str]] = []
-    repr_map = getattr(trace, "task_repr", None) or {}
+    # (time, place, rank, line): within a tick, tasks stop before others start,
+    # and everything else keeps its order, on which locks and intervals depend.
+    # The switches of a core come first, or after the locks that the task that
+    # ran before took or gave in this tick.
+    sti = [ev for ev in getattr(trace, "sti_events", None) or []
+           if lo <= int(ev.time) <= hi]
+    switch_place: Dict[Tuple[int, str], int] = {}
+    switched = set()
+    for i, ev in enumerate(sti):
+        at = (int(ev.time), str(ev.core or "Core_0"))
+        if ev.target not in _SYNC_OBJECT_TARGETS or at in switched:
+            continue
+        if ev.runner:
+            switched.add(at)
+            switch_place.setdefault(at, 2 * i + 1)
+        else:
+            switch_place[at] = 2 * i + 3
+    events: List[Tuple[int, int, int, str]] = []
+    resumed = set()
+    stops: List[Tuple[int, str, str]] = []
     for seg in getattr(trace, "segments", None) or []:
         start = int(seg.start)
         end = int(seg.end)
@@ -89,43 +126,50 @@ def reconstruct_btf_slice(trace: BtfTrace, lo: int, hi: int) -> Tuple[str, int]:
         if a >= b:
             continue
         core = str(seg.core or "Core_0")
-        raw = repr_map.get(seg.task, seg.task)
-        name = _task_display_name(raw) if raw else str(seg.task)
-        name = str(name or seg.task).replace(",", " ")
-        events.append((a, f"{a},{core},0,T,{name},0,resume,"))
-        events.append((b, f"{b},{core},0,T,{name},0,preempt,"))
-    for ev in getattr(trace, "sti_events", None) or []:
+        name = str(seg.task).replace(",", " ")
+        events.append((a, switch_place.get((a, core), 0), 1,
+                       f"{a},{core},0,T,{name},0,resume,"))
+        resumed.add((a, name))
+        stops.append((b, core, name))
+    for b, core, name in stops:
+        # A task that goes on in the same tick, maybe on another core, only
+        # resumes there: a preempt would end its new slice.
+        if (b, name) not in resumed:
+            events.append((b, switch_place.get((b, core), 0), 0,
+                           f"{b},{core},0,T,{name},0,preempt,"))
+    for i, ev in enumerate(sti):
         t = int(ev.time)
-        if t < lo or t > hi:
-            continue
         note = str(ev.note or "").replace("\n", " ")
         events.append((
-            t,
+            t, 2 * i + 2, 0,
             f"{t},{ev.core or 'Core_0'},0,STI,{ev.target},0,{ev.event},{note}",
         ))
     for t in getattr(trace, "tick_sti_times", None) or []:
         ts = int(t)
         if lo <= ts <= hi:
-            events.append((ts, f"{ts},Core_0,0,STI,TICK,0,trigger,"))
-    events.sort(key=lambda row: (row[0], row[1]))
-    for _t, line in events:
-        lines.append(line)
+            events.append((ts, 2 * len(sti) + 2, 0, f"{ts},Core_0,0,STI,TICK,0,trigger,"))
+    events.sort(key=lambda row: row[:3])
+    lines.extend(row[3] for row in events)
     return "\n".join(lines) + ("\n" if lines else ""), len(events)
 
 
-def _filter_btf_lines(src: Iterable[str], lo: int, hi: int) -> Tuple[List[str], List[str], int]:
+def _filter_btf_lines(src: Iterable[str], lo: int, hi: int
+                      ) -> Tuple[List[str], List[str], int, Set[str]]:
     """The header with the earlier task creations (their times are not part of
-    what is drawn), the events in ``[lo, hi]``, and how many these are."""
+    what is drawn), the events in ``[lo, hi]``, how many these are, and the
+    tasks that their resumes name instead of a core."""
     head: List[str] = [f"#sliced {lo}-{hi}"]
     out: List[str] = []
     kept = 0
+    sources: Set[str] = set()
     for raw in src:
         line = str(raw).rstrip("\r\n")
         stripped = line.strip()
         if not stripped:
             continue
         if stripped[0] == "#":
-            head.append(stripped)
+            if stripped[1:].split(None, 1)[:1] != ["sliced"]:  # of an earlier slice
+                head.append(stripped)
             continue
         parts = stripped.split(",", 8)
         if len(parts) < 4:
@@ -140,7 +184,12 @@ def _filter_btf_lines(src: Iterable[str], lo: int, hi: int) -> Tuple[List[str], 
         if lo <= t <= hi:
             out.append(stripped)
             kept += 1
+            if ev_type == "T" and len(parts) > 6 and parts[6].strip() == "resume":
+                source = parts[1].strip()
+                # A name like [1/5]Task has the core.
+                if not _is_core_entity(source) and _parse_task_name(source)[0] is None:
+                    sources.add(source)
         elif (t < lo and ev_type == "T" and len(parts) > 7
               and parts[7].strip()[:11].lower().startswith(("create", "task_create"))):
             head.append(stripped)
-    return head, out, kept
+    return head, out, kept, sources

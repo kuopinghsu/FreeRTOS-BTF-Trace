@@ -129,11 +129,13 @@ def scatter_dump(pts, ts, y_as_time, prefs):
     ylabels = []
     for fi in range(5):
         val = inv(chart(y0) + (chart(y1) - chart(y0)) * fi / 4)
-        ylabels.append(S._format_time(S._axis_time_value(val), ts, decimals=1)
+        ylabels.append(S._format_time(val, ts, decimals=1)
                        if y_as_time else S._format_tag_value(val))
     x0, x1 = min(xs), max(xs)
     xspan = max(x1 - x0, 1)
-    xlabels = [S._format_time(int(x0 + xspan * fi / 2), ts, decimals=1) for fi in range(3)]
+    xticks = [x0 + xspan * fi / 2 for fi in range(3)]
+    decimals = S._hist_view_decimals(xticks, ts) if x1 > x0 else 1
+    xlabels = [S._format_time(v, ts, decimals=decimals) for v in xticks]
     return {"p5": p5, "p50": p50, "avg": avg, "stddev": std, "p95": p95,
             "y0": y0, "y1": y1, "ylabels": ylabels, "xlabels": xlabels}
 
@@ -172,7 +174,7 @@ def requests(trace, panel, lo, hi):
     for key in list((trace.sync_objects or {}).keys()):
         yield {"kind": "sync_hold", "mk": key}
     seen = []
-    for w in S.pair_mutex_waits(S.harvest_mutex_holds(trace, lo, hi)):
+    for w in S.mutex_waits_in_range(trace, lo, hi):
         pair = (str(w.get("waiter_mk") or ""), str(w.get("object") or ""))
         if all(pair) and pair not in seen:
             seen.append(pair)

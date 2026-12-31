@@ -398,6 +398,37 @@ export function toggleStatsPin(pins, sectionId) {
   return [...cur, sid]
 }
 
+/** Saved with the section order, as `statsSectionOrderVersion`. */
+export const STATS_SECTION_ORDER_VERSION = '2'
+
+/** Whether the IDs stand in the order of the catalogue. */
+function inCatalogueOrder(ids) {
+  const pos = ids.map(sid => STATS_PINNABLE_SECTIONS.indexOf(sid))
+  return pos.every((p, i) => i === 0 || pos[i - 1] < p)
+}
+
+/**
+ * The section order of the stored settings.
+ *
+ * Heals an order without the current version that is just the catalogue with a
+ * few sections tacked on at the end — what older builds wrote whenever the
+ * catalogue gained a section (appended after every existing one instead of
+ * dropped into its own group). A section dragged to the end looks the same, so
+ * an order saved since then is left untouched.
+ * @param {unknown} raw
+ * @param {unknown} version
+ * @returns {string[]}
+ */
+export function statsSectionOrderFromSettings(raw, version = '') {
+  const preferred = normalizeStatsPins(raw)
+  if (String(version ?? '') !== STATS_SECTION_ORDER_VERSION
+      && preferred.length === STATS_PINNABLE_SECTIONS.length
+      && inCatalogueOrder(preferred.slice(0, -5))) {
+    return [...STATS_PINNABLE_SECTIONS]
+  }
+  return normalizeStatsSectionOrder(preferred)
+}
+
 /**
  * Full statistics section order: preferred IDs first, then catalogue defaults.
  * @param {unknown} raw
@@ -408,33 +439,11 @@ export function normalizeStatsSectionOrder(raw) {
   const catalogue = [...STATS_PINNABLE_SECTIONS]
   if (!preferred.length) return catalogue
   const catIndex = new Map(catalogue.map((sid, i) => [sid, i]))
-  // Self-heal an order that is just the catalogue with a few sections tacked on
-  // at the end — what older builds wrote whenever the catalogue gained a section
-  // (appended after every existing one instead of dropped into its own group).
-  // A deliberately drag-reordered list is left untouched.
-  const sameSet = preferred.length === catalogue.length
-    && preferred.every(sid => catIndex.has(sid))
-  if (sameSet) {
-    for (let k = 1; k < Math.min(preferred.length, 6); k++) {
-      const head = preferred.slice(0, preferred.length - k)
-      const headSorted = [...head].sort((a, b) => catIndex.get(a) - catIndex.get(b))
-      if (head.some((sid, i) => sid !== headSorted[i])) continue
-      const healed = [...head]
-      const tail = preferred.slice(preferred.length - k)
-        .sort((a, b) => catIndex.get(a) - catIndex.get(b))
-      for (const sid of tail) {
-        let pos = healed.findIndex(h => catIndex.get(h) > catIndex.get(sid))
-        if (pos < 0) pos = healed.length
-        healed.splice(pos, 0, sid)
-      }
-      if (healed.every((sid, i) => sid === catalogue[i])) return catalogue
-    }
-  }
   const seen = new Set(preferred)
   const out = [...preferred]
   // A catalogue-ordered saved list that simply predates a newer section: drop
   // the new IDs into their own group rather than after every existing one.
-  const splice = out.every((sid, i) => i === 0 || catIndex.get(out[i - 1]) < catIndex.get(sid))
+  const splice = inCatalogueOrder(out)
   for (const sid of catalogue) {
     if (seen.has(sid)) continue
     if (splice) {
@@ -449,7 +458,8 @@ export function normalizeStatsSectionOrder(raw) {
 }
 
 /**
- * Move src to the position of dst (insert before dst).
+ * Move src to the place of dst: before it when it comes from below, after it
+ * when it comes from above.
  * @param {unknown} order
  * @param {string} src
  * @param {string} dst
@@ -463,7 +473,7 @@ export function moveStatsSection(order, src, dst) {
     return cur
   }
   const next = cur.filter((x) => x !== srcS)
-  next.splice(next.indexOf(dstS), 0, srcS)
+  next.splice(cur.indexOf(dstS), 0, srcS)
   return next
 }
 

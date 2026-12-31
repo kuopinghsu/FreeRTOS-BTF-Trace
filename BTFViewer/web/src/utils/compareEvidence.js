@@ -1,3 +1,5 @@
+import { formatGeneral, toFixedEven } from './numericFormat.js'
+
 /** Raw comparison evidence shared by the dialog, HTML, and CSV renderers.
  * New timing/relative deltas are B − A; migration count delta remains A − B.
  */
@@ -51,7 +53,10 @@ export function formatEvidenceCell(key, value, column) {
   if (typeof value === 'boolean') return value ? 'Yes' : 'No'
   if (typeof value === 'number') {
     const percent = (key === 'task_presence' && [3, 4].includes(column)) || (key === 'relative_changes' && column === 4) || (key === 'migration_concentration' && column >= 3)
-    return percent ? value.toFixed(1) : String(value)
+    if (percent) return toFixedEven(value, 1)
+    if (Number.isInteger(value)) return String(value)
+    // The same digits as the desktop: three decimals from 1000 up, else six digits.
+    return Math.abs(value) >= 1000 ? String(Number(toFixedEven(value, 3))) : formatGeneral(value)
   }
   return String(value)
 }

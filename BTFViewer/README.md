@@ -144,7 +144,7 @@ Web:
 - Open or drag `demo_8cores.btfw` into the viewer.
 - Open the demo XML file and select its package folder when requested.
 
-English is the default narration language. Select another language from the demo bar **Voice** menu. Press **Space** to pause or resume. Press **Esc** twice within 2.5 seconds to stop.
+English is the default narration language. Select another language from the demo bar **Voice** menu. Press **Space** to pause or resume. Press **Esc** twice within 2.5 seconds to stop. The demo also stops when you switch to another trace or close its tab.
 
 ### Build a portable demo package
 
@@ -273,7 +273,7 @@ Cursors mark timestamps and can define a measurement Scope. BTFViewer supports f
 | Clear all cursors | Press `Shift+C` or Shift-right-click |
 | Snap to an event boundary | Shift-click |
 
-Place at least two cursors around the period you want to inspect. Enable **Limit to C1–Cn** in Statistics, from the toolbar **C1–Cn** chip, or from the command palette so calculations use the earliest–latest span. The chip uses the Scope colour when Limit is on and a muted colour when it is off. The status-bar Scope line updates immediately. **Fit Cursors** (`Ctrl+R`) displays only this period. **Save cursor range as BTF** exports it as a smaller trace.
+Place at least two cursors around the period you want to inspect. Enable **Limit to C1–Cn** in Statistics, from the toolbar **C1–Cn** chip, or from the command palette so calculations use the earliest–latest span. The chip uses the Scope colour when Limit is on and a muted colour when it is off. The status-bar Scope line updates immediately. **Fit Cursors** (`Ctrl+R`) displays only this period. **Save cursor range as BTF** exports it as a smaller trace, which keeps the chosen range as its time range, also where nothing was recorded.
 
 ### Marks, bookmarks, annotations, measurements, and Find
 
@@ -409,7 +409,7 @@ Open it from the activity rail's **Investigation notebook** button, or select **
 |---|---|---|
 | 1 | **Header** | Title (the recorded question) and status pill (**Open** / **Needs evidence** / **Ready to conclude** / **Closed**), plus the **⋯ More** menu — **Add from Findings**, **History…**, **Import / Export JSON**, **Evidence package…**, **New investigation…**, **Close investigation**. Drag anywhere on the header to move the window. |
 | 2 | **Step nav** | **Question → Evidence → Verify → Conclusion**; a check mark shows a completed step. A narrow window collapses this to a **Step N of 4** selector. |
-| 3 | **Context strip** | The trace, recorded **Scope**, and **Filters** in effect when each item was added. **Context details** shows exactly what would be sent to the AI. |
+| 3 | **Context strip** | The trace, the recorded **Scope**, and the **Filters** that are active now. **Context details** shows exactly what would be sent to the AI. |
 | 4 | **Working area** | The current step's content — question form, evidence cards, explanations, or conclusion editor. See **Investigation steps** below. |
 | 5 | **AI assistance** | One focused AI action for the current step; once a request returns, its reply is shown inline on this card — no need to switch to the AI Assistant panel to read it. |
 | 6 | **Footer** | **Undo** / **Redo** for every Notebook edit, a save-state note, and **Back** / **Next** to move between steps. |
@@ -419,7 +419,7 @@ Open it from the activity rail's **Investigation notebook** button, or select **
 1. **Question** — record what you want to understand; it becomes the entry's title. Optionally start from one of the current Analysis Findings, or select **Help refine question** to have the AI suggest a clearer wording — nothing changes until you select **Use this question**. **Start investigation** records the question in one undoable step.
 2. **Evidence** — build the evidence set. The card's own **Add evidence → From Findings** attaches one finding at a time; the header's **⋯ → Add from Findings** seeds up to 8 severity-ranked findings at once. Each card can also start from the current measurement or a free-text note. Every card has its own always-editable **Explanation (your words)** field — write your interpretation there, or copy in the relevant part of an AI reply (see **Cowork with AI** below). Select cards with their checkbox, then **View source** / **Ask AI about this** / **Details** (read-only provenance: trace, task/core, recorded scope, timestamp, source, and who added it).
 3. **Verify** — draft possible explanations (**Add explanation**, or **Suggest explanations** to have the AI propose candidates for the open question — its reply appears on this step's AI assistance card; write the explanation you want to keep, in your own words, into a card's **Reasoning** field), link evidence to each as supporting or contradicting, and track open work with **Add a check** / **Link evidence**. An explanation's status (**Open** / **Supported** / **Contradicted**) follows only from the links you make — it is never assumed.
-4. **Conclusion** — write what the evidence supports; even an incomplete conclusion can be exported. **Cited evidence**, **Unresolved checks**, **Stale references** (a citation a later edit invalidated), and **Limitations** are all derived from the recorded data, never invented.
+4. **Conclusion** — write what the evidence supports; even an incomplete conclusion can be exported. **Cited evidence**, **Unresolved checks**, **Stale references** (a citation a later edit invalidated), and **Limitations** are all derived from the recorded data, never invented. **Limitations** also says when the investigation was recorded against a different trace.
 
 ![Investigation Notebook — Question step](../images/btfviewer-web-notebook-question.png)
 ![Investigation Notebook — Verify step](../images/btfviewer-web-notebook-verify.png)
@@ -597,7 +597,7 @@ Desktop stores settings in `btf_viewer.rc` next to the viewer, or in the file na
 | `Ctrl+0` / `F` | Fit Trace (complete capture) |
 | `Ctrl+R` | Fit Cursors (earliest–latest cursor span) |
 | `Ctrl+F` / `F3` / `Shift+F3` | Find, next result, or previous result |
-| `Ctrl+G` | Jump to a timestamp |
+| `Ctrl+G` | Jump to a time, typed with a unit such as `1.5 ms`, `200 us`, or `2 s`. A number without a unit is a timestamp in the trace's own time unit |
 | `Ctrl+K` | Open the command palette (shortcuts, synonyms, recent/frequent; disabled actions show why) |
 | `C` / `Shift+C` | Place a cursor or clear all cursors |
 | `Ctrl+B` | Add a bookmark |
@@ -605,6 +605,7 @@ Desktop stores settings in `btf_viewer.rc` next to the viewer, or in the file na
 | `Ctrl+S` | Open the Snapshot editor |
 | `Ctrl+Shift+S` | Save SVG |
 | `Ctrl+Shift+E` | Export Perfetto JSON |
+| `Shift+F` | Turn Focus Mode (timeline only) on or off. It stays on when a trace is opened and ends when you ask for a panel, for example with `Ctrl+F` |
 | `?` / `F1` | Show the keyboard and mouse shortcuts reference |
 
 ### Mouse controls

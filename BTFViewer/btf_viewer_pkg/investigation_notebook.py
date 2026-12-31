@@ -203,6 +203,15 @@ def normalize_evidence_card(
         out["scope"] = {"start": int(sc["start"]), "end": int(sc["end"])}
     else:
         out["scope"] = None
+    prov = card.get("ai_provenance")
+    if author == EV_AUTHOR_AI and isinstance(prov, dict):
+        ids = prov.get("source_evidence_ids")
+        out["ai_provenance"] = {
+            "model": str(prov.get("model") or ""),
+            "provider": str(prov.get("provider") or ""),
+            "source_evidence_ids": (
+                [str(x) for x in ids] if isinstance(ids, (list, tuple)) else []),
+        }
     return out
 
 
@@ -252,8 +261,11 @@ def _slug(text: str, used: set, prefix: str = "bm") -> str:
 # ---------------------------------------------------------------------------
 # Trace identity
 # ---------------------------------------------------------------------------
-def trace_identity(trace: Any, filename: str = "") -> Dict[str, Any]:
-    """Stable fingerprint of a parsed trace for broken-reference detection."""
+def trace_identity(trace: Any, filename: str = "",
+                   tasks: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+    """Stable fingerprint of a parsed trace for broken-reference detection.
+
+    *tasks* takes the place of the task keys of the trace."""
     if trace is None:
         return {"file": str(filename or ""), "hash": "", "time_scale": "",
                 "event_count": 0, "span": None}
@@ -264,7 +276,9 @@ def trace_identity(trace: Any, filename: str = "") -> Dict[str, Any]:
     h = hashlib.sha256()
     h.update(str(getattr(trace, "time_scale", "")).encode())
     h.update(f"|{t_min}|{t_max}|{len(segs)}|{len(sti)}".encode())
-    for name in sorted(str(x) for x in (getattr(trace, "tasks", None) or []))[:200]:
+    if tasks is None:
+        tasks = getattr(trace, "tasks", None) or []
+    for name in sorted(str(x) for x in tasks)[:200]:
         h.update(b"|")
         h.update(name.encode())
     return {
@@ -709,10 +723,17 @@ def _evidence_kind(bookmark: Dict[str, Any]) -> str:
 
 
 def _hypothesis_status(inv: Dict[str, Any], bid: str) -> str:
+    # A check that somebody still has to do says nothing about the explanation.
+    checks = {
+        str(b.get("id")) for b in inv.get("bookmarks") or []
+        if b.get("type") == BM_VERIFICATION
+    }
     rels = {
         str(link.get("relation"))
         for link in inv.get("links") or []
-        if str(link.get("to")) == bid or str(link.get("from")) == bid
+        if (str(link.get("to")) == bid or str(link.get("from")) == bid)
+        and not (link.get("relation") == "verifies"
+                 and checks & {str(link.get("from")), str(link.get("to"))})
     }
     if "contradicts" in rels:
         return "contradicted"
@@ -950,13 +971,14 @@ def push_notebook_state(
     out = dict(history or empty_notebook_history())
     stack = [dict(s) for s in (out.get("stack") or [])]
     idx = _hist_index(out)
-    if 0 <= idx < len(stack) - 1:
-        stack = stack[: idx + 1]
+    at = idx if 0 <= idx < len(stack) else len(stack) - 1
     snap = json.loads(dump_investigation(inv))
-    if stack and stack[-1] == snap:
+    if stack and stack[at] == snap:
+        # Nothing changed: what was undone can still be redone.
         out["stack"] = stack
-        out["index"] = len(stack) - 1
+        out["index"] = at
         return out
+    stack = stack[: at + 1]
     stack.append(snap)
     if len(stack) > max(2, int(limit)):
         stack = stack[-int(limit):]
@@ -1066,6 +1088,30 @@ def _entity_vocabulary(trace: Any, known_entities: Optional[Sequence[str]]) -> s
     return ents
 
 
+def _is_same_trace(saved: Dict[str, Any], current: Dict[str, Any]) -> bool:
+    """Whether two :func:`trace_identity` results mean the same trace.
+
+    The web app has a shorter hash of its own; a notebook it wrote is compared
+    by the plain facts next to the hash.
+    """
+    a, b = str(saved["hash"]), str(current["hash"])
+    if a == b or len(a) == len(b):
+        return a == b
+    return all(current.get(k) and saved.get(k) == current[k]
+               for k in ("time_scale", "event_count", "span"))
+
+
+def renamed_trace_identity(
+    saved: Any, trace: Any, tasks: Sequence[str], filename: str,
+) -> Dict[str, Any]:
+    """The identity a notebook of *trace* needs next to a copy of the trace in
+    which the tasks are called *tasks*. Notes on another trace keep theirs."""
+    saved = dict(saved) if isinstance(saved, dict) else {}
+    if not saved.get("hash") or not _is_same_trace(saved, trace_identity(trace)):
+        return saved
+    return trace_identity(trace, filename, tasks)
+
+
 def detect_broken_references(
     inv: Optional[Dict[str, Any]],
     *,
@@ -1096,7 +1142,7 @@ def detect_broken_references(
     stale_trace = False
     saved_id = inv.get("trace_identity") or {}
     if current_identity and saved_id.get("hash") and current_identity.get("hash"):
-        stale_trace = saved_id["hash"] != current_identity["hash"]
+        stale_trace = not _is_same_trace(saved_id, current_identity)
 
     for b in inv.get("bookmarks") or []:
         bid = str(b.get("id") or "")
@@ -1195,6 +1241,32 @@ def conclusion_evidence_chains(inv: Optional[Dict[str, Any]]) -> List[Dict[str, 
 # ---------------------------------------------------------------------------
 def dump_investigation(inv: Optional[Dict[str, Any]]) -> str:
     return json.dumps(load_investigation(inv), sort_keys=True, indent=2)
+
+
+def parse_investigation_file(text: str) -> Dict[str, Any]:
+    """The investigation in the text of an exported file.
+
+    ``load_investigation`` makes an empty notebook of whatever it can't read.
+    Before one replaces the user's own, this raises ValueError instead.
+    """
+    try:
+        raw = json.loads(text.lstrip("\ufeff"))
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"The file is damaged or not JSON ({exc}).") from exc
+    if not isinstance(raw, dict):
+        raise ValueError("The file is not an investigation.")
+    if "schema" in raw:
+        known = str(raw["schema"]).startswith(INVESTIGATION_SCHEMA.split("/")[0] + "/")
+    else:  # written by hand; the bookmarks of a session have no type
+        rows = raw.get("bookmarks")
+        known = isinstance(rows, list) and bool(rows) and all(
+            isinstance(b, dict) and b.get("type") in BOOKMARK_TYPES for b in rows)
+    if not known:
+        raise ValueError("The file is not an investigation.")
+    try:
+        return load_investigation(raw)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("The investigation in the file is damaged.") from exc
 
 
 def load_investigation(raw: Any) -> Dict[str, Any]:

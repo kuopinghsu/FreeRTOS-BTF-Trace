@@ -36,7 +36,8 @@ void usage(const char *argv0) {
         << "  --cores N                    Number of harts to simulate (1-128)\n"
         << "  --memory MB                  RAM size in MiB (default 128)\n"
         << "  --ram-base HEX               RAM base physical address (default 0x80000000)\n"
-        << "  --gdb PORT                   Start GDB remote stub on TCP PORT\n"
+        << "  --gdb [ADDRESS:]PORT         Wait for GDB on TCP PORT, on this computer only\n"
+        << "                               unless ADDRESS (0.0.0.0: any) says otherwise\n"
         << "  --max-insns N                Stop after retiring N instructions\n"
         << "  --trace                      Print each executed instruction PC\n"
         << "  --no-stats                   Suppress simulation statistics on exit\n"
@@ -78,7 +79,14 @@ Options parse_args(int argc, char **argv) {
             if (++i >= argc) {
                 throw std::invalid_argument("--gdb requires an argument");
             }
-            options.gdb_port = static_cast<uint16_t>(parse_u64(argv[i]));
+            const char *port = argv[i];
+            if (const char *colon = std::strrchr(port, ':')) {
+                if (colon != port) {
+                    options.gdb_address.assign(port, colon);
+                }
+                port = colon + 1;
+            }
+            options.gdb_port = static_cast<uint16_t>(parse_u64(port));
         } else if (std::strcmp(arg, "--max-insns") == 0) {
             if (++i >= argc) {
                 throw std::invalid_argument("--max-insns requires an argument");

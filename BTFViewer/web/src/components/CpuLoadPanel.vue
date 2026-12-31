@@ -213,6 +213,7 @@ import {
   wheelGesturePlan,
   wheelPanDeltas,
 } from '../utils/viewportWheel.js'
+import { wheelZoomFactor } from '../utils/zoomPresets.js'
 
 const NUM_BINS = CPU_LOAD_NUM_BINS
 const TITLE_H = 22
@@ -514,7 +515,7 @@ function _buildWheelMutator(e) {
   const plotY = e.clientY - plotTop
 
   if (e.ctrlKey || e.metaKey) {
-    const factor = e.deltaY > 0 ? 1.15 : 0.87
+    const factor = 1 / wheelZoomFactor(e)
     return vp => (vert
       ? applyZoomAroundPlotY(vp, props.trace, plotY, plotHeight, TITLE_H, factor)
       : applyZoomAroundPlotX(vp, props.trace, plotX, plotWidth, factor))

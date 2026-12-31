@@ -1,6 +1,7 @@
 /**
  * STI tag channel statistics (tag0_event … tag7_event, tag_event).
  */
+import { formatGeneral } from './numericFormat.js'
 import { formatTime } from './timeFormat.js'
 
 const TAG_CHANNEL_RE = /^tag([0-7])?_event$/i
@@ -96,7 +97,10 @@ export function updateTagPreferences(value, command) {
 export function tagRawUint32(note) {
   const raw = (note != null && note !== '') ? String(note).trim() : ''
   if (!raw) return null
-  const numeric = /^[-+]?0[xX][0-9a-f]+$/i.test(raw) ? Number.parseInt(raw, 0) : Number(raw)
+  // Only the last 8 hex digits count; a longer number would be rounded.
+  const hex = /^([-+]?)0x([0-9a-f]+)$/i.exec(raw)
+  if (hex) return Number.parseInt(hex[1] + hex[2].slice(-8), 16) >>> 0
+  const numeric = Number(raw)
   if (!Number.isFinite(numeric)) return null
   return Math.trunc(numeric) >>> 0
 }
@@ -186,36 +190,9 @@ export function parseTagValue(note) {
 
 export function formatTagValue(value) {
   if (!Number.isFinite(value)) return '—'
-  if (Number.isInteger(value)) return value.toLocaleString()
+  // Always ',' for thousands: with '.' a 1234 would look like 1.234.
+  if (Number.isInteger(value)) return value.toLocaleString('en-US')
   return formatGeneral(value, 6)
-}
-
-/** Mimic Python's `f"{value:g}"` (6 significant digits, switches to
- * scientific notation outside the fixed-point exponent range), so
- * non-integer averages/min/max/p95 render the same on desktop and web. */
-function formatGeneral(value, precision) {
-  if (value === 0) return '0'
-  const sign = value < 0 ? '-' : ''
-  const abs = Math.abs(value)
-  let e = Math.floor(Math.log10(abs))
-  if (Math.pow(10, e) > abs) e -= 1
-  else if (Math.pow(10, e + 1) <= abs) e += 1
-  let str
-  if (e < -4 || e >= precision) {
-    const [mantissaRaw, expRaw] = abs.toExponential(precision - 1).split('e')
-    const mantissa = mantissaRaw.includes('.')
-      ? mantissaRaw.replace(/0+$/, '').replace(/\.$/, '')
-      : mantissaRaw
-    const expNum = parseInt(expRaw, 10)
-    const expSign = expNum < 0 ? '-' : '+'
-    const expAbs = String(Math.abs(expNum)).padStart(2, '0')
-    str = `${mantissa}e${expSign}${expAbs}`
-  } else {
-    const decimals = Math.max(0, precision - 1 - e)
-    str = abs.toFixed(decimals)
-    if (str.includes('.')) str = str.replace(/0+$/, '').replace(/\.$/, '')
-  }
-  return sign + str
 }
 
 function percentile(sorted, p) {

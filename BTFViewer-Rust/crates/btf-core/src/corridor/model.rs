@@ -248,6 +248,15 @@ struct TaskAcc {
     bounces: i64,
     bins: Vec<i64>,
     bounce_bins: Vec<i64>,
+    path: TaskPath,
+}
+
+/// Path metrics of one task on one directed pair, for the task filter.
+#[derive(Clone, Default)]
+struct TaskPath {
+    ping_pong: i64,
+    dwells: Vec<i64>,
+    short_dwells: i64,
 }
 
 struct RowAcc {
@@ -295,15 +304,18 @@ fn attach_path_metrics(
     }
     let mut ping: HashMap<(&str, &str), i64> = HashMap::new();
     let mut dwells: HashMap<(&str, &str), Vec<i64>> = HashMap::new();
-    for lst in by_mk.values() {
+    let mut per_task: HashMap<(&str, &str, &str), TaskPath> = HashMap::new();
+    for (mk, lst) in &by_mk {
         let mut ordered = lst.clone();
         ordered.sort_by_key(|m| m.ns);
         for (i, m) in ordered.iter().enumerate() {
             if i + 1 < ordered.len() {
-                dwells
-                    .entry((m.from_core.as_str(), m.to_core.as_str()))
-                    .or_default()
-                    .push(0.max(ordered[i + 1].ns - m.ns));
+                let dwell = 0.max(ordered[i + 1].ns - m.ns);
+                let (from, to) = (m.from_core.as_str(), m.to_core.as_str());
+                dwells.entry((from, to)).or_default().push(dwell);
+                let own = per_task.entry((from, to, *mk)).or_default();
+                own.dwells.push(dwell);
+                own.short_dwells += (dwell < short_th) as i64;
             }
         }
         for i in 1..ordered.len() {
@@ -312,14 +324,19 @@ fn attach_path_metrics(
                 continue;
             }
             if a.to_core == b.from_core && a.from_core == b.to_core {
-                *ping
-                    .entry((a.from_core.as_str(), a.to_core.as_str()))
-                    .or_default() += 1;
+                let (from, to) = (a.from_core.as_str(), a.to_core.as_str());
+                *ping.entry((from, to)).or_default() += 1;
+                per_task.entry((from, to, *mk)).or_default().ping_pong += 1;
             }
         }
     }
     for (key, row) in by_key.iter_mut() {
         let k = (key.0.as_str(), key.1.as_str());
+        for ta in row.tasks.values_mut() {
+            if let Some(own) = per_task.get(&(k.0, k.1, ta.mk.as_str())) {
+                ta.path = own.clone();
+            }
+        }
         let p = ping.get(&k).copied().unwrap_or(0);
         let samples: &[i64] = dwells.get(&k).map(|v| v.as_slice()).unwrap_or(&[]);
         row.ping_pong = p;
@@ -354,7 +371,6 @@ pub fn build_inspector_model(
 ) -> InspectorModel {
     let cores: Vec<String> = t.core_names.clone();
     let top_pct = top_pct.unwrap_or_else(|| default_top_pct(cores.len()));
-    let bounce_ns = &t.lock_bounce_migration_ns;
     let t_min = lo.unwrap_or(t.time_min);
     let t_hi = hi.unwrap_or(t.time_max);
     let span = (t_hi - t_min).max(1);
@@ -371,7 +387,7 @@ pub fn build_inspector_model(
     let mut full_grid = vec![vec![0i64; n_cores_m]; n_cores_m];
     let mut scoped_migs: Vec<&MigrationEvent> = vec![];
     for m in migrations_in_range(t, lo, hi) {
-        let is_bounce = bounce_ns.contains(&m.ns);
+        let is_bounce = t.is_lock_bounce(&m.merge_key, m.ns);
         if bounce_only && !is_bounce {
             continue;
         }
@@ -427,6 +443,7 @@ pub fn build_inspector_model(
                 bounces: 0,
                 bins: vec![0; time_bins],
                 bounce_bins: vec![0; time_bins],
+                path: TaskPath::default(),
             });
             ta.count += 1;
             if is_bounce {
@@ -479,6 +496,9 @@ pub fn build_inspector_model(
                     },
                     bins: ta.bins.clone(),
                     bounce_bins: ta.bounce_bins.clone(),
+                    ping_pong: ta.path.ping_pong,
+                    dwells: ta.path.dwells.clone(),
+                    short_dwells: ta.path.short_dwells,
                 }
             })
             .collect();
@@ -1303,18 +1323,22 @@ pub fn filter_by_task_query(c: &[Corridor], query: &str) -> Vec<Corridor> {
     recompute_nets(&out)
 }
 
-/// `_corridor_restricted_to_tasks`: copy of `c` counting only `tasks`.
-/// (`handoff_count` / `handoff_pct` / path metrics keep the original values,
-/// as in Python.)
+/// `_corridor_restricted_to_tasks`: copy of `c` counting only `tasks`, also
+/// in the handoff share and the path metrics.
 pub fn restricted_to_tasks(c: &Corridor, tasks: &[CorridorTask]) -> Corridor {
     let n = c.bins.len();
     let mut bins = vec![0i64; n];
     let mut bounce_bins = vec![0i64; n];
     let (mut count, mut bounces) = (0i64, 0i64);
+    let (mut ping, mut short_dwells) = (0i64, 0i64);
+    let mut dwells: Vec<i64> = vec![];
     let mut has_task_bounce = false;
     for t in tasks {
         count += t.count;
         bounces += t.bounces;
+        ping += t.ping_pong;
+        short_dwells += t.short_dwells;
+        dwells.extend(&t.dwells);
         if !t.bounce_bins.is_empty() {
             has_task_bounce = true;
         }
@@ -1347,14 +1371,18 @@ pub fn restricted_to_tasks(c: &Corridor, tasks: &[CorridorTask]) -> Corridor {
         .collect();
     let peak_bin = if n > 0 { first_max_index(&bins) } else { 0 };
     let old_count = c.count;
+    let pct = |part: i64, of: i64| if of != 0 { 100.0 * part as f64 / of as f64 } else { 0.0 };
+    dwells.sort_unstable();
     Corridor {
         count,
         bounces,
-        bounce_pct: if count != 0 {
-            100.0 * bounces as f64 / count as f64
-        } else {
-            0.0
-        },
+        bounce_pct: pct(bounces, count),
+        handoff_count: bounces,
+        handoff_pct: pct(bounces, count),
+        ping_pong: ping,
+        ping_pong_pct: pct(ping, count),
+        median_dwell_ns: dwells.get(dwells.len() / 2).copied().unwrap_or(0),
+        short_dwell_share: pct(short_dwells, dwells.len() as i64),
         rate_per_s: if old_count != 0 {
             c.rate_per_s * count as f64 / old_count as f64
         } else {

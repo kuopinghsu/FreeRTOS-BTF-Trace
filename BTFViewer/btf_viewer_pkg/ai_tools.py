@@ -5,7 +5,11 @@ with ``web/src/utils/aiTools.js``.
 """
 from __future__ import annotations
 
-from .parser import _csv_sanitize_cell, _matching_tag_channels, _tag_channel_label, _tag_stats_rows
+from .parser import (
+    _csv_sanitize_cell, _matching_tag_channels, _tag_channel_label, _tag_stats_rows,
+    _task_display_name, _task_merge_key,
+)
+from .timeline_util import _from_ns, _to_ns
 
 import csv
 import io
@@ -80,6 +84,8 @@ from .ai_causal import (
 from .ai_case import (
     explain_finding_payload,
     interpret_investigation_query,
+    enrich_hypotheses,
+    has_hypothesis,
     set_hypothesis_status,
     validate_experiment,
 )
@@ -539,7 +545,9 @@ def parse_btf_stats_href(href: Any) -> str:
         return str(m.group(1) or "").strip()
     low = raw.lower()
     if low.startswith("btfstats:"):
-        return raw.split(":", 1)[1].strip().lstrip("/").removeprefix("section/").strip()
+        # (str.removeprefix came with Python 3.9.)
+        sid = raw.split(":", 1)[1].strip().lstrip("/")
+        return (sid[len("section/"):] if sid.startswith("section/") else sid).strip()
     return ""
 
 # Tool-use policy (also AI_TOOL_PROMPT). Keep in sync with web aiTools.js.
@@ -1024,11 +1032,11 @@ def ai_viewer_tools() -> List[Dict[str, Any]]:
                     "properties": {
                         "tab_a": {
                             "type": "string",
-                            "description": "Candidate tab (index or name).",
+                            "description": "Baseline A tab (index or name).",
                         },
                         "tab_b": {
                             "type": "string",
-                            "description": "Baseline tab (index or name).",
+                            "description": "Candidate B tab (index or name).",
                         },
                     },
                 },
@@ -1125,11 +1133,11 @@ def ai_viewer_tools() -> List[Dict[str, Any]]:
                     "properties": {
                         "tab_a": {
                             "type": "string",
-                            "description": "Candidate tab (index or name).",
+                            "description": "Baseline A tab (index or name).",
                         },
                         "tab_b": {
                             "type": "string",
-                            "description": "Baseline tab (index or name).",
+                            "description": "Candidate B tab (index or name).",
                         },
                     },
                 },
@@ -2637,7 +2645,7 @@ def _fmt_trace_num(value: Any) -> str:
         return str(value)
     if n.is_integer():
         return str(int(n))
-    return f"{n:g}"
+    return str(n)
 
 
 def normalize_raw_metric(name: Any) -> str:
@@ -3759,16 +3767,25 @@ def resolve_task_key(
             if name not in bucket:
                 bucket.append(name)
 
+    def _only_task(hits: Sequence[str]) -> Optional[str]:
+        # A trace lists a task under several spellings (merge key, display name).
+        if len({_task_merge_key(h) for h in hits}) != 1:
+            return None
+        return next((h for h in hits if not h.startswith("\x00")), hits[0])
+
     for want in queries:
         if want in exact:
             return exact[want]
         if want.lower() in lower:
             return lower[want.lower()]
         hits = by_alias.get(want.lower()) or []
-        if len(hits) == 1:
-            return hits[0]
+        only = _only_task(hits)
+        if only:
+            return only
         if hits and want.isdigit():
             return hits[0]
+        if _CORE_NUM_RE.match(want) or _CORE_SHORT_RE.match(want):
+            continue  # an id or a core, not a part of some task's name
         want_l = want.lower()
         prefix: List[str] = []
         contains: List[str] = []
@@ -3777,13 +3794,37 @@ def resolve_task_key(
                 prefix.extend(origs)
             if want_l in alias:
                 contains.extend(origs)
-        prefix_u = list(dict.fromkeys(prefix))
-        if len(prefix_u) == 1:
-            return prefix_u[0]
-        contains_u = list(dict.fromkeys(contains))
-        if len(contains_u) == 1:
-            return contains_u[0]
+        only = _only_task(prefix) or _only_task(contains)
+        if only:
+            return only
     return None
+
+
+def _task_label_in_trace(trace: Any, key: str) -> str:
+    """The name that the app shows for a task found by ``resolve_task_key``."""
+    mk = _task_merge_key(key)
+    repr_map = getattr(trace, "task_repr", None) or {}
+    return _task_display_name(str(repr_map.get(mk) or mk))
+
+
+def _task_mention_re(*labels: str) -> "re.Pattern[str]":
+    """Match text that mentions a task by label, name or ``tid:<id>``.
+
+    The bare id is no mention: it is also a part of pointers and other numbers.
+    """
+    parts: List[str] = []
+    for label in labels:
+        for alias in _task_match_aliases(label):
+            if alias.isdigit():
+                part = rf"\btid:(?:0*{alias}|0x0*{int(alias):x})(?![0-9a-z])"
+            elif alias.startswith("\x00") or re.fullmatch(r"\[\d+\]", alias):
+                continue
+            else:
+                # CS is not a mention of CS[4] in "CS[14]".
+                part = rf"(?<![A-Za-z0-9_]){re.escape(alias)}(?![A-Za-z0-9_]|\[\d+\])"
+            if part not in parts:
+                parts.append(part)
+    return re.compile("|".join(parts) or r"(?!)", re.IGNORECASE)
 
 
 def _core_match_aliases(raw: str) -> List[str]:
@@ -3861,7 +3902,7 @@ def build_ai_report_csv(
     cursors = gui_d.pop("cursors", None)
     if cursors is not None:
         if isinstance(cursors, (list, tuple)):
-            rows.append(["gui", "cursors", ";".join(f"{c:g}" if isinstance(c, (int, float)) else str(c) for c in cursors)])
+            rows.append(["gui", "cursors", ";".join(_fmt_trace_num(c) for c in cursors)])
         else:
             rows.append(["gui", "cursors", str(cursors)])
     for key, val in gui_d.items():
@@ -3970,6 +4011,8 @@ def _evidence_in_scope(ev: dict, lo: Optional[float], hi: Optional[float]) -> bo
         return True
     start, stop, t = ev.get("start"), ev.get("stop"), ev.get("time")
     if start is not None and stop is not None:
+        if start == stop:  # a point: the cursors themselves are in scope
+            return _in_time_range(start, lo, hi)
         return _overlaps_range(start, stop, lo, hi)
     if t is not None:
         return _in_time_range(t, lo, hi)
@@ -4255,7 +4298,7 @@ def build_ai_report_html(
     if not anns and isinstance(gui_d.get("annotations"), list):
         anns = list(gui_d["annotations"])
     ann_rows = "".join(
-        f"<tr><td>{_html_escape(a.get('time', ''))}</td>"
+        f"<tr><td>{'' if a.get('time') is None else _html_escape(str(a['time']))}</td>"
         f"<td>{_html_escape(a.get('note', ''))}</td></tr>"
         for a in anns if isinstance(a, dict)
     ) or "<tr><td colspan=\"2\">None</td></tr>"
@@ -4369,8 +4412,15 @@ def search_timeline_hits(
     query: str,
     mode: str = "contains",
     annotations: Optional[Sequence[Any]] = None,
+    *,
+    lo: Optional[float] = None,
+    hi: Optional[float] = None,
+    max_hits: Optional[int] = _MAX_SEARCH_HITS,
 ) -> Dict[str, Any]:
-    """Find-panel search for the AI ``search_timeline`` tool."""
+    """Find-panel search for the AI ``search_timeline`` tool.
+
+    *lo* / *hi* keep only the hits in that range (the tool itself searches the
+    whole trace, like the Find panel). *max_hits* None returns all of them."""
     # Prefer FIND_RECOMPUTE: the monolith may also define methods named
     # recompute_find_hits; FIND_RECOMPUTE is the free-function alias.
     recompute = globals().get("FIND_RECOMPUTE") or globals().get("recompute_find_hits")
@@ -4398,7 +4448,9 @@ def search_timeline_hits(
     status_s = str(status or "")
     if status_s in ("Regex error", "Regex too long"):
         return tool_result_payload(False, status_s)
-    shown = list(hits[:_MAX_SEARCH_HITS])
+    if lo is not None and hi is not None:
+        hits = [t for t in hits if _in_time_range(t, lo, hi)]
+    shown = list(hits[:max_hits])
     tag_channels: List[Dict[str, Any]] = []
     if find_mode in ("contains", "exact", "regex", "sti"):
         # Value stats (not just timestamps) so a query like "memory usage
@@ -4429,7 +4481,7 @@ def search_timeline_hits(
             "times": shown,
             "count": len(hits),
             "mode": find_mode,
-            "truncated": len(hits) > _MAX_SEARCH_HITS,
+            "truncated": len(hits) > len(shown),
         },
     )
 
@@ -4495,8 +4547,12 @@ def query_raw_metric(
     lo: Optional[float] = None,
     hi: Optional[float] = None,
     findings_text: str = "",
+    max_rows: Optional[int] = _MAX_RAW_METRIC_ROWS,
 ) -> Dict[str, Any]:
-    """Return a tool-result payload with per-task samples for *metric*."""
+    """Return a tool-result payload with per-task samples for *metric*.
+
+    The lists are cut to *max_rows* for the model; None is for callers that
+    calculate with them."""
     if trace is None:
         return tool_result_payload(False, "No trace loaded")
     metric_id = normalize_raw_metric(metric)
@@ -4543,6 +4599,17 @@ def query_raw_metric(
         if rejected_note:
             message = f"{message}. {rejected_note}"
         return tool_result_payload(True, message, data=data)
+    if metric_id == AI_RAW_METRIC_FINDINGS and str(task or "").strip() == "*":
+        # Suggested for a finding that names no task.
+        lines = [line for line in (findings_text or "").splitlines() if line.strip()]
+        return tool_result_payload(True, f"{len(lines)} finding line(s)", data={
+            "task": "*",
+            "metric": metric_id,
+            "scope": {"lo": lo, "hi": hi} if lo is not None and hi is not None else None,
+            "rows": lines[:_MAX_RAW_METRIC_ROWS],
+            "count": len(lines),
+            "truncated": len(lines) > _MAX_RAW_METRIC_ROWS,
+        })
     resolved = resolve_task_key(str(task or "").strip(), _task_candidates_from_trace(trace))
     if not resolved:
         return tool_result_payload(False, f"Unknown task {_js_quote(task)}")
@@ -4565,12 +4632,8 @@ def query_raw_metric(
         "scope": scope,
     }
     if metric_id == AI_RAW_METRIC_FINDINGS:
-        aliases = [a for a in task_lookup_keys(task) + task_lookup_keys(label) + [label, str(resolved)] if a]
-        hits = []
-        for line in (findings_text or "").splitlines():
-            low = line.lower()
-            if any(a.lower() in low for a in aliases):
-                hits.append(line)
+        mention = _task_mention_re(label, str(resolved), _task_display_name(label))
+        hits = [line for line in (findings_text or "").splitlines() if mention.search(line)]
         truncated = len(hits) > _MAX_RAW_METRIC_ROWS
         data["rows"] = hits[:_MAX_RAW_METRIC_ROWS]
         data["count"] = len(hits)
@@ -4619,10 +4682,9 @@ def query_raw_metric(
                 "medium_tasks": _medium_labels(ep),
                 "pattern": pattern or "",
             })
-        truncated = len(rows) > _MAX_RAW_METRIC_ROWS
-        data["episodes"] = rows[:_MAX_RAW_METRIC_ROWS]
+        data["episodes"] = rows[:max_rows]
         data["count"] = len(rows)
-        data["truncated"] = truncated
+        data["truncated"] = len(rows) > len(data["episodes"])
         msg = f"{len(rows)} priority inheritance episode(s) for {label}"
         return tool_result_payload(True, msg, data=data)
 
@@ -4650,15 +4712,15 @@ def query_raw_metric(
             samples.append({
                 "start": start, "stop": end, "duration": dur, "core": core or "",
             })
-        truncated = len(samples) > _MAX_RAW_METRIC_ROWS
+        slices = samples[:max_rows]
         data.update({
             "count": len(samples),
             "total": total,
             "max": max_dur,
             "max_at": max_at,
             "mean": (total / len(samples)) if samples else 0,
-            "slices": samples[:_MAX_RAW_METRIC_ROWS],
-            "truncated": truncated,
+            "slices": slices,
+            "truncated": len(samples) > len(slices),
         })
         msg = f"{len(samples)} execution slice(s) for {label}"
         return tool_result_payload(True, msg, data=data)
@@ -4688,10 +4750,9 @@ def query_raw_metric(
             dst = getattr(m, "to_core", None) if not isinstance(m, dict) else (
                 m.get("to_core") or m.get("toCore"))
             rows.append({"time": ns, "from": src or "", "to": dst or ""})
-        truncated = len(rows) > _MAX_RAW_METRIC_ROWS
-        data["events"] = rows[:_MAX_RAW_METRIC_ROWS]
+        data["events"] = rows[:max_rows]
         data["count"] = len(rows)
-        data["truncated"] = truncated
+        data["truncated"] = len(rows) > len(data["events"])
         msg = f"{len(rows)} migration(s) for {label}"
         return tool_result_payload(True, msg, data=data)
 
@@ -4711,16 +4772,16 @@ def query_raw_metric(
                 continue
             if not _in_time_range(nxt_start, lo, hi):
                 continue
-            gaps.append({"time": nxt_start, "gap": gap})
-        truncated = len(gaps) > _MAX_RAW_METRIC_ROWS
+            gaps.append({"time": nxt_start, "start": prev_end, "gap": gap})
+        shown = gaps[:max_rows]
         max_gap = max((g["gap"] for g in gaps), default=0)
         total_gap = sum(g["gap"] for g in gaps)
         data.update({
             "count": len(gaps),
             "max": max_gap,
             "total": total_gap,
-            "gaps": gaps[:_MAX_RAW_METRIC_ROWS],
-            "truncated": truncated,
+            "gaps": shown,
+            "truncated": len(gaps) > len(shown),
         })
         msg = f"{len(gaps)} off-CPU gap(s) for {label}"
         return tool_result_payload(True, msg, data=data)
@@ -4821,7 +4882,7 @@ def query_raw_metric(
 
     # sync STI events whose note mentions the task
     sti = getattr(trace, "sti_events", None) or getattr(trace, "stiEvents", None) or []
-    aliases = [a.lower() for a in task_lookup_keys(task) + task_lookup_keys(label) if a]
+    mention = _task_mention_re(label, str(resolved), _task_display_name(label))
     rows = []
     for ev in sti:
         t = getattr(ev, "time", None) if not isinstance(ev, dict) else ev.get("time")
@@ -4830,8 +4891,7 @@ def query_raw_metric(
         note = str(getattr(ev, "note", None) if not isinstance(ev, dict) else ev.get("note") or "")
         target = str(getattr(ev, "target", None) if not isinstance(ev, dict) else ev.get("target") or "")
         event = str(getattr(ev, "event", None) if not isinstance(ev, dict) else ev.get("event") or "")
-        blob = f"{note} {target} {event}".lower()
-        if not any(a in blob for a in aliases):
+        if not mention.search(f"{note} {target} {event}"):
             continue
         core = getattr(ev, "core", None) if not isinstance(ev, dict) else ev.get("core")
         rows.append({
@@ -4841,10 +4901,9 @@ def query_raw_metric(
             "event": event,
             "note": note,
         })
-    truncated = len(rows) > _MAX_RAW_METRIC_ROWS
-    data["events"] = rows[:_MAX_RAW_METRIC_ROWS]
+    data["events"] = rows[:max_rows]
     data["count"] = len(rows)
-    data["truncated"] = truncated
+    data["truncated"] = len(rows) > len(data["events"])
     msg = f"{len(rows)} sync STI event(s) for {label}"
     return tool_result_payload(True, msg, data=data)
 
@@ -4855,9 +4914,12 @@ def investigate_finding(
     finding_id: str = "",
     *,
     depth: int = 2,
+    current: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Return a tool-result payload with an investigation graph."""
-    ctx = build_investigate_context(findings, finding_id, depth=depth)
+    """Return a tool-result payload with an investigation graph.
+
+    *current*: the running investigation, whose hypothesis statuses stay."""
+    ctx = build_investigate_context(findings, finding_id, depth=depth, current=current)
     ok = bool(ctx.get("ok"))
     msg = str(ctx.get("message") or ("ok" if ok else "failed"))
     data = {k: v for k, v in ctx.items() if k not in ("ok", "message")}
@@ -4869,15 +4931,17 @@ def explain_finding_tool(
     finding_id: str = "",
     *,
     level: str = "technical",
+    current: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     items = enrich_findings_with_ids(findings) if findings else []
     focus = resolve_finding(items, finding_id) if items else None
-    from .ai_investigation import _hypotheses_for_finding
+    from .ai_investigation import _hypotheses_for_finding, keep_hypothesis_statuses
     hyps = []
     if focus:
-        hyps = _hypotheses_for_finding(
-            str(focus.get("title") or ""), str(focus.get("text") or ""),
-        )
+        hyps = keep_hypothesis_statuses(
+            _hypotheses_for_finding(
+                str(focus.get("title") or ""), str(focus.get("text") or "")),
+            focus, current)
     payload = explain_finding_payload(focus, level=level, hypotheses=hyps)
     ok = bool(payload.get("ok"))
     msg = str(payload.get("message") or ("ok" if ok else "failed"))
@@ -4919,14 +4983,37 @@ def manage_hypotheses_tool(
     *,
     reason: str = "",
     finding_id: str = "",
+    current: Optional[Sequence[dict]] = None,
 ) -> Dict[str, Any]:
+    """Set the status of one hypothesis.
+
+    *current* are the hypotheses of the running investigation: the others keep
+    the status that an earlier call or the user gave them.
+    """
     ctx = build_investigate_context(findings, finding_id, depth=2)
+    finding = ctx.get("finding")
     hyps = list(ctx.get("hypotheses") or [])
+    known = [h for h in current or [] if isinstance(h, dict)]
+    if any(not h.get("id") or not h.get("status") for h in known):
+        known = enrich_hypotheses(known)
+    if known:
+        names = {str(h.get("id")): h.get("hypothesis") for h in hyps}
+        shared = [h for h in known if str(h.get("id")) in names]
+        if shared and all(names[str(h.get("id"))] == h.get("hypothesis") for h in shared):
+            ids = {str(h.get("id")) for h in known}
+            hyps = known + [h for h in hyps if str(h.get("id")) not in ids]
+        elif not str(finding_id or "").strip():
+            # The investigation is about another finding than the first one.
+            hyps, finding = known, None
+    if not has_hypothesis(hyps, hypothesis_id):
+        ids_text = ", ".join(str(h.get("id")) for h in hyps) or "none"
+        return tool_result_payload(
+            False, f"Unknown hypothesis {hypothesis_id} (known: {ids_text})")
     updated = set_hypothesis_status(hyps, hypothesis_id, status, reason=reason)
     return tool_result_payload(
         True,
         f"Updated hypothesis {hypothesis_id} → {status}",
-        data={"hypotheses": updated, "finding": ctx.get("finding")},
+        data={"hypotheses": updated, "finding": finding},
     )
 
 
@@ -5108,10 +5195,10 @@ def dependency_trace_context(
 
     preemptions: List[dict] = []
     try:
-        from .parser import _collect_preemption_events, _task_display_name
+        from .parser import _iter_preemption_events, _task_display_name
         agg: Dict[Tuple[str, str], dict] = {}
         repr_map = getattr(trace, "task_repr", None) or {}
-        for mk, pre_disp, _t, duration, _seg in _collect_preemption_events(
+        for mk, pre_disp, _t, duration, _seg in _iter_preemption_events(
                 trace, lo_i, hi_i):
             raw = repr_map.get(mk, mk) if isinstance(repr_map, dict) else mk
             victim = _task_display_name(raw)
@@ -5166,7 +5253,8 @@ def build_task_dependency_graph_tool(
         preemptions=preemptions,
         migrations=migrations,
         priority_episodes=priority_episodes,
-        task=task,
+        # The edges have display names; other tools answer with "[core/id]name".
+        task=_task_display_name(str(task or "").strip()),
     ))
 
 
@@ -5228,8 +5316,12 @@ def cluster_incidents_tool(
     findings: Optional[Sequence[dict]] = None,
     *,
     window_ns: float = 1e6,
+    time_scale: str = "ns",
 ) -> Dict[str, Any]:
-    return _planner_payload(cluster_incidents(findings, window_ns=window_ns))
+    # The evidence times are in the unit of the trace.
+    payload = cluster_incidents(findings, window_ns=_from_ns(window_ns, time_scale))
+    payload["window_ns"] = float(window_ns)
+    return _planner_payload(payload)
 
 
 def close_investigation_tool(
@@ -5326,8 +5418,10 @@ def distribution_trace_context(
     if kind == "tick":
         times = list(getattr(trace, "tick_sti_times", None) or getattr(
             trace, "tickStiTimes", None) or [])
-        prev = None
-        for raw in times:
+        counts = list(getattr(trace, "tick_sti_counts", None) or getattr(
+            trace, "tickStiCounts", None) or [])
+        prev = prev_count = None
+        for i, raw in enumerate(times):
             try:
                 t = float(raw)
             except (TypeError, ValueError):
@@ -5336,11 +5430,14 @@ def distribution_trace_context(
                 continue
             if hi is not None and t > hi:
                 continue
-            if prev is not None and t > prev:
+            count = counts[i] if i < len(counts) else None
+            # The same count again is a caught-up tick, not an interval.
+            replay = count is not None and count == prev_count
+            if prev is not None and t > prev and not replay:
                 values.append(t - prev)
                 if len(values) >= _DIST_MAX_SAMPLES:
                     break
-            prev = t
+            prev, prev_count = t, count
         return {
             "values": values,
             "metric": kind,
@@ -5429,7 +5526,7 @@ def distribution_trace_context(
         "metric": kind,
         "source": "btf",
         "truncated": len(values) >= _DIST_MAX_SAMPLES,
-        "task": str(resolved),
+        "task": _task_label_in_trace(trace, resolved),
     }
 
 
@@ -5450,9 +5547,11 @@ def periodicity_trace_context(trace: Any, task: str = "") -> Dict[str, Any]:
         })
     releases: List[float] = []
     want = str(task or "").strip()
+    label = want
     if want and trace is not None:
         resolved = resolve_task_key(want, _task_candidates_from_trace(trace))
         if resolved:
+            label = _task_label_in_trace(trace, resolved)
             try:
                 from .parser import _task_merge_key
                 mk = _task_merge_key(resolved)
@@ -5466,7 +5565,7 @@ def periodicity_trace_context(trace: Any, task: str = "") -> Dict[str, Any]:
                     releases.append(float(t))
                 except (TypeError, ValueError):
                     continue
-    return {"tick_times": tick, "sti_events": sti, "release_times": releases}
+    return {"tick_times": tick, "sti_events": sti, "release_times": releases, "task": label}
 
 
 def analyze_periodicity_tool(
@@ -5481,11 +5580,12 @@ def analyze_periodicity_tool(
     release_times: Optional[Sequence[Any]] = None,
     lo: Optional[float] = None,
     hi: Optional[float] = None,
+    task: str = "",
 ) -> Dict[str, Any]:
     return _planner_payload(analyze_periodicity(
         times, findings=findings, expected=expected, source=source,
         durations=durations, tick_times=tick_times, sti_events=sti_events,
-        release_times=release_times, lo=lo, hi=hi))
+        release_times=release_times, lo=lo, hi=hi, task=task))
 
 
 def summarize_investigation_context_tool(
@@ -5555,7 +5655,7 @@ def _events_from_metric_payload(payload: Dict[str, Any], metric: str, task: str)
             })
     elif metric == AI_RAW_METRIC_BLOCKING:
         for row in data.get("gaps") or []:
-            t = row.get("start") or row.get("time")
+            t = row.get("start") if row.get("start") is not None else row.get("time")
             if t is None:
                 continue
             gap = row.get("duration", row.get("gap"))
@@ -5602,6 +5702,8 @@ def correlate_task_events(
     if not task:
         return tool_result_payload(False, "task is required")
     events: List[dict] = []
+    # Around a time the first rows of the trace are not the ones to look at.
+    whole = around_time is not None
     for metric in (
         AI_RAW_METRIC_BLOCKING,
         AI_RAW_METRIC_EXECUTION,
@@ -5611,13 +5713,21 @@ def correlate_task_events(
     ):
         payload = query_raw_metric(
             trace, task, metric, lo=lo, hi=hi, findings_text=findings_text,
+            max_rows=None if whole else _MAX_RAW_METRIC_ROWS,
         )
         if payload.get("ok"):
-            events.extend(_events_from_metric_payload(payload, metric, task))
+            found = _events_from_metric_payload(payload, metric, task)
+            if metric == AI_RAW_METRIC_BLOCKING and lo is not None:
+                # The gap may begin before the first cursor; its place in the list may not.
+                for ev in found:
+                    ev["time"] = max(ev["time"], lo)
+            events.extend(found)
     # Search is optional enrichment — never fail correlate/critical-path when
     # metrics already produced events (Find can throw on odd annotations).
     try:
-        search = search_timeline_hits(trace, task, "contains", annotations=annotations)
+        search = search_timeline_hits(
+            trace, task, "contains", annotations=annotations, lo=lo, hi=hi,
+            max_hits=None if whole else _MAX_SEARCH_HITS)
     except Exception:
         search = {"ok": False}
     if search.get("ok"):
@@ -5633,6 +5743,8 @@ def correlate_task_events(
     ok = bool(ctx.get("ok"))
     msg = str(ctx.get("message") or ("ok" if ok else "failed"))
     data = {k: v for k, v in ctx.items() if k not in ("ok", "message")}
+    if lo is not None and hi is not None:
+        data["scope"] = {"lo": lo, "hi": hi}
     return tool_result_payload(ok, msg, data=data)
 
 
@@ -5642,6 +5754,8 @@ def find_critical_path_task(
     *,
     timestamp: Optional[float] = None,
     window: float = 2000.0,
+    lo: Optional[float] = None,
+    hi: Optional[float] = None,
     annotations: Optional[Sequence[Any]] = None,
 ) -> Dict[str, Any]:
     """Host helper: correlate events, then build a causal critical path."""
@@ -5655,6 +5769,8 @@ def find_critical_path_task(
         task,
         around_time=timestamp,
         window=float(window or 2000.0),
+        lo=lo,
+        hi=hi,
         annotations=annotations,
     )
     if not corr.get("ok"):
@@ -5666,6 +5782,8 @@ def find_critical_path_task(
     msg = str(ctx.get("message") or ("ok" if ok else "failed"))
     out = {k: v for k, v in ctx.items() if k not in ("ok", "message")}
     out["correlation"] = data.get("correlation")
+    if data.get("scope"):
+        out["scope"] = data["scope"]
     return tool_result_payload(ok, msg, data=out)
 
 
@@ -5733,19 +5851,144 @@ def budget_task_rows_from_findings(findings: Sequence[dict]) -> List[dict]:
     return rows
 
 
+_BUDGET_ROW_METRICS: Tuple[str, ...] = (
+    "wcet_us", "response_us", "deadline_us", "exec_max_us", "blocking_max_us",
+)
+
+
+def _has_budget_limit(budget: Any) -> bool:
+    """Whether ``check_task_budgets`` finds a limit in the budget of a task."""
+    if not isinstance(budget, dict):
+        return False
+    for key in _BUDGET_ROW_METRICS:
+        limit = budget.get(key) if key in budget else budget.get(key.replace("_max", ""))
+        try:
+            if limit is not None and float(limit) > 0:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def _measured_budget_rows(
+    trace: Any,
+    rows: Sequence[dict],
+    budgets: Dict[str, Any],
+    *,
+    lo: Optional[float] = None,
+    hi: Optional[float] = None,
+) -> Tuple[List[dict], Dict[str, Any], List[str]]:
+    """Longest slice and wait of the tasks in *budgets* and of bare *rows*.
+
+    Returns the rows, *budgets* also under the names of the rows, and what no
+    measurement was found for.
+    """
+    candidates = _task_candidates_from_trace(trace)
+
+    def _label(key: str) -> str:
+        return _task_label_in_trace(trace, key)
+
+    budgets = dict(budgets)
+    given = [r for r in rows if any(r.get(k) is not None for k in _BUDGET_ROW_METRICS)]
+    out = list(given)
+    have = {str(r.get("task") or "").strip() for r in given}
+    names: List[str] = []
+    missing: List[str] = []
+    for key, bud in list(budgets.items()):
+        hit = resolve_task_key(str(key), candidates)
+        # A bare name is the budget of all tasks that have it.
+        labels = [_label(hit)] if hit else sorted(
+            {x for x in map(_label, candidates) if x.split("[", 1)[0] == str(key).strip()})
+        if not labels and str(key).strip() not in have:
+            missing.append(f"{key} (no such task)")
+        for label in labels:
+            budgets.setdefault(label, bud)
+            names.append(label)
+    for row in rows:
+        if row not in given:
+            hit = resolve_task_key(str(row.get("task") or ""), candidates)
+            if hit:
+                names.append(_label(hit))
+    def _us(value: Any) -> float:
+        # Divided, as "9 * 0.001" is 0.009000000000000001.
+        return _to_ns(float(value), getattr(trace, "time_scale", "")) / 1000.0
+
+    def _budget_of(name: str) -> Dict[str, Any]:
+        bud = budgets.get(name) or budgets.get(name.split("[", 1)[0])
+        return bud if isinstance(bud, dict) else {}
+
+    def _measure(label: str, bud: Dict[str, Any]) -> Dict[str, Any]:
+        row: Dict[str, Any] = {}
+        d = query_raw_metric(
+            trace, label, AI_RAW_METRIC_EXECUTION, lo=lo, hi=hi).get("data") or {}
+        if d.get("count"):
+            row["wcet_us"] = _us(d["max"])
+            if "exec_max_us" in bud or "exec_us" in bud:
+                row["exec_max_us"] = row["wcet_us"]
+            d = query_raw_metric(
+                trace, label, AI_RAW_METRIC_BLOCKING, lo=lo, hi=hi).get("data") or {}
+            row["blocking_max_us"] = _us(d.get("max") or 0)
+        return row
+
+    # The values that the model gave stay; the limits it gave no value for are measured.
+    for i, row in enumerate(given):
+        name = str(row.get("task") or "").strip()
+        bud = _budget_of(name)
+        lacking = [
+            k for k in _BUDGET_ROW_METRICS if row.get(k) is None and _has_budget_limit(
+                {k: bud.get(k) if k in bud else bud.get(k.replace("_max", ""))})]
+        if not lacking:
+            continue
+        hit = resolve_task_key(name, candidates)
+        found = _measure(_label(hit), bud) if hit else {}
+        out[i] = {**row, **{k: found[k] for k in lacking if k in found}}
+        missing.extend(f"{name} {k}" for k in lacking if k not in found)
+    for label in names:
+        if label in have:
+            continue
+        have.add(label)
+        bud = _budget_of(label)
+        row = {"task": label, **_measure(label, bud)}
+        # Response and deadline are not guessed: a wait may just be the period.
+        missing.extend(
+            f"{label} {k}" for k in bud
+            if k not in row and f"{str(k)[:-3]}_max_us" not in row)
+        out.append(row)
+    return out, budgets, missing
+
+
 def check_budget_finding(
     tasks: Optional[Sequence[dict]] = None,
     budgets: Optional[Dict[str, Any]] = None,
     *,
     findings: Optional[Sequence[dict]] = None,
+    trace: Any = None,
+    lo: Optional[float] = None,
+    hi: Optional[float] = None,
 ) -> Dict[str, Any]:
-    rows = list(tasks or [])
+    """Check budgets; *trace* gives the measured values the rows lack."""
+    rows = [r for r in tasks or [] if isinstance(r, dict)]
     if not rows:
         rows = budget_task_rows_from_findings(findings or [])
+    missing: List[str] = []
+    given = dict(budgets or {})
+    no_limit = [str(k) for k, bud in given.items() if not _has_budget_limit(bud)]
+    if trace is not None:
+        rows, budgets, missing = _measured_budget_rows(
+            trace, rows, budgets or {}, lo=lo, hi=hi)
     ctx = check_task_budgets(rows, budgets)
     ok = bool(ctx.get("ok"))
     msg = str(ctx.get("message") or ("ok" if ok else "failed"))
     data = {k: v for k, v in ctx.items() if k not in ("ok", "message")}
+    if missing:
+        data["not_measured"] = missing
+        msg += "; not measured: " + ", ".join(missing)
+    if no_limit:
+        data["budgets_applied"] = len(no_limit) < len(given)
+        data["budgets_without_limit"] = no_limit
+        msg += (
+            "; not checked, no limit given: " + ", ".join(no_limit)
+            + " (a budget is an object with " + ", ".join(_BUDGET_ROW_METRICS) + ")")
     return tool_result_payload(ok, msg, data=data)
 
 
@@ -5803,7 +6046,10 @@ def gather_simulation_inputs(
     hi: Optional[float] = None,
     findings_text: str = "",
 ) -> Dict[str, Any]:
-    """Collect slices / migrations / blocking / core util for the simulator."""
+    """Collect slices / migrations / blocking / core util for the simulator.
+
+    The gaps are given in ns; everything else keeps the unit of the trace.
+    """
     slices: List[dict] = []
     migrations: List[dict] = []
     gaps: List[dict] = []
@@ -5816,6 +6062,7 @@ def gather_simulation_inputs(
         ):
             res = query_raw_metric(
                 trace, label, metric, lo=lo, hi=hi, findings_text=findings_text,
+                max_rows=None,
             )
             if not res.get("ok"):
                 continue
@@ -5826,7 +6073,8 @@ def gather_simulation_inputs(
             elif key == "events":
                 migrations = list(d.get("events") or [])
             else:
-                gaps = list(d.get("gaps") or [])
+                scale = getattr(trace, "time_scale", "") or "ns"
+                gaps = [{**g, "gap": _to_ns(g["gap"], scale)} for g in d.get("gaps") or []]
     core_utils: List[Any] = []
     if trace is not None:
         try:
@@ -5926,7 +6174,11 @@ def baseline_score_finding(
     if task:
         tasks = snapshot.get("tasks") if isinstance(snapshot, dict) else {}
         tasks = tasks if isinstance(tasks, dict) else {}
-        snapshot = {"tasks": {k: v for k, v in tasks.items() if k == task}}
+        # The model may give an id, a bare name or "[core/id]name".
+        key = task if task in tasks else (
+            resolve_task_key(task, list(tasks))
+            or resolve_task_key(_task_display_name(task), list(tasks)))
+        snapshot = {"tasks": {k: v for k, v in tasks.items() if k == key}}
     ctx = score_against_baseline(profile, snapshot)
     ok = bool(ctx.get("ok"))
     msg = str(ctx.get("message") or ("ok" if ok else "failed"))
@@ -5953,32 +6205,18 @@ def recommend_experiments_finding(
 def _gather_priority_episodes(
     trace: Any,
     *,
-    task: str = "",
     lo: Optional[float] = None,
     hi: Optional[float] = None,
 ) -> List[dict]:
-    """All (or one task's) priority-inheritance episodes as raw dict rows."""
+    """All priority-inheritance episodes as raw dict rows."""
     out: List[dict] = []
     if trace is None:
         return out
-    task = str(task or "").strip()
-    mk_filter = None
-    if task:
-        resolved = resolve_task_key(task, _task_candidates_from_trace(trace))
-        if not resolved:
-            return out
-        try:
-            from .parser import _task_merge_key
-            mk_filter = _task_merge_key(resolved)
-        except Exception:
-            mk_filter = resolved
     all_eps = getattr(trace, "priority_episodes", None) or getattr(
         trace, "priorityEpisodes", None) or []
     repr_map = getattr(trace, "task_repr", None) or getattr(trace, "taskRepr", None) or {}
     for ep in all_eps:
         mk = getattr(ep, "mk", None) if not isinstance(ep, dict) else ep.get("mk")
-        if mk_filter is not None and mk != mk_filter:
-            continue
         start = getattr(ep, "start_ns", None) if not isinstance(ep, dict) else ep.get("startNs")
         stop = getattr(ep, "stop_ns", None) if not isinstance(ep, dict) else ep.get("stopNs")
         if not _overlaps_range(start, stop, lo, hi):
@@ -5995,7 +6233,8 @@ def _gather_priority_episodes(
             else ep.get("inversionSuspect"))
         pattern = getattr(ep, "pattern", None) if not isinstance(ep, dict) else ep.get("pattern")
         out.append({
-            "task": label,
+            # As the medium tasks of an episode and the holders of a mutex.
+            "task": _task_display_name(label),
             "start": start,
             "stop": stop,
             "duration": (None if start is None or stop is None else int(stop) - int(start)),
@@ -6021,7 +6260,16 @@ def detect_priority_inversion_host(
     """Host helper: gather PI episodes (optionally scoped to a task) and detect inversions."""
     if trace is None:
         return tool_result_payload(False, "No trace loaded")
-    episodes = _gather_priority_episodes(trace, task=task, lo=lo, hi=hi)
+    episodes = _gather_priority_episodes(trace, lo=lo, hi=hi)
+    task = str(task or "").strip()
+    if task:
+        resolved = resolve_task_key(task, _task_candidates_from_trace(trace))
+        if resolved:
+            task = _task_label_in_trace(trace, resolved)
+        else:
+            episodes = []
+    if window is not None:  # ns; the episodes are in the unit of the trace
+        window = _from_ns(window, getattr(trace, "time_scale", "") or "ns")
     ctx = detect_priority_inversion(episodes, findings, task=task, window=window)
     ok = bool(ctx.get("ok"))
     msg = str(ctx.get("message") or ("ok" if ok else "failed"))
@@ -6037,7 +6285,10 @@ def find_related_findings_finding(
     metric: str = "",
     window: Optional[float] = None,
     limit: int = 10,
+    time_scale: str = "ns",
 ) -> Dict[str, Any]:
+    if window is not None:  # ns; the evidence times are in the unit of the trace
+        window = _from_ns(window, time_scale)
     ctx = find_related_findings(
         findings, finding_id=finding_id, task=task, metric=metric,
         window=window, limit=limit,

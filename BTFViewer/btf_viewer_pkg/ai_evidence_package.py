@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List, Optional, Sequence
 
+from .ai_case import _SYSTEM_TASK_RE, anonymize_text
 from .parser import _metric_definitions_for
 
 EVIDENCE_PACKAGE_SCHEMA = "btf-viewer-evidence/1"
@@ -36,7 +37,7 @@ _INSTRUCTIONS = (
 
 
 def _redact_name(name: str, redact: bool, alias_map: Dict[str, str]) -> str:
-    if not redact or not name:
+    if not redact or not name or _SYSTEM_TASK_RE.fullmatch(name):
         return name
     if name not in alias_map:
         alias_map[name] = f"task_{len(alias_map) + 1}"
@@ -58,12 +59,37 @@ def build_evidence_package(
     statistics: Optional[Sequence[Dict[str, Any]]] = None,
     event_context: Optional[Sequence[Dict[str, Any]]] = None,
     redact_names: bool = False,
+    task_names: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    """Build a compact, provider-independent evidence package dict."""
+    """Build a compact, provider-independent evidence package dict.
+
+    *task_names*: the display names of all tasks of the trace, which
+    *redact_names* looks for in the texts (*entities* are only the first few).
+    """
     alias_map: Dict[str, str] = {}
+    known_names = [str(n) for n in (*(task_names or ()), *(entities or ()))]
 
     def red(v: str) -> str:
         return _redact_name(str(v or ""), redact_names, alias_map)
+
+    def text(v: Any, *, typed: bool = False) -> str:
+        """*typed*: the user wrote it, who may leave out the id of a task."""
+        s = str(v or "")
+        if not redact_names or not s:
+            return s
+        s, aliases = anonymize_text(
+            s, known_names, alias_map, bare_names=typed, prefix="task_")
+        alias_map.update(aliases)
+        return s
+
+    def texts_in(v: Any) -> Any:
+        if isinstance(v, str):
+            return text(v)
+        if isinstance(v, (list, tuple)):
+            return [texts_in(x) for x in v]
+        if isinstance(v, dict):
+            return {k: texts_in(x) for k, x in v.items()}
+        return v
 
     fnd = []
     for i, f in enumerate(findings or []):
@@ -73,11 +99,11 @@ def build_evidence_package(
             "id": f"F{i + 1}",
             "rule_id": str(f.get("rule_id") or f.get("id") or ""),
             "severity": str(f.get("severity") or "info"),
-            "observation": str(f.get("observation") or f.get("title") or f.get("text") or ""),
+            "observation": text(f.get("observation") or f.get("title") or f.get("text")),
             "entities": [red(e) for e in (f.get("entities") or [])],
-            "measured_values": list(f.get("measured_values") or []),
-            "comparison_basis": str(f.get("comparison_basis") or ""),
-            "limitations": list(f.get("limitations") or []),
+            "measured_values": texts_in(list(f.get("measured_values") or [])),
+            "comparison_basis": text(f.get("comparison_basis")),
+            "limitations": texts_in(list(f.get("limitations") or [])),
         })
 
     bms = []
@@ -85,12 +111,18 @@ def build_evidence_package(
     for b in inv.get("bookmarks", []) or []:
         if not isinstance(b, dict):
             continue
+        refs = [dict(r) for r in (b.get("refs") or []) if isinstance(r, dict)]
+        for r in refs if redact_names else ():
+            for key in ("label", "entity", "metric"):
+                if r.get(key):
+                    r[key] = text(r[key], typed=key != "metric")
         bms.append({
-            "id": str(b.get("id") or ""),
+            # The id of a bookmark is made of its title.
+            "id": f"B{len(bms) + 1}" if redact_names else str(b.get("id") or ""),
             "type": str(b.get("type") or "observation"),
-            "title": str(b.get("title") or ""),
-            "note": str(b.get("note") or ""),
-            "refs": [dict(r) for r in (b.get("refs") or []) if isinstance(r, dict)],
+            "title": text(b.get("title"), typed=True),
+            "note": text(b.get("note"), typed=True),
+            "refs": refs,
         })
 
     stats = []
@@ -134,8 +166,8 @@ def build_evidence_package(
 
     package: Dict[str, Any] = {
         "schema": EVIDENCE_PACKAGE_SCHEMA,
-        "question": str(question or "").strip(),
-        "scope": str(scope or "").strip(),
+        "question": text(question, typed=True).strip(),
+        "scope": text(scope).strip(),
         "analysis_range": (
             {"start": int(analysis_range["start"]), "end": int(analysis_range["end"])}
             if isinstance(analysis_range, dict) and analysis_range.get("start") is not None
@@ -153,8 +185,9 @@ def build_evidence_package(
         "event_context": evc,
         "findings": fnd,
         "bookmarks": bms,
-        "conclusion_so_far": str(inv.get("conclusion") or ""),
-        "unresolved_questions": [str(q) for q in (inv.get("unresolved_questions") or [])],
+        "conclusion_so_far": text(inv.get("conclusion"), typed=True),
+        "unresolved_questions": [
+            text(q, typed=True) for q in (inv.get("unresolved_questions") or [])],
         "instructions": _INSTRUCTIONS,
         "response_contract": list(RESPONSE_CONTRACT),
         "redacted": bool(redact_names),

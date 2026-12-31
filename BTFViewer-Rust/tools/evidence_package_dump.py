@@ -39,7 +39,7 @@ from btf_viewer_pkg import ai_evidence_package as P  # noqa: E402
 from btf_viewer_pkg import investigation_findings as F  # noqa: E402
 from btf_viewer_pkg import trace_health as H  # noqa: E402
 from btf_viewer_pkg.parser import _parse_btf as parse_btf  # noqa: E402
-from btf_viewer_pkg.parser import _trace_summary_snapshot  # noqa: E402
+from btf_viewer_pkg.parser import _task_display_name, _trace_summary_snapshot, trace_task_names  # noqa: E402
 from btf_viewer_pkg.trace_quality import collect_trace_quality_warnings  # noqa: E402
 from ai_dump import build_context  # noqa: E402
 
@@ -288,6 +288,15 @@ def synthetic_package_inputs():
     out = []
     out.append(("pkg-full", dict(base, redact_names=False)))
     out.append(("pkg-redact", dict(base, redact_names=True)))
+    out.append(("pkg-redact-texts", dict(
+        question="Why is Runner late?", scope="Runner[1]", entities=["CS[13]", "IDLE"], redact_names=True,
+        task_names=["CS[13]", "Runner[1]", "Net[2]", "Net[3]", "Logger", "blocking[4]", "IDLE"],
+        findings=[{"observation": "Slow: Runner[1], Net, Other[9] and Logger, IDLE short", "entities": ["Runner[1]"],
+                   "measured_values": [{"name": "Max of CS[13]", "value": 3}], "comparison_basis": "against CS[13]",
+                   "limitations": ["no exit of Logger", 5]}],
+        investigation={"bookmarks": [{"id": "runner-1", "title": "Runner[1] is late", "note": "Net blocking CS, Runners",
+                                      "refs": [{"kind": "entity", "entity": "CS", "label": "由Net引起", "metric": "Runner"}]}],
+                       "conclusion": "Logger. Runner?", "unresolved_questions": ["Net[3]?", 4]})))
     out.append(("pkg-minimal", dict(question="")))
     out.append(("pkg-redact-empty", dict(question="q", redact_names=True, entities=["", ""])))
     out.append(("pkg-health-snake", dict(question="q", health={"status": "pass", "issue_count": 0,
@@ -364,9 +373,10 @@ def notebook_package(trace, path, cursors, stats_scope, question, redact, invest
         health=health,
         findings=pkg_findings,
         investigation=investigation,
-        entities=[str(t) for t in list(getattr(trace, "tasks", []))[:40]],
+        entities=[_task_display_name(trace.task_repr.get(mk, mk)) for mk in trace.tasks[:40]],
         cores=[str(c) for c in getattr(trace, "core_names", [])],
         redact_names=redact,
+        task_names=trace_task_names(trace),
     )
     return raw, pkg
 

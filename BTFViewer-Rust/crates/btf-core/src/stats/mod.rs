@@ -49,6 +49,7 @@ pub struct StatsCtx<'a> {
     /// Display name for the "Trace file" row.
     pub trace_name: String,
     ux_cache: OnceCell<Vec<ux::UxEvent>>,
+    cpu_cache: OnceCell<Vec<ux::UxEvent>>,
 }
 
 impl<'a> StatsCtx<'a> {
@@ -73,6 +74,7 @@ impl<'a> StatsCtx<'a> {
             task_deadlines_ns: Default::default(),
             trace_name: crate::io::trace_display_name(&t.path),
             ux_cache: OnceCell::new(),
+            cpu_cache: OnceCell::new(),
         }
     }
 
@@ -96,6 +98,12 @@ impl<'a> StatsCtx<'a> {
     pub fn ux_events(&self) -> &[ux::UxEvent] {
         self.ux_cache
             .get_or_init(|| ux::harvest(self.t, self.lo, self.hi))
+    }
+
+    /// `self._cpu_slices(trace, lo, hi)` (cached per context).
+    pub fn cpu_slices(&self) -> &[ux::UxEvent] {
+        self.cpu_cache
+            .get_or_init(|| ux::harvest_cpu_slices(self.t, self.lo, self.hi, self.ux_events()))
     }
 }
 

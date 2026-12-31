@@ -162,7 +162,12 @@ class PerfettoViewportTests(unittest.TestCase):
                    return_value=("out.json", "")), \
                 patch("btf_viewer_pkg.mainwindow.export_perfetto") as export:
             MainWindow._run_perfetto_export(window, "viewport")
-        export.assert_called_once_with(window._trace, "out.json", lo=120, hi=480)
+            export.assert_called_once_with(window._trace, "out.json", lo=120, hi=480)
+            # The names are replaced before anything is written.
+            window._export_task_alias_map.return_value = {"Runner": "Task-1"}
+            MainWindow._run_perfetto_export(window, "viewport", anonymize=True)
+        export.assert_called_with(
+            window._trace, "out.json", lo=120, hi=480, alias_map={"Runner": "Task-1"})
 
 
 class WebParityTests(unittest.TestCase):

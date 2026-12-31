@@ -2,8 +2,9 @@
  * Load BTF text from a plain .btf file or a gz / bz2 / zip container.
  */
 
-import { Gunzip } from 'fflate'
+import { FlateErrorCode, Gunzip } from 'fflate'
 import bz2 from 'bz2'
+import { crc32Bytes } from './colors.js'
 import { readZipContainer } from './zipContainer.js'
 
 export const BTF_MAX_INPUT_BYTES = 256 * 1024 * 1024
@@ -13,7 +14,9 @@ export const BTF_MAX_COMPRESSION_RATIO = 250
 export const BTF_BOMB_MIN_SIZE = 64 * 1024
 
 const GZIP_INPUT_CHUNK_BYTES = 16 * 1024
+const GZIP_MIN_STREAM_BYTES = 18 // header, checksum and length
 const BZ2_BLOCK_MAGIC = [0x31, 0x41, 0x59, 0x26, 0x53, 0x59]
+const BZ2_END_MAGIC = [0x17, 0x72, 0x45, 0x38, 0x50, 0x90]
 
 const BTF_NAME_RE = /\.btf(\.(gz|bz2|zip))?$/i
 const ARCHIVE_RE = /\.(gz|bz2|zip)$/i
@@ -80,9 +83,10 @@ function zipMemberBaseName(member) {
  * ``foo.btf`` stay distinct (desktop ``zip::member`` parity).
  * @param {string[]} members
  * @param {string} [archiveName]
+ * @param {boolean} [prefixed] prefix a single member as well
  * @returns {string[]}
  */
-export function zipMemberDisplayNames(members, archiveName = '') {
+export function zipMemberDisplayNames(members, archiveName = '', prefixed = members.length > 1) {
   const archive = zipMemberBaseName(archiveName)
   const bases = members.map(zipMemberBaseName)
   const counts = new Map()
@@ -90,9 +94,20 @@ export function zipMemberDisplayNames(members, archiveName = '') {
   return members.map((m, i) => {
     const base = bases[i]
     const inner = (counts.get(base) || 0) > 1 ? String(m).replace(/\\/g, '/') : base
-    if (archive && members.length > 1) return `${archive}::${inner}`
+    if (archive && prefixed) return `${archive}::${inner}`
     return inner
   })
+}
+
+/** True for the metadata files macOS adds to a zip (``__MACOSX/._run.btf``). */
+function isZipCompanion(name) {
+  const parts = name.replace(/\\/g, '/').split('/')
+  return parts.includes('__MACOSX') || parts[parts.length - 1].startsWith('._')
+}
+
+/** Entry names without directories and macOS metadata. */
+function zipFileEntries(names) {
+  return (names || []).filter(n => n && !n.endsWith('/') && !n.endsWith('\\') && !isZipCompanion(n))
 }
 
 /**
@@ -100,7 +115,7 @@ export function zipMemberDisplayNames(members, archiveName = '') {
  * @returns {string[]}
  */
 export function listZipBtfMembers(names) {
-  const files = (names || []).filter(n => n && !n.endsWith('/') && !n.endsWith('\\'))
+  const files = zipFileEntries(names)
   const btf = files.filter(n => {
     const l = n.toLowerCase()
     return l.endsWith('.btf') && !l.endsWith('.btf.gz') && !l.endsWith('.btf.bz2')
@@ -121,7 +136,7 @@ export function listZipBtfMembers(names) {
  * @returns {string}
  */
 export function zipNoBtfMessage(names) {
-  const files = (names || []).filter(n => n && !n.endsWith('/') && !n.endsWith('\\'))
+  const files = zipFileEntries(names)
   if (!files.length) return 'ZIP archive contains no files'
   const sample = files.slice().sort().slice(0, 8).join(', ')
   const more = files.length > 8 ? '…' : ''
@@ -174,23 +189,83 @@ function concatChunks(chunks, total) {
 function gunzipBounded(bytes, { maxExpanded, maxRatio, bombMinSize }) {
   const chunks = []
   let total = 0
-  const stream = new Gunzip((chunk) => {
-    total += chunk.length
-    assertByteLimit(total, maxExpanded, 'GZIP decompressed size')
-    chunks.push(chunk)
-  })
-  for (let offset = 0; offset < bytes.length; offset += GZIP_INPUT_CHUNK_BYTES) {
-    const end = Math.min(bytes.length, offset + GZIP_INPUT_CHUNK_BYTES)
-    stream.push(bytes.subarray(offset, end), end === bytes.length)
+  // A file may hold several streams, each with its own checksum at its end.
+  const members = []
+  let from = 0
+  while (from >= 0) {
+    const first = from
+    const known = members.length
+    let end = first
+    from = -1
+    const stream = new Gunzip((chunk) => {
+      total += chunk.length
+      assertByteLimit(total, maxExpanded, 'GZIP decompressed size')
+      chunks.push(chunk)
+    })
+    stream.onmember = (offset) => members.push({ inputEnd: first + offset, outputEnd: total })
+    try {
+      while (end < bytes.length) {
+        const offset = end
+        end = Math.min(bytes.length, offset + GZIP_INPUT_CHUNK_BYTES)
+        stream.push(bytes.subarray(offset, end), end === bytes.length)
+      }
+      members.push({ inputEnd: bytes.length, outputEnd: total, last: true })
+    } catch (error) {
+      if (error?.code !== FlateErrorCode.InvalidHeader) throw error
+      // No header follows: fflate takes zero padding for another stream.
+      const before = members[members.length - 1]
+      const inputStart = members.length > known ? before.inputEnd : first
+      const output = concatChunks(chunks, total).subarray(before?.outputEnd ?? 0)
+      const inputEnd = paddedGzipEnd(bytes, inputStart, end, output)
+      if (inputEnd < 0) throw error
+      members.push({ inputEnd, outputEnd: total })
+      from = inputEnd
+      while (from < bytes.length && bytes[from] === 0) from += 1
+      if (from === bytes.length) from = -1
+      // Too short for a stream, and fflate says nothing about it.
+      else if (bytes.length - from < GZIP_MIN_STREAM_BYTES) throw error
+    }
   }
   assertCompressionRatio(bytes.length, total, maxRatio, bombMinSize, 'GZIP data')
-  return concatChunks(chunks, total)
+  const output = concatChunks(chunks, total)
+  assertGzipChecksums(bytes, output, members)
+  return output
 }
 
-function matchesBz2BlockMagic(bytes, byteIndex, shift) {
-  for (let i = 0; i < BZ2_BLOCK_MAGIC.length; i += 1) {
+/**
+ * Where the gzip stream from byte *start* that unpacked to *output* ends, if a
+ * zero follows it; else -1. Its last 8 bytes are the checksum and the length.
+ */
+function paddedGzipEnd(bytes, start, end, output) {
+  if (bytes[start] !== 0x1f || bytes[start + 1] !== 0x8b) return -1
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const crc = crc32Bytes(output)
+  for (let at = end - 9; at >= start + 10; at -= 1) {
+    if (bytes[at + 8] === 0 && view.getUint32(at, true) === crc
+      && view.getUint32(at + 4, true) === output.length) return at + 8
+  }
+  return -1
+}
+
+/** fflate does not check them, and damaged data often unpacks without an error. */
+function assertGzipChecksums(bytes, output, members) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  let start = 0
+  for (const { inputEnd, outputEnd, last } of members) {
+    const crc = crc32Bytes(output.subarray(start, outputEnd))
+    start = outputEnd
+    let at = inputEnd - 8
+    // fflate accepts up to three bytes of padding after the last stream.
+    const lowest = last ? at - 3 : at
+    while (at >= lowest && at >= 0 && view.getUint32(at, true) !== crc) at -= 1
+    if (at < lowest || at < 0) throw new Error('GZIP data is corrupt')
+  }
+}
+
+function matchesBz2Magic(magic, bytes, byteIndex, shift) {
+  for (let i = 0; i < magic.length; i += 1) {
     const pair = (bytes[byteIndex + i] << 8) | (bytes[byteIndex + i + 1] || 0)
-    if (((pair >>> (8 - shift)) & 0xff) !== BZ2_BLOCK_MAGIC[i]) return false
+    if (((pair >>> (8 - shift)) & 0xff) !== magic[i]) return false
   }
   return true
 }
@@ -200,24 +275,62 @@ export function bzip2BlockCount(bytes) {
   let count = 0
   for (let shift = 0; shift < 8; shift += 1) {
     for (let i = 4; i + BZ2_BLOCK_MAGIC.length < bytes.length; i += 1) {
-      if (matchesBz2BlockMagic(bytes, i, shift)) count += 1
+      if (matchesBz2Magic(BZ2_BLOCK_MAGIC, bytes, i, shift)) count += 1
     }
   }
   return count
 }
 
-function bunzipBounded(bytes, { maxExpanded, maxRatio, bombMinSize }) {
-  const blockSizeDigit = bytes[3]
-  if (blockSizeDigit < 0x31 || blockSizeDigit > 0x39) {
-    throw new Error('Invalid bzip2 block size')
+/**
+ * True when one bzip2 stream ends and the next one begins at byte *at*:
+ * end magic, 32-bit CRC and padding before it, 'BZh1'..'BZh9' and a magic after it.
+ */
+function isBz2StreamStart(bytes, at) {
+  if (bytes[at] !== 0x42 || bytes[at + 1] !== 0x5a || bytes[at + 2] !== 0x68) return false
+  if (!(bytes[at + 3] >= 0x31 && bytes[at + 3] <= 0x39)) return false
+  if (!matchesBz2Magic(BZ2_BLOCK_MAGIC, bytes, at + 4, 0)
+    && !matchesBz2Magic(BZ2_END_MAGIC, bytes, at + 4, 0)) return false
+  if (matchesBz2Magic(BZ2_END_MAGIC, bytes, at - 10, 0)) return true
+  for (let shift = 1; shift < 8; shift += 1) {
+    if (matchesBz2Magic(BZ2_END_MAGIC, bytes, at - 11, shift)) return true
   }
-  const blocks = bzip2BlockCount(bytes)
-  const maxBlockBytes = (blockSizeDigit - 0x30) * 100_000
-  assertByteLimit(blocks * maxBlockBytes, maxExpanded, 'Bzip2 decompressed size')
-  const output = bz2.decompress(bytes)
-  assertByteLimit(output.length, maxExpanded, 'Bzip2 decompressed size')
-  assertCompressionRatio(bytes.length, output.length, maxRatio, bombMinSize, 'Bzip2 data')
-  return output
+  return false
+}
+
+/** The streams of a .bz2: pbzip2 and lbzip2 write one per block, bz2.decompress reads one. */
+function splitBz2Streams(bytes) {
+  const streams = []
+  let start = 0
+  for (let at = bytes.indexOf(0x42, 4); at >= 0; at = bytes.indexOf(0x42, at + 1)) {
+    if (!isBz2StreamStart(bytes, at)) continue
+    streams.push(bytes.subarray(start, at))
+    start = at
+  }
+  streams.push(bytes.subarray(start))
+  return streams
+}
+
+function bunzipBounded(bytes, { maxExpanded, maxRatio, bombMinSize }) {
+  const streams = splitBz2Streams(bytes)
+  let maxTotal = 0
+  for (const stream of streams) {
+    const blockSizeDigit = stream[3]
+    if (blockSizeDigit < 0x31 || blockSizeDigit > 0x39) {
+      throw new Error('Invalid bzip2 block size')
+    }
+    maxTotal += bzip2BlockCount(stream) * (blockSizeDigit - 0x30) * 100_000
+  }
+  assertByteLimit(maxTotal, maxExpanded, 'Bzip2 decompressed size')
+  const chunks = []
+  let total = 0
+  for (const stream of streams) {
+    const chunk = bz2.decompress(stream, true)
+    total += chunk.length
+    assertByteLimit(total, maxExpanded, 'Bzip2 decompressed size')
+    chunks.push(chunk)
+  }
+  assertCompressionRatio(bytes.length, total, maxRatio, bombMinSize, 'Bzip2 data')
+  return chunks.length === 1 ? chunks[0] : concatChunks(chunks, total)
 }
 
 /** Read a fetch response without ever buffering more than the configured cap. */
@@ -303,9 +416,13 @@ export function decompressBtfEntries(bytes, name = '', {
       maxRatio,
       bombMinSize,
     })
-    const members = listZipBtfMembers(Object.keys(files))
-    if (!members.length) throw new Error(zipNoBtfMessage(Object.keys(files)))
-    const labels = zipMemberDisplayNames(members, name)
+    const names = Object.keys(files)
+    const members = listZipBtfMembers(names)
+    if (!members.length) throw new Error(zipNoBtfMessage(names))
+    // A trace next to a macOS companion keeps the longer label: older versions
+    // took the companion for a second trace and saved the marks under that name.
+    const labels = zipMemberDisplayNames(members, name,
+      members.length > 1 || names.some(n => isZipCompanion(n) && n.toLowerCase().endsWith('.btf')))
     return members.map((member, i) => ({
       name: labels[i],
       text: utf8Decode(files[member]),

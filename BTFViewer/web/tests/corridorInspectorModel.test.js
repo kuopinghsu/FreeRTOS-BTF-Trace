@@ -407,6 +407,29 @@ describe('buildCorridorInspectorModel', () => {
     assert.ok(byId.corridors.some(c => c.fromCore === 'Core_1' && c.toCore === 'Core_2'))
   })
 
+  it('a task filter shows the values of the task, not of the whole path', () => {
+    const model = migs => buildCorridorInspectorModel(
+      { ...makeTrace(migs), timeMax: 10_000_000 }, null, null, { topPct: 100, timeBins: 4 })
+    const mig = (mergeKey, ns, from, to) => (
+      { ns, fromCore: `Core_${from}`, toCore: `Core_${to}`, mergeKey, gapNs: 0 })
+    // `quick` goes straight back, `slow` stays for 5 ms.
+    const quick = [mig('quick', 100, 0, 1), mig('quick', 200, 1, 0), mig('quick', 300, 0, 1)]
+    const slow = [mig('slow', 150, 0, 1), mig('slow', 5_000_150, 1, 2)]
+    const all = model([...quick, ...slow])
+    const pathOf = m => m.allCorridors.find(c => c.label === 'c0→c1')
+    for (const [name, own, ping, dwell, short] of [['quick', quick, 1, 100, 100], ['slow', slow, 0, 5_000_000, 0]]) {
+      const [row] = filterCorridorsByTaskQuery(all.allCorridors, name).filter(c => c.label === 'c0→c1')
+      assert.deepEqual([row.pingPong, row.medianDwellNs, row.shortDwellShare], [ping, dwell, short])
+      const want = pathOf(model(own))
+      for (const key of ['count', 'pingPong', 'pingPongPct', 'medianDwellNs', 'shortDwellShare']) {
+        assert.equal(row[key], want[key], `${name} ${key}`)
+      }
+      for (const key of ['pingPongPct', 'shortDwellShare']) {
+        assert.notEqual(row[key], pathOf(all)[key], `${name} ${key}`)
+      }
+    }
+  })
+
   it('groups tree by source when there are more than 16 cores', () => {
     const cores = Array.from({ length: 18 }, (_, i) => `Core_${i}`)
     const migrations = [
@@ -515,7 +538,7 @@ describe('inspectorViewportBanner', () => {
     assert.match(appVue, /\.trace-tab-close,\s*\n\.app-close-x \{/)
     assert.match(ciVue, /flex-wrap: nowrap/)
     assert.match(ciVue, /evidenceLinesText/)
-    assert.match(statsPy, /_FlowLayout\(btn_row/)
+    assert.match(statsPy, /_StretchFlowLayout\(btn_row/)
     assert.match(ciVue, /ci-actions-row/)
     assert.match(ciVue, /ci-card-actions/)
     assert.match(statsPy, /Empty bins: no migrations in that interval/)

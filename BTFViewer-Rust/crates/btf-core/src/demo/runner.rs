@@ -219,12 +219,14 @@ pub struct Runner<H: Host> {
     targets: Vec<(String, (f64, f64))>,
     macros: Vec<(String, Elem)>,
     depth: u32,
+    /// The variables of an attribute were too long: the demo ends.
+    too_long: std::cell::Cell<bool>,
 }
 
 impl<H: Host> Runner<H> {
     pub fn new(host: H, xml: &Path, voice_lang: &str, audio: Box<dyn Audio>, wake: Box<dyn Fn() + Send + Sync>, time_scale: f64) -> Result<Self, String> {
         let root = load_xml(xml)?;
-        let mut vars = build_variables(&root, xml);
+        let mut vars = build_variables(&root, xml)?;
         let languages = merge_voice_langs(&parse_languages(&root), &discover_voice_langs(parent(xml), "en"));
         let lang = pick_voice_lang(voice_lang, &languages.ids(), &languages.default_id);
         vars.insert("VOICE_DEFAULT".into(), languages.default_id.clone());
@@ -246,6 +248,7 @@ impl<H: Host> Runner<H> {
                 time_scale,
             }),
             depth: 0,
+            too_long: Default::default(),
         })
     }
 
@@ -307,6 +310,7 @@ impl<H: Host> Runner<H> {
     fn step(&mut self, el: &Elem) -> Run {
         for child in el.children() {
             self.action(child)?;
+            self.check_vars()?;
         }
         self.ctl.wait_audio()?;
         self.ctl.wait(self.defaults.pause)
@@ -318,6 +322,7 @@ impl<H: Host> Runner<H> {
 
     /// `_api(payload, settle)`
     fn api(&mut self, payload: Value, settle: f64) -> Run<Value> {
+        self.check_vars()?;
         let out = self.host.api(payload).map_err(|e| self.failed(e))?;
         if settle > 0.0 {
             self.ctl.wait(settle)?;
@@ -333,8 +338,16 @@ impl<H: Host> Runner<H> {
         self.call(json!({"op": op}), settle)
     }
 
+    /// Nothing when the variables are too long; `check_vars` then ends the demo.
     fn expand(&self, s: &str) -> String {
-        expand_vars(s, &self.vars)
+        expand_vars(s, &self.vars).unwrap_or_else(|_| {
+            self.too_long.set(true);
+            String::new()
+        })
+    }
+
+    fn check_vars(&self) -> Run {
+        if self.too_long.get() { Err(self.failed(VARS_TOO_LONG.into())) } else { Ok(()) }
     }
 
     /// `_attr(el, name)`: the first of `names` that is present, expanded.
@@ -391,12 +404,12 @@ impl<H: Host> Runner<H> {
         let saved = self.vars.clone();
         for (k, v) in &call.attrs {
             if k != "ref" && k != "name" {
-                self.vars.insert(k.clone(), expand_vars(v, &saved));
+                self.vars.insert(k.clone(), expand_vars(v, &saved).map_err(Stop::Failed)?);
             }
         }
         for p in call.children().filter(|e| e.tag == "param") {
             if let Some(n) = p.get("name").filter(|n| !n.is_empty()) {
-                self.vars.insert(n.to_string(), expand_vars(&p.text_or_value(), &saved));
+                self.vars.insert(n.to_string(), expand_vars(&p.text_or_value(), &saved).map_err(Stop::Failed)?);
             }
         }
         self.depth += 1;
@@ -409,7 +422,8 @@ impl<H: Host> Runner<H> {
     /// The narration file for a script path, in the chosen language.
     fn audio_path(&self, rel: &str, lang: &str) -> Option<PathBuf> {
         let def = &self.ctl.languages.default_id;
-        let own = voice_path_candidates(rel, lang, def).into_iter().map(|c| parent(&self.xml).join(self.expand(&c))).find(|p| p.is_file());
+        let folders = voice_lang_folders(parent(&self.xml));
+        let own = voice_path_candidates(rel, lang, def, &folders).into_iter().map(|c| parent(&self.xml).join(self.expand(&c))).find(|p| p.is_file());
         own.or_else(|| {
             let mut vars = self.vars.clone();
             vars.insert("LANG".into(), lang.to_string());
@@ -892,6 +906,14 @@ mod tests {
         assert_eq!(r.run(), Outcome::Finished);
         let tasks: Vec<String> = log.take().iter().filter_map(|l| serde_json::from_str::<Value>(l).ok()?["task"].as_str().map(String::from)).collect();
         assert_eq!(tasks, ["a", "!prev", "a", "end", "b"]);
+    }
+
+    #[test]
+    fn a_step_with_too_long_variables_ends_the_demo() {
+        let task = "${who}".repeat(11_000);
+        let (out, log) = play("long", &format!(r#"<step><highlight task="{task}"/><highlight task="after"/></step>"#), "");
+        assert_eq!(out, Outcome::Failed(VARS_TOO_LONG.into()));
+        assert!(!log.iter().any(|l| l.contains("highlight")), "{log:?}");
     }
 
     #[test]

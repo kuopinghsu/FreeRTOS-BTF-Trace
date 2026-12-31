@@ -425,10 +425,11 @@ impl ChordView {
         (cx, cy, MIN_RADIUS.max(w.min(h) / 2.0 - OUTER_PAD))
     }
 
+    /// Side of a matrix cell: all cores fit, there is nothing to scroll.
     fn matrix_cell(&self) -> f64 {
         let n = self.cores.len().max(1) as f64;
         let (w, h) = self.size;
-        4.0_f64.max(((w - MATRIX_PAD_L - 8.0) / n).min((h - MATRIX_PAD_T - 8.0) / n))
+        0.1_f64.max(((w - MATRIX_PAD_L - 8.0) / n).min((h - MATRIX_PAD_T - 8.0) / n))
     }
 
     fn arc_focused(&self, index: usize) -> bool {
@@ -513,17 +514,27 @@ impl ChordView {
             return None;
         }
         let cell = self.matrix_cell();
-        // Python int(): truncation toward zero.
-        let j = ((mx - MATRIX_PAD_L) / cell) as i64;
-        let i = ((my - MATRIX_PAD_T) / cell) as i64;
-        if i < 0 || j < 0 || i >= n as i64 || j >= n as i64 || i == j {
+        let j = ((mx - MATRIX_PAD_L) / cell).floor() as i64;
+        let i = ((my - MATRIX_PAD_T) / cell).floor() as i64;
+        if i < 0 || j < 0 || i >= n as i64 || j >= n as i64 {
             return None;
         }
-        let (i, j) = (i as usize, j as usize);
-        if self.count(i, j) == 0 {
-            return None;
+        // Cells of a pixel or two are met from next to them as well.
+        let reach = if cell >= 4.0 { 0 } else { (2.0 / cell).ceil() as i64 };
+        let near = |k: i64| (k - reach).max(0) as usize..((k + reach + 1) as usize).min(n);
+        let mut best: Option<(i64, usize, usize)> = None;
+        for bi in near(i) {
+            for bj in near(j) {
+                if bi == bj || self.count(bi, bj) == 0 || self.direction_hides(bi, bj) {
+                    continue;
+                }
+                let d = (bi as i64 - i).pow(2) + (bj as i64 - j).pow(2);
+                if best.is_none_or(|b| d < b.0) {
+                    best = Some((d, bi, bj));
+                }
+            }
         }
-        Some((i, j))
+        best.map(|b| (b.1, b.2))
     }
 
     fn hit_arc(&self, mx: f64, my: f64) -> Option<(usize, Side)> {
@@ -574,7 +585,7 @@ impl ChordView {
         let mut best_d = 1e18_f64;
         for i in 0..n {
             for j in 0..n {
-                if i == j || self.count(i, j) == 0 {
+                if i == j || self.count(i, j) == 0 || self.direction_hides(i, j) {
                     continue;
                 }
                 let (src_half, dst_half) = layout.ribbon_half_widths(i, j, max_c);
@@ -813,11 +824,10 @@ impl ChordView {
             let name = core_short_name(core);
             let g = painter.layout_no_wrap(name, font.clone(), label_color);
             let (base, asc, desc) = text_metrics(&g);
-            // Row label: right-aligned + v-centred in (0, y, pad_l - 4, cell), clipped.
-            let row_r = Rect::from_min_max(
-                at(0.0, MATRIX_PAD_T + i as f64 * cell),
-                at(MATRIX_PAD_L - 4.0, MATRIX_PAD_T + (i + 1) as f64 * cell),
-            );
+            // Row label: right-aligned + v-centred on its row, which can be
+            // lower than the name.
+            let mid = MATRIX_PAD_T + (i as f64 + 0.5) * cell;
+            let row_r = Rect::from_min_max(at(0.0, mid - 10.0), at(MATRIX_PAD_L - 4.0, mid + 10.0));
             let baseline = row_r.center().y + (asc - desc) / 2.0;
             let pos = Pos2::new(row_r.right() - g.size().x, baseline - base);
             painter
@@ -851,11 +861,15 @@ impl ChordView {
                     MATRIX_PAD_L + j as f64 * cell,
                     MATRIX_PAD_T + i as f64 * cell,
                 );
-                let side = (cell - 1.0).max(1.0);
-                let r = Rect::from_min_max(at(x, y), at(x + side, y + side));
+                let side = cell - (cell / 4.0).min(1.0);
+                let mut r = Rect::from_min_max(at(x, y), at(x + side, y + side));
                 if v == 0 {
                     painter.rect_filled(r, 0.0, empty);
                 } else {
+                    if cell < 4.0 {
+                        // Still to be seen among 128 cores.
+                        r = Rect::from_center_size(at(x + cell / 2.0, y + cell / 2.0), Vec2::splat(3.0));
+                    }
                     let base = if self.is_dim_pair(i, j) { 0.08 } else { 0.9 };
                     painter.rect_filled(
                         r,
@@ -1137,6 +1151,49 @@ mod tests {
         assert_eq!(v.view_mode(), "circle");
         v.set_view_mode("matrix");
         assert_eq!(v.view_mode(), "matrix");
+    }
+
+    #[test]
+    fn matrix_of_128_cores_fits_the_pane() {
+        let n = 128;
+        let cores: Vec<String> = (0..n).map(|i| format!("Core_{i}")).collect();
+        let mut grid = vec![vec![0i64; n]; n];
+        grid[0][n - 1] = 7;
+        grid[n - 1][0] = 7;
+        let mut v = ChordView::default();
+        v.set_data(&cores, &grid);
+        v.size = (305.0, 418.0);
+        let (cell, last) = (v.matrix_cell(), n as f64 - 0.5);
+        assert!(MATRIX_PAD_L + n as f64 * cell <= 305.0 && MATRIX_PAD_T + n as f64 * cell <= 418.0);
+        let hit = |x: f64, y: f64| v.hit_corridor(MATRIX_PAD_L + x, MATRIX_PAD_T + y);
+        assert_eq!(hit(last * cell, 0.5 * cell), Some((0, n - 1)));
+        assert_eq!(hit(-0.5 * cell, last * cell), None);
+        // One pixel beside the tiny cell is near enough, the middle is not.
+        assert_eq!(hit(0.5 * cell + 1.0, last * cell), Some((n - 1, 0)));
+        assert_eq!(hit(40.0 * cell, 60.0 * cell), None);
+    }
+
+    #[test]
+    fn hidden_directions_cannot_be_clicked() {
+        let cores: Vec<String> = (0..4).map(|i| format!("Core_{i}")).collect();
+        let grid: Vec<Vec<i64>> = (0..4).map(|i| (0..4).map(|j| if i == j { 0 } else { 5 }).collect()).collect();
+        let mut v = ChordView::default();
+        v.set_data(&cores, &grid);
+        v.size = (400.0, 400.0);
+        v.focus_cores = vec![0];
+        for view in ["circle", "matrix"] {
+            v.set_view_mode(view);
+            let mut hits = |dir: Dir| -> Vec<(usize, usize)> {
+                v.direction_mode = dir;
+                let points = (20..390).step_by(10).flat_map(|x| (70..390).step_by(10).map(move |y| (x as f64, y as f64)));
+                points.filter_map(|(x, y)| v.hit_corridor(x, y)).collect()
+            };
+            assert!(hits(Dir::All).iter().any(|h| h.0 != 0 && h.1 != 0), "{view}");
+            let out = hits(Dir::Egress);
+            assert!(!out.is_empty() && out.iter().all(|h| h.0 == 0), "{view}: {out:?}");
+            let into = hits(Dir::Ingress);
+            assert!(!into.is_empty() && into.iter().all(|h| h.1 == 0), "{view}: {into:?}");
+        }
     }
 
     #[test]

@@ -23,6 +23,9 @@ pub struct CorridorTask {
     pub share_pct: f64,
     pub bins: Vec<i64>,
     pub bounce_bins: Vec<i64>,
+    pub ping_pong: i64,
+    pub dwells: Vec<i64>,
+    pub short_dwells: i64,
 }
 
 /// One directed corridor (`all_corridors` entries). `primary_task` is

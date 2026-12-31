@@ -440,6 +440,48 @@ pub fn find_percentile_inter_arrival_segment(
     pick_percentile(samples, p)
 }
 
+/// `_gap_before_segment(segs, seg, kind)`
+fn gap_before_segment(segs: &[TaskSegment], seg: &TaskSegment, kind: &str) -> Option<i64> {
+    let ordered = ordered_by_start(segs);
+    let i = ordered.iter().position(|s| s.start == seg.start && s.end == seg.end)?;
+    let prev = ordered[i.checked_sub(1)?];
+    Some(seg.start - if kind == "inter" { prev.start } else { prev.end })
+}
+
+/// Annotation of a click on the `which` ("min", "max", "p50", …) of a task in
+/// the table `kind` ("exec", "block" or "inter"): `_format_extreme_segment_note`
+/// and the note of `_on_percentile_click`.
+pub fn segment_note(t: &BtfTrace, mk: &str, kind: &str, seg: &TaskSegment, which: &str) -> String {
+    let ts = t.time_scale.as_str();
+    let (name, at) = (label(t, mk), ft(seg.start as f64, ts));
+    let extreme = matches!(which, "min" | "max");
+    if kind == "exec" {
+        let what = if extreme { "observed slice" } else { "execution" };
+        return format!("{name} {which} {what}: {} at {at}", ft((seg.end - seg.start) as f64, ts));
+    }
+    let segs = t.seg_map_by_merge_key.get(mk).map_or(&[][..], |v| v.as_slice());
+    let gap = gap_before_segment(segs, seg, kind).map_or("?".into(), |g| ft(g as f64, ts));
+    match (kind, extreme) {
+        ("block", true) => format!("{name} {which} off-CPU gap: {gap} before {at}"),
+        ("block", false) => format!("{name} {which} blocking: {gap} at {at}"),
+        _ => format!("{name} {which} inter-arrival: {gap} at {at}"),
+    }
+}
+
+/// The same for Dispatch Latency (`_on_dispatch_extreme_click`).
+pub fn dispatch_note(t: &BtfTrace, mk: &str, latency: i64, which: &str) -> String {
+    format!("{} — {which} dispatch latency ({} ready→run)", label(t, mk), ft(latency as f64, &t.time_scale))
+}
+
+impl DispatchData {
+    /// The latency at percentile `p` and the segment that was switched in.
+    pub fn at_percentile(&self, p: f64) -> Option<(i64, &TaskSegment)> {
+        let mut ranked: Vec<_> = self.points.iter().map(|(_, lat, seg)| (*lat, seg)).collect();
+        ranked.sort_by_key(|r| r.0);
+        ranked.get(nearest_rank_index(ranked.len(), p)).copied()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Resolution caveat (`_nominal_resolution` / `_all_timing_samples` / `_resolution_note`)
 // ---------------------------------------------------------------------------
@@ -537,7 +579,8 @@ pub struct ExecRow {
     pub name: String,
     /// Slice samples (open-at-end slices excluded).
     pub runs: usize,
-    /// On-CPU share of the scope span (open-at-end slices included).
+    /// On-CPU share of the scope span (open-at-end slices and the parts of
+    /// slices cut by the scope included).
     pub cpu_pct: f64,
     pub stats: SampleStats,
 }
@@ -559,7 +602,7 @@ pub fn exec_rows(cx: &StatsCtx) -> Vec<ExecRow> {
         let Some(stats) = SampleStats::from_samples(&samples) else {
             continue;
         };
-        let busy: i64 = exec_slice_samples(segs, cx.lo, cx.hi, None).iter().sum();
+        let busy = segs_cpu_ns(segs, cx.lo, cx.hi);
         rows.push(ExecRow {
             mk: mk.clone(),
             name: label(t, mk),
@@ -1833,6 +1876,23 @@ pub fn csv_ready_gap(cx: &StatsCtx, w: &mut Csv) {
 mod tests {
     use super::*;
 
+    /// A[1] runs 0-600 and 700-750, B[2] 600-700; the scope cuts the first slice.
+    #[test]
+    fn cpu_share_counts_slices_cut_by_the_range() {
+        let text = "#timeScale us\n0,Core_0,0,T,A[1],0,resume,\n600,Core_0,0,T,A[1],0,preempt,\n\
+                    600,Core_0,0,T,B[2],0,resume,\n700,Core_0,0,T,B[2],0,preempt,\n\
+                    700,Core_0,0,T,A[1],0,resume,\n750,Core_0,0,T,A[1],0,preempt,\n\
+                    800,Core_0,0,T,B[2],0,resume,\n900,Core_0,0,T,B[2],0,preempt,\n";
+        let t = crate::parser::parse_btf_text(text, &mut |_, _| {}).unwrap();
+        let share = |scope| -> Vec<(String, usize, f64)> {
+            exec_rows(&StatsCtx::new(&t, scope, 2)).into_iter().map(|r| (r.name, r.runs, r.cpu_pct)).collect()
+        };
+        assert_eq!(share(Some((300, 800))), [("A[1]".to_string(), 1, 70.0), ("B[2]".to_string(), 1, 20.0)]);
+        let whole = share(None);
+        assert_eq!((whole[0].1, whole[1].1), (2, 2));
+        assert!((whole[0].2 - 100.0 * 650.0 / 900.0).abs() < 1e-9 && (whole[1].2 - 100.0 * 200.0 / 900.0).abs() < 1e-9);
+    }
+
     #[test]
     fn fsum_is_compensated_like_python() {
         // Python 3.12+: sum([0.1] * 10) == 1.0
@@ -1892,16 +1952,20 @@ mod tests {
 
     #[test]
     fn every_task_of_a_gap_preempts() {
-        use crate::stats::syncs::collect_preemption_events;
+        let events_of = |t: &BtfTrace| {
+            let mut out = Vec::new();
+            crate::stats::syncs::for_each_preemption_event(t, None, None, |e| {
+                out.push((e.preemptor.to_string(), e.time_ns, e.duration_ns));
+            });
+            out
+        };
         let v = task_merge_key("V[1]");
         let t = one_core(&[("V[1]", 0, 100), ("A[2]", 100, 200), ("B[3]", 200, 300), ("IDLE0[4]", 300, 1400), ("V[1]", 1400, 1500)]);
-        let events: Vec<_> =
-            collect_preemption_events(&t, None, None).into_iter().map(|e| (e.preemptor, e.time_ns, e.duration_ns)).collect();
-        assert_eq!(events, [("A[2]".to_string(), 100, 100), ("B[3]".to_string(), 200, 100)]);
+        assert_eq!(events_of(&t), [("A[2]".to_string(), 100, 100), ("B[3]".to_string(), 200, 100)]);
         assert!(matches!(classify_offcpu_gaps(&t, None, None)[&v][..], [(1300, GapKind::Preempted, 1400)]));
 
         let t = one_core(&[("A[2]", 0, 100), ("V[1]", 100, 200), ("IDLE0[4]", 200, 900), ("V[1]", 900, 1000)]);
-        assert!(collect_preemption_events(&t, None, None).is_empty());
+        assert!(events_of(&t).is_empty());
         assert!(matches!(classify_offcpu_gaps(&t, None, None)[&v][..], [(700, GapKind::PeriodWait, 900)]));
     }
 }

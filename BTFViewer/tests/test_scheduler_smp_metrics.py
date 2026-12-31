@@ -8,6 +8,7 @@ from btf_viewer_pkg import _bootstrap
 _bootstrap.install()
 
 from btf_viewer_pkg.parser import (  # noqa: E402
+    StiEvent,
     TaskSegment,
     _concurrency_level_plot_points,
     _concurrent_core_active_rows,
@@ -103,6 +104,39 @@ class SchedulerSmpMetricsTest(unittest.TestCase):
         self.assertEqual(pts[0][0], 0)  # dispatch at create/start
         self.assertEqual(pts[0][1], 0)
 
+    def test_dispatch_takes_the_next_slice_in_scope(self) -> None:
+        tr = _FakeTrace()
+        mk = "\x002\x00B"
+        tr.task_create_times = {}
+        tr.sti_events = [StiEvent(t, "Core_0", "task", "trigger", "resume B[2]")
+                         for t in (40, 60, 70, 130)]
+        self.assertEqual(_dispatch_latency_by_mk(tr)[mk]["samples"], [10, 60])
+        self.assertEqual(_dispatch_latency_by_mk(tr)[mk]["duplicates"], 1)
+        self.assertNotIn(mk, _dispatch_latency_by_mk(tr, 55, 110))
+
+    def test_dispatch_does_not_read_all_slices_for_each_resume(self) -> None:
+        reads = [0]
+
+        class _CountedSeg:
+            core, task = "Core_0", "B[2]"
+
+            def __init__(self, start):
+                self._start = start
+
+            @property
+            def start(self):
+                reads[0] += 1
+                return self._start
+
+        tr, n = _FakeTrace(), 500
+        mk = "\x002\x00B"
+        tr.task_create_times = {}
+        tr.seg_map_by_merge_key = {mk: [_CountedSeg(i * 10 + 5) for i in range(n)]}
+        tr.sti_events = [StiEvent(i * 10, "Core_0", "task", "trigger", "resume B[2]")
+                         for i in range(n)]
+        self.assertEqual(_dispatch_latency_by_mk(tr)[mk]["samples"], [5] * n)
+        self.assertLess(reads[0], 20 * n)
+
     def test_switch_overhead_plot_points(self) -> None:
         pts = _switch_overhead_plot_points(_FakeTrace(), "Core_0")
         self.assertEqual(len(pts), 2)
@@ -115,6 +149,19 @@ class SchedulerSmpMetricsTest(unittest.TestCase):
         self.assertEqual(sum(p[1] for p in pts), dict(
             (n, d) for n, d, _ in _concurrent_core_active_rows(_FakeTrace())
         ).get(2, 0))
+
+    def test_concurrency_stretch_goes_on_over_a_switch(self) -> None:
+        """A task directly after another does not change the number of active cores."""
+        tr = _FakeTrace()
+        tr.core_segs = {
+            "Core_0": [_seg("A[1]", 100, 200, "Core_0"), _seg("B[2]", 200, 300, "Core_0"),
+                       _seg("A[1]", 400, 500, "Core_0")],
+            "Core_1": [_seg("B[2]", 500, 600, "Core_1")],
+        }
+        self.assertEqual(_concurrency_level_plot_points(tr, 1),
+                         [(100, 200, None), (400, 200, None)])
+        self.assertEqual(_concurrency_level_plot_points(tr, 0),
+                         [(0, 100, None), (300, 100, None), (600, 400, None)])
 
 
 if __name__ == "__main__":

@@ -80,6 +80,64 @@ describe('aiPlanner Phase 1–3', () => {
     assert.ok(['STOP INVESTIGATION', 'CONTINUE'].includes(stop.recommendation))
   })
 
+  // The next three: the same cases as tests/test_ai_planner.py.
+  it('scopes to the finding that the question names', () => {
+    const list = [
+      { id: 'a', title: 'Load imbalance with cores', text: 'x', evidence: [{ time: 5 }] },
+      { id: 'b', title: 'Blocked', text: 'LP[1] waits for High[3]' },
+      { id: 'c', title: 'Blocked', text: 'High[3] waits', evidence: [{ time: 70 }] },
+      { id: 'd', title: 'Long slice', text: 'HLP[1] (n=2)' },
+    ]
+    for (const [question, want] of [
+      ['What is wrong with High[3]?', ['c', 'High[3]', 70]],
+      ['why does HLP[1] run so long?', ['d', 'HLP[1]', null]],
+      ['why LP[1]?', ['b', 'LP[1]', null]],
+      // Without a task: the words, but not the common ones.
+      ['What is with this long slice?', ['d', 'HLP[1]', null]],
+      ['What is wrong with it?', ['a', '', 5]],
+    ]) {
+      const scope = suggestScope(question, list)
+      assert.deepEqual([scope.finding_id, scope.task, scope.time_lo], want, question)
+    }
+    // A task that only the list of another finding mentions.
+    const scope = suggestScope('Why High[3]?', list.slice(0, 2))
+    assert.deepEqual([scope.finding_id, scope.task], ['b', 'High[3]'])
+    assert.deepEqual(scope.related_tasks, ['LP[1]'])
+  })
+
+  it('does not find patterns inside other words', () => {
+    for (const [text, want] of [
+      ['missed≈5. Investigate large TICK gaps', ['tick']],
+      ['why is latency high', []],
+      ['p99 above the threshold', []],
+      ['Largest blocking of CS[1]', ['blocking']],
+      ['clock drift', []],
+      ['This is deadline-to-handler lateness, including interrupt masking.', ['preemption']],
+      ['Spinlock held, holding mutex', ['mutex', 'blocking']],
+      ['Deadlock, unlock missing', ['mutex']],
+      ['CS[22] missed its deadline', ['deadline']],
+      ['why does CS[22] run late?', ['deadline']],
+    ]) {
+      const { counts } = generateFingerprint([{ title: '', text }])
+      assert.deepEqual(Object.keys(counts).filter((k) => counts[k]), want, text)
+    }
+  })
+
+  it('takes a measured zero for a value', () => {
+    let hit = detectContradictions([{ title: 'Mutex contention' }], {
+      hypothesis: 'mutex contention', metrics: { mutex_hold: 0, execution: 50, blocking: 0 },
+    })
+    assert.equal(hit.verdict, 'CONTRADICTED')
+    assert.equal(hit.reasons.length, 2)
+    // A missing value still falls back to the other key.
+    for (const [hold, verdict] of [[0, 'CONTRADICTED'], [7, 'INSUFFICIENT']]) {
+      hit = detectContradictions([], {
+        hypothesis: 'mutex contention', metrics: { mutex_hold: null, hold },
+      })
+      assert.equal(hit.verdict, verdict)
+    }
+  })
+
   it('fingerprints, clusters, and learns experiment outcomes', () => {
     setExperimentOutcomes([])
     const cl = clusterFindings(findings)

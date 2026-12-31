@@ -1,8 +1,8 @@
 <template>
   <div
     v-if="visible"
+    v-backdrop-close="close"
     class="stats-ref-scrim"
-    @click.self="close"
   >
     <div class="stats-ref-panel">
       <div class="stats-ref-chrome">
@@ -173,6 +173,8 @@
 
 <script setup>
 import { ref, computed, nextTick, onUnmounted, watch } from 'vue'
+import { vBackdropClose } from '../utils/backdropClose.js'
+import { isImeKey } from '../utils/imeKeys.js'
 import {
   STATS_SECTION_CATEGORIES,
   STATS_SECTION_CATEGORY,
@@ -278,7 +280,7 @@ function navigateToSub(subId) {
 }
 
 function onKeydown(e) {
-  if (e.key === 'Escape') {
+  if (e.key === 'Escape' && !isImeKey(e)) {
     e.stopPropagation()
     close()
   }

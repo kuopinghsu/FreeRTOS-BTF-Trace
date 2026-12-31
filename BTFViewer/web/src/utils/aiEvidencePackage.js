@@ -10,6 +10,7 @@
  * and `formatEvidencePackagePreview` renders exactly what goes out.
  */
 
+import { SYSTEM_TASK_RE, anonymizeText } from './aiCase.js'
 import { metricDefinitionsFor } from './latencyMetrics.js'
 
 export const EVIDENCE_PACKAGE_SCHEMA = 'btf-viewer-evidence/1'
@@ -44,43 +45,72 @@ function compactSummary(summary) {
   return out
 }
 
-function makeRedactor(redact) {
-  const map = new Map()
-  return (name) => {
+function makeRedactor(redact, knownNames) {
+  let map = {}
+  const red = (name) => {
     const s = String(name || '')
-    if (!redact || !s) return s
-    if (!map.has(s)) map.set(s, `task_${map.size + 1}`)
-    return map.get(s)
+    if (!redact || !s || SYSTEM_TASK_RE.test(s)) return s
+    if (!Object.hasOwn(map, s)) map[s] = `task_${Object.keys(map).length + 1}`
+    return map[s]
   }
+  // `typed`: the user wrote it, who may leave out the id of a task.
+  const text = (value, { typed = false } = {}) => {
+    const s = String(value || '')
+    if (!redact || !s) return s
+    const out = anonymizeText(s, knownNames, map, { bareNames: typed, prefix: 'task_' })
+    map = out.mapping
+    return out.text
+  }
+  const textsIn = (value) => {
+    if (typeof value === 'string') return text(value)
+    if (Array.isArray(value)) return value.map(textsIn)
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, textsIn(v)]))
+    }
+    return value
+  }
+  return { red, text, textsIn }
 }
 
+/** `taskNames`: the display names of all tasks of the trace, which
+ *  `redactNames` looks for in the texts (`entities` are only the first few). */
 export function buildEvidencePackage({
   question = '', scope = '', analysisRange = null, traceName = '',
   traceSummary = null, health = null, findings = null, investigation = null,
   entities = null, cores = null, statistics = null, eventContext = null,
-  redactNames = false,
+  redactNames = false, taskNames = null,
 } = {}) {
-  const red = makeRedactor(redactNames)
+  const { red, text, textsIn } = makeRedactor(
+    redactNames, [...(taskNames || []), ...(entities || [])])
   const inv = (investigation && typeof investigation === 'object') ? investigation : {}
 
   const fnd = (findings || []).filter(f => f && typeof f === 'object').map((f, i) => ({
     id: `F${i + 1}`,
     rule_id: String(f.rule_id || f.ruleId || f.id || ''),
     severity: String(f.severity || 'info'),
-    observation: String(f.observation || f.title || f.text || ''),
+    observation: text(f.observation || f.title || f.text),
     entities: (f.entities || []).map(red),
-    measured_values: [...(f.measured_values || f.measuredValues || [])],
-    comparison_basis: String(f.comparison_basis || f.comparisonBasis || ''),
-    limitations: [...(f.limitations || [])],
+    measured_values: textsIn([...(f.measured_values || f.measuredValues || [])]),
+    comparison_basis: text(f.comparison_basis || f.comparisonBasis),
+    limitations: textsIn([...(f.limitations || [])]),
   }))
 
-  const bms = (inv.bookmarks || []).filter(b => b && typeof b === 'object').map(b => ({
-    id: String(b.id || ''),
-    type: String(b.type || 'observation'),
-    title: String(b.title || ''),
-    note: String(b.note || ''),
-    refs: (b.refs || []).filter(r => r && typeof r === 'object').map(r => ({ ...r })),
-  }))
+  const bms = (inv.bookmarks || []).filter(b => b && typeof b === 'object').map((b, i) => {
+    const refs = (b.refs || []).filter(r => r && typeof r === 'object').map(r => ({ ...r }))
+    for (const r of redactNames ? refs : []) {
+      for (const key of ['label', 'entity', 'metric']) {
+        if (r[key]) r[key] = text(r[key], { typed: key !== 'metric' })
+      }
+    }
+    return {
+      // The id of a bookmark is made of its title.
+      id: redactNames ? `B${i + 1}` : String(b.id || ''),
+      type: String(b.type || 'observation'),
+      title: text(b.title, { typed: true }),
+      note: text(b.note, { typed: true }),
+      refs,
+    }
+  })
 
   const stats = (statistics || []).filter(s => s && typeof s === 'object').map(s => ({
     name: String(s.name || ''),
@@ -111,8 +141,8 @@ export function buildEvidencePackage({
 
   const pkg = {
     schema: EVIDENCE_PACKAGE_SCHEMA,
-    question: String(question || '').trim(),
-    scope: String(scope || '').trim(),
+    question: text(question, { typed: true }).trim(),
+    scope: text(scope).trim(),
     analysis_range: (analysisRange && analysisRange.start != null)
       ? { start: Math.trunc(analysisRange.start), end: Math.trunc(analysisRange.end) }
       : null,
@@ -128,8 +158,8 @@ export function buildEvidencePackage({
     event_context: evc,
     findings: fnd,
     bookmarks: bms,
-    conclusion_so_far: String(inv.conclusion || ''),
-    unresolved_questions: (inv.unresolved_questions || []).map(String),
+    conclusion_so_far: text(inv.conclusion, { typed: true }),
+    unresolved_questions: (inv.unresolved_questions || []).map(q => text(q, { typed: true })),
     instructions: INSTRUCTIONS,
     response_contract: [...RESPONSE_CONTRACT],
     redacted: !!redactNames,
@@ -160,7 +190,7 @@ export function formatEvidencePackagePreview(pkg) {
   const size = evidencePackageSize(pkg)
   const lines = []
   lines.push(`Evidence package — ~${size.approx_tokens} tokens, `
-    + `${size.bytes.toLocaleString()} bytes`
+    + `${size.bytes.toLocaleString('en-US')} bytes`
     + (pkg.redacted ? '  (task names redacted)' : ''))
   lines.push('')
   lines.push(`Question: ${pkg.question || '(none)'}`)

@@ -135,6 +135,32 @@ class AiMermaidTests(unittest.TestCase):
             mermaid_link_targets('graph TD\nA["SM[46]"] --> B{Core_1}'),
             [("highlight", "SM[46]"), ("highlight", "Core_1")])
 
+    def test_flowchart_shapes_classes_and_groups(self) -> None:
+        from btf_viewer_pkg.ai_mermaid import _parse_flowchart
+
+        for src, nodes, edges in (
+            ("A((Start)) --> B[Take lock]\nB --> C[Blocked]",
+             {"A": "Start", "B": "Take lock", "C": "Blocked"}, [("A", "B", ""), ("B", "C", "")]),
+            ("A(((Low (idle)))) --> B([SM[46]]) --> C[(Trace)]",
+             {"A": "Low (idle)", "B": "SM[46]", "C": "Trace"}, [("A", "B", ""), ("B", "C", "")]),
+            ("A[x] --> B[y]:::hot-red\nB:::hot-->C[z]", {"A": "x", "B": "y", "C": "z"},
+             [("A", "B", ""), ("B", "C", "")]),
+            ("A & B[y] -->|n| C & D", {"A": "A", "B": "y", "C": "C", "D": "D"},
+             [("A", "C", "n"), ("B", "C", "n"), ("A", "D", "n"), ("B", "D", "n")]),
+            ('subgraph S["a --> b"]\nA --> B\nend\nclassDef hot fill:#f00\nclass A hot',
+             {"A": "A", "B": "B"}, [("A", "B", "")]),
+        ):
+            got_nodes, _order, got_edges = _parse_flowchart("flowchart TD\n" + src)
+            self.assertEqual(got_nodes, nodes, src)
+            self.assertEqual(sorted(got_edges), sorted(edges), src)
+
+    def test_flowchart_with_an_unreadable_link_shows_its_source(self) -> None:
+        for line in ("A@{ shape: cyl } --> B", "A <--> B", "A ---> B", "A --x B"):
+            src = "graph TD\nX[one] --> Y[two]\n" + line
+            self.assertEqual(mermaid_to_svg(src), "", line)
+            self.assertEqual(mermaid_hit_regions(src), [], line)
+            self.assertIn("language-mermaid", mermaid_block_html(src), line)
+
     def test_prose_is_no_diagram(self) -> None:
         for text in ("Graph shows the load rises.", "Graph TDMA slots\nnext", "Flowchart of the boot"):
             html = markdown_to_safe_html(text, as_img=False)

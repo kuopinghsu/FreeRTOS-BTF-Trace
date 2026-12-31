@@ -27,11 +27,27 @@ static NOTE_RE: Lazy<Regex> =
     Lazy::new(|| re(format!(r"(?i)^Note{WS}+(?:over|left of|r{CI_I}ght of){WS}+([^:]+):{WS}*(.*)$")));
 /// A flowchart line is `node (link node)*`. A label may be quoted
 /// (`A["SM[46]"]`) and a square one may hold a task id (`A[SM[46]]`).
+/// Two-character brackets (`((circle))`, `([stadium])`, `[(database)]`) are
+/// tried first, and a class (`:::hot`) may follow any of them.
 static NODE_RE: Lazy<Regex> = Lazy::new(|| {
-    re(format!(
-        r#"^([A-Za-z0-9_]+){WS}*(?:\[("[^"]*"|(?:[^\[\]]|\[[^\[\]]*\])+|[^\]]+)\]|\(("[^"]*"|[^\)]+)\)|\{{\{{("[^"]*"|[^}}]+)\}}\}}|\{{("[^"]*"|[^}}]+)\}})?{WS}*"#
-    ))
+    let shapes = [
+        r#"\({2,3}("[^"]*"|(?:[^()]|\([^()]*\))+)\){2,3}"#,
+        r#"\(\[("[^"]*"|(?:[^\[\]]|\[[^\[\]]*\])+)\]\)"#,
+        r#"\[\(("[^"]*"|(?:[^()]|\([^()]*\))+)\)\]"#,
+        r#"\[("[^"]*"|(?:[^\[\]]|\[[^\[\]]*\])+|[^\]]+)\]"#,
+        r#"\(("[^"]*"|[^\)]+)\)"#,
+        r#"\{\{("[^"]*"|[^}]+)\}\}"#,
+        r#"\{("[^"]*"|[^}]+)\}"#,
+    ]
+    .join("|");
+    re(format!(r"^([A-Za-z0-9_]+){WS}*(?:{shapes})?{WS}*(?::::[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*{WS}*)?"))
 });
+static FLOW_AND_RE: Lazy<Regex> = Lazy::new(|| re(format!(r"^&{WS}*")));
+/// A line with a link, whether or not `flow_line` can read it.
+static FLOW_ARROW_RE: Lazy<Regex> =
+    Lazy::new(|| re(format!(r"^[^\s\x1c-\x1f-].*?(?:-->|\.->|==>|---|--[xo]{WS}|~~~)")));
+static FLOW_KEYWORD_RE: Lazy<Regex> =
+    Lazy::new(|| re(format!(r"(?i)^(?:subgraph|style|classdef|class|linkstyle|click|direction){WS}")));
 static LINK_RE: Lazy<Regex> = Lazy::new(|| {
     re(format!(r"^(?:(?:-->|-\.->|==>|---)(?:{WS}*\|([^|]+)\|)?|--{WS}+(.+?){WS}+-->){WS}*"))
 });
@@ -61,25 +77,40 @@ fn plain_label(text: &str) -> String {
     strip(&BREAK_RE.replace_all(s, " ")).to_string()
 }
 
-/// `_flow_line(line)`: the `(id, label)` pairs of a flowchart line and the
-/// label of the link after each of them; empty when it is neither.
-fn flow_line(line: &str) -> (Vec<(&str, String)>, Vec<String>) {
-    let (mut nodes, mut links, mut rest) = (Vec::new(), Vec::new(), line);
+/// `(id, label)`
+type FlowNode<'a> = (&'a str, String);
+/// `(from, to, label)`
+type FlowEdge<'a> = (&'a str, &'a str, String);
+
+/// `_flow_line(line)`: the nodes and the edges of one flowchart line; empty
+/// when it is neither.
+fn flow_line(line: &str) -> (Vec<FlowNode<'_>>, Vec<FlowEdge<'_>>) {
+    let (mut nodes, mut edges, mut rest) = (Vec::new(), Vec::new(), line);
+    // `A & B --> C & D` links every node of one group to every node of the next.
+    let (mut before, mut group, mut link): (Vec<&str>, Vec<&str>, String) = Default::default();
     loop {
         let Some(nm) = NODE_RE.captures(rest) else { return Default::default() };
-        nodes.push((nm.get(1).map_or("", |m| m.as_str()), plain_label(first(&nm, &[2, 3, 4, 5]))));
+        let id = nm.get(1).map_or("", |m| m.as_str());
+        nodes.push((id, plain_label(first(&nm, &[2, 3, 4, 5, 6, 7, 8]))));
+        group.push(id);
         rest = &rest[nm[0].len()..];
+        if let Some(also) = FLOW_AND_RE.find(rest) {
+            rest = &rest[also.end()..];
+            continue;
+        }
+        edges.extend(before.iter().flat_map(|&a| group.iter().map(move |&b| (a, b))).map(|(a, b)| (a, b, link.clone())));
         if rest.is_empty() {
             break;
         }
         let Some(lm) = LINK_RE.captures(rest) else { return Default::default() };
-        links.push(plain_label(first(&lm, &[1, 2])));
+        link = plain_label(first(&lm, &[1, 2]));
+        before = std::mem::take(&mut group);
         rest = &rest[lm[0].len()..];
     }
-    if links.is_empty() && nodes[0].0 == "end" && nodes[0].1.is_empty() {
+    if edges.is_empty() && nodes[0].0 == "end" && nodes[0].1.is_empty() {
         return Default::default(); // closes a subgraph
     }
-    (nodes, links)
+    (nodes, edges)
 }
 
 /// `f"{x:.1f}"`.
@@ -598,9 +629,15 @@ fn parse_flowchart(source: &str) -> Flowchart {
         if line.starts_with("%%") || low.starts_with("style ") {
             continue;
         }
-        let (nodes, links) = flow_line(line);
-        let ids: Vec<usize> = nodes.iter().filter_map(|(id, label)| fc.add_node(id, label)).collect();
-        fc.edges.extend(links.into_iter().enumerate().map(|(i, label)| (ids[i], ids[i + 1], label)));
+        let (nodes, edges) = flow_line(line);
+        if nodes.is_empty() && FLOW_ARROW_RE.is_match(line) && !FLOW_KEYWORD_RE.is_match(line) {
+            return Flowchart::default(); // better the source than a diagram without this link
+        }
+        for (id, label) in &nodes {
+            fc.add_node(id, label);
+        }
+        let linked: Vec<_> = edges.into_iter().map(|(a, b, label)| (fc.index[a], fc.index[b], label)).collect();
+        fc.edges.extend(linked);
     }
     fc
 }
@@ -851,6 +888,37 @@ mod tests {
             Row::Note { who, text } => format!("{who}: {text}"),
         }).collect();
         assert_eq!(rows, ["L ->> H take", "H -->> L give", "Idle-x ->> H run"]);
+    }
+
+    /// `id=label …; from>to:label …`
+    fn drawn(src: &str) -> String {
+        let fc = parse_flowchart(&format!("graph LR\n{src}"));
+        let nodes: Vec<String> = fc.order.iter().zip(&fc.labels).map(|(id, l)| format!("{id}={l}")).collect();
+        let edges: Vec<String> = fc.edges.iter().map(|(a, b, l)| format!("{}>{}:{l}", fc.order[*a], fc.order[*b])).collect();
+        format!("{}; {}", nodes.join(" "), edges.join(" "))
+    }
+
+    #[test]
+    fn flowchart_shapes_classes_and_groups() {
+        for (src, want) in [
+            ("A((Start)) --> B[Take lock]\nB --> C[Blocked]", "A=Start B=Take lock C=Blocked; A>B: B>C:"),
+            ("A(((Low (idle)))) --> B([SM[46]]) --> C[(Trace)]", "A=Low (idle) B=SM[46] C=Trace; A>B: B>C:"),
+            ("A[x] --> B[y]:::hot-red\nB:::hot-->C[z]", "A=x B=y C=z; A>B: B>C:"),
+            ("A & B[y] -->|n| C & D", "A=A B=y C=C D=D; A>C:n A>D:n B>C:n B>D:n"),
+            ("subgraph S[\"a --> b\"]\nA --> B\nend\nclassDef hot fill:#f00\nclass A hot", "A=A B=B; A>B:"),
+        ] {
+            assert_eq!(drawn(src), want, "{src}");
+        }
+    }
+
+    /// The source is shown instead of a diagram without some of its links.
+    #[test]
+    fn no_diagram_for_links_that_cannot_be_read() {
+        for link in ["A@{ shape: cyl } --> B", "A <--> B", "A ---> B", "A --x B"] {
+            let src = format!("graph LR\nX[one] --> Y[two]\n{link}");
+            assert_eq!(mermaid_to_svg(&src, true, false, "Arial"), "", "{link}");
+            assert_eq!(mermaid_hit_regions(&src), [], "{link}");
+        }
     }
 
     #[test]

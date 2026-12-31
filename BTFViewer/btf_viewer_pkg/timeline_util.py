@@ -130,17 +130,24 @@ class _InfoPopup(QLabel):
                 is_dark = True
         self._apply_stylesheet(bool(is_dark))
         self.setText(html)
-        self.adjustSize()
         if host is None:
             host = self._fallback_show_host(screen_pos)
         if host is self:
             host = None
         self._adopt_host(host)
+        self.adjustSize()
         overlay = self.parentWidget()
         sp = QPoint(int(screen_pos.x()), int(screen_pos.y()))
         if overlay is not None:
+            # The parent clips the box: near its right and bottom edge the box
+            # goes to the other side of the pointer.
             local = overlay.mapFromGlobal(sp)
-            self.move(local.x() + 16, local.y() + 8)
+            x, y = local.x() + 16, local.y() + 8
+            if x + self.width() > overlay.width():
+                x = max(0, local.x() - 16 - self.width())
+            if y + self.height() > overlay.height():
+                y = max(0, local.y() - 8 - self.height())
+            self.move(x, y)
         else:
             self.move(sp.x() + 16, sp.y() + 8)
         if overlay is None:
@@ -540,15 +547,19 @@ def _copy_png_to_windows_clipboard(png_bytes: bytes) -> bool:
             tmp_path = tmp.name
 
         win_path = subprocess.check_output(['wslpath', '-w', tmp_path], text=True).strip()
+        # The path is part of the script: -Command has no $args, it adds
+        # further arguments to the script text.
+        ps_path = win_path.replace("'", "''")
         ps_script = (
+            "$ErrorActionPreference = 'Stop'; "
             "Add-Type -AssemblyName System.Windows.Forms; "
             "Add-Type -AssemblyName System.Drawing; "
-            "$img = [System.Drawing.Image]::FromFile($args[0]); "
+            f"$img = [System.Drawing.Image]::FromFile('{ps_path}'); "
             "[System.Windows.Forms.Clipboard]::SetImage($img); "
             "$img.Dispose()"
         )
         proc = subprocess.run(
-            ['powershell.exe', '-NoProfile', '-STA', '-Command', ps_script, win_path],
+            ['powershell.exe', '-NoProfile', '-STA', '-Command', ps_script],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -569,20 +580,19 @@ def _copy_png_to_windows_clipboard(png_bytes: bytes) -> bool:
 def _copy_pixmap_to_clipboard(pixmap: QPixmap, capture_dpr: float = 1.0) -> Optional[str]:
     """Copy *pixmap* to the system clipboard as PNG.
 
-    Returns the external tool name used ('powershell', 'wl-copy', 'xclip',
-    'xsel'), or None when the Qt clipboard fallback was used.
+    Returns the external tool name used ('powershell', 'wl-copy', 'xclip'),
+    or None when the Qt clipboard fallback was used.
     """
     png_bytes, buf = _pixmap_to_png_bytes(pixmap, capture_dpr)
 
     if _is_wsl() and _copy_png_to_windows_clipboard(png_bytes):
         return 'powershell'
 
-    # Prefer tools that explicitly support image MIME types (wl-copy, xclip).
-    # xsel is last — it often accepts bytes but does not store image targets reliably.
+    # Tools that explicitly support image MIME types. Not xsel: it accepts the
+    # bytes, but offers them as text.
     for tool, args in [
         ('wl-copy', ['wl-copy', '--type', 'image/png']),
         ('xclip',   ['xclip',   '-selection', 'clipboard', '-t', 'image/png']),
-        ('xsel',    ['xsel',    '--clipboard', '--input']),
     ]:
         if shutil.which(tool):
             proc = subprocess.Popen(args, stdin=subprocess.PIPE)

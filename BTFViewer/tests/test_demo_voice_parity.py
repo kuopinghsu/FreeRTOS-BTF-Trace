@@ -65,6 +65,16 @@ CANDIDATE_CASES = (
             "pack/voice/zh-tw/01_title.mp3",
         ],
     ),
+    (
+        "Voice/tour/voice/01_title.mp3",
+        "zh-TW",
+        "en",
+        [
+            "Voice/tour/voice/zh-tw/01_title.mp3",
+            "Voice/tour/voice/01_title.mp3",
+            "Voice/tour/voice/en/01_title.mp3",
+        ],
+    ),
     ("clips/beep.wav", "zh-tw", "en", ["clips/beep.wav"]),
 )
 
@@ -171,7 +181,7 @@ class DemoVoiceSourceParityTests(unittest.TestCase):
         py = PY_RUNNER.read_text(encoding="utf-8")
         js_voice = WEB_VOICE.read_text(encoding="utf-8")
         py_voice = PY_VOICE.read_text(encoding="utf-8")
-        self.assertIn("voicePathCandidates(rel, voiceLang, voiceLangs.defaultId)", web)
+        self.assertIn("voicePathCandidates(rel, voiceLang, voiceLangs.defaultId, voiceFolders)", web)
         self.assertIn("voice_path_candidates(", py)
         self.assertIn("self._voice_lang, self.languages[\"defaultId\"]", py)
         self.assertIn("${prefix}/${langN}/${basename}", js_voice)
@@ -209,6 +219,9 @@ class DemoVoiceRuntimeParityTests(unittest.TestCase):
         for rel, lang, fallback, want in CANDIDATE_CASES:
             got = [p.as_posix() for p in dv.voice_path_candidates(Path(rel), lang, fallback)]
             self.assertEqual(got, want, rel)
+        # The two slashes before the server of a network share stay.
+        share = dv.voice_path_candidates(Path("//srv/share/voice/01.mp3"), "ja", "en")
+        self.assertEqual(share[0].as_posix(), "//srv/share/voice/ja/01.mp3")
 
     def test_javascript_matches_python(self) -> None:
         js = _node_voice_eval()

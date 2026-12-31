@@ -128,7 +128,9 @@ def nb_ai_action_reason(
     return ""
 
 
-_SUGGESTED_QUESTION_RE = re.compile(r"Suggested question:\s*(.+)", re.IGNORECASE)
+# Models like to write the prefix, or the whole line, in bold.
+_SUGGESTED_QUESTION_RE = re.compile(
+    r"Suggested question[*_`]*:[*_`]*\s*(.+)", re.IGNORECASE)
 
 
 def parse_question_suggestion(reply_text: Optional[str]) -> str:
@@ -143,7 +145,11 @@ def parse_question_suggestion(reply_text: Optional[str]) -> str:
     m = _SUGGESTED_QUESTION_RE.search(str(reply_text or ""))
     if not m:
         return ""
-    return m.group(1).strip().strip("\"'")
+    # The title is plain text: Markdown marks would stay visible in it.
+    question = _rb_clean(m.group(1)).strip(" *`\"'")
+    if question[:1] == question[-1:] == "_":
+        question = question.strip("_").strip(" \"'")
+    return question
 
 
 _RB_HEADING_HASH_RE = re.compile(r"^#{1,6}\s+")
@@ -405,6 +411,56 @@ def collaborate_context(
     return ctx
 
 
+def _numbered_bookmarks(sections: Optional[Sequence[Dict[str, Any]]]) -> Dict[str, str]:
+    """``{"E1": bookmark id, "H1": …}`` as the Notebook numbers its cards. The
+    AI sees and cites these numbers, not the bookmark ids."""
+    out: Dict[str, str] = {}
+    for s in sections or []:
+        letter = {"evidence": "E", "hypotheses": "H"}.get(str(s.get("id")))
+        if letter:
+            for i, it in enumerate(s.get("items") or []):
+                out[f"{letter}{i + 1}"] = str(it.get("bookmark_id") or "")
+    return out
+
+
+def proposal_with_bookmark_ids(
+    proposal: Optional[Dict[str, Any]],
+    sections: Optional[Sequence[Dict[str, Any]]],
+) -> Dict[str, Any]:
+    """``proposal`` with the numbers it cites (E1, H1) replaced by the bookmark
+    ids they stand for in ``sections``; ids that match nothing stay as they are."""
+    raw = dict(proposal) if isinstance(proposal, dict) else {}
+    if not isinstance(raw.get("operations"), list):
+        return raw
+    numbered = _numbered_bookmarks(sections)
+    known = {
+        str(it.get("bookmark_id"))
+        for s in sections or [] for it in s.get("items") or [] if it.get("bookmark_id")
+    }
+
+    def _real_id(value: Any) -> str:
+        text = str(value if value is not None else "").strip()
+        if text in known:
+            return text
+        return numbered.get(text.strip("[] ").upper()) or text
+
+    ops: List[Any] = []
+    for op in raw["operations"]:
+        if isinstance(op, dict):
+            op = dict(op)
+            for key in ("bookmark_id", "from", "to", "hypothesis_id"):
+                if op.get(key):
+                    op[key] = _real_id(op[key])
+            ids = op.get("evidence_ids")
+            if ids is not None:
+                ids = [ids] if isinstance(ids, str) else ids
+                op["evidence_ids"] = (
+                    [_real_id(x) for x in ids] if isinstance(ids, list) else [])
+        ops.append(op)
+    raw["operations"] = ops
+    return raw
+
+
 def collaborate_digest(ctx: Optional[Dict[str, Any]]) -> str:
     """Human-readable Markdown digest of a :func:`collaborate_context` payload —
     what the AI actually receives, formatted for a person to skim (no JSON).
@@ -416,6 +472,12 @@ def collaborate_digest(ctx: Optional[Dict[str, Any]]) -> str:
     by_id: Dict[str, List[Dict[str, Any]]] = {}
     for s in inv.get("sections") or []:
         by_id[s.get("id")] = s.get("items") or []
+    number = {bid: n for n, bid in _numbered_bookmarks(inv.get("sections")).items()}
+
+    def _numbered(item: Dict[str, Any]) -> str:
+        n = number.get(str(item.get("bookmark_id") or ""))
+        return f"{n} " if n else ""
+
     out: List[str] = []
     first = (by_id.get("question") or [{}])[0] if by_id.get("question") else {}
     out.append(f"**Question** — {first.get('text') or '_(untitled)_'}")
@@ -428,7 +490,7 @@ def collaborate_digest(ctx: Optional[Dict[str, Any]]) -> str:
         out += ["", f"**Hypotheses ({len(hyp)})**"]
         for h in hyp:
             st = f"  _({h.get('status')})_" if h.get("status") else ""
-            out.append(f"- {h.get('text')}{st}")
+            out.append(f"- {_numbered(h)}{h.get('text')}{st}")
 
     ev = c.get("selected_evidence") or by_id.get("evidence") or []
     if ev:
@@ -439,7 +501,7 @@ def collaborate_digest(ctx: Optional[Dict[str, Any]]) -> str:
                      if kind and kind != "note" else None) or EVIDENCE_KIND_LABELS[""]
             note = str(e.get("note") or "").split("\n")[0].strip()
             stale = "  ⚠ stale reference" if e.get("stale") else ""
-            out.append(f"- _[{label}]_ {e.get('text')}"
+            out.append(f"- {_numbered(e)}_[{label}]_ {e.get('text')}"
                        + (f" — {note}" if note else "") + stale)
 
     checks = [i.get("text") for i in (by_id.get("open_checks") or []) if i.get("text")]
@@ -515,7 +577,10 @@ def _annotate_op(
         # citation; it can never be applied as anything but 'open'.
         if role == BM_HYPOTHESIS:
             out["status"] = OP_OK
-            if not (op.get("evidence_ids") or str(op.get("rationale") or "").strip()):
+            unknown = [str(x) for x in op.get("evidence_ids") or [] if str(x) not in bidx]
+            if unknown:
+                out["reason"] = "unknown evidence id: " + ", ".join(unknown)
+            elif not (op.get("evidence_ids") or str(op.get("rationale") or "").strip()):
                 out["reason"] = "hypothesis cites no evidence id"
             return out
         card = normalize_evidence_card(
@@ -540,17 +605,24 @@ def _annotate_op(
         return out
 
     if kind == "update":
+        changes = op.get("changes") if isinstance(op.get("changes"), dict) else {}
+        out["changes"] = changes
+        # The conclusion belongs to the investigation, not to a bookmark.
+        concludes = "conclusion" in changes
         target = bidx.get(str(op.get("bookmark_id") or ""))
-        if target is None:
+        if target is None and not concludes:
             out["status"], out["reason"] = OP_REJECTED, "unknown bookmark_id"
             return out
+        target = target or {}
         card = target.get("evidence") if isinstance(target.get("evidence"), dict) else {}
-        _allowed, rejected = guard_evidence_changes(card, op.get("changes") or {})
+        _allowed, rejected = guard_evidence_changes(card, changes)
         if rejected:
             out["status"] = OP_REJECTED
             out["reason"] = "measured data not changed: " + ", ".join(sorted(rejected))
             return out
-        if target.get("type") == BM_CONCLUSION or "conclusion" in (op.get("changes") or {}):
+        if target.get("type") == BM_CONCLUSION or (
+            concludes and str(inv.get("conclusion") or "").strip()
+        ):
             out["status"], out["reason"] = OP_CONFIRM, "replaces a conclusion"
             return out
         out["status"] = OP_OK
@@ -609,7 +681,7 @@ def validate_proposal(
     """
     inv = load_investigation(inv)
     trace_hash = str((inv.get("trace_identity") or {}).get("hash") or "")
-    raw = proposal if isinstance(proposal, dict) else {}
+    raw = proposal_with_bookmark_ids(proposal, investigation_sections(inv))
     ops = raw.get("operations") if isinstance(raw.get("operations"), list) else []
     annotated = [
         _annotate_op(

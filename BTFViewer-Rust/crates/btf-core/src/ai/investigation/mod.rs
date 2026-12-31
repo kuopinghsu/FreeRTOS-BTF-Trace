@@ -39,7 +39,7 @@ use super::truthy;
 use serde_json::{Map, Value};
 
 pub use tools_advice::baseline_score_message;
-pub use tools_compare::add_to_baseline;
+pub use tools_compare::{add_to_baseline, compare_payload};
 pub use planner::{cluster_findings, format_analysis_story, Incident};
 pub use findings::{enrich_findings_with_ids, guess_task_name, resolve_finding};
 
@@ -102,11 +102,59 @@ mod tests {
     }
 
     #[test]
+    fn unknown_finding_id_names_the_known_ones() {
+        let f = [json!({"id": "blocking", "severity": "warning", "title": "Long blocking", "text": "CS[22]"})];
+        let r = investigate_finding(&f, " nosuch ", 2);
+        assert_eq!(r["ok"], json!(false));
+        assert_eq!(r["message"], json!("No finding matching 'nosuch' (known: blocking)"));
+        assert_eq!(r["data"]["findings"], json!([{"id": "blocking", "severity": "warning", "title": "Long blocking"}]));
+        assert_eq!(investigate_finding(&[], "nosuch", 2)["message"], json!("No Analysis Findings in scope"));
+    }
+
+    /// The case of BTFViewer/tests/test_ai_planner.py.
+    #[test]
+    fn scope_is_the_finding_that_the_question_names() {
+        let f = [
+            json!({"id": "a", "title": "Load imbalance with cores", "text": "x", "evidence": [{"time": 5}]}),
+            json!({"id": "b", "title": "Blocked", "text": "LP[1] waits for High[3]"}),
+            json!({"id": "c", "title": "Blocked", "text": "High[3] waits", "evidence": [{"time": 70}]}),
+            json!({"id": "d", "title": "Long slice", "text": "HLP[1] (n=2)"}),
+        ];
+        for (question, id, task, lo) in [
+            ("What is wrong with High[3]?", "c", "High[3]", json!(70.0)),
+            ("why does HLP[1] run so long?", "d", "HLP[1]", json!(null)),
+            ("why LP[1]?", "b", "LP[1]", json!(null)),
+            // Without a task: the words, but not the common ones.
+            ("What is with this long slice?", "d", "HLP[1]", json!(null)),
+            ("What is wrong with it?", "a", "", json!(5.0)),
+        ] {
+            let s = planner::suggest_scope(question, &f, None, None);
+            assert_eq!((&s["finding_id"], &s["task"], &s["time_lo"]), (&json!(id), &json!(task), &lo), "{question}");
+        }
+        // A task that only the list of another finding mentions.
+        let s = planner::suggest_scope("Why High[3]?", &f[..2], None, None);
+        assert_eq!((&s["finding_id"], &s["task"]), (&json!("b"), &json!("High[3]")));
+        assert_eq!(s["related_tasks"], json!(["LP[1]"]));
+    }
+
+    #[test]
     fn task_guessing_matches_python() {
         assert_eq!(guess_task_name("CS[28] blocked by High[268]"), "CS[28]");
         assert_eq!(guess_task_name("Core[1]x load"), "Core[1]");
         assert_eq!(guess_task_name("Core[0] load only"), "Core[0]");
         assert_eq!(guess_task_name("no tasks here"), "");
+        assert_eq!(guess_task_name("Mutex held by net-rx[4]"), "net-rx[4]");
+        assert_eq!(guess_task_name("Core[1] runs Worker[0x8]"), "Worker[0x8]");
+        assert_eq!(findings::guess_task_in_prose("First, raise priority of CS[28]."), "CS[28]");
+    }
+
+    #[test]
+    fn task_names_keep_their_spaces_and_hyphens() {
+        let text = "Largest slices: Tmr Svc[3] (n=5, Max 9 ms), net-rx[4] (n=2), My Task [0x8]; IDLE 0[1].";
+        assert_eq!(planner::tasks_in_finding_text(text), ["Tmr Svc[3]", "net-rx[4]", "My Task[0x8]", "IDLE 0[1]"]);
+        let f = vec![json!({"severity": "warning", "title": "WCET spike", "text": text})];
+        assert_eq!(detect_anomalies_finding(&f, 0)["data"]["anomalies"][0]["task"], json!("Tmr Svc[3]"));
+        assert_eq!(planner::task_of(&f[0]), "Tmr Svc[3]");
     }
 
     #[test]

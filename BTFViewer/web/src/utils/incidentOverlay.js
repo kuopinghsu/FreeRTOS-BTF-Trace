@@ -56,8 +56,12 @@ export function findingWorstEvent(finding, events) {
 }
 
 /** Times the timeline marks: the findings', then the Timeline Anomalies table's.
+ *  `cpuSlices`, `lo` and `hi`: see detectTimelineAnomalies.
  *  @returns {number[]} */
-export function incidentOverlayTimes(findings, events, mutexWaits = null, deadlines = null, timeScale = 'ns') {
+export function incidentOverlayTimes(
+  findings, events, mutexWaits = null, deadlines = null, timeScale = 'ns',
+  cpuSlices = null, lo = null, hi = null,
+) {
   const times = findingOverlayTimes(findings)
   for (const finding of findings || []) {
     if (!finding || typeof finding !== 'object' || findingOverlayTimes([finding]).length) continue
@@ -65,5 +69,5 @@ export function incidentOverlayTimes(findings, events, mutexWaits = null, deadli
     if (worst) times.push(Number(worst.jump_ns))
   }
   return mergeIncidentOverlayTimes(
-    detectTimelineAnomalies(events, 12, mutexWaits, deadlines, timeScale), times)
+    detectTimelineAnomalies(events, 12, mutexWaits, deadlines, timeScale, cpuSlices, lo, hi), times)
 }

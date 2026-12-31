@@ -12,9 +12,25 @@ const ARROW_RE = /^(\S+?)\s*(-->>|->>|->|--x|-x|-->)\s*[+-]?([^\s+\->:]\S*)\s*:\
 const NOTE_RE = /^Note\s+(?:over|left of|right of)\s+([^:]+):\s*(.*)$/i
 // A flowchart line is `node (link node)*`. A label may be quoted
 // (`A["SM[46]"]`) and a square one may hold a task id (`A[SM[46]]`).
-const NODE_RE = /([A-Za-z0-9_]+)\s*(?:\[("[^"]*"|(?:[^[\]]|\[[^[\]]*\])+|[^\]]+)\]|\(("[^"]*"|[^)]+)\)|\{\{("[^"]*"|[^}]+)\}\}|\{("[^"]*"|[^}]+)\})?\s*/y
+// Two-character brackets (`((circle))`, `([stadium])`, `[(database)]`) are
+// tried first, and a class (`:::hot`) may follow any of them.
+const NODE_RE = new RegExp([
+  String.raw`([A-Za-z0-9_]+)\s*(?:`,
+  String.raw`\({2,3}("[^"]*"|(?:[^()]|\([^()]*\))+)\){2,3}`,
+  String.raw`|\(\[("[^"]*"|(?:[^[\]]|\[[^[\]]*\])+)\]\)`,
+  String.raw`|\[\(("[^"]*"|(?:[^()]|\([^()]*\))+)\)\]`,
+  String.raw`|\[("[^"]*"|(?:[^[\]]|\[[^[\]]*\])+|[^\]]+)\]`,
+  String.raw`|\(("[^"]*"|[^)]+)\)`,
+  String.raw`|\{\{("[^"]*"|[^}]+)\}\}`,
+  String.raw`|\{("[^"]*"|[^}]+)\})?\s*`,
+  String.raw`(?::::[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*\s*)?`,
+].join(''), 'y')
+const FLOW_AND_RE = /&\s*/y
 // Supports A --> B, A -->|lab| B, and A -- lab --> B (models often emit the last).
 const LINK_RE = /(?:(?:-->|-\.->|==>|---)(?:\s*\|([^|]+)\|)?|--\s+(.+?)\s+-->)\s*/y
+// A line with a link, whether or not `flowLine` can read it.
+const FLOW_ARROW_RE = /^[^\s-].*?(?:-->|\.->|==>|---|--[xo]\s|~~~)/
+const FLOW_KEYWORD_RE = /^(?:subgraph|style|classdef|class|linkstyle|click|direction)\s/i
 
 const JUMP_RE = /jump:([0-9]+(?:\.[0-9]+)?)/g
 const GRAPH_NODE_ID_RE = /^[A-Za-z]\d{0,3}$/
@@ -83,28 +99,41 @@ function plainLabel(text) {
   return s.replace(/<br\s*\/?>/gi, ' ').trim()
 }
 
-/** `{ nodes: [{ id, label }], links: [label] }` of one flowchart line; both
- *  empty when the line is neither a node nor a chain of links. */
+/** `{ nodes: [{ id, label }], edges: [{ src, dst, label }] }` of one flowchart
+ *  line; both empty when the line is neither a node nor a chain of links. */
 function flowLine(line) {
-  const none = { nodes: [], links: [] }
+  const none = { nodes: [], edges: [] }
   const nodes = []
-  const links = []
+  const edges = []
+  // `A & B --> C & D` links every node of one group to every node of the next.
+  let before = []
+  let group = []
+  let link = ''
   let pos = 0
   for (;;) {
     NODE_RE.lastIndex = pos
     const nm = NODE_RE.exec(line)
     if (!nm) return none
-    nodes.push({ id: nm[1], label: plainLabel(nm[2] || nm[3] || nm[4] || nm[5]) })
+    nodes.push({ id: nm[1], label: plainLabel(nm.slice(2).find(Boolean)) })
+    group.push(nm[1])
     pos = NODE_RE.lastIndex
+    FLOW_AND_RE.lastIndex = pos
+    if (FLOW_AND_RE.test(line)) {
+      pos = FLOW_AND_RE.lastIndex
+      continue
+    }
+    for (const src of before) for (const dst of group) edges.push({ src, dst, label: link })
     if (pos >= line.length) break
     LINK_RE.lastIndex = pos
     const lm = LINK_RE.exec(line)
     if (!lm) return none
-    links.push(plainLabel(lm[1] || lm[2]))
+    link = plainLabel(lm[1] || lm[2])
+    before = group
+    group = []
     pos = LINK_RE.lastIndex
   }
-  if (!links.length && nodes[0].id === 'end' && !nodes[0].label) return none // closes a subgraph
-  return { nodes, links }
+  if (!edges.length && nodes[0].id === 'end' && !nodes[0].label) return none // closes a subgraph
+  return { nodes, edges }
 }
 
 function noteBoxW(note) {
@@ -472,11 +501,13 @@ function parseFlowchart(source) {
     const line = raw.trim().replace(/;$/, '')
     if (!line || line.toLowerCase().startsWith('graph ') || line.toLowerCase().startsWith('flowchart ')) continue
     if (line.startsWith('%%') || line.toLowerCase().startsWith('style ')) continue
-    const { nodes: found, links } = flowLine(line)
+    const { nodes: found, edges: linked } = flowLine(line)
+    if (!found.length && FLOW_ARROW_RE.test(line) && !FLOW_KEYWORD_RE.test(line)) {
+      // Better the source than a diagram without this link.
+      return { nodes: new Map(), order: [], edges: [] }
+    }
     for (const n of found) addNode(n.id, n.label)
-    links.forEach((label, i) => {
-      edges.push({ src: found[i].id, dst: found[i + 1].id, label })
-    })
+    edges.push(...linked)
   }
   return { nodes, order, edges }
 }

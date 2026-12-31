@@ -31,9 +31,24 @@ PRIVACY_LEVELS: Tuple[str, ...] = ("local", "cloud_safe", "sensitive")
 CASE_SCHEMA = "btf-investigation-case"
 CASE_VERSION = 1
 
-_JUMP_RE = re.compile(r"jump:([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
+_JUMP_ANY_CASE_RE = re.compile(r"jump:([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
 _TASK_NAME_RE = re.compile(
     r"\b([A-Za-z][A-Za-z0-9_.-]*\[\d+\])"
+)
+# IDLE and TICK are the same in every trace, so redaction leaves them readable.
+_SYSTEM_TASK_RE = re.compile(r"(?:(?i:idle)\s*\d*|TICK)(?:\[\d+\])?")
+_TASK_ALIAS_RE = re.compile(r"Task-\d+")
+_TASK_ALIAS_IN_TEXT_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])Task-(\d+)(\[\d+\])?(?!\d)", re.IGNORECASE)
+# Words of tool results that are no task there, even if a task has that name.
+_TOOL_DATA_WORDS = frozenset((
+    "high", "medium", "med", "low", "critical", "warning", "info", "error",
+    "normal", "none", "unknown", "task", "core", "idle",
+))
+# A letter that would go on with a name. Chinese, Japanese and Korean text
+# has no spaces around a name, so their letters don't count.
+_NAME_LETTER = (
+    r"[^\W\u1100-\u11ff\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff66-\uff9f]"
 )
 _METRIC_WORDS = (
     "migrations", "blocking", "execution", "wcet", "latency",
@@ -200,6 +215,9 @@ AI_EMPTY_REPLY_NUDGE = (
     "Your previous reply was empty (no text and no tool call). "
     "Answer now with a short analysis, or call a tool."
 )
+# User messages that the viewer sends by itself.
+_VIEWER_MESSAGE_STARTS = (
+    AI_LANGUAGE_REMINDER_MARKER, AI_TOOL_ROUND_LIMIT_PROMPT, AI_EMPTY_REPLY_NUDGE)
 
 # Stage-only tool names for Compact; Balanced adds neighbours + extras.
 # Clustering, simulation, optimization, memory and export are on-request
@@ -853,10 +871,10 @@ def compact_chat_history(
     for i, msg in enumerate(rest):
         if str(msg.get("role") or "") != "user":
             continue
-        content = str(msg.get("content") or "").lower()
-        if "tool-call limit" in content:
-            continue
-        if "reply language (mandatory)" in content:
+        # Messages of the viewer itself are no turn. A question may end with
+        # the language reminder, so only the start of the message counts.
+        content = str(msg.get("content") or "").lstrip()
+        if content.startswith(_VIEWER_MESSAGE_STARTS):
             continue
         user_idxs.append(i)
     omitted = 0
@@ -1084,7 +1102,8 @@ def dump_investigation_session(
     """JSON for session restore (evidence + plan + recent chat)."""
     msgs: List[Dict[str, Any]] = []
     total = 0
-    for raw in list(messages or [])[-AI_SESSION_MAX_MESSAGES:]:
+    # Newest first, so that the limit cuts off the oldest messages.
+    for raw in reversed(list(messages or [])[-AI_SESSION_MAX_MESSAGES:]):
         if isinstance(raw, dict):
             role = str(raw.get("role") or "")
             text = str(raw.get("content") or raw.get("text") or "")
@@ -1095,10 +1114,11 @@ def dump_investigation_session(
             continue
         if role not in ("user", "assistant", "evidence"):
             continue
+        text = text[:8000]
         if total + len(text) > AI_SESSION_MAX_CHARS:
             break
         total += len(text)
-        msg: Dict[str, Any] = {"role": role, "content": text[:8000]}
+        msg: Dict[str, Any] = {"role": role, "content": text}
         # Tool Usage fold metadata: `tools` rides on the assistant turn(s),
         # `turn_complete`/`analysis_elapsed_s` on the user turn that started
         # the query. Both are needed for plan_query_blocks() to reproduce the
@@ -1114,6 +1134,7 @@ def dump_investigation_session(
             except (TypeError, ValueError):
                 msg["analysis_elapsed_s"] = 0.0
         msgs.append(msg)
+    msgs.reverse()
     blob = {
         "v": 1,
         "payload": payload if isinstance(payload, dict) else None,
@@ -1317,6 +1338,24 @@ def enrich_hypotheses(
     return out
 
 
+def _is_hypothesis(item: dict, index: int, hypothesis_id: str) -> bool:
+    """Whether *hypothesis_id* names *item* by id, name or 1-based position."""
+    want = str(hypothesis_id or "").strip().lower()
+    return want in (
+        str(item.get("id") or f"h{index + 1}").lower(),
+        str(item.get("hypothesis") or "").strip().lower(),
+        str(index + 1),
+    )
+
+
+def has_hypothesis(hypotheses: Optional[Sequence[dict]], hypothesis_id: str) -> bool:
+    """Whether one of *hypotheses* is the one ``set_hypothesis_status`` would change."""
+    return any(
+        isinstance(h, dict) and _is_hypothesis(h, i, hypothesis_id)
+        for i, h in enumerate(hypotheses or [])
+    )
+
+
 def set_hypothesis_status(
     hypotheses: Sequence[dict],
     hypothesis_id: str,
@@ -1325,7 +1364,6 @@ def set_hypothesis_status(
     reason: str = "",
 ) -> List[Dict[str, Any]]:
     """Return a copy with one hypothesis status updated."""
-    want = str(hypothesis_id or "").strip().lower()
     st = str(status or "").strip().lower()
     if st not in HYPOTHESIS_STATUSES:
         st = "need_evidence"
@@ -1334,9 +1372,7 @@ def set_hypothesis_status(
         if not isinstance(h, dict):
             continue
         item = dict(h)
-        hid = str(item.get("id") or f"h{i + 1}").lower()
-        name = str(item.get("hypothesis") or "").strip().lower()
-        if hid == want or name == want or str(i + 1) == want:
+        if _is_hypothesis(item, i, hypothesis_id):
             item["status"] = st
             if reason:
                 item["why"] = str(reason).strip()
@@ -1504,6 +1540,14 @@ def quality_bar(band: str, width: int = 10) -> str:
     return "█" * filled + "░" * (width - filled) + f" {label}"
 
 
+def supporting_checks(checks: Optional[Sequence[dict]]) -> List[dict]:
+    """The checks that back a conclusion: none if a verified claim failed one."""
+    chks = [c for c in (checks or []) if isinstance(c, dict)]
+    if any(str(c.get("status") or "").strip().lower() == "not observed" for c in chks):
+        return []
+    return chks
+
+
 def compute_evidence_quality(
     *,
     score: Any = 0,
@@ -1516,7 +1560,7 @@ def compute_evidence_quality(
     """Qualitative Evidence Quality (heuristic, not a statistical CI)."""
     ev = [e for e in (evidence or []) if isinstance(e, dict)]
     alts = [a for a in (alternatives or []) if isinstance(a, dict)]
-    chks = [c for c in (checks or []) if isinstance(c, dict)]
+    chks = supporting_checks(checks)
     has_direct = any(e.get("time") is not None for e in ev)
     kinds = set()
     for e in ev:
@@ -1610,7 +1654,8 @@ def compute_evidence_coverage(
     # Timed evidence on the panel is coverage. Validation claims extracted
     # from the final reply must not collapse the meter to 0%.
     if ev and (not claim_items or observed == 0):
-        observed = min(len(ev), 7)
+        # Seven pieces are full coverage; more must not lower the percentage.
+        observed = len(ev)
         total = max(len(ev), 7)
         timeline = sum(1 for e in ev if e.get("time") is not None)
         pct = int(round(100.0 * min(1.0, observed / float(max(total, 1)))))
@@ -1716,14 +1761,6 @@ def should_confirm_interpreted_query(
     return True
 
 
-_COMPARE_PERCENT_ALIASES: Dict[str, str] = {
-    "migrations": "migrations",
-    "migrated_tasks": "migrations",
-    "blocking": "blocking",
-    "execution": "execution",
-}
-
-
 def experiment_percents_from_compare(compare: Optional[dict] = None) -> Dict[str, float]:
     """Extract metric → signed percent from compare_performance / Trace Compare."""
     data = compare if isinstance(compare, dict) else {}
@@ -1737,11 +1774,7 @@ def experiment_percents_from_compare(compare: Optional[dict] = None) -> Dict[str
         except (TypeError, ValueError):
             return
         key = str(raw_key or "").strip().lower().replace(" ", "_")
-        if not key:
-            return
-        alias = _COMPARE_PERCENT_ALIASES.get(key, key)
-        out[alias] = value
-        if alias != key:
+        if key:
             out[key] = value
 
     for c in data.get("checks") or []:
@@ -2251,6 +2284,9 @@ def compute_next_steps(
     return {"steps": normalize_next_steps(steps, limit=cap), "stop_reason": None}
 
 
+_OUTSIDE_TRACE_DETAIL = "timestamp outside the trace"
+
+
 def extract_claims(
     text: str,
     *,
@@ -2258,6 +2294,8 @@ def extract_claims(
     known_metrics: Optional[Sequence[str]] = None,
     cursor_lo: Optional[float] = None,
     cursor_hi: Optional[float] = None,
+    trace_lo: Optional[float] = None,
+    trace_hi: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """Pull task names, metrics, and jump:TIME values out of a reply."""
     src = str(text or "")
@@ -2276,7 +2314,7 @@ def extract_claims(
         seen.add(key)
         claims.append({"kind": kind, "value": value, "ok": ok, "detail": detail})
 
-    for m in _JUMP_RE.finditer(src):
+    for m in _JUMP_ANY_CASE_RE.finditer(src):
         try:
             t = float(m.group(1))
         except ValueError:
@@ -2289,12 +2327,22 @@ def extract_claims(
         if cursor_hi is not None and t > float(cursor_hi):
             in_scope = False
             detail = "timestamp after cursor window"
+        if (trace_lo is not None and t < float(trace_lo)) or (
+            trace_hi is not None and t > float(trace_hi)
+        ):
+            in_scope = False
+            detail = _OUTSIDE_TRACE_DETAIL
         add("jump", t, ok=in_scope, detail=detail)
 
     for m in _TASK_NAME_RE.finditer(src):
         name = m.group(1)
         if tasks:
             ok = name.lower() in tasks_l
+            if not ok:
+                # The pattern sees only the end of names like "Tmr Svc[5]".
+                upto = src[:m.end()].lower()
+                ok = any(t.endswith(name.lower()) and upto.endswith(t)
+                         for t in tasks_l)
             add("task", name, ok=ok, detail="" if ok else "task not in trace/findings")
         else:
             add("task", name, ok=True, detail="no known-task list; accepted")
@@ -2317,6 +2365,8 @@ def validate_ai_response(
     cursor_hi: Optional[float] = None,
     tool_results: Optional[Sequence[dict]] = None,
     allow_estimates: bool = True,
+    trace_lo: Optional[float] = None,
+    trace_hi: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Host-side hallucination guard for an assistant reply."""
     claims = extract_claims(
@@ -2325,6 +2375,8 @@ def validate_ai_response(
         known_metrics=known_metrics,
         cursor_lo=cursor_lo,
         cursor_hi=cursor_hi,
+        trace_lo=trace_lo,
+        trace_hi=trace_hi,
     )
     times = set()
     for t in known_times or []:
@@ -2359,7 +2411,11 @@ def validate_ai_response(
                     _v = c["value"]
                     if isinstance(_v, float) and _v.is_integer():
                         _v = int(_v)  # JS text: 99999999, not 99999999.0
-                    flags.append(f"jump:{_v} outside cursor window")
+                    where = (
+                        "the trace" if c.get("detail") == _OUTSIDE_TRACE_DETAIL
+                        else "cursor window"
+                    )
+                    flags.append(f"jump:{_v} outside {where}")
         elif c.get("kind") == "task" and not c.get("ok"):
             unverified += 1
             flags.append(f"unknown task {c.get('value')}")
@@ -2386,6 +2442,29 @@ def validate_ai_response(
     }
 
 
+_OTHER_VERSION_WORDS = (
+    r"\b(?:builds?|versions?|firmware|commits?|upgrade|baseline|"
+    r"traces|recordings)\b"
+)
+# "before" / "after" alone is mostly about a moment in the trace ("after boot").
+# "fix" and "patch" are mostly verbs: only "after the fix" is about a version.
+_COMPARE_QUERY_RE = re.compile(
+    r"compar|regress|\b(?:vs|versus)\b"
+    r"|\bbefore\s*(?:/|&|and|or)\s*after\b"
+    r"|\b(?:before|after)\s+(?:(?:the|my|our|this|that|a)\s+(?:\w+\s+){0,2})?(?:fix|patch)\b"
+    r"|\b(?:before|after)\b.*" + _OTHER_VERSION_WORDS
+    + r"|" + _OTHER_VERSION_WORDS + r".*\b(?:before|after)\b",
+    re.ASCII | re.DOTALL,
+)
+_OPTIMIZE_QUERY_RE = re.compile(
+    r"optimi|faster|improve|what[- ]if|\b(?:un)?pin(?:s|ned|ning)?\b",
+    re.ASCII,
+)
+_REPORT_QUERY_RE = re.compile(
+    r"\breports?\b|write-up|summary for", re.ASCII)
+_WHY_QUERY_RE = re.compile(r"\bwhy\b", re.ASCII)
+
+
 def interpret_investigation_query(
     question: str,
     *,
@@ -2396,22 +2475,24 @@ def interpret_investigation_query(
     """Turn a free-form question into an explicit investigation scope."""
     q = str(question or "").strip()
     blob = q.lower()
+    # A task name such as Compare[1] says nothing about the kind of question.
+    words = _TASK_NAME_RE.sub(" ", q).strip().lower()
     items = [f for f in (findings or []) if isinstance(f, dict)]
     kind = "diagnose"
     scopes = ["execution", "blocking"]
-    if any(w in blob for w in ("compar", "regress", "vs ", "versus", "before", "after")):
+    if _COMPARE_QUERY_RE.search(words):
         kind = "compare"
         scopes = ["execution", "blocking", "migrations", "tick"]
-    elif any(w in blob for w in ("optimi", "faster", "improve", "what-if", "what if", "pin")):
+    elif _OPTIMIZE_QUERY_RE.search(words) and not _WHY_QUERY_RE.search(words):
         kind = "optimize"
         scopes = ["migrations", "blocking", "execution"]
-    elif any(w in blob for w in ("report", "write-up", "summary for")):
+    elif _REPORT_QUERY_RE.search(words) and not _WHY_QUERY_RE.match(words):
         kind = "report"
         scopes = ["findings"]
-    elif any(w in blob for w in ("why", "cause", "root", "investigat", "slow")):
+    elif any(w in words for w in ("why", "cause", "root", "investigat", "slow")):
         kind = "diagnose"
         scopes = ["execution", "blocking", "migrations", "priority inheritance"]
-    elif any(w in blob for w in ("what", "explain", "triage")):
+    elif any(w in words for w in ("what", "explain", "triage")):
         kind = "quick"
         scopes = ["findings"]
     if "migrat" in blob or "thrash" in blob:
@@ -2639,6 +2720,34 @@ def new_user_investigation_template(
         seq = list(investigation_mode_plan("diagnose").get("tools") or ["investigate"])
     tid = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or "user"
     return {"id": tid, "label": name, "steps": seq, "user": True}
+
+
+def add_user_investigation_template(
+    items: Optional[Sequence[dict]],
+    label: str,
+    steps: Optional[Sequence[str]] = None,
+) -> List[Dict[str, Any]]:
+    """The saved templates with a new one, which replaces one of the same name.
+
+    Different names can give the same id (all names without Latin letters do),
+    so names are compared, and the new template gets an id that is not in use.
+    """
+    def _name(it: dict) -> str:
+        return " ".join(str(it.get("label") or "").split()).casefold()
+
+    tpl = new_user_investigation_template(label, steps)
+    out = [
+        it for it in (items or [])
+        if isinstance(it, dict) and _name(it) != _name(tpl)
+    ]
+    used = {str(it.get("id") or "") for it in out}
+    base = tpl["id"]
+    n = 2
+    while tpl["id"] in used:
+        tpl["id"] = f"{base}_{n}"
+        n += 1
+    out.append(tpl)
+    return out
 
 
 VALIDATE_EXPERIMENT_PROMPT = (
@@ -3010,24 +3119,26 @@ def investigation_template_prompt(template: Optional[dict] = None) -> str:
 def infer_model_capabilities(model_name: str, *, endpoint_is_local: bool = True) -> Dict[str, Any]:
     """Heuristic capability card from the model id (no network)."""
     name = str(model_name or "").strip().lower()
-    cloud = (not endpoint_is_local) or any(
+    # "1.7b" is 1.7, not 7. The "3b" of "30b-a3b" counts the active parameters only.
+    size = max((float(s) for s in re.findall(
+        r"(?<![\d.])(?<![-_:.]a)(\d+(?:\.\d+)?)b\b", name)), default=None)
+    tiny = size is not None and size < 4
+    # A name with such a size is a local model, also "deepseek-r1:1.5b".
+    cloud = (not endpoint_is_local) or (not tiny and any(
         k in name for k in (
             "gpt-", "gemini", "claude", "kimi", "moonshot", "deepseek", "grok", "o1", "o3",
         )
-    )
-    small = bool(re.search(r"(^|[^\d])([1-3]b)\b", name)) or "mini" in name or "phi" in name
-    large_local = bool(re.search(r"([7-9]b|\d{2,}b)\b", name))
+    ))
+    # "mini" and "phi" only as a word of their own (not in "gemini", "dolphin").
+    small = tiny or bool(re.search(r"(^|[^a-z])(mini|phi)([^a-z]|$)", name))
+    large_local = size is not None and size >= 6.5  # "6.7b" is sold as 7b
     tool_calling = "yes" if (cloud or large_local) else ("partial" if small else "unknown")
     chaining = "yes" if (cloud or large_local) else "partial"
     long_ctx = "yes" if cloud else ("partial" if large_local else "partial")
     reasoning = "yes" if cloud else ("partial" if large_local else "partial")
     recommend = ""
-    if small:
+    if small and not cloud and not large_local:
         recommend = "qwen2.5:7b (or larger) for Investigation"
-    elif cloud:
-        recommend = ""
-    elif large_local:
-        recommend = ""
     return {
         "ok": True,
         "model": str(model_name or "").strip(),
@@ -3088,34 +3199,212 @@ def anonymize_task_name(name: str, mapping: Optional[dict] = None) -> Tuple[str,
     return alias, mp
 
 
-def extract_task_names_from_text(text: str) -> List[str]:
-    seen: List[str] = []
-    for m in _TASK_NAME_RE.findall(str(text or "")):
-        if m not in seen:
-            seen.append(m)
-    return seen
-
-
 def anonymize_text(
     text: str,
     task_names: Optional[Sequence[str]] = None,
     mapping: Optional[dict] = None,
+    *,
+    bare_names: bool = False,
+    prefix: str = "Task-",
 ) -> Tuple[str, Dict[str, str]]:
-    """Replace known task names with stable Task-N aliases."""
-    src = str(text or "")
+    """Replace task names with stable Task-N aliases, numbered as they appear.
+
+    *task_names* are the display names of the trace. Anything else written as
+    ``Name[id]`` is replaced too. Names in *mapping* keep their alias.
+    *bare_names*: also replace ``Name`` without its id. It gets the alias of
+    its ``Name[id]``, or one of its own if several tasks have that name.
+    """
     mp = dict(mapping or {})
-    names = [str(n).strip() for n in (task_names or []) if str(n).strip()]
-    if not names:
-        names = extract_task_names_from_text(src)
-    # Dedupe in first-seen order, then a stable longest-first sort — same as
-    # web [...new Set(names)].sort(...); set() order depended on the hash seed.
-    names = sorted(dict.fromkeys(names), key=len, reverse=True)
-    out = src
-    for name in names:
-        alias, mp = anonymize_task_name(name, mp)
-        if name and alias and name in out:
-            out = out.replace(name, alias)
+    return _task_name_swap(
+        task_names, _TaskAliases(mp, task_names, prefix), bare_names=bare_names)(text), mp
+
+
+class _TaskAliases:
+    """Gives out the aliases of *mp* (task name -> alias) and adds new ones to it."""
+
+    def __init__(self, mp: Dict[str, str], task_names: Optional[Sequence[str]],
+                 prefix: str = "Task-") -> None:
+        self._mp = mp
+        self._prefix = prefix
+        self._last = 0
+        self.used = set(mp.values())
+        # A task may be called "Task-1": that is no alias for another one.
+        self._real = set()
+        for n in task_names or []:
+            n = str(n).strip().lower()
+            self._real.update((n, re.sub(r"\[[^\[\]]*\]$", "", n).strip()))
+
+    def alias(self, name: str) -> str:
+        if name not in self._mp:
+            self._last = max(self._last, len(self._mp)) + 1
+            while (f"{self._prefix}{self._last}" in self.used
+                   or f"{self._prefix}{self._last}".lower() in self._real):
+                self._last += 1
+            self._mp[name] = f"{self._prefix}{self._last}"
+            self.used.add(self._mp[name])
+        return self._mp[name]
+
+
+def _task_name_swap(
+    task_names: Optional[Sequence[str]],
+    aliases: _TaskAliases,
+    *,
+    bare_names: bool = False,
+    tool_data: bool = False,
+    keep_aliases: bool = False,
+) -> Callable[[Any], str]:
+    """``text -> text`` for ``anonymize_text``.
+
+    *tool_data*: for the results of tools. These also write ``Name93`` and
+    ``Name'93'`` (diagrams), and "High" is a rating there, not a task.
+    *keep_aliases*: the text may hold aliases already, which stay.
+    """
+    names = [
+        n for n in dict.fromkeys(str(n).strip() for n in (task_names or []))
+        if n and not _SYSTEM_TASK_RE.fullmatch(n)
+    ]
+    words: Dict[str, str] = {}  # a name without an id -> the task it means
+    if bare_names:
+        for n in names:
+            bare = re.sub(r"\[[^\[\]]*\]$", "", n).strip()
+            # One letter, or a word such as "blocking", is no name in a sentence.
+            if tool_data and (bare.lower() in _TOOL_DATA_WORDS
+                              or _TASK_ALIAS_RE.fullmatch(bare)):
+                continue
+            if bare != n and len(bare) > 1 and bare not in _KNOWN_METRICS:
+                words[bare] = bare if bare in words else n
+    words.update((n, n) for n in names if not n.endswith("]"))
+    if tool_data:
+        for n in names:
+            m = re.fullmatch(r"(.+)\[(\d+)\]", n, re.DOTALL)
+            if m and not _TASK_ALIAS_RE.fullmatch(m.group(1)):
+                words.setdefault(m.group(1) + m.group(2), n)
+                words.setdefault(f"{m.group(1)}'{m.group(2)}'", n)
+    # One pass, longest first: an alias is never taken for a name, and
+    # "Net" never replaces a part of "Net Task[3]". Names with an id come
+    # first. Grouped by the first character: much faster with many tasks.
+    groups: Dict[Tuple[bool, str], List[str]] = {}
+    for n in sorted({*names, *words}, key=lambda n: (n in words, -len(n), n)):
+        groups.setdefault((n in words, n[0]), []).append(re.escape(n[1:]))
+    parts = [
+        re.escape(first) + rf"(?<!{_NAME_LETTER}.)(?:" + "|".join(tails) + ")"
+        + (rf"(?!{_NAME_LETTER})(?:\[\d+\])?" if no_id else "")
+        for (no_id, first), tails in groups.items()
+    ]
+    parts.append(rf"[A-Za-z_](?<!{_NAME_LETTER}.)[A-Za-z0-9_.-]*\[\d+\]")
+
+    def swap(m: Any) -> str:
+        name = words.get(m.group(0), m.group(0))
+        if (_SYSTEM_TASK_RE.fullmatch(name)
+                or keep_aliases and m.group(0) in aliases.used):
+            return m.group(0)
+        return aliases.alias(name)
+
+    rx = re.compile("|".join(parts), re.DOTALL)
+    return lambda text: rx.sub(swap, str(text or ""))
+
+
+def anonymize_chat_messages(
+    messages: Optional[Sequence[Any]],
+    task_names: Optional[Sequence[str]] = None,
+    mapping: Optional[dict] = None,
+) -> Tuple[List[Any], Dict[str, str]]:
+    """Copies of chat *messages* with aliases for the task names, also in tool
+    calls and tool results. Returns ``(messages, updated mapping)``.
+
+    Aliases stay as they are, so messages may go through it again."""
+    mp = dict(mapping or {})
+    aliases = _TaskAliases(mp, task_names)
+    swap_text = _task_name_swap(task_names, aliases, keep_aliases=True)
+    swap_question = _task_name_swap(
+        task_names, aliases, bare_names=True, keep_aliases=True)
+    swap_data = _task_name_swap(
+        task_names, aliases, bare_names=True, tool_data=True, keep_aliases=True)
+
+    def swap_user(text: str) -> str:
+        """The question may be older than the redaction, so it can still name a
+        task without its id. The findings in front of it write the ids."""
+        if text.lstrip().startswith(_VIEWER_MESSAGE_STARTS):
+            return swap_text(text)
+        head, mark, question = text.partition("### User Question\n")
+        if not mark:
+            head, question = "", text
+        cut = question.rfind("\n\n" + AI_LANGUAGE_REMINDER_MARKER)
+        end = question[cut:] if cut >= 0 else ""
+        question = question[:cut] if cut >= 0 else question
+        return swap_text(head) + mark + swap_question(question) + end
+
+    def walk(value: Any) -> Any:
+        if isinstance(value, str):
+            return swap_data(value)
+        if isinstance(value, (list, tuple)):
+            return [walk(v) for v in value]
+        if isinstance(value, dict):
+            return {swap_text(k) if isinstance(k, str) else k: walk(v)
+                    for k, v in value.items()}
+        return value
+
+    def swap_json(raw: Any) -> Any:
+        if not isinstance(raw, str):
+            return walk(raw)
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return swap_data(raw)
+        if not isinstance(data, (dict, list)):
+            return swap_data(raw)
+        return json.dumps(walk(data), ensure_ascii=False, separators=(",", ":"))
+
+    out: List[Any] = []
+    for msg in messages or []:
+        if isinstance(msg, dict) and msg.get("role") != "system":
+            msg = dict(msg)
+            if msg.get("role") == "tool":
+                msg["content"] = swap_json(msg.get("content"))
+            elif isinstance(msg.get("content"), str):
+                swap = swap_user if msg.get("role") == "user" else swap_data
+                msg["content"] = swap(msg["content"])
+            if isinstance(msg.get("tool_calls"), list):
+                calls = []
+                for call in msg["tool_calls"]:
+                    fn = call.get("function") if isinstance(call, dict) else None
+                    if isinstance(fn, dict) and "arguments" in fn:
+                        call = {**call, "function": {
+                            **fn, "arguments": swap_json(fn["arguments"])}}
+                    calls.append(call)
+                msg["tool_calls"] = calls
+        out.append(msg)
     return out, mp
+
+
+def restore_task_names(
+    value: Any,
+    mapping: Optional[dict] = None,
+    task_names: Optional[Sequence[str]] = None,
+) -> Any:
+    """*value* (the arguments of a tool call, or a text for the screen) with the
+    real names in place of the aliases of *mapping*. A task that is really called
+    ``Task-1[5]`` stays."""
+    if not mapping:
+        return value
+    real = {str(alias): str(name) for name, alias in mapping.items()}
+    known = set(task_names or ())
+
+    def swap(m: Any) -> str:
+        if m.group(0) in known and m.group(2):
+            return m.group(0)
+        return real.get("Task-" + m.group(1), m.group(0))
+
+    def walk(v: Any) -> Any:
+        if isinstance(v, str):
+            return _TASK_ALIAS_IN_TEXT_RE.sub(swap, v)
+        if isinstance(v, (list, tuple)):
+            return [walk(x) for x in v]
+        if isinstance(v, dict):
+            return {walk(k): walk(x) for k, x in v.items()}
+        return v
+
+    return walk(value)
 
 
 def apply_cloud_privacy(
@@ -3126,8 +3415,13 @@ def apply_cloud_privacy(
     endpoint_is_local: bool = True,
     redact_task_names: bool = False,
     sensitive: bool = False,
+    mapping: Optional[dict] = None,
 ) -> Dict[str, Any]:
-    """Block cloud send when sensitive; optionally anonymize task names."""
+    """Block cloud send when sensitive; optionally anonymize task names.
+
+    *mapping* holds the aliases that the conversation uses already. Pass the
+    returned one with the next question, or Task-1 would become another task.
+    """
     priv = classify_trace_privacy(
         endpoint_is_local=endpoint_is_local,
         redact_task_names=redact_task_names,
@@ -3136,16 +3430,15 @@ def apply_cloud_privacy(
     blocked = bool(sensitive and not endpoint_is_local)
     text = str(findings_text or "")
     q = str(query or "")
-    mapping: Dict[str, str] = {}
+    mapping = dict(mapping or {})
     if not endpoint_is_local and not blocked:
         text = sanitize_annotations_text(text)
         q = sanitize_annotations_text(q)
     if redact_task_names and not endpoint_is_local and not blocked:
-        names = [str(n).strip() for n in (task_names or []) if str(n).strip()]
-        if not names:
-            names = extract_task_names_from_text(f"{text}\n{q}")
-        text, mapping = anonymize_text(text, names, mapping)
-        q, mapping = anonymize_text(q, names, mapping)
+        # The findings write tasks with their ids. A bare "High" or "Low" there
+        # is a word; in a question it can be a task.
+        text, mapping = anonymize_text(text, task_names, mapping)
+        q, mapping = anonymize_text(q, task_names, mapping, bare_names=True)
     return {
         "ok": not blocked,
         "blocked": blocked,
@@ -3856,6 +4149,8 @@ def update_case_from_tool(
                     "time": item.get("time"),
                 })
     out["evidence"] = ev
+    if name == "manage_hypotheses" and data.get("hypotheses"):
+        out["hypotheses"] = list(data["hypotheses"])
     score = None
     if isinstance(data.get("evidence_score"), (int, float)):
         score = data.get("evidence_score")
@@ -4261,8 +4556,10 @@ def build_validation_catalog(
     cursor_lo: Optional[float] = None,
     cursor_hi: Optional[float] = None,
     tool_times: Optional[Sequence[Any]] = None,
+    trace_lo: Optional[float] = None,
+    trace_hi: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Known tasks / times / cursor window for ``validate_ai_response``."""
+    """Known tasks / times / cursor window / trace range for ``validate_ai_response``."""
     known_tasks = [str(t) for t in (tasks or []) if t]
     for tok in _TASK_NAME_RE.findall(str(findings_text or "")):
         if tok not in known_tasks:
@@ -4279,22 +4576,21 @@ def build_validation_catalog(
             times.append(float(t))
         except (TypeError, ValueError):
             pass
-    lo = cursor_lo
-    hi = cursor_hi
-    try:
-        lo = float(lo) if lo is not None else None
-    except (TypeError, ValueError):
-        lo = None
-    try:
-        hi = float(hi) if hi is not None else None
-    except (TypeError, ValueError):
-        hi = None
+
+    def _bound(value: Any) -> Optional[float]:
+        try:
+            return float(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
     return {
         "tasks": known_tasks,
         "metrics": sorted(str(m) for m in (metrics or _KNOWN_METRICS)),
         "times": times,
-        "cursor_lo": lo,
-        "cursor_hi": hi,
+        "cursor_lo": _bound(cursor_lo),
+        "cursor_hi": _bound(cursor_hi),
+        "trace_lo": _bound(trace_lo),
+        "trace_hi": _bound(trace_hi),
     }
 
 
@@ -4393,8 +4689,8 @@ def resolve_benchmark_api_key(*, text: str = "", env: str = "") -> str:
 
 def _parse_benchmark_endpoint_xml(el: Any, defaults: Optional[dict] = None) -> Dict[str, Any]:
     from .ai_assistant import (
-        normalize_ai_base_url,
         parse_ai_tls_verify,
+        storable_ai_base_url,
     )
 
     out = dict(defaults or {})
@@ -4415,7 +4711,7 @@ def _parse_benchmark_endpoint_xml(el: Any, defaults: Optional[dict] = None) -> D
     url_el = _xml_child(el, "base-url", "base_url", "url")
     url = _xml_text(url_el) or str(el.get("base-url") or el.get("base_url") or "").strip()
     if url:
-        out["base_url"] = normalize_ai_base_url(url)
+        out["base_url"] = storable_ai_base_url(url)
     tls_raw = None
     tls_el = _xml_child(el, "tls-verify", "tls_verify")
     if tls_el is not None:
@@ -4573,7 +4869,7 @@ def select_benchmark_suite_models(
     With no ``--models`` filter, optional remote models without an API key
     are skipped (``optional="true"`` in the suite XML).
     """
-    from .ai_assistant import is_local_ai_host
+    from .ai_assistant import _ai_key_missing
 
     models = list((suite or {}).get("models") or [])
     want = parse_live_benchmark_models(models_raw)
@@ -4583,7 +4879,7 @@ def select_benchmark_suite_models(
             if m.get("optional"):
                 url = str(m.get("base_url") or "")
                 key = str(m.get("api_key") or "")
-                if not is_local_ai_host(url) and not key:
+                if _ai_key_missing(key, url, "", str(m.get("preset") or "")):
                     continue
             out.append(m)
         return out

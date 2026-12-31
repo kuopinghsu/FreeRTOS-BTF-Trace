@@ -121,6 +121,8 @@ struct Pending {
 
 struct Running {
     id: u64,
+    /// The trace it is about ([`crate::doc::Doc::id`]).
+    doc: u64,
     ctl: Arc<Control>,
     thread: Option<std::thread::JoinHandle<()>>,
     started: Instant,
@@ -445,16 +447,8 @@ fn wants_open(p: &Value) -> bool {
 
 /// `_parse_time_input`: nanoseconds.
 fn parse_ns(s: &str) -> Option<f64> {
-    static RE: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^([+-]?\d+(?:\.\d*)?(?:e[+-]?\d+)?)\s*(ns?|us?|\u{b5}s?|ms?|s)?$").unwrap());
-    let c = RE.captures(strip(s))?;
-    let mult = match c.get(2).map_or("ns", |m| m.as_str()).to_lowercase().chars().next() {
-        Some('u' | '\u{b5}') => 1e3,
-        Some('m') => 1e6,
-        Some('s') => 1e9,
-        _ => 1.0,
-    };
-    Some((c[1].parse::<f64>().ok()? * mult).round_ties_even())
+    let (v, mult) = crate::panels::split_time(s)?;
+    Some((v * mult.unwrap_or(1.0)).round_ties_even())
 }
 
 /// `_demo_parse_time_value`: a time in the trace's own unit.
@@ -544,6 +538,7 @@ impl BtfApp {
     /// Before anything is drawn: animations, then the next action.
     pub(crate) fn demo_frame(&mut self, ctx: &egui::Context) {
         self.demo_start_api(ctx);
+        self.stop_demo_off_its_tab();
         self.demo_zoom_step();
         let mut busy = self.demo.advance();
         if let Some((until, ..)) = &self.demo.waiting {
@@ -1084,10 +1079,16 @@ impl BtfApp {
 
     /// `_start_pending_demo`
     pub(crate) fn start_pending_demo(&mut self) {
-        let active = self.doc().map(|d| d.path.clone());
-        let Some(p) = self.demo.pending.take_if(|p| Some(&p.trace) == active.as_ref()) else { return };
+        // Each trace that opens comes to the front: start after the last.
+        if self.loading.is_some() || !self.queue.is_empty() {
+            return;
+        }
+        let Some(p) = self.demo.pending.take() else { return };
+        let Some(tab) = self.tabs.iter().position(|t| t.doc.path == p.trace) else { return };
         let Some(ctx) = self.egui_ctx.clone() else { return };
         self.stop_demo();
+        self.switch_tab(tab);
+        let doc = self.tabs[tab].doc.id;
         if let Some(case) = &p.ai_case {
             crate::ai_panel::restore_ai_case(self, case);
         }
@@ -1104,8 +1105,18 @@ impl BtfApp {
             runner.run();
         });
         match thread {
-            Ok(t) => self.demo.run = Some(Running { id, ctl, thread: Some(t), started: Instant::now(), esc_at: None, skip_at: None }),
+            Ok(t) => self.demo.run = Some(Running { id, doc, ctl, thread: Some(t), started: Instant::now(), esc_at: None, skip_at: None }),
             Err(e) => self.status(format!("Demo failed: {e}"), 6000),
+        }
+    }
+
+    /// The steps of a demo act on the trace in front: with another one there
+    /// they would change its cursors and marks.
+    pub(crate) fn stop_demo_off_its_tab(&mut self) {
+        let front = self.doc().map(|d| d.id);
+        if self.demo.run.as_ref().is_some_and(|r| Some(r.doc) != front) {
+            self.stop_demo();
+            self.status("Demo stopped: another trace is in front", 4000);
         }
     }
 
@@ -1113,6 +1124,8 @@ impl BtfApp {
     pub(crate) fn stop_demo(&mut self) {
         let Some(mut r) = self.demo.run.take() else { return };
         r.ctl.stop();
+        // It would go on in the trace that comes to the front next.
+        self.demo.zoom = None;
         // Its open questions get no answer, so the player ends right away.
         self.demo.waiting.take_if(|w| w.1 == r.id);
         self.demo.next.take_if(|m| m.run == r.id);

@@ -62,4 +62,22 @@ describe('readZipContainer', () => {
     const z = zipSync({ 'a.bin': new Uint8Array(2048) }, { level: 6 })
     assert.throws(() => readZipContainer(z, { maxUncompressed: 100 }), /decompressed size/)
   })
+
+  it('refuses damaged data', () => {
+    let text = ''
+    for (let i = 0; i < 5000; i += 1) text += `${i * 7},Core_0,0,T,[0/${i % 9}]T${i % 9},0,resume,x${i * 31 % 977}\n`
+    const good = zipSync({ 'dir/': new Uint8Array(0), 'a.btf': strToU8(text), 'b.txt': strToU8('b') }, { level: 6 })
+    assert.deepEqual(Object.keys(readZipContainer(good).members), ['a.btf', 'b.txt'])
+    // Also when it does not start at the beginning of its buffer.
+    const shifted = new Uint8Array(good.length + 3)
+    shifted.set(good, 3)
+    assert.equal(readZipContainer(shifted.subarray(3)).members['b.txt'][0], 0x62)
+    // Most changed bits unpack without an error, to another text.
+    for (let k = 0; k < 40; k += 1) {
+      const bad = good.slice()
+      bad[200 + Math.floor(k * (good.length - 600) / 40)] ^= 0x10
+      assert.throws(() => readZipContainer(bad), /^Error: archive (entry "a\.btf" is corrupt|is corrupt or cannot be read: )/)
+    }
+    assert.throws(() => readZipContainer(good.slice(0, 5000)), /archive is corrupt or cannot be read/)
+  })
 })

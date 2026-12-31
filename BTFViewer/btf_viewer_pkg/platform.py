@@ -271,7 +271,7 @@ def _find_windows_fonts() -> None:
             "QT_QPA_FONTDIR", os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts"))
 
 
-def _configure_qt_startup(argv: list[str] | None = None) -> None:
+def _configure_qt_startup(argv: list[str] | None = None, headless: bool = False) -> None:
     # QT_FONT_DPI=96 was a PyQt5 workaround. Qt6 applies per-monitor DPI scaling
     # natively; forcing 96 DPI makes application fonts too small on Windows HiDPI.
     if sys.platform in ("win32", "linux"):
@@ -292,7 +292,7 @@ def _configure_qt_startup(argv: list[str] | None = None) -> None:
     # macOS GUI with no visible window, so drop it there. CLI subcommands render
     # headless on purpose and must keep it: the cocoa plugin aborts inside
     # _RegisterApplication when LaunchServices is unreachable (sandbox, SSH).
-    if sys.platform == "darwin" and not _headless_cli_invocation(argv):
+    if sys.platform == "darwin" and not headless and not _headless_cli_invocation(argv):
         plat = os.environ.get("QT_QPA_PLATFORM", "").strip().lower()
         if plat in _HEADLESS_QPA_PLATFORMS:
             del os.environ["QT_QPA_PLATFORM"]
@@ -302,9 +302,13 @@ def _configure_qt_startup(argv: list[str] | None = None) -> None:
                 file=sys.stderr,
             )
 
-def _bootstrap_qt_app(argv: list[str] | None = None) -> QApplication:
-    """Create or return QApplication with viewer font/bootstrap applied."""
-    _configure_qt_startup()
+def _bootstrap_qt_app(argv: list[str] | None = None, headless: bool = False) -> QApplication:
+    """Create or return QApplication with viewer font/bootstrap applied.
+
+    *headless*: for a CLI command, also when it is called from another program
+    (a test run) whose command line does not name it.
+    """
+    _configure_qt_startup(headless=headless)
     app = QApplication.instance()
     if app is None:
         app = QApplication(argv if argv is not None else [])

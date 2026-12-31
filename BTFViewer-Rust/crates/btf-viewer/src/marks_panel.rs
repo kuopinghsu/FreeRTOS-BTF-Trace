@@ -404,7 +404,9 @@ fn page(ui: &mut Ui, tk: &Tokens, base: f32, dec: usize, d: &mut Doc, st: &mut M
                 }
                 cy = end + 8.0;
             }
-            if let Some(ns) = task_table(ui, tk, base, d, &sorted, dec, l, cy, r, hdr_h, row_h) {
+            let mut placed: Vec<(i64, usize)> = d.cursors.iter().copied().zip(1..).collect();
+            placed.sort_unstable();
+            if let Some(ns) = task_table(ui, tk, base, d, &placed, dec, l, cy, r, hdr_h, row_h) {
                 jump = Some(ns);
             }
             cy += hdr_h + n as f32 * row_h + 10.0;
@@ -514,19 +516,21 @@ fn page(ui: &mut Ui, tk: &Tokens, base: f32, dec: usize, d: &mut Doc, st: &mut M
     run
 }
 
-/// "Task at cursor": by time, the first cursor being C1. Returns the time of
-/// a clicked row.
+/// "Task at cursor": the cursors by time, each with its number on the
+/// timeline (in the order they were placed). Returns the time of a clicked row.
 #[allow(clippy::too_many_arguments)]
-fn task_table(ui: &mut Ui, tk: &Tokens, base: f32, d: &Doc, sorted: &[i64], dec: usize, l: f32, y: f32, r: f32, hdr_h: f32, row_h: f32) -> Option<i64> {
+fn task_table(ui: &mut Ui, tk: &Tokens, base: f32, d: &Doc, placed: &[(i64, usize)], dec: usize, l: f32, y: f32, r: f32, hdr_h: f32, row_h: f32) -> Option<i64> {
     let ts = &d.trace.time_scale;
     let time = |v: i64| format_time_web(v as f64, ts, dec);
     let f = reg(base);
-    let rows: Vec<[String; 4]> = sorted
+    let &(first, first_no) = placed.first()?;
+    let rows: Vec<[String; 4]> = placed
         .iter()
         .enumerate()
-        .map(|(i, ns)| [format!("C{}", i + 1), time(*ns), tasks_at(d, *ns), if i == 0 { "—".into() } else { format!("+{}", time(ns - sorted[0])) }])
+        .map(|(i, (ns, no))| [format!("C{no}"), time(*ns), tasks_at(d, *ns), if i == 0 { "—".into() } else { format!("+{}", time(ns - first)) }])
         .collect();
-    let heads = ["#", "Time", "Task", "Δ C1"];
+    let delta = format!("Δ C{first_no}");
+    let heads = ["#", "Time", "Task", delta.as_str()];
     let fit = |c: usize| {
         let cell = rows.iter().map(|v| adv(ui, &v[c], &f).ceil() + 14.0).fold(0.0, f32::max);
         cell.max(adv(ui, heads[c], &semi(base)).ceil() + 14.0)
@@ -566,10 +570,10 @@ fn task_table(ui: &mut Ui, tk: &Tokens, base: f32, d: &Doc, sorted: &[i64], dec:
         let resp = ui.interact(line, ui.scope_id().with(("task_at", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         let over_task = resp.hover_pos().is_some_and(|p| p.x >= xs[2] && p.x < xs[3]);
         if resp.clicked() {
-            out = Some(sorted[i]);
+            out = Some(placed[i].0);
         }
         if over_task {
-            resp.on_hover_text(if deltas { v[2].clone() } else { format!("{}\nΔ C1: {}", v[2], v[3]) });
+            resp.on_hover_text(if deltas { v[2].clone() } else { format!("{}\n{delta}: {}", v[2], v[3]) });
         }
     }
     out
@@ -666,12 +670,17 @@ fn mark_list(ui: &mut Ui, tk: &Tokens, base: f32, d: &mut Doc, st: &mut MarksSta
 }
 
 /// The label of a mark: plain text that gets a frame under the mouse. What is
-/// typed counts when the field is left; an empty bookmark gets its name back.
+/// typed counts at once, as the page or the tab may change before the field is
+/// left. An empty bookmark gets its name back, shown when the field is left.
 fn label_edit(ui: &mut Ui, tk: &Tokens, base: f32, d: &mut Doc, m: &Entry, r: Rect, dec: usize) {
-    let id = ui.scope_id().with(("mark_label", m.key()));
+    // Every trace counts its marks from 1.
+    let id = ui.scope_id().with(("mark_label", d.id, m.key()));
     let draft_id = id.with("draft");
-    let mut text: String = ui.data(|x| x.get_temp(draft_id)).unwrap_or_else(|| m.label.clone());
     let focused = ui.memory(|x| x.has_focus(id));
+    if !focused {
+        ui.data_mut(|x| x.remove::<String>(draft_id));
+    }
+    let mut text: String = ui.data(|x| x.get_temp(draft_id)).unwrap_or_else(|| m.label.clone());
     if focused {
         ui.painter().rect_filled(r, R_SM, tk.input_bg);
     }
@@ -689,11 +698,8 @@ fn label_edit(ui: &mut Ui, tk: &Tokens, base: f32, d: &mut Doc, m: &Entry, r: Re
         ui.painter().rect_stroke(r, R_SM, Stroke::new(1.0, c), StrokeKind::Inside);
     }
     if resp.changed() {
-        ui.data_mut(|x| x.insert_temp(draft_id, text.clone()));
-    }
-    if resp.lost_focus() {
-        ui.data_mut(|x| x.remove::<String>(draft_id));
         d.rename_mark(m.kind, m.id, &text, dec);
+        ui.data_mut(|x| x.insert_temp(draft_id, text));
     }
 }
 
@@ -715,7 +721,7 @@ impl Doc {
         if m.label != label {
             m.label = label;
             // Notes are part of what Find searches.
-            crate::panels::recompute_find(self);
+            crate::panels::sync_find(self);
         }
     }
 }

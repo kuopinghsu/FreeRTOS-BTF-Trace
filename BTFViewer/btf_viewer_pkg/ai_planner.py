@@ -5,18 +5,41 @@ import json
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-_TASK_RE = re.compile(r"([A-Za-z_][\w.-]*\s*\[[^\]]+\])")
+# An item of the viewer's own lists ("…: Tmr Svc[3] (n=5), net-rx[4] (n=2)") is a
+# whole name, spaces included. In other text a name is one word.
+_FINDING_TASK_RE = re.compile(
+    r"(?<=[:;,] )[^\s:;,()\[\]][^:;,()\[\]]{0,31}\[[^\]]+\](?=\s\(|[;,.])"
+    r"|[A-Za-z_][\w.-]*\s*\[[^\]]+\]")
+# Regular expressions: "block" and "clock" are no lock, "threshold" is no hold,
+# and neither "latency" nor a missed tick is a missed deadline.
 _PATTERN_KEYS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("migration", ("migrat", "thrash", "bounce", "ping-pong")),
-    ("mutex", ("mutex", "lock", "contention", "sync")),
-    ("blocking", ("block", "wait", "hold")),
-    ("deadline", ("deadline", "miss", "late")),
+    ("mutex", ("mutex", "(?:^|[^bc])lock", "contention", "sync")),
+    ("blocking", ("block", "wait", "(?:^|[^s])hold")),
+    ("deadline", ("deadline", r"\blate\b")),
     ("load", ("imbalance", "load", "util")),
     ("inversion", ("inversion", "inherit", "boost")),
     ("preemption", ("preempt", "interrupt")),
     ("wcet", ("wcet", "execution", "runtime")),
     ("tick", ("tick", "tickless")),
 )
+# Words of a question that say nothing about which finding it means.
+_QUESTION_WORDS = frozenset((
+    "about", "after", "also", "analyze", "because", "been", "before", "being",
+    "between", "cause", "causes", "check", "could", "does", "during", "explain",
+    "find", "from", "happen", "happened", "happening", "happens", "have", "here",
+    "into", "issue", "issues", "just", "look", "made", "make", "many", "more",
+    "most", "much", "need", "only", "other", "over", "please", "problem",
+    "problems", "reason", "same", "should", "show", "some", "such", "take",
+    "task", "tasks", "tell", "than", "that", "their", "them", "then", "there",
+    "these", "they", "this", "those", "trace", "very", "were", "what", "when",
+    "where", "which", "while", "will", "with", "would", "wrong", "your",
+))
+# Names of tasks that a question also uses as ordinary words.
+_WORDS_LIKE_TASK_NAMES = frozenset((
+    "high", "idle", "long", "low", "main", "med", "medium", "mid", "short",
+    "sync", "tick", "timer", "wait", "work",
+))
 
 _OUTCOMES: List[Dict[str, Any]] = []
 
@@ -49,21 +72,27 @@ def load_experiment_outcomes(raw: Any) -> None:
         set_experiment_outcomes(rows)
 
 
-def _blob(finding: dict) -> str:
+def _blob_lower(finding: dict) -> str:
     return f"{finding.get('title') or ''} {finding.get('text') or ''}".lower()
+
+
+def tasks_in_finding_text(text: Any) -> List[str]:
+    """Names (``Name[id]``) of the tasks that the text of a finding mentions."""
+    return [re.sub(r"\s+\[", "[", name) for name in _FINDING_TASK_RE.findall(str(text or ""))]
 
 
 def _task_of(finding: dict) -> str:
     t = str(finding.get("task") or "").strip()
     if t:
         return t
-    m = _TASK_RE.search(str(finding.get("text") or finding.get("title") or ""))
-    return m.group(1).replace(" ", "") if m else ""
+    names = tasks_in_finding_text(finding.get("text") or finding.get("title"))
+    return names[0] if names else ""
 
 
 def _patterns(text: str) -> List[str]:
-    blob = str(text or "").lower()
-    return [name for name, keys in _PATTERN_KEYS if any(k in blob for k in keys)]
+    # The deadline in "deadline-to-handler" is that of the tick timer.
+    blob = str(text or "").lower().replace("deadline-to-handler", "")
+    return [name for name, keys in _PATTERN_KEYS if any(re.search(k, blob) for k in keys)]
 
 
 def _band(count: int, high: int = 3, mid: int = 1) -> str:
@@ -93,7 +122,7 @@ def score_hypotheses(
     }
     pool_pat = []
     for f in items:
-        pool_pat.extend(_patterns(_blob(f)))
+        pool_pat.extend(_patterns(_blob_lower(f)))
     out: List[Dict[str, Any]] = []
     raw = [h for h in (hypotheses or []) if isinstance(h, dict)]
     n = max(len(raw), 1)
@@ -143,7 +172,7 @@ def plan_investigation(
                 focus = f
                 break
     task = _task_of(focus)
-    pats = _patterns(_blob(focus) + " " + question)
+    pats = _patterns(_blob_lower(focus) + " " + question)
     hyps = []
     labels = {
         "migration": "Migration thrashing",
@@ -197,6 +226,35 @@ def plan_investigation(
     }
 
 
+def _task_named_without_id(question: str, items: Sequence[dict]) -> Optional[Tuple[str, dict]]:
+    """The task that *question* names without its ``[id]``, and the finding about it.
+
+    In small letters some names are ordinary words: "why is latency high" is
+    not about the task ``High[3]``, but "why does High wait" is.
+    """
+    for flags, words in (
+        (0, _QUESTION_WORDS),
+        (re.IGNORECASE, _QUESTION_WORDS | _WORDS_LIKE_TASK_NAMES),
+    ):
+        for names_of in (
+            lambda f: [_task_of(f)],
+            lambda f: tasks_in_finding_text(f"{f.get('title') or ''} {f.get('text') or ''}"),
+        ):
+            best: Optional[Tuple[str, dict]] = None
+            size = 0
+            for f in items:
+                for name in names_of(f):
+                    base = name.split("[", 1)[0].strip()
+                    if len(base) <= size or base.lower() in words:
+                        continue
+                    # "LP[9]" does not name LP[1].
+                    if re.search(rf"(?<!\w){re.escape(base)}(?!\w|\s*\[)", question, flags):
+                        best, size = (name, f), len(base)
+            if best:
+                return best
+    return None
+
+
 def suggest_scope(
     question: str = "",
     findings: Optional[Sequence[dict]] = None,
@@ -208,15 +266,29 @@ def suggest_scope(
     q = str(question or "").strip()
     focus = items[0] if items else {}
     qlow = q.lower()
-    for f in items:
-        blob = _blob(f)
-        if any(tok in blob for tok in qlow.split() if len(tok) > 3):
-            focus = f
+    # The finding about a task that the question names, else one that mentions
+    # such a task. The longest name wins: "LP[1]" is also a part of "HLP[1]".
+    named = ""
+    for names_of in (
+        lambda f: [_task_of(f)],
+        lambda f: tasks_in_finding_text(f"{f.get('title') or ''} {f.get('text') or ''}"),
+    ):
+        for f in items:
+            for name in names_of(f):
+                if len(name) > len(named) and name.lower() in qlow:
+                    named, focus = name, f
+        if named:
             break
-        if _task_of(f) and _task_of(f).lower() in qlow:
-            focus = f
-            break
-    task = _task_of(focus)
+    if not named:
+        named, focus = _task_named_without_id(q, items) or ("", focus)
+    if not named:
+        words = [w.strip("?!.,;:()\"'") for w in qlow.split()]
+        words = [w for w in words if len(w) > 3 and w not in _QUESTION_WORDS]
+        for f in items:
+            if any(w in _blob_lower(f) for w in words):
+                focus = f
+                break
+    task = named or _task_of(focus)
     related = []
     for f in items:
         t = _task_of(f)
@@ -272,15 +344,17 @@ def detect_contradictions(
     reasons: List[str] = []
     verdict = "INSUFFICIENT"
 
-    def _num(key: str) -> Optional[float]:
-        try:
-            return float(metrics[key])
-        except (KeyError, TypeError, ValueError):
-            return None
+    def _num(*keys: str) -> Optional[float]:
+        for key in keys:
+            try:
+                return float(metrics[key])
+            except (KeyError, TypeError, ValueError):
+                continue
+        return None
 
-    blocking = _num("blocking") or _num("blocking_pct")
-    execution = _num("execution") or _num("execution_pct")
-    mutex = _num("mutex_hold") or _num("hold")
+    blocking = _num("blocking", "blocking_pct")
+    execution = _num("execution", "execution_pct")
+    mutex = _num("mutex_hold", "hold")
     migrations = _num("migrations")
     if "mutex" in blob or "contention" in blob or "block" in blob:
         if execution is not None and blocking is not None and execution > blocking * 3:
@@ -293,7 +367,7 @@ def detect_contradictions(
         if migrations is not None and migrations < 1:
             verdict = "CONTRADICTED"
             reasons.append("Migration count is not elevated.")
-    titles = " ".join(_blob(f) for f in items)
+    titles = " ".join(_blob_lower(f) for f in items)
     if "mutex" in blob and "migrat" in titles and "mutex" not in titles:
         verdict = "CONTRADICTED"
         reasons.append("Findings emphasise migration, not mutex.")
@@ -332,7 +406,7 @@ def assess_evidence_sufficiency(
         str(c.get("verdict") or "").upper() == "CONTRADICTED"
         for c in (contradictions or []) if isinstance(c, dict)
     )
-    has_alt = any("mutex" in _blob(f) or "migrat" in _blob(f) for f in items)
+    has_alt = any("mutex" in _blob_lower(f) or "migrat" in _blob_lower(f) for f in items)
     stop = pct >= 80 and len(tools) >= 2 and not contradicted
     rec = "STOP INVESTIGATION" if stop else "CONTINUE"
     if contradicted:
@@ -357,14 +431,14 @@ def cluster_findings(findings: Optional[Sequence[dict]] = None) -> Dict[str, Any
     for i, f in enumerate(items):
         if i in used:
             continue
-        pats = set(_patterns(_blob(f)))
+        pats = set(_patterns(_blob_lower(f)))
         task = _task_of(f)
         members = [f]
         used.add(i)
         for j, g in enumerate(items):
             if j in used:
                 continue
-            gp = set(_patterns(_blob(g)))
+            gp = set(_patterns(_blob_lower(g)))
             gt = _task_of(g)
             if (task and gt == task) or (pats and gp and pats & gp):
                 members.append(g)
@@ -455,7 +529,7 @@ def generate_fingerprint(
     items = _items(findings)
     counts: Dict[str, int] = {name: 0 for name, _k in _PATTERN_KEYS}
     for f in items:
-        for p in _patterns(_blob(f)):
+        for p in _patterns(_blob_lower(f)):
             counts[p] = counts.get(p, 0) + 1
     metrics = metrics if isinstance(metrics, dict) else {}
     try:
@@ -592,7 +666,7 @@ def build_causal_chain(
     items = _items(findings)
     pats = []
     for f in items:
-        for p in _patterns(_blob(f)):
+        for p in _patterns(_blob_lower(f)):
             if p not in pats:
                 pats.append(p)
     order = ["migration", "preemption", "wcet", "blocking", "deadline"]
@@ -636,7 +710,7 @@ def generate_experiment_plan(
 ) -> Dict[str, Any]:
     items = _items(findings)
     t = str(task or "").strip() or (_task_of(items[0]) if items else "the hot task")
-    blob = " ".join(_blob(f) for f in items)
+    blob = " ".join(_blob_lower(f) for f in items)
     plans: List[Dict[str, Any]] = []
     if "migrat" in blob or "thrash" in blob or not blob:
         plans.append({

@@ -3,7 +3,8 @@
  * Used by DomSelect so option lists stay in the page DOM for tab capture.
  *
  * @param {DOMRectReadOnly | { left: number, top: number, width: number, bottom: number }} rect
- * @param {{ maxHeight?: number, gap?: number, zIndex?: number, viewportWidth?: number, viewportHeight?: number }} [opts]
+ * @param {{ maxHeight?: number, gap?: number, zIndex?: number, viewportWidth?: number, viewportHeight?: number, listWidth?: number }} [opts]
+ *   listWidth: measured width of the list; one wider than the trigger moves left to stay in the window.
  * @returns {Record<string, string>}
  */
 export function placeDomSelectList(rect, opts = {}) {
@@ -12,8 +13,10 @@ export function placeDomSelectList(rect, opts = {}) {
   const zIndex = Number(opts.zIndex) || 12050
   const vw = opts.viewportWidth ?? (typeof window !== 'undefined' ? window.innerWidth : 1024)
   const vh = opts.viewportHeight ?? (typeof window !== 'undefined' ? window.innerHeight : 768)
-  const left = Math.max(8, Math.min(Math.round(rect.left), vw - 8))
   const width = Math.round(rect.width)
+  const listWidth = Math.max(width, Math.ceil(Number(opts.listWidth) || 0))
+  const left = Math.max(8, Math.min(Math.round(rect.left), vw - 8 - listWidth))
+  const maxWidth = `${Math.max(width, vw - 16)}px`
   const spaceBelow = vh - rect.bottom - 8
   const spaceAbove = rect.top - 8
   const openUp = spaceBelow < 140 && spaceAbove > spaceBelow
@@ -24,6 +27,7 @@ export function placeDomSelectList(rect, opts = {}) {
       left: `${left}px`,
       minWidth: `${width}px`,
       width: 'max-content',
+      maxWidth,
       bottom: `${Math.round(vh - rect.top + gap)}px`,
       maxHeight: `${Math.round(height)}px`,
       zIndex: String(zIndex),
@@ -34,6 +38,7 @@ export function placeDomSelectList(rect, opts = {}) {
     left: `${left}px`,
     minWidth: `${width}px`,
     width: 'max-content',
+    maxWidth,
     top: `${Math.round(rect.bottom + gap)}px`,
     maxHeight: `${Math.round(height)}px`,
     zIndex: String(zIndex),
@@ -64,6 +69,14 @@ export function normalizeDomSelectOption(option) {
 export function normalizeDomSelectOptions(options) {
   if (!Array.isArray(options)) return []
   return options.map(normalizeDomSelectOption).filter(Boolean)
+}
+
+/** Top left corner for a context menu at the pointer (x, y), moved so that the menu stays in the window. */
+export function fitMenuPosition(x, y, { width, height, viewportWidth, viewportHeight, pad = 8 }) {
+  return {
+    x: Math.max(pad, Math.min(x, viewportWidth - pad - width)),
+    y: Math.max(pad, Math.min(y, viewportHeight - pad - height)),
+  }
 }
 
 /** @param {unknown} a @param {unknown} b */

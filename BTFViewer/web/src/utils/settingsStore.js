@@ -30,7 +30,11 @@ import {
 } from '../config.js'
 import { mergeChanged } from './storedMerge.js'
 import { syncTimelineLayoutFromSettings } from './timelineLayout.js'
-import { normalizeStatsPins, normalizeStatsSectionOrder, mergeSectionCollapsed, defaultSectionCollapsed } from './statsPins.js'
+import { compactCursorSlots } from './cursorSlots.js'
+import {
+  STATS_SECTION_ORDER_VERSION, normalizeStatsPins, normalizeStatsSectionOrder, statsSectionOrderFromSettings,
+  mergeSectionCollapsed, defaultSectionCollapsed,
+} from './statsPins.js'
 import {
   AI_PRESETS,
   DEFAULT_AI_PRESET,
@@ -60,6 +64,7 @@ import {
   DEFAULT_AI_CONTEXT_MODE,
   normalizeAiContextMode,
 } from './aiCase.js'
+import { upgradeBaselineProfile } from './aiInvestigation.js'
 
 const SETTINGS_KEY = 'btf-viewer-settings-v1'
 // Separate key: baseline profiles grow with usage and are not GUI prefs.
@@ -217,6 +222,7 @@ export function normalizeSettings(raw) {
     timeDecimals: clampInt(s.timeDecimals, 0, 9, DEFAULT_SETTINGS.timeDecimals),
     statsPinnedSections: normalizeStatsPins(s.statsPinnedSections),
     statsSectionOrder: normalizeStatsSectionOrder(s.statsSectionOrder),
+    statsSectionOrderVersion: STATS_SECTION_ORDER_VERSION,
     statsSectionCollapsed: mergeSectionCollapsed(s.statsSectionCollapsed),
     showAi: s.showAi !== false,
     aiEnabled: s.aiEnabled !== false,
@@ -250,6 +256,19 @@ export function settingsWhileTyping(draft, shown) {
   return s
 }
 
+/**
+ * What of `incoming` goes into the form: what is another setting than the one
+ * already there. A text such as "http:/" on the way to "http://host" is stored
+ * without its last slash; the preview of it must not take the slash from the field.
+ * The cursor limit is not previewed, so the old one must not come back either.
+ */
+export function settingsForDraft(draft, incoming) {
+  const now = normalizeSettings(draft)
+  const typing = new Set([...unfinishedNumbers(draft), 'maxCursors'])
+  return Object.fromEntries(Object.entries(normalizeSettings(incoming))
+    .filter(([k, v]) => !typing.has(k) && JSON.stringify(v) !== JSON.stringify(now[k])))
+}
+
 /** The numbers to put in their place once typing is done: the nearest one allowed, or for none the last. */
 export function finishedNumbers(draft, shown) {
   const s = normalizeSettings(draft)
@@ -277,10 +296,19 @@ function normalizeInspectorTreeCols(v) {
 /** The settings as this window last read or wrote them (a copy). */
 let _lastSettings = null
 
+/** The settings in the text that localStorage has. */
+function settingsFromStorage(raw) {
+  const stored = raw ? JSON.parse(raw) : null
+  return {
+    ...normalizeSettings(stored),
+    statsSectionOrder: statsSectionOrderFromSettings(stored?.statsSectionOrder, stored?.statsSectionOrderVersion),
+  }
+}
+
 export function loadSettings() {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY)
-    const settings = normalizeSettings(raw ? JSON.parse(raw) : null)
+    const settings = settingsFromStorage(raw)
     _lastSettings = JSON.parse(JSON.stringify(settings))
     return settings
   } catch {
@@ -295,7 +323,7 @@ export function saveSettings(settings) {
     let stored = {}
     try {
       const raw = _lastSettings && localStorage.getItem(SETTINGS_KEY)
-      if (raw) stored = normalizeSettings(JSON.parse(raw))
+      if (raw) stored = settingsFromStorage(raw)
     } catch {
       /* damaged: written anew */
     }
@@ -364,17 +392,20 @@ export function loadAiBaselineProfile() {
   try {
     const raw = localStorage.getItem(AI_BASELINE_KEY)
     const data = raw ? JSON.parse(raw) : null
-    return (data && typeof data === 'object') ? data : {}
+    return (data && typeof data === 'object') ? upgradeBaselineProfile(data) : {}
   } catch {
     return {}
   }
 }
 
+/** False when the browser could not store it. */
 export function saveAiBaselineProfile(profile) {
   try {
     localStorage.setItem(AI_BASELINE_KEY, JSON.stringify(profile || {}))
+    return true
   } catch {
     /* quota / private mode */
+    return false
   }
 }
 
@@ -512,7 +543,7 @@ export function saveAiSplitBottom(px) {
   }
 }
 
-/** Resize every tab's cursor array to match maxCursors. */
+/** Resize every tab's cursor array to match maxCursors. The oldest cursors over the limit go. */
 export function resizeTabCursors(tabs, maxCursors) {
   const max = clampInt(maxCursors, 4, MAX_CURSORS, DEFAULT_SETTINGS.maxCursors)
   for (const tab of tabs || []) {
@@ -520,7 +551,7 @@ export function resizeTabCursors(tabs, maxCursors) {
     if (cur.length < max) {
       tab.cursors = [...cur, ...Array(max - cur.length).fill(null)]
     } else if (cur.length > max) {
-      tab.cursors = cur.slice(0, max)
+      tab.cursors = compactCursorSlots(cur.filter(c => c != null).slice(-max), max)
     }
   }
 }

@@ -148,10 +148,20 @@ describe('AI settings storage', () => {
   it('persists the AI baseline profile under its own localStorage key', () => {
     withMemoryLocalStorage(() => {
       assert.deepEqual(loadAiBaselineProfile(), {})
-      const profile = { version: 1, samples: 1, tasks: { 'CS[28]': { wcet_us: { n: 1, mean: 100, m2: 0 } } } }
-      saveAiBaselineProfile(profile)
+      const profile = { version: 2, samples: 1, tasks: { 'CS[28]': { wcet_us: { n: 1, mean: 100, m2: 0 } } } }
+      assert.equal(saveAiBaselineProfile(profile), true)
       assert.deepEqual(loadAiBaselineProfile(), profile)
       assert.equal(globalThis.localStorage.getItem('btf-viewer-settings-v1'), null)
+      globalThis.localStorage.setItem = () => { throw new Error('quota') }
+      assert.equal(saveAiBaselineProfile(profile), false)
+    })
+  })
+
+  it('drops the times of a baseline profile of version 1, which had the wrong unit', () => {
+    withMemoryLocalStorage(() => {
+      const stat = { n: 1, mean: 100, m2: 0 }
+      saveAiBaselineProfile({ version: 1, samples: 1, tasks: { 'CS[28]': { wcet_us: stat, migrations: stat } } })
+      assert.deepEqual(loadAiBaselineProfile(), { version: 2, samples: 1, tasks: { 'CS[28]': { migrations: stat } } })
     })
   })
 
@@ -256,7 +266,7 @@ describe('AI settings storage', () => {
 
   it('baseline profile survives an ordinary saveSettings() call', () => {
     withMemoryLocalStorage(() => {
-      const profile = { samples: 5, tasks: { 'MX[16]': { wcet_us: { n: 5 } } } }
+      const profile = { version: 2, samples: 5, tasks: { 'MX[16]': { wcet_us: { n: 5 } } } }
       saveAiBaselineProfile(profile)
 
       saveSettings(normalizeSettings({ aiResponseLanguage: 'Spanish' }))

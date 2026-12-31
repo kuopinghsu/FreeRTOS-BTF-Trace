@@ -8,6 +8,8 @@ Regression for the headless report path, which built ``_StatsPanel`` via
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import sys
 import tempfile
 import types
@@ -234,6 +236,33 @@ class CliReportTests(unittest.TestCase):
         self.assertTrue(d["investigation"]["chains"])
         self.assertIn("broken_references", d["investigation"])
 
+    def test_investigation_with_a_byte_order_mark(self) -> None:
+        """As Windows PowerShell 5 and some editors save it."""
+        from btf_viewer_pkg.investigation_notebook import (
+            dump_investigation, new_investigation, set_conclusion,
+        )
+        inv = set_conclusion(new_investigation(title="Case"), "Needs affinity change")
+        inv_path = self.tmp / "bom.json"
+        inv_path.write_text(dump_investigation(inv), encoding="utf-8-sig")
+        out = self.tmp / "bom.html"
+        rc = _cli_report_run(_args(str(self.trace), str(out), "html",
+                                   investigation=str(inv_path)))
+        self.assertEqual(rc, 0)
+        self.assertIn("Needs affinity change", out.read_text(encoding="utf-8"))
+
+    def test_damaged_investigation_file_errors(self) -> None:
+        bad = self.tmp / "bad.json"
+        out = self.tmp / "bad.html"
+        for blob in (b'{"title": "Ca', b"[]", "{}".encode("utf-16")):
+            bad.write_bytes(blob)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = _cli_report_run(_args(str(self.trace), str(out), "html",
+                                           investigation=str(bad)))
+            self.assertEqual(rc, 1, blob)
+            self.assertIn("error: cannot read investigation: ", err.getvalue())
+            self.assertFalse(out.exists())
+
     def test_missing_investigation_file_errors(self) -> None:
         rc = _cli_report_run(_args(str(self.trace), str(self.tmp / "x.html"),
                                    "html", investigation=str(self.tmp / "nope.json")))
@@ -325,6 +354,102 @@ class CliReportTests(unittest.TestCase):
                     self.assertIn("Interval 7 · Task-1", after)
                     self.assertIn("Task-3", after)  # numbered after those that ran
                 self.assertNotIn("Confidential", after)
+
+    def _report_of(self, names: list, fmt: str, anonymize: bool) -> str:
+        """The report of a trace whose tasks have exactly these names."""
+        trace = self.tmp / "named.btf"
+        trace.write_text("#version 1.0.0\n#timeScale us\n" + "".join(
+            f"{t + 60 * i},Core_0,0,T,{name},0,resume,\n"
+            f"{t + 60 * i + 50 + i},Core_0,0,T,{name},0,preempt,\n"
+            for t in range(1000, 41000, 1000) for i, name in enumerate(names)), encoding="utf-8")
+        out = self.tmp / f"named-{anonymize}.{fmt}"
+        self.assertEqual(
+            _cli_report_run(_args(str(trace), str(out), fmt, anonymize=anonymize)), 0)
+        return out.read_text(encoding="utf-8-sig")
+
+    def test_anonymize_tasks_without_an_id(self) -> None:
+        """Their names can be words of the page, its styles and its titles."""
+        import re
+        names = ["Sensor", "Task", "main", "table", "display"]
+        plain, anon = (self._report_of(names, "html", a) for a in (False, True))
+        self.assertNotIn("Sensor", anon)
+        code = r"<(style|script)\b.*?</\1>"
+        codes = [[m.group(0) for m in re.finditer(code, page, re.S)] for page in (plain, anon)]
+        self.assertEqual(*codes)
+        plain, anon = (re.sub(code, "", page, flags=re.S) for page in (plain, anon))
+        for what in (r"<table\b", r"<main\b", r"<h2[^>]*>.*?</h2>", r"<th\b[^>]*>.*?</th>"):
+            self.assertEqual(re.findall(what, anon, re.S), re.findall(what, plain, re.S), what)
+        self.assertNotRegex(anon, r"Task-\d-\d")  # an alias is no task name
+        self.assertNotRegex(re.sub(r"<[^>]*>", "", anon), r"\b(main|display)\b")
+
+        text = self._report_of(names, "csv", True)
+        self.assertIn("Top Tasks by CPU (excl. IDLE/TICK)\nTask,CPU %\nTask-", text)
+        self.assertIn("\nTask,Duration,Exec,Preempt,Wait,Mig,Other\n", text)
+        self.assertNotRegex(text, r"Sensor|\bmain\b|\bdisplay\b|Task-\d-\d")
+
+    def test_anonymize_bare_names_in_interval_names(self) -> None:
+        trace = self.tmp / "intervals.btf"
+        trace.write_text(_MINI_TRACE + "".join(
+            f"{t},Core_0,0,STI,interval_{edge},0,trigger,{name} tid:1\n"
+            for name in ("Worker loop", "Worker_loop", "Workers")
+            for t, edge in ((1100, "start"), (1200, "stop"))), encoding="utf-8")
+        for fmt in ("html", "csv"):
+            with self.subTest(fmt=fmt):
+                out = self.tmp / f"intervals.{fmt}"
+                self.assertEqual(_cli_report_run(
+                    _args(str(trace), str(out), fmt, anonymize=True)), 0)
+                text = out.read_text(encoding="utf-8-sig")
+                self.assertNotRegex(text, r"Worker(?!s)")
+                for name in ("Task-2 loop", "Task-2_loop", "Workers"):
+                    self.assertIn(name, text)
+
+    def test_anonymize_a_notebook_with_a_task_called_task(self) -> None:
+        import json
+        from btf_viewer_pkg.investigation_notebook import (
+            dump_investigation, new_investigation, set_conclusion)
+        trace, case, out = (self.tmp / n for n in ("task.btf", "task.json", "out.json"))
+        trace.write_text(_MINI_TRACE.replace("Other", "Task"), encoding="utf-8")
+        case.write_text(dump_investigation(set_conclusion(
+            new_investigation(title="Worker_loop is late"), "Worker waits for Task")),
+            encoding="utf-8")
+        self.assertEqual(_cli_report_run(_args(
+            str(trace), str(out), "json", investigation=str(case), anonymize=True)), 0)
+        inv = json.loads(out.read_text(encoding="utf-8"))["investigation"]
+        self.assertEqual(inv["title"], "Task-2_loop is late")
+        self.assertEqual(inv["conclusion"], "Task-2 waits for Task-1")
+
+    def test_anonymize_names_that_html_escapes(self) -> None:
+        names = ["R&D[1]", "Motor<L>[2]", 'Say"hi"[3]', "It's[4]"]
+        plain, anon = (self._report_of(names, "html", a) for a in (False, True))
+        for part in ("R&amp;D[1]", "Motor&lt;L&gt;[2]", "Say&quot;hi&quot;[3]", "It&#x27;s[4]"):
+            self.assertIn(part, plain)
+            self.assertNotIn(part, anon)
+        self.assertNotRegex(anon, r"R&amp;D|Motor|&quot;hi|It&#")
+
+    def test_ns_values_of_a_trace_in_us(self) -> None:
+        import json
+        from btf_viewer_pkg.cli import _trace_info_payload
+        from btf_viewer_pkg.parser import _parse_btf
+        trace = self.tmp / "ticks.btf"
+        trace.write_text(_MINI_TRACE + "".join(
+            f"{t},Core_0,0,STI,TICK,0,trigger,\n" for t in (3000, 4000, 5000, 8000)),
+            encoding="utf-8")
+        out, package = self.tmp / "ticks.json", self.tmp / "package.json"
+        args = _args(str(trace), str(out), "json")
+        args.ai_package = str(package)
+        self.assertEqual(_cli_report_run(args), 0)
+        report = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(report["tick_health"]["avg_period_ns"], 1_667_000)
+        self.assertEqual(report["tick_health"]["max_gap_ns"], 3_000_000)
+        summary = report["summary"]
+        self.assertEqual(summary["span_ns"], 7_000_000)
+        self.assertGreater(summary["gap_max_ns"], 0)
+        self.assertEqual(summary["gap_max_ns"] % 1000, 0)
+        sent = json.loads(package.read_text(encoding="utf-8"))["trace"]["summary"]
+        for key in ("span_ns", "gap_avg_ns", "gap_max_ns"):
+            self.assertEqual(sent[key], summary[key])
+        info = _trace_info_payload(_parse_btf(str(trace)), str(trace), None, None)
+        self.assertEqual((info["span_ns"], info["span"]), (7_000_000, "7.000 ms"))
 
     def _leaky_case(self) -> Path:
         """A saved Notebook that writes the tasks by their bare names."""

@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 
 import {
   tagChannelLabel, normalizeTagAlias, tagPreferences, tagAxisBounds, tagTransform, tagInverse, updateTagPreferences,
@@ -10,6 +11,14 @@ import {
   tagStatsRows,
   tagSampleDetailRows,
 } from '../src/utils/tagAnalysis.js'
+
+test('1234 and 1.234 differ in a browser set to German', () => {
+  const module = new URL('../src/utils/tagAnalysis.js', import.meta.url).href
+  const code = `import { formatTagValue as f } from '${module}'; console.log((0.5).toLocaleString(), f(1234), f(1.234))`
+  const out = execFileSync(process.execPath, ['--input-type=module', '-e', code],
+    { encoding: 'utf8', env: { ...process.env, LC_ALL: 'de_DE.UTF-8' } })
+  assert.equal(out.trim(), '0,5 1,234 1.234')
+})
 
 test('tag payloads reinterpret the same 32-bit word', () => {
   assert.equal(interpretTagValue('-1', 'uint32'), 0xffffffff)
@@ -42,6 +51,12 @@ test('wide sparse unsigned ranges recommend log2 uint32', () => {
     tagPlotPoints(trace, 'tag3_event', null, null).map(point => point.yValue),
     [1, 1024, 1048576],
   )
+})
+
+test('long hex payloads keep their low 32 bits', () => {
+  for (const [note, value] of [
+    ['0xFFFFFFFFFFFFFFFF', 0xffffffff], ['0x123456789ABCDEF1', 0x9abcdef1], ['-0x1', 0xffffffff], ['0x10', 16],
+  ]) assert.equal(interpretTagValue(note, 'uint32'), value, note)
 })
 
 test('export samples honor the selected format', () => {

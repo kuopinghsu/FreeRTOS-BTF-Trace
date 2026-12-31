@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
+import { parseBtf } from '../src/parser/btfParser.js'
 import {
   PAIR_BOUNCE_POINT_COLOR,
+  buildCorePairRows,
+  buildCorridorInspectorModel,
+  lockBounceKey,
   pairBouncePrefer,
   pairGapPlotPoints,
   pairPlotKey,
@@ -15,7 +19,7 @@ function makeTrace(migrations, bounceNs = []) {
     migrations,
     syncObjects: new Map(),
     hasSyncObjectInstrumentation: bounceNs.length > 0,
-    _lockBounceNs: new Set(bounceNs),
+    _lockBounceNs: new Set(migrations.filter(m => bounceNs.includes(m.ns)).map(lockBounceKey)),
   }
 }
 
@@ -40,6 +44,42 @@ describe('pairGapPlotPoints', () => {
     assert.equal(pts[0].fillColor, undefined)
     assert.equal(pts[1].xNs, 200)
     assert.equal(pts[1].fillColor, PAIR_BOUNCE_POINT_COLOR)
+  })
+})
+
+describe('buildCorePairRows', () => {
+  // Both tasks change cores at 110 and 210; the mutex is taken on Core_0 and given on Core_1.
+  const text = takeAt => [
+    '#version 2.2.0', '#timeScale us',
+    '0,Core_0,0,T,A[1],0,resume,', '0,Core_1,0,T,B[2],0,resume,',
+    ...(takeAt < 100 ? [`${takeAt},Core_0,0,STI,mutex,0,trigger,take 0x10`] : []),
+    '100,Core_0,0,T,A[1],0,preempt,', '100,Core_1,0,T,B[2],0,preempt,',
+    ...(takeAt > 100 ? [`${takeAt},Core_0,0,STI,mutex,0,trigger,take 0x10`] : []),
+    '110,Core_1,0,T,A[1],0,resume,', '110,Core_0,0,T,B[2],0,resume,',
+    '200,Core_1,0,T,A[1],0,preempt,', '200,Core_0,0,T,B[2],0,preempt,',
+    '210,Core_0,0,T,A[1],0,resume,', '210,Core_1,0,T,B[2],0,resume,',
+    '250,Core_1,0,STI,mutex,0,trigger,give 0x10',
+    '300,Core_0,0,T,A[1],0,preempt,', '300,Core_1,0,T,B[2],0,preempt,', '',
+  ].join('\n')
+
+  it('counts no bounce for a mutex taken while no task was running', async () => {
+    const rows = buildCorePairRows(await parseBtf(text(105)))
+    assert.deepEqual(rows.map(r => [r.count, r.bounces]), [[2, 0], [2, 0]])
+  })
+
+  it('counts the bounces of a known holder', async () => {
+    const rows = buildCorePairRows(await parseBtf(text(50)))
+    assert.ok(rows.every(r => r.count === 2 && r.bounces > 0))
+  })
+
+  it('counts no bounce of another task that migrates at the same time', async () => {
+    const trace = await parseBtf(text(50))
+    assert.deepEqual(buildCorePairRows(trace).map(r => r.bounces), [1, 1])
+    // A moves from Core_0 at 110, B from Core_1.
+    assert.deepEqual(pairGapPlotPoints(trace, 'Core_0', 'Core_1').map(p => p.fillColor),
+      [PAIR_BOUNCE_POINT_COLOR, undefined])
+    const { corridors } = buildCorridorInspectorModel(trace, null, null, { bounceOnly: true, topPct: 100 })
+    assert.deepEqual(corridors.map(c => c.tasks.map(t => t.label)), [['A[1]'], ['A[1]']])
   })
 })
 

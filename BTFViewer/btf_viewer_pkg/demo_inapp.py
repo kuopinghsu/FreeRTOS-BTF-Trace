@@ -37,6 +37,9 @@ _LANG_RE = re.compile(r"^[a-z]{2}(?:-[a-z0-9]+)?$", re.I)
 _AUDIO_RE = re.compile(r"\.(mp3|wav|m4a|ogg|flac|aac|aiff|aif)$", re.I)
 _DEMO_MEDIA_LOG_RULES = "qt.multimedia.ffmpeg=false"
 _DEMO_MESSAGE_FADE_MS = 250
+# What the variables may add to one text. Variables made of variables grow by a
+# factor per level: a few hundred bytes of script could fill the memory.
+_DEMO_VARS_MAX_CHARS = 64 * 1024
 
 
 def silence_demo_media_logs() -> None:
@@ -77,14 +80,24 @@ class DemoSkip(Exception):
 
 
 def expand_vars(text: Optional[str], variables: Dict[str, str]) -> str:
+    """*text* with its ``${name}``; ValueError when the variables grow out of hand."""
     if text is None:
         return ""
     out = str(text)
+    left = _DEMO_VARS_MAX_CHARS
+
+    def _value(m: "re.Match[str]") -> str:
+        nonlocal left
+        if m.group(1) not in variables:
+            return m.group(0)
+        value = variables[m.group(1)]
+        left -= len(value)
+        if left < 0:
+            raise ValueError("the variables of the demo script are too long")
+        return value
+
     for _ in range(8):
-        nxt = _VAR_RE.sub(
-            lambda m: variables[m.group(1)] if m.group(1) in variables else m.group(0),
-            out,
-        )
+        nxt = _VAR_RE.sub(_value, out)
         if nxt == out:
             break
         out = nxt
@@ -171,18 +184,31 @@ def voice_path_candidates(
     rel: PathLike,
     lang: str,
     default_lang: str = "en",
+    folders: Optional[Dict[str, List[str]]] = None,
 ) -> List[Any]:
+    """Paths to try for a ``voice/`` clip, preferred language first.
+
+    *folders* are the real folder names of each language (``voice_lang_folders``),
+    for packs that name them ``zh-CN`` or ``pt-BR``.
+    """
+    def single(p: str) -> str:
+        # The two slashes before the server's name (``//server/share``) stay.
+        lead = "/" if p.startswith("//") else ""
+        return lead + p[len(lead):].replace("//", "/")
+
     as_path = isinstance(rel, Path)
     n = rel.as_posix() if as_path else str(rel or "")
     n = n.replace("\\", "/")
     if n.startswith("./"):
         n = n[2:]
-    n = n.replace("//", "/")
+    n = single(n)
     if not n:
         return []
     parts = n.split("/")
     try:
-        voice_idx = next(i for i, p in enumerate(parts) if p.lower() == "voice")
+        # The last such folder: one above the demo may be called "voice" too.
+        voice_idx = next(i for i in range(len(parts) - 2, -1, -1)
+                         if parts[i].lower() == "voice")
     except StopIteration:
         return [rel] if as_path else [n]
     prefix = "/".join(parts[: voice_idx + 1])
@@ -193,19 +219,34 @@ def voice_path_candidates(
     out: List[str] = []
 
     def add(p: str) -> None:
-        s = p.replace("\\", "/").replace("//", "/")
+        s = single(p.replace("\\", "/"))
         if s and s not in out:
             out.append(s)
 
     lang_n = normalize_voice_lang(lang)
     def_n = normalize_voice_lang(default_lang) or "en"
+    folders = folders or {}
     if lang_n:
-        add(f"{prefix}/{lang_n}/{basename}")
+        for name in [lang_n] + folders.get(lang_n, []):
+            add(f"{prefix}/{name}/{basename}")
     add(f"{prefix}/{basename}")
     if def_n and def_n != lang_n:
-        add(f"{prefix}/{def_n}/{basename}")
+        for name in [def_n] + folders.get(def_n, []):
+            add(f"{prefix}/{name}/{basename}")
     add(n)
     return [Path(s) for s in out] if as_path else out
+
+
+def voice_lang_folders(root: PathLike) -> Dict[str, List[str]]:
+    """Folder names under ``voice/`` by normalized language: ``{"zh": ["zh-CN"]}``."""
+    out: Dict[str, List[str]] = {}
+    try:
+        names = sorted(p.name for p in (Path(root) / "voice").iterdir() if p.is_dir())
+    except OSError:
+        return out
+    for name in names:
+        out.setdefault(normalize_voice_lang(name), []).append(name)
+    return out
 
 
 def discover_voice_langs(root: Path, default_lang: str = "en") -> List[str]:
@@ -269,7 +310,8 @@ def resolve_media_path(raw: str, variables: Dict[str, str]) -> Path:
     ]
     lang = variables.get("LANG") or variables.get("VOICE_LANG") or ""
     default_lang = variables.get("VOICE_DEFAULT") or "en"
-    roots = voice_path_candidates(p, lang, default_lang) or [p]
+    folders = voice_lang_folders(variables.get("XML_DIR", "."))
+    roots = voice_path_candidates(p, lang, default_lang, folders) or [p]
     exts = (".mp3", ".aac", ".wav", ".m4a", ".aiff", ".aif", ".ogg", ".flac")
     seen: List[Path] = []
     for root_p in roots:
@@ -1156,9 +1198,15 @@ class InAppDemoRunner:
 
     def _api(self, payload: Dict[str, Any], settle: float = 0.0) -> Any:
         def _go() -> Any:
+            # Stopped while this step waited for the window: the trace in front
+            # may be another one by now.
+            if self._abort.is_set():
+                return None
             return self._handle(payload)
 
         out = self.gui(_go)
+        if self._abort.is_set():
+            raise DemoAborted()
         if settle:
             self._wait_interruptible(settle)
         return out
@@ -1548,7 +1596,8 @@ class InAppDemoRunner:
             rel = self._attr(el, "file")
             path = None
             for cand in voice_path_candidates(
-                    rel, self._voice_lang, self.languages["defaultId"]):
+                    rel, self._voice_lang, self.languages["defaultId"],
+                    voice_lang_folders(self._xml_path.parent)):
                 p = Path(expand_vars(str(cand), self._vars))
                 if not p.is_absolute():
                     p = self._xml_path.parent / p

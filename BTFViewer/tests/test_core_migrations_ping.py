@@ -21,7 +21,9 @@ install()
 from btf_viewer_pkg.parser import (  # noqa: E402
     MigrationEvent,
     _attach_corridor_path_metrics,
+    _build_corridor_inspector_model,
     _count_ping_pong,
+    _filter_corridors_by_task_query,
     _migration_rows,
     _parse_btf,
 )
@@ -58,6 +60,33 @@ class PingCountTests(unittest.TestCase):
         column = sum(row[7] for row in _migration_rows(trace))
         self.assertGreater(column, 0)
         self.assertEqual(column, sum(p["ping_pong"] for p in paths.values()))
+
+    @unittest.skipUnless(TRACE.exists(), "sample trace not available")
+    def test_task_filter_shows_the_values_of_the_task(self) -> None:
+        trace = _parse_btf(str(TRACE))
+        model = _build_corridor_inspector_model(trace, top_pct=100)
+        checked = differs = 0
+        for mk, migs in trace.migrations_by_mk.items():
+            own: dict = {}
+            for m in migs:
+                own.setdefault((m.from_core, m.to_core), {"count": 0})["count"] += 1
+            _attach_corridor_path_metrics(own, migs, trace.time_scale)
+            label = next(t["label"] for c in model["all_corridors"]
+                         for t in c["tasks"] if t["mk"] == mk)
+            for row in _filter_corridors_by_task_query(model["all_corridors"], label):
+                if [t["mk"] for t in row["tasks"]] != [mk]:
+                    continue
+                want = own[(row["from_core"], row["to_core"])]
+                for key in ("count", "ping_pong", "ping_pong_pct", "median_dwell_ns",
+                            "short_dwell_share"):
+                    self.assertEqual(row[key], want[key], (label, row["label"], key))
+                self.assertEqual(row["handoff_pct"], row["bounce_pct"])
+                self.assertEqual(row["handoff_count"], row["bounces"])
+                whole = next(c for c in model["all_corridors"] if c["label"] == row["label"])
+                checked += 1
+                differs += whole["ping_pong_pct"] != row["ping_pong_pct"]
+        self.assertGreater(checked, 0)
+        self.assertGreater(differs, 0)
 
 
 if __name__ == "__main__":

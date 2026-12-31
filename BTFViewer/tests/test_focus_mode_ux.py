@@ -59,10 +59,12 @@ class FocusModeSourceTests(unittest.TestCase):
         self.assertIn("onFit()", body)
 
     def test_web_esc_exits_focus_mode_after_demo_check(self) -> None:
-        self.assertIn("if (focusMode.value && !demoRunning.value) {", APP_VUE)
+        # Esc belongs to a running demo first, then to an open dialog, and leaves Focus Mode last.
+        demo = APP_VUE.index("Esc: press again to stop the demo")
+        dialog = APP_VUE.index("onSnapshotEditorClose()\n      e.preventDefault()", demo)
         self.assertRegex(
-            APP_VUE,
-            r"focusMode\.value && !demoRunning\.value\) \{\s*\n\s*setFocusMode\(false\)",
+            APP_VUE[dialog:dialog + 400],
+            r"else if \(focusMode\.value\) \{\s*\n(?:\s*//[^\n]*\n)*\s*setFocusMode\(false\)",
         )
 
     def test_web_help_lists_focus_mode_keys(self) -> None:

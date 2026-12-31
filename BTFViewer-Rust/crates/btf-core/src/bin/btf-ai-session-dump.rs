@@ -43,6 +43,7 @@ fn context(v: &Value) -> AiContext {
         selection: None,
         selected_finding: String::new(),
         workflow_stage: String::new(),
+        tasks: strs("tasks"),
     }
 }
 
@@ -119,6 +120,8 @@ fn main() {
             cursors: ctx.cursors.clone(),
             loaded_tabs: sc["loaded_tabs"].as_u64().unwrap_or(1) as usize,
             multi_core: ctx.cores.unwrap_or(0) > 1,
+            task_names: ctx.tasks.clone(),
+            ..Default::default()
         };
         let tabs = compare_tabs(sc);
         let host = HostState {

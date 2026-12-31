@@ -114,6 +114,7 @@ function placeMenu() {
     zIndex: 12050,
     viewportWidth: innerWidth,
     viewportHeight: innerHeight,
+    listWidth: listEl.value?.offsetWidth,
   })
   if (props.menuWidth) {
     const width = Math.min(props.menuWidth, innerWidth - 16)
@@ -121,9 +122,19 @@ function placeMenu() {
   }
 }
 
+// Before all other handlers, so that Escape closes the list and not the dialog
+// around it too, also where a click does not focus the button (Safari).
+function closeOnEscape(ev) {
+  if (ev.key !== 'Escape') return
+  ev.preventDefault()
+  ev.stopPropagation()
+  open.value = false
+}
+
 function unbindCloser() {
   if (!closer) return
   menuDocument.value.removeEventListener('mousedown', closer)
+  menuDocument.value.removeEventListener('keydown', closeOnEscape, true)
   menuDocument.value.removeEventListener('scroll', placeMenu, true)
   menuDocument.value.defaultView?.removeEventListener('resize', placeMenu)
   menuDocument.value = null
@@ -146,6 +157,7 @@ function bindCloser() {
   const doc = rootEl.value.ownerDocument
   menuDocument.value = doc
   doc.addEventListener('mousedown', closer)
+  doc.addEventListener('keydown', closeOnEscape, true)
   doc.addEventListener('scroll', placeMenu, true)
   doc.defaultView?.addEventListener('resize', placeMenu)
 }
@@ -176,9 +188,6 @@ function onTriggerKeydown(ev) {
   if (ev.key === 'ArrowDown' || ev.key === 'F4' || ev.key === ' ') {
     ev.preventDefault()
     open.value = true
-  } else if (ev.key === 'Escape' && open.value) {
-    ev.preventDefault()
-    open.value = false
   } else if (ev.key === 'Enter' && open.value) {
     ev.preventDefault()
     const sel = items.value.find(o => isSelected(o)) || items.value[0]
@@ -235,6 +244,11 @@ function onTriggerKeydown(ev) {
 <style>
 /* Teleported list — must match page theme and appear in tab capture. */
 .dom-select-list {
+  /* Has its final width when it is measured, before placeMenu sets its place. */
+  position: fixed;
+  width: max-content;
+  max-width: calc(100vw - 16px);
+  box-sizing: border-box;
   margin: 0;
   padding: var(--sp-1) 0;
   list-style: none;

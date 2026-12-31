@@ -81,8 +81,22 @@ pub(super) fn explain_finding_payload(finding: Option<&Value>, level: &str, hypo
     ])
 }
 
-/// `set_hypothesis_status(hypotheses, hypothesis_id, status, reason=)`: the
-/// hypothesis is named by id, by its text or by its 1-based number.
+/// `_is_hypothesis(item, index, hypothesis_id)`: whether `want` (in lower
+/// case) names it by id, by its text or by its 1-based number.
+fn is_hypothesis(h: &Value, i: usize, want: &str) -> bool {
+    lower(&s_or(h, &["id"], &format!("h{}", i + 1))) == want
+        || lower(strip(&s(h, "hypothesis"))) == want
+        || (i + 1).to_string() == want
+}
+
+/// `has_hypothesis(hypotheses, hypothesis_id)`: whether one of them is the
+/// one [`set_hypothesis_status`] would change.
+pub(super) fn has_hypothesis(hypotheses: &[Value], hypothesis_id: &str) -> bool {
+    let want = lower(strip(hypothesis_id));
+    hypotheses.iter().enumerate().any(|(i, h)| h.is_object() && is_hypothesis(h, i, &want))
+}
+
+/// `set_hypothesis_status(hypotheses, hypothesis_id, status, reason=)`.
 pub(super) fn set_hypothesis_status(hypotheses: &[Value], hypothesis_id: &str, status: &str, reason: &str) -> Vec<Value> {
     let want = lower(strip(hypothesis_id));
     let st = {
@@ -93,9 +107,7 @@ pub(super) fn set_hypothesis_status(hypotheses: &[Value], hypothesis_id: &str, s
     for (i, h) in hypotheses.iter().enumerate() {
         let Value::Object(m) = h else { continue };
         let mut item = m.clone();
-        let hid = lower(&s_or(h, &["id"], &format!("h{}", i + 1)));
-        let name = lower(strip(&s(h, "hypothesis")));
-        if hid == want || name == want || (i + 1).to_string() == want {
+        if is_hypothesis(h, i, &want) {
             item.insert("status".into(), json!(st));
             if !reason.is_empty() {
                 item.insert("why".into(), json!(strip(reason)));
@@ -134,12 +146,9 @@ pub(super) fn experiment_percents_from_compare(compare: Option<&Value>) -> Resul
         if key.is_empty() {
             return;
         }
-        let alias = if key == "migrated_tasks" { "migrations".to_string() } else { key.clone() };
-        for k in if alias != key { vec![alias, key] } else { vec![key] } {
-            match out.iter_mut().find(|(name, _)| *name == k) {
-                Some(slot) => slot.1 = value,
-                None => out.push((k, value)),
-            }
+        match out.iter_mut().find(|(name, _)| *name == key) {
+            Some(slot) => slot.1 = value,
+            None => out.push((key, value)),
         }
     };
     for c in dict_items(data.get("checks"))? {
@@ -342,8 +351,8 @@ mod tests {
         let got = experiment_percents_from_compare(Some(&cmp)).unwrap();
         let names: Vec<&str> = got.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(names, ["migrations", "load_balance", "migrated_tasks", "blocking", "mutex_hold"]);
-        // The alias takes the later value: migrated_tasks overwrites migrations.
-        assert_eq!(got[0].1, -41.9);
+        // Fewer migrated tasks are not fewer migrations.
+        assert_eq!((got[0].1, got[2].1), (-85.75, -41.9));
         assert_eq!(got[3].1, -25.0);
         assert!(experiment_percents_from_compare(None).unwrap().is_empty());
         assert_eq!(experiment_percents_from_compare(Some(&json!({"checks": 3}))).unwrap_err(), "'int' object is not iterable");

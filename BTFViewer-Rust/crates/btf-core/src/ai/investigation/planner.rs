@@ -8,11 +8,20 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
-/// `_TASK_RE` (shared by ai_planner / ai_causal); `\s` widened to Python's,
-/// `\w` narrowed to it (letters, numbers and `_`: no combining marks, other
-/// connectors or joiners, but every kind of number).
-static TASK_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"([A-Za-z_][\p{L}\p{N}_.-]*[\s\x1c-\x1f]*\[[^\]]+\])").unwrap());
+/// `_FINDING_TASK_RE`: an item of the viewer's own lists ("…: Tmr Svc[3]
+/// (n=5), net-rx[4] (n=2)") is a whole name (group 1), spaces included. In
+/// other text a name is one word (group 2). What Python looks at around group
+/// 1 is part of the match here. `\s` is widened to Python's, `\w` narrowed to
+/// it (letters, numbers and `_`: no combining marks, other connectors or
+/// joiners, but every kind of number).
+static FINDING_TASK_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(concat!(
+        r"[:;,] ([^\s\x1c-\x1f:;,()\[\]][^:;,()\[\]]{0,31}\[[^\]]+\])(?:[\s\x1c-\x1f]\(|[;,.])",
+        r"|([A-Za-z_][\p{L}\p{N}_.-]*[\s\x1c-\x1f]*\[[^\]]+\])",
+    ))
+    .unwrap()
+});
+static SPACE_BEFORE_ID_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[\s\x1c-\x1f]+\[").unwrap());
 /// ai_causal `_JUMP_RE` (case-sensitive).
 static CAUSAL_JUMP_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"jump:([0-9]+(?:\.[0-9]+)?)").unwrap());
 
@@ -34,6 +43,19 @@ pub(crate) fn blob(f: &Value) -> String {
     format!("{} {}", str_or(f, "title", ""), str_or(f, "text", ""))
 }
 
+/// `tasks_in_finding_text(text)`: names (`Name[id]`) of the tasks that the
+/// text of a finding mentions.
+pub(crate) fn tasks_in_finding_text(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some(name) = FINDING_TASK_RE.captures_at(text, pos).and_then(|m| m.get(1).or(m.get(2))) {
+        out.push(SPACE_BEFORE_ID_RE.replace_all(name.as_str(), "[").into_owned());
+        // Not the end of the match: the "," after a name also starts the next item.
+        pos = name.end();
+    }
+    out
+}
+
 /// `_task_of(finding)`.
 pub(crate) fn task_of(f: &Value) -> String {
     let t = strip(&str_or(f, "task", "")).to_string();
@@ -44,7 +66,7 @@ pub(crate) fn task_of(f: &Value) -> String {
         let x = str_or(f, "text", "");
         if !x.is_empty() { x } else { str_or(f, "title", "") }
     };
-    TASK_RE.captures(&src).map(|m| m[1].replace(' ', "")).unwrap_or_default()
+    tasks_in_finding_text(&src).into_iter().next().unwrap_or_default()
 }
 
 fn finish(pairs: Vec<(&str, Value)>) -> Map<String, Value> {
@@ -61,20 +83,36 @@ pub fn suggest_scope(question: &str, findings: &[Value], cursor_lo: Option<i64>,
     let empty = json!({});
     let mut focus: &Value = items.first().copied().unwrap_or(&empty);
     let qlow = lower(q);
-    let toks: Vec<&str> = py_split(&qlow).into_iter().filter(|t| clen(t) > 3).collect();
-    for f in &items {
-        let b = lower(&blob(f));
-        if toks.iter().any(|t| b.contains(t)) {
-            focus = f;
-            break;
+    // The finding about a task that the question names, else one that mentions
+    // such a task. The longest name wins: "LP[1]" is also a part of "HLP[1]".
+    let mut named = String::new();
+    let names_of: [fn(&Value) -> Vec<String>; 2] = [|f| vec![task_of(f)], |f| tasks_in_finding_text(&blob(f))];
+    for names in names_of {
+        for f in &items {
+            for name in names(f) {
+                if clen(&name) > clen(&named) && qlow.contains(&lower(&name)) {
+                    named = name;
+                    focus = f;
+                }
+            }
         }
-        let t = task_of(f);
-        if !t.is_empty() && qlow.contains(&lower(&t)) {
-            focus = f;
+        if !named.is_empty() {
             break;
         }
     }
-    let task = task_of(focus);
+    if named.is_empty() {
+        let words: Vec<&str> = py_split(&qlow)
+            .into_iter()
+            .map(|w| w.trim_matches(|c| "?!.,;:()\"'".contains(c)))
+            .filter(|w| clen(w) > 3 && !QUESTION_WORDS.contains(w))
+            .collect();
+        let hit = items.iter().find(|f| {
+            let b = lower(&blob(f));
+            words.iter().any(|w| b.contains(w))
+        });
+        focus = hit.copied().unwrap_or(focus);
+    }
+    let task = if named.is_empty() { task_of(focus) } else { named };
     let mut related: Vec<String> = Vec::new();
     for f in &items {
         let t = task_of(f);
@@ -125,18 +163,44 @@ pub fn suggest_scope(question: &str, findings: &[Value], cursor_lo: Option<i64>,
     ])
 }
 
-/// ai_planner `_PATTERN_KEYS`.
+/// ai_planner `_QUESTION_WORDS`: words of a question that say nothing about
+/// which finding it means.
+const QUESTION_WORDS: [&str; 75] = [
+    "about", "after", "also", "analyze", "because", "been", "before", "being",
+    "between", "cause", "causes", "check", "could", "does", "during", "explain",
+    "find", "from", "happen", "happened", "happening", "happens", "have", "here",
+    "into", "issue", "issues", "just", "look", "made", "make", "many", "more",
+    "most", "much", "need", "only", "other", "over", "please", "problem",
+    "problems", "reason", "same", "should", "show", "some", "such", "take",
+    "task", "tasks", "tell", "than", "that", "their", "them", "then", "there",
+    "these", "they", "this", "those", "trace", "very", "were", "what", "when",
+    "where", "which", "while", "will", "with", "would", "wrong", "your",
+];
+
+/// ai_planner `_PATTERN_KEYS`, regular expressions: "block" and "clock" are no
+/// lock, "threshold" is no hold, and neither "latency" nor a missed tick is a
+/// missed deadline.
 pub(crate) const PATTERN_KEYS: [(&str, &[&str]); 9] = [
     ("migration", &["migrat", "thrash", "bounce", "ping-pong"]),
-    ("mutex", &["mutex", "lock", "contention", "sync"]),
-    ("blocking", &["block", "wait", "hold"]),
-    ("deadline", &["deadline", "miss", "late"]),
+    ("mutex", &["mutex", "(?:^|[^bc])lock", "contention", "sync"]),
+    ("blocking", &["block", "wait", "(?:^|[^s])hold"]),
+    ("deadline", &["deadline", r"\blate\b"]),
     ("load", &["imbalance", "load", "util"]),
     ("inversion", &["inversion", "inherit", "boost"]),
     ("preemption", &["preempt", "interrupt"]),
     ("wcet", &["wcet", "execution", "runtime"]),
     ("tick", &["tick", "tickless"]),
 ];
+
+static PATTERN_RES: Lazy<Vec<(&'static str, Regex)>> =
+    Lazy::new(|| PATTERN_KEYS.iter().map(|(name, keys)| (*name, Regex::new(&keys.join("|")).unwrap())).collect());
+
+/// `_patterns(text)`: the pattern families whose keywords the text has.
+pub(crate) fn patterns(text: &str) -> Vec<&'static str> {
+    // The deadline in "deadline-to-handler" is that of the tick timer.
+    let blob = lower(text).replace("deadline-to-handler", "");
+    PATTERN_RES.iter().filter(|(_, re)| re.is_match(&blob)).map(|p| p.0).collect()
+}
 
 /// One incident of [`cluster_findings`].
 #[derive(Clone, Debug, PartialEq)]
@@ -152,13 +216,7 @@ pub struct Incident {
 /// or sharing a pattern with the first finding of the group.
 pub fn cluster_findings(findings: &[Value]) -> Vec<Incident> {
     let items = items(findings);
-    let pats: Vec<Vec<&'static str>> = items
-        .iter()
-        .map(|f| {
-            let b = lower(&blob(f));
-            PATTERN_KEYS.iter().filter(|(_, keys)| keys.iter().any(|k| b.contains(k))).map(|p| p.0).collect()
-        })
-        .collect();
+    let pats: Vec<Vec<&'static str>> = items.iter().map(|f| patterns(&blob(f))).collect();
     let tasks: Vec<String> = items.iter().map(|f| task_of(f)).collect();
     let mut used = vec![false; items.len()];
     let mut out: Vec<Incident> = Vec::new();

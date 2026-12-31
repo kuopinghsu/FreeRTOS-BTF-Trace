@@ -181,6 +181,17 @@ class BrokenReferenceTests(unittest.TestCase):
         self.assertTrue(detect_broken_references(inv, current_identity=t2)["stale_trace"])
         self.assertFalse(detect_broken_references(inv, current_identity=t1)["stale_trace"])
 
+    def test_a_notebook_of_the_web_app_belongs_to_the_same_trace(self):
+        mine = trace_identity(_fake_trace(), "a.btf")
+        web = dict(mine, hash="c41718b6")  # shorter, from the names as well
+        inv = new_investigation(trace_identity=web)
+        self.assertFalse(detect_broken_references(inv, current_identity=mine)["stale_trace"])
+        for key, value in (("event_count", 99), ("span", {"start": 0, "end": 7}),
+                           ("time_scale", "ns")):
+            inv = new_investigation(trace_identity=dict(web, **{key: value}))
+            self.assertTrue(
+                detect_broken_references(inv, current_identity=mine)["stale_trace"], key)
+
     def test_clean_investigation_has_no_issues(self):
         inv = add_bookmark(new_investigation(), type=BM_SUPPORTING, title="ok", refs=[
             {"kind": "finding", "rule_id": "blocking"},

@@ -81,6 +81,37 @@ class SameTickTest(unittest.TestCase):
         self.assertEqual([h["duration_ns"] for h in obj["holds"]], [0, 30])
 
 
+def _spans(trace, task: str) -> list:
+    return [(s.start, s.end, s.core)
+            for s in trace.seg_map_by_merge_key.get(_task_merge_key(task), [])]
+
+
+class SameTickSwitchTest(unittest.TestCase):
+    def test_resumed_in_the_tick_of_its_preemption(self) -> None:
+        trace = _trace(
+            "0,Core_0,0,T,W[1],0,resume,", "100,Core_0,0,T,W[1],0,preempt,",
+            "100,Core_0,0,T,Short[2],0,resume,", "100,Core_0,0,T,Short[2],0,preempt,",
+            "100,Core_0,0,T,W[1],0,resume,", "900,Core_0,0,T,W[1],0,preempt,",
+            *_runs(("IDLE0[3]", 900, 1000)))
+        self.assertEqual(_spans(trace, "W[1]"), [(0, 100, "Core_0"), (100, 900, "Core_0")])
+        self.assertEqual(_spans(trace, "Short[2]"), [])
+        self.assertEqual(round(trace.core_util_pct["Core_0"]), 90)
+
+    def test_moved_to_another_core_in_one_tick(self) -> None:
+        stop, go = "100,Core_1,0,T,W[1],0,preempt,", "100,Core_0,0,T,W[1],0,resume,"
+        for lines in ((stop, go), (go, stop)):
+            with self.subTest(first=lines[0]):
+                trace = _trace("0,Core_1,0,T,W[1],0,resume,", *lines,
+                               "300,Core_0,0,T,W[1],0,preempt,")
+                self.assertEqual(_spans(trace, "W[1]"),
+                                 [(0, 100, "Core_1"), (100, 300, "Core_0")])
+
+    def test_a_run_within_one_tick_ends(self) -> None:
+        trace = _trace(*_runs(("A[1]", 0, 100), ("B[2]", 100, 100), ("A[1]", 200, 400)))
+        self.assertEqual(_spans(trace, "B[2]"), [])
+        self.assertEqual(_spans(trace, "A[1]"), [(0, 100, "Core_0"), (200, 400, "Core_0")])
+
+
 class PriorityScopeTest(unittest.TestCase):
     def test_inversion_within_the_cursors(self) -> None:
         trace = _parse_btf(str(EXAMPLE))

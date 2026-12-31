@@ -8,8 +8,7 @@ use crate::notebook_dialog::{NbEvent, NbInput, NotebookDialog};
 use btf_core::notebook::{self as nb, ai as nbai};
 use serde_json::{json, Value};
 
-/// The open dialog plus the context it was opened with (Python passes
-/// findings / cursor range / AI flags once, at construction or `set_context`).
+/// The open dialog plus the context that is not read anew in every frame.
 #[derive(Default)]
 pub struct NbHost {
     pub dlg: Option<NotebookDialog>,
@@ -17,13 +16,19 @@ pub struct NbHost {
     /// a notebook.
     waiting: bool,
     findings: Vec<Value>,
-    cursor_range: Option<(i64, i64)>,
-    ai_enabled: bool,
-    has_second_trace: bool,
+    /// What `findings` were made from: trace, scope and limits.
+    findings_of: Option<(u64, Option<(i64, i64)>, crate::settings::Thresholds)>,
+    /// The trace whose notebook asked the AI last.
+    collab_doc: Option<u64>,
+    /// `BTF_VIEWER_TEST_NOTEBOOK_AI`.
+    test_ai: Option<bool>,
     /// Add the findings on the next frame (`<notebook scaffold="true"/>`).
     add_findings: bool,
     /// Step the reply sink routes the plain-text reply to (`source_step`).
     reply_step: String,
+    /// The sections as they were sent: E1 / H1 in the answer count their
+    /// cards, and the Notebook may have changed by the time it arrives.
+    sent_sections: Value,
     /// `_scope_restore_undo`: cursors + "scope to cursors" before a restore.
     scope_undo: Option<(Vec<i64>, bool)>,
 }
@@ -76,22 +81,33 @@ impl BtfApp {
             return;
         }
         self.ensure_investigation();
-        let findings = crate::ai_panel::ai_context(self).findings.clone();
-        let rng = self.notebook_cursor_range();
+        self.refresh_notebook_findings();
         if self.nb.dlg.as_ref().is_some_and(|d| d.open) {
-            // `set_context(findings=…, cursor_range=…)` + raise.
-            self.nb.findings = findings;
-            self.nb.cursor_range = rng;
             return;
         }
         let d = self.doc().unwrap();
         let dlg = NotebookDialog::new(d.id, d.investigation.as_ref().unwrap(), d.notebook_history.as_ref());
-        self.nb.findings = findings;
-        self.nb.cursor_range = rng;
-        self.nb.ai_enabled = self.ai_feature_enabled();
-        self.nb.has_second_trace = self.tabs.len() > 1;
         self.nb.dlg = Some(dlg);
         self.nb.waiting = false;
+    }
+
+    /// `_sync_notebook_context`: the findings again if what they are made from
+    /// has changed. The rest is read in every frame.
+    fn refresh_notebook_findings(&mut self) {
+        let of = self.doc().map(|d| (d.id, self.analysis_range(), self.thresholds.clone()));
+        if self.nb.findings_of != of {
+            self.nb.findings = crate::ai_panel::ai_context(self).findings;
+            self.nb.findings_of = of;
+        }
+    }
+
+    /// The undo steps of the notebook: an open one has newer ones than the tab.
+    pub(crate) fn notebook_history(&self) -> Option<Value> {
+        let d = self.doc()?;
+        match self.nb.dlg.as_ref().filter(|x| x.open && x.owner == d.id) {
+            Some(dlg) => Some(dlg.history().clone()),
+            None => d.notebook_history.clone(),
+        }
     }
 
     /// `_on_add_region_to_investigation`: the range between the cursors as an
@@ -100,13 +116,14 @@ impl BtfApp {
         let Some((lo, hi)) = self.notebook_cursor_range() else { return };
         self.ensure_investigation();
         let dec = self.cfg.time_decimals;
+        let before = self.notebook_history();
         let Some(d) = self.doc_mut() else { return };
         let time = |v: i64| btf_core::timefmt::format_time(v as f64, &d.trace.time_scale, dec);
         let title = format!("Region {} – {}", time(lo), time(hi));
         let refs = json!([{"kind": "range", "range": {"start": lo, "end": hi}}]);
         let Some(old) = &d.investigation else { return };
         let inv = nb::add_bookmark(old, "observation", &title, "", Some(&refs), "", None);
-        let history = nb::push_notebook_state(d.notebook_history.as_ref(), &inv, 100);
+        let history = nb::push_notebook_state(before.as_ref(), &inv, 100);
         d.notebook_history = Some(history.clone());
         d.investigation = Some(inv.clone());
         if let Some(dlg) = self.nb.dlg.as_mut().filter(|x| x.open) {
@@ -130,10 +147,15 @@ impl BtfApp {
         let front = self.doc().map(|d| d.id);
         // `_notebook_follow_tab`: an open notebook shows the trace in front.
         let leaving = self.nb.dlg.as_ref().is_some_and(|d| d.open && Some(d.owner) != front);
-        if leaving {
+        // Also with the notebook closed meanwhile.
+        let asked_elsewhere = self.nb.collab_doc.is_some_and(|id| Some(id) != front);
+        if leaving || asked_elsewhere {
             // An answer still on its way belongs to the trace that is left.
             crate::ai_panel::end_notebook_collab(self);
-        } else {
+            self.nb.collab_doc = None;
+        }
+        if !leaving {
+            let (proposal, reply) = if asked_elsewhere { (None, None) } else { (proposal, reply) };
             if let Some(p) = proposal {
                 self.notebook_open_proposal(p);
             }
@@ -144,6 +166,10 @@ impl BtfApp {
             if self.nb.waiting && self.nb.dlg.is_none() && self.doc().is_some_and(|d| d.investigation.is_some()) {
                 self.open_investigation_notebook();
             }
+        }
+        // A cursor being dragged changes the scope once it is let go.
+        if !leaving && self.nb.dlg.is_some() && !ctx.input(|i| i.pointer.any_down()) {
+            self.refresh_notebook_findings();
         }
         let Some(mut dlg) = self.nb.dlg.take() else { return };
         if !dlg.open {
@@ -181,12 +207,12 @@ impl BtfApp {
         let (busy, status) = crate::ai_panel::request_status(self);
         let input = NbInput {
             findings: &self.nb.findings,
-            cursor_range: self.nb.cursor_range,
+            cursor_range: d.cursor_range(),
             trace: Some(&trace),
             trace_name: &trace_name,
             fmt: &fmt,
-            ai_enabled: self.nb.ai_enabled,
-            has_second_trace: self.nb.has_second_trace,
+            ai_enabled: self.nb.test_ai.unwrap_or_else(|| self.ai_feature_enabled()),
+            has_second_trace: self.tabs.len() > 1,
             ai_busy: busy,
             ai_status: status,
             font_px: self.ui_font_px(),
@@ -238,13 +264,10 @@ impl BtfApp {
     /// C1/C2 at the evidence range, Statistics scoped to the cursors, zoom.
     fn notebook_restore_evidence_scope(&mut self, lo: i64, hi: i64) {
         let lim = self.limit_to_cursors;
-        let max = self.cfg.max_cursors;
         let Some(d) = self.doc_mut() else { return };
         let prev = d.cursors.clone();
         let hi = if hi <= lo { lo + 1 } else { hi };
-        d.cursors.clear();
-        d.add_cursor(lo, max);
-        d.add_cursor(hi, max);
+        d.set_range_cursors(lo, hi);
         self.nb.scope_undo = Some((prev, lim));
         self.limit_to_cursors = true;
         crate::ai_panel::zoom_padded(self, lo as f64, hi as f64);
@@ -254,17 +277,16 @@ impl BtfApp {
     fn notebook_undo_scope_restore(&mut self) {
         let Some((cursors, lim)) = self.nb.scope_undo.take() else { return };
         let max = self.cfg.max_cursors;
-        if let Some(d) = self.doc_mut() {
-            d.cursors.clear();
-            for t in cursors {
-                d.add_cursor(t, max);
-            }
+        if let Some(d) = self.doc_mut().filter(|d| d.cursors != cursors) {
+            d.push_undo();
+            d.cursors = cursors;
+            d.keep_cursors(max);
         }
         self.limit_to_cursors = lim;
     }
 
     /// `_notebook_collaborate(action_id, context, source_step)`.
-    fn notebook_collaborate(&mut self, _action: &str, context: &Value, step: &str) {
+    pub(crate) fn notebook_collaborate(&mut self, _action: &str, context: &Value, step: &str) {
         if !self.ai_feature_enabled() {
             return;
         }
@@ -276,7 +298,9 @@ impl BtfApp {
             }
         };
         let digest = nbai::collaborate_digest(context);
+        self.nb.collab_doc = self.doc().map(|d| d.id);
         self.nb.reply_step = step.to_string();
+        self.nb.sent_sections = context.pointer("/investigation/sections").cloned().unwrap_or_default();
         let prompt = match context.get("prompt") {
             Some(Value::String(p)) if !p.is_empty() => p.clone(),
             _ => "Help with this investigation.".to_string(),
@@ -306,7 +330,8 @@ impl BtfApp {
         if !self.nb.dlg.as_ref().is_some_and(|d| d.open) {
             self.open_investigation_notebook();
         }
-        let second = self.nb.has_second_trace;
+        let proposal = nbai::proposal_with_bookmark_ids(&proposal, &self.nb.sent_sections);
+        let second = self.tabs.len() > 1;
         if let Some(dlg) = self.nb.dlg.as_mut() {
             dlg.set_ai_proposal(Some(proposal), second);
         }
@@ -394,11 +419,11 @@ impl BtfApp {
         }
         self.open_investigation_notebook();
         if let Some(v) = env("AI") {
-            self.nb.ai_enabled = v != "0";
+            self.nb.test_ai = Some(v != "0");
         }
         let findings = self.nb.findings.clone();
-        let cr = self.nb.cursor_range;
-        let has_second = self.nb.has_second_trace;
+        let cr = self.notebook_cursor_range();
+        let has_second = self.tabs.len() > 1;
         let trace_name = self.doc().map(|d| basename(&d.path)).unwrap_or_default();
         if let (true, Some(q)) = (env("EVPACK").is_some(), env("EVPACK_Q")) {
             // The save path comes from BTF_VIEWER_TEST_NOTEBOOK_EVPACK.

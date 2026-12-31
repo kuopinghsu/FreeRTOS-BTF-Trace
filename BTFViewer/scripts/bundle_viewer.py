@@ -463,7 +463,56 @@ def _module_path(pkg_dir: Path, name: str) -> Path:
         return pkg_dir / f"{name}.py"
     return pkg_dir.joinpath(*parts).with_suffix(".py")
 
+def _top_level_definitions(source: str) -> dict[str, list[str]]:
+    """Each name a module defines at its top level, with the code that does it."""
+    found: dict[str, list[str]] = {}
+
+    def visit(statements: list[ast.stmt]) -> None:
+        for node in statements:
+            names: list[str] = []
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names = [node.name]
+            elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                names = [n.id for target in targets for n in ast.walk(target)
+                         if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)]
+            else:
+                for block in ("body", "orelse", "finalbody"):
+                    visit(getattr(node, block, []))
+                for handler in getattr(node, "handlers", []):
+                    visit(handler.body)
+            for name in names:
+                found.setdefault(name, []).append(ast.dump(node))
+
+    visit(ast.parse(source).body)
+    return found
+
+def name_clashes(sources: dict[str, str]) -> list[str]:
+    """Names that two modules define differently.
+
+    All modules share one namespace in the bundle, so the last definition
+    would silently replace the others there, but not in the package.
+    """
+    owners: dict[str, dict[str, list[str]]] = {}
+    for module, source in sources.items():
+        for name, code in _top_level_definitions(source).items():
+            owners.setdefault(name, {})[module] = code
+    return [f"{name} ({', '.join(modules)})" for name, modules in sorted(owners.items())
+            if any(code != next(iter(modules.values())) for code in modules.values())]
+
+def _check_names(pkg_dir: Path) -> None:
+    sources = {}
+    for name in BUNDLE_MODULES:
+        path = _module_path(pkg_dir, name)
+        if path.is_file():
+            sources[name] = path.read_text(encoding="utf-8")
+    clashes = name_clashes(sources)
+    if clashes:
+        raise SystemExit("error: different definitions with the same name; "
+                         "rename all but one of each:\n  " + "\n  ".join(clashes))
+
 def bundle(pkg_dir: Path, out_path: Path, monolith: Path) -> None:
+    _check_names(pkg_dir)
     parts: list[str] = [SHEBANG, GENERATED_BANNER, _read_docstring(monolith)]
     parts.append("from __future__ import annotations\n\n")
     parts.append(SHARED_IMPORTS)

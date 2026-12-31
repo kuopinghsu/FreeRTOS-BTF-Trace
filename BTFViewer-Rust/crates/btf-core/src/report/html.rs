@@ -5,7 +5,7 @@
 
 use crate::ai::evidence::pyv::pystr;
 use crate::ai::truthy;
-use crate::compare::pyfmt::{fixed, g, html_escape as esc, int_commas, py_float_repr, strip, take_chars};
+use crate::compare::pyfmt::{fixed, html_escape as esc, int_commas, py_float_repr, strip, take_chars};
 use crate::plot::misc::{format_tag_value, tag_axis_bounds, tag_inverse, tag_transform, TagPrefs};
 use crate::stats::triage::{int_div, ResponseRow, TaskHealthRow, HEALTH_BAND_KEYS};
 use crate::timefmt::format_time_trim;
@@ -587,12 +587,19 @@ pub(super) fn matrix_heatmap(rows: &[String], cols: &[String], cells: &[Vec<Opti
     if !o.subtitle.is_empty() {
         out += &format!("<div class=\"heat-matrix-subtitle\">{}</div>", esc(o.subtitle));
     }
-    out += &format!(
-        "</div><div class=\"heat-grid\" style=\"--col-count:{}\"><div class=\"heat-grid-corner\"></div>",
-        cols.len() + o.extra.is_some() as usize
-    );
+    let col_count = cols.len() + o.extra.is_some() as usize;
+    let mut grid_style = format!("--col-count:{col_count}");
+    // Core names stay whole (a cut "Core_10" reads "Core_1"), so the columns
+    // must be wide enough for them; the wrapper scrolls if they need more room.
+    let label_len = cols.iter().map(|c| c.chars().count()).max().unwrap_or(0).min(24);
+    if label_len > 6 {
+        grid_style += &format!(
+            ";grid-template-columns:minmax(90px, 130px) repeat({col_count}, minmax(calc({label_len}ch + 16px), 1fr))"
+        );
+    }
+    out += &format!("</div><div class=\"heat-grid\" style=\"{grid_style}\"><div class=\"heat-grid-corner\"></div>");
     for c in cols {
-        out += &format!("<div class=\"heat-grid-collabel\" title=\"{}\">{}</div>", esc(c), esc(take_chars(c, 6)));
+        out += &format!("<div class=\"heat-grid-collabel\" title=\"{0}\">{0}</div>", esc(c));
     }
     if let Some((label, _)) = o.extra {
         out += &format!("<div class=\"heat-grid-collabel\" title=\"{}\">{}</div>", esc(label), esc(take_chars(label, 8)));
@@ -769,8 +776,10 @@ pub(super) fn tag_overview(samples: Vec<TagSampleRow>) -> String {
         if hi_i != lo_i {
             shown.push(&group[hi_i]);
         }
-        shown.push(&group[0]);
-        let last = &group[group.len() - 1];
+        let (first, last) = (&group[0], &group[group.len() - 1]);
+        if !shown.contains(&first) {
+            shown.push(first);
+        }
         if !shown.contains(&last) {
             shown.push(last);
         }
@@ -791,9 +800,10 @@ pub(super) fn tag_overview(samples: Vec<TagSampleRow>) -> String {
 <table><thead><tr><th>Time</th><th>Value</th><th>Core</th></tr></thead><tbody>{rows}</tbody></table>",
             esc(&lab),
             group.len(),
-            g(mn),
-            g(mx),
-            tag_series_svg(&vals, &times, &group[0].prefs)
+            esc(&format_tag_value(mn)),
+            esc(&format_tag_value(mx)),
+            // `time_ns` is in the unit of the trace, so the axis takes the formatted times.
+            tag_series_svg(&vals, &times, (&first.time, &last.time), &first.prefs)
         );
     }
     if out.is_empty() {
@@ -803,8 +813,8 @@ pub(super) fn tag_overview(samples: Vec<TagSampleRow>) -> String {
     }
 }
 
-/// `_sparkline(vals, preferences=…, times=…)`.
-fn tag_series_svg(vals: &[f64], times: &[i64], prefs: &TagPrefs) -> String {
+/// `_sparkline(vals, preferences=…, times=…, time_labels=…)`.
+fn tag_series_svg(vals: &[f64], times: &[i64], time_labels: (&str, &str), prefs: &TagPrefs) -> String {
     if vals.is_empty() {
         return String::new();
     }
@@ -843,9 +853,11 @@ fn tag_series_svg(vals: &[f64], times: &[i64], prefs: &TagPrefs) -> String {
 aria-label=\"Tag time series, value versus time\" style=\"width:100%;max-width:{width}px\">{ticks}\
 <path d=\"M{left} {top}V{bottom}H{right}\" fill=\"none\" stroke=\"currentColor\"/>\
 <polyline class=\"sparkline-line\" fill=\"none\" stroke-width=\"1.5\" points=\"{}\"/>\
-<text x=\"{left}\" y=\"{y}\" fill=\"currentColor\" font-size=\"11\">{t0} ns</text>\
-<text x=\"{right}\" y=\"{y}\" text-anchor=\"end\" fill=\"currentColor\" font-size=\"11\">{t1} ns</text></svg>",
+<text x=\"{left}\" y=\"{y}\" fill=\"currentColor\" font-size=\"11\">{}</text>\
+<text x=\"{right}\" y=\"{y}\" text-anchor=\"end\" fill=\"currentColor\" font-size=\"11\">{}</text></svg>",
         pts.join(" "),
+        esc(time_labels.0),
+        esc(time_labels.1),
         y = height - 8
     )
 }
@@ -866,9 +878,47 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn tag_overview_shows_times_and_values_as_the_table_does() {
+        // Timestamps of a trace in µs, the highest value first.
+        let sample = |time_ns: i64, value_num: f64| TagSampleRow {
+            channel: "t".into(),
+            label: "t".into(),
+            time_ns,
+            time: format_time_trim(time_ns as f64, "us"),
+            value: format_tag_value(value_num),
+            value_num,
+            prefs: TagPrefs::default(),
+            core: String::new(),
+        };
+        let (first, last) = (sample(1100, 1234567.0), sample(1300, 2000000.0));
+        let html = tag_overview(vec![last.clone(), first.clone()]);
+        assert!(html.contains(&format!(">{}</text>", first.time)) && html.contains(&format!(">{}</text>", last.time)), "{html}");
+        assert!(first.time.ends_with(" ms") && !html.contains(" ns</text>"), "{html}");
+        assert!(html.contains("min 1,234,567 / max 2,000,000"), "{html}");
+        // Each sample is listed once.
+        assert_eq!(html.matches("<tr><td>").count(), 2, "{html}");
+    }
+
+    #[test]
     fn title_case_matches_python() {
         assert_eq!(title_case("warning"), "Warning");
         assert_eq!(title_case("LOW priority it's"), "Low Priority It'S");
+    }
+
+    #[test]
+    fn heat_matrix_keeps_core_names_apart() {
+        let cores: Vec<String> = (0..12).map(|i| format!("Core_{i}")).collect();
+        let matrix = |cores: &[String]| {
+            let heat = Heat { title: "T", ..Default::default() };
+            matrix_heatmap(&["0 ns".to_string()], cores, &[vec![Some(1.0); cores.len()]], &heat)
+        };
+        let html = matrix(&cores);
+        for core in &cores {
+            assert!(html.contains(&format!("title=\"{core}\">{core}</div>")), "{html}");
+        }
+        // The columns are wide enough for "Core_10".
+        assert!(html.contains("repeat(12, minmax(calc(7ch + 16px), 1fr))"), "{html}");
+        assert!(matrix(&cores[..8]).contains("class=\"heat-grid\" style=\"--col-count:8\""));
     }
 
     #[test]

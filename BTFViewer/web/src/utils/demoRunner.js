@@ -12,7 +12,14 @@ import {
   splitCsv,
   truthy,
 } from './demoXml.js'
-import { pickVoiceLang, voicePathCandidates } from './demoVoice.js'
+import {
+  clipVariants,
+  discoverVoiceLangs,
+  mergeVoiceLangs,
+  pickVoiceLang,
+  voiceLangFolders,
+  voicePathCandidates,
+} from './demoVoice.js'
 
 export class DemoAborted extends Error {
   constructor(message = 'demo aborted') {
@@ -79,7 +86,9 @@ export function createDemoRunner(host, pack, options = {}) {
   let skipCtl = new AbortController()
   let skipDir = 0
   let skipRestart = false
-  const voiceLangs = parsed.languages || { defaultId: 'en', list: [{ id: 'en', label: 'English' }] }
+  // The same list as the Voice menu, also with languages that only have a folder.
+  const voiceLangs = mergeVoiceLangs(parsed.languages, discoverVoiceLangs(pack.files))
+  const voiceFolders = voiceLangFolders(pack.files)
   let voiceLang = pickVoiceLang(
     options.voiceLang,
     (voiceLangs.list || []).map(x => x.id),
@@ -94,6 +103,7 @@ export function createDemoRunner(host, pack, options = {}) {
   let audioDone = Promise.resolve()
   let audioResolve = null
   let audioGen = 0
+  let blockedShown = false
 
   function waitSignal() {
     if (skipCtl.signal.aborted && !skipDir && !skipRestart && !abort.signal.aborted) {
@@ -132,9 +142,9 @@ export function createDemoRunner(host, pack, options = {}) {
     paused = next
     if (paused) {
       try { audio?.pause() } catch { /* ignore */ }
-    } else {
-      const p = audio?.play?.()
-      if (p && typeof p.catch === 'function') p.catch(() => {})
+    } else if (!audio?.ended) {
+      // play() would start a sound that has ended again.
+      startAudio(audio)
     }
     notifyPause()
     host.setDemoPaused?.(paused)
@@ -286,6 +296,23 @@ export function createDemoRunner(host, pack, options = {}) {
     finishAudio()
   }
 
+  function startAudio(el) {
+    const gen = audioGen
+    const p = el?.play?.()
+    if (!p || typeof p.catch !== 'function') return
+    p.catch((err) => {
+      // AbortError: a pause came first; resuming starts the sound again.
+      if (err?.name === 'AbortError' || gen !== audioGen) return
+      // The element fires neither `ended` nor `error` when the browser refuses
+      // to play, and the steps would wait for the sound for ever.
+      stopAudio()
+      if (err?.name === 'NotAllowedError' && !blockedShown) {
+        blockedShown = true
+        host.toast?.('The browser blocks the sound of this demo. It goes on without narration.', 'info')
+      }
+    })
+  }
+
   async function playAudioFile(file, block) {
     stopAudio()
     if (!file || typeof Audio === 'undefined') return
@@ -304,8 +331,7 @@ export function createDemoRunner(host, pack, options = {}) {
       el.addEventListener('ended', done)
       el.addEventListener('error', done)
     })
-    const p = el.play()
-    if (p && typeof p.catch === 'function') p.catch(() => {})
+    startAudio(el)
     if (block) await waitAudio()
   }
 
@@ -473,10 +499,14 @@ export function createDemoRunner(host, pack, options = {}) {
     }
     if (tag === 'audio' || tag === 'play') {
       const rel = attr(el, 'file', vars)
+      const clips = voicePathCandidates(rel, voiceLang, voiceLangs.defaultId, voiceFolders)
+        .flatMap(clipVariants)
       let file = null
-      for (const cand of voicePathCandidates(rel, voiceLang, voiceLangs.defaultId)) {
-        file = pack.resolve(cand)
-        if (file) break
+      // First all exact paths: a clip in another format beats another language.
+      for (const byName of [false, true]) {
+        for (const clip of clips) {
+          file = file || pack.resolve(clip, byName)
+        }
       }
       const block = truthy(el.attrib.block, defaults.audio_block)
       if (!file) {

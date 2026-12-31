@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import re
 import sys
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 BTF_ROOT = Path(__file__).resolve().parents[1]
 if str(BTF_ROOT) not in sys.path:
@@ -14,6 +16,7 @@ from btf_viewer_pkg import _bootstrap  # noqa: E402
 
 _bootstrap.install()
 
+from btf_viewer_pkg import ux_explore  # noqa: E402
 from btf_viewer_pkg.ux_explore import (  # noqa: E402
     analyze_response_times,
     analyze_task_periods,
@@ -132,6 +135,18 @@ class UxExploreTest(unittest.TestCase):
         self.assertLessEqual(scope["lo"], 1200)
         self.assertGreaterEqual(scope["hi"], 1200)
         self.assertEqual(scope["section"], "exec")
+
+    def test_finding_scope_is_never_another_tasks_episode(self) -> None:
+        evs = [_ev("exec", "A[1]", 1000, 400)]
+        finding = {"title": "Long off-CPU gap: B[2]", "task": "B[2]"}
+        self.assertIsNone(best_finding_scope(finding, evs, 0, 10_000))
+        scope = best_finding_scope(
+            dict(finding, evidence=[{"time": 5000}]), evs, 0, 10_000)
+        self.assertEqual((scope["task"], scope["mk"]), ("B[2]", ""))
+        self.assertGreater(scope["lo"], 1400)
+        # About no task: the longest episode there is.
+        scope = best_finding_scope({"title": "Balance"}, evs, 0, 10_000)
+        self.assertEqual(scope["task"], "A[1]")
 
     def test_finding_overlay_and_inspector(self) -> None:
         from btf_viewer_pkg.ux_explore import finding_overlay_times, task_inspector_line
@@ -289,6 +304,23 @@ class UxExploreTest(unittest.TestCase):
         self.assertIn("preempt_ev", rows[0])
         self.assertIn("other_ns", rows[0])
 
+    def test_critical_path_preemption_is_on_the_core_the_task_left(self) -> None:
+        def ev(kind, task, start, stop, core, **kw):
+            return {**_ev(kind, task, start, stop - start), "core": core, **kw}
+        evs = [
+            ev("exec", "V[1]", 0, 10, "Core_0"),
+            ev("exec", "Hog[2]", 10, 1200, "Core_0"),
+            ev("exec", "Other[3]", 500, 600, "Core_1"),
+            ev("exec", "V[1]", 1000, 1050, "Core_1"),
+            ev("block", "V[1]", 10, 1000, "Core_1", prev_core="Core_0"),
+        ]
+        row = next(r for r in critical_path_rows(evs, 8) if r["mk"] == "V[1]")
+        self.assertEqual((row["exec_ns"], row["preempt_ns"]), (50, 990))
+        self.assertEqual(row["preempt_ev"]["task"], "Hog[2]")
+        self.assertEqual((row["preempt_ev"]["start"], row["preempt_ev"]["stop"]), (10, 1000))
+        self.assertEqual(
+            row["preempt_ns"], sum(p["duration"] for p in preemption_pairs(evs)))
+
     def test_preemption_pairs_scales_on_same_core(self) -> None:
         evs = []
         for i in range(400):
@@ -306,6 +338,26 @@ class UxExploreTest(unittest.TestCase):
         self.assertEqual(len(evs), 2)
         scoped = harvest_ux_events(_Trace(), 0, 10)
         self.assertEqual([e["kind"] for e in scoped], ["exec"])
+
+    def test_pairs_read_one_at_a_time_give_the_same_tables(self) -> None:
+        evs = []
+        for i in range(60):
+            evs.append({**_ev("exec", f"P{i % 5}[{i % 5}]", i * 10, 10), "core": "Core_0"})
+            evs.append({**_ev("exec", f"Q{i % 3}[9{i % 3}]", i * 10, 7), "core": "Core_1"})
+        for v in range(30):
+            core = {"core": "Core_0"} if v % 2 else {}    # without: every core counts
+            evs.append({**_ev("block", f"V{v}[{v + 10}]", v * 15, 140 + v), **core})
+            evs.append({**_ev("block", f"V{v}[{v + 10}]", v * 15 + 200, 55), **core})
+        pairs = preemption_pairs(evs)
+        lazy = ux_explore.PreemptionPairs(evs)
+        self.assertIsInstance(iter(lazy), types.GeneratorType)
+        self.assertEqual(list(lazy), pairs)
+        self.assertEqual(list(lazy), pairs, "it can be read again")
+        self.assertEqual(preemptor_ranking(lazy, 16), preemptor_ranking(pairs, 16))
+        self.assertEqual(ux_explore.preemption_matrix(lazy), ux_explore.preemption_matrix(pairs))
+        self.assertEqual(
+            ux_explore.distribution_metric_samples(evs, "preempt", "V3[13]"),
+            [p["duration"] for p in pairs if p["victim_mk"] == "V3[13]"])
 
     def test_preemptor_ranking_and_mutex_table(self) -> None:
         evs = [
@@ -326,6 +378,26 @@ class UxExploreTest(unittest.TestCase):
         table = mutex_blocking_table(waits)
         self.assertEqual(table[0]["mk"], "H[2]")
         self.assertEqual(table[0]["total_ns"], 400)
+
+    def test_compare_mutex_totals_count_every_wait(self) -> None:
+        """A task with several mutexes, and more pairs than the table shows."""
+        def waits(per_mutex, tasks):
+            return [
+                {"waiter": f"T{t}[{t}]", "waiter_mk": f"T{t}[{t}]", "object": f"mutex:{m}",
+                 "owner": "O[99]", "owner_mk": "O[99]", "start": 0, "stop": per_mutex,
+                 "duration": per_mutex, "jump_ns": 0}
+                for t in range(tasks) for m in range(2)
+            ]
+        trace = types.SimpleNamespace(time_scale="ns")
+        with mock.patch.object(ux_explore, "harvest_ux_events", return_value=[]), \
+                mock.patch.object(ux_explore, "mutex_waits_in_range",
+                                  side_effect=[waits(100, 40), waits(70, 1)]):
+            out = ux_explore.compare_analysis_tables(trace, trace, row_limit=None)
+        self.assertEqual(out["metrics"]["mutex_ns_a"], 40 * 200)
+        self.assertEqual(out["metrics"]["mutex_ns_b"], 140)
+        self.assertEqual(len(out["mutex_block"]), 40)
+        row = next(r for r in out["mutex_block"] if r["name"] == "T0[0]")
+        self.assertEqual((row["total_a"], row["total_b"], row["delta_ns"]), (200, 140, 60))
 
     def test_core_time_jitter_patterns_and_compare_why(self) -> None:
         evs = [
@@ -400,6 +472,26 @@ class UxExploreTest(unittest.TestCase):
         )
         self.assertEqual(shared[0]["count_a"], 1)
         self.assertEqual(shared[0]["count_b"], 1)
+
+    def test_shared_patterns_count_every_anomaly(self) -> None:
+        """Not only those among the 12 longest of a trace."""
+        evs = []
+        for t in range(20):
+            evs += [_ev("exec", f"Long{t}[{t}]", i * 10_000_000, 10) for i in range(30)]
+            evs.append(_ev("exec", f"Long{t}[{t}]", 300_000_000, 5000 + t))
+        evs += [_ev("exec", "Short[99]", i * 10_000_000, 1) for i in range(200)]
+        evs += [_ev("exec", "Short[99]", 2_000_000_000 + i * 10_000_000, 50) for i in range(3)]
+        trace = types.SimpleNamespace(time_scale="ns")
+        with mock.patch.object(ux_explore, "harvest_ux_events", return_value=evs), \
+                mock.patch.object(ux_explore, "mutex_waits_in_range", return_value=[]):
+            shared = ux_explore.compare_analysis_tables(
+                trace, trace, row_limit=None)["shared_patterns"]
+        row = next(r for r in shared if (r["task"], r["kind"]) == ("Short[99]", "exec"))
+        self.assertEqual((row["count_a"], row["count_b"]), (3, 3))
+        self.assertEqual(len(detect_timeline_anomalies(evs)), 12)
+        mine = next(r for r in recurring_patterns(detect_timeline_anomalies(evs, None))
+                    if (r["task"], r["kind"]) == ("Short[99]", "exec"))
+        self.assertEqual(mine["count"], 3)
 
     def test_compare_why_mentions_response_p99(self) -> None:
         strip = compare_summary_strip({

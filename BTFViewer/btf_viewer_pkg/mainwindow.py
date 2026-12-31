@@ -8,8 +8,9 @@ from .config import *  # noqa: F403,F401
 from .config import _application_ui_font, _ui_font_stylesheet_size  # underscore names skip `import *`
 from .config import UI_TEXT_MIN_PX, _clamp_ui_font_px, _ctrl_h, _glyph_icon, _icon_px, _qss_image, _qss_pad, _row_h, _saved_font_px, _tool_icon, _ui_font_px, _ui_px
 from .parser import *  # noqa: F403,F401
+from .parser import _task_display_name
 from .timeline_util import *  # noqa: F403,F401
-from .timeline_util import _cursor_delta_frequency  # star-import skips leading _
+from .timeline_util import _cursor_delta_frequency, _to_ns  # star-import skips leading _
 from .graphics_items import *  # noqa: F403,F401
 from .scene import *  # noqa: F403,F401
 from .view import *  # noqa: F403,F401
@@ -189,6 +190,7 @@ from .ai_investigation import (
     normalize_compare_payload,
     snapshot_from_summary,
     update_baseline_profile,
+    upgrade_baseline_profile,
 )
 from .btf_slice import (
     filter_btf_file_to_range,
@@ -222,6 +224,7 @@ from .investigation_findings import (
     investigation_finding_export,
 )
 from .ai_evidence_package import build_evidence_package, estimate_tokens
+from .verify_rules import snapshot_in_ns
 from .anonymize_export import (
     anonymize_btf_text,
     anonymize_json_strings,
@@ -254,9 +257,11 @@ from .investigation_notebook import (
     notebook_history_state,
     notebook_redo,
     notebook_undo,
+    parse_investigation_file,
     push_notebook_state,
     remove_bookmark,
     remove_unresolved_question,
+    renamed_trace_identity,
     scaffold_investigation_from_findings,
     set_status,
     set_conclusion,
@@ -279,6 +284,7 @@ from .investigation_ai import (
     parse_question_suggestion,
     parse_reply_blocks,
     proposal_diff,
+    proposal_with_bookmark_ids,
     validate_proposal,
 )
 from .perfetto_export import export_perfetto
@@ -427,6 +433,7 @@ class _CpuLoadGraph(QWidget):
 
     def set_font_size(self, size: int) -> None:
         self._font_size = max(6, size)
+        self._bars_pm_key = None          # invalidate paint cache
         self.update()
 
     def set_time_decimals(self, n: int) -> None:
@@ -862,10 +869,9 @@ class _CpuLoadGraph(QWidget):
         if not scene or not hasattr(scene, '_label_width'):
             super().mousePressEvent(event)
             return
-        if (event.button() == Qt.MouseButton.LeftButton
-                and self._trace and self._view_mode == "core"):
+        if event.button() == Qt.MouseButton.LeftButton and self._trace:
             pt = event.position().toPoint()
-            if (self._title_icon_rect is not None
+            if (self._view_mode == "core" and self._title_icon_rect is not None
                     and self._title_icon_rect.contains(pt)):
                 self._toggle_title_expand_all()
                 event.accept()
@@ -875,7 +881,8 @@ class _CpuLoadGraph(QWidget):
                 ry = _TITLE_H
                 for kind, key, _, _ in self._get_rows():
                     rh = self._row_effective_h(kind, key)
-                    if ry <= event.position().y() < ry + rh:
+                    # Task View has rows of cores too, for the selected task.
+                    if kind == "core" and ry <= event.position().y() < ry + rh:
                         self.set_core_expanded(key, key in self._collapsed_cores)
                         event.accept()
                         return
@@ -1227,6 +1234,8 @@ class _CpuLoadGraph(QWidget):
             self._selected_task, id(self._trace),
             tuple(sorted(self._collapsed_cores)),
             filter_keys,
+            # The Core Filter may show another core at the same height.
+            tuple((kind, key) for kind, key, _, _ in self._get_rows()),
             cursor_times,
             mark_data,
         )
@@ -2226,6 +2235,7 @@ class _TraceTab:
     __slots__ = (
         "vm", "view", "cpu_load_graph", "cpu_load_scroll", "cpu_splitter",
         "_timeline_pane", "_stats_built", "_investigation", "_notebook_history",
+        "_question_draft", "evidence_history", "heatmap_view_snapshot",
     )
 
     def __init__(self, path: str, trace: "BtfTrace", win: "MainWindow") -> None:
@@ -2256,6 +2266,11 @@ class _TraceTab:
         self._stats_built = False
         self._investigation = None
         self._notebook_history = None
+        # Typed in the notebook but not saved when it was closed.
+        self._question_draft: Optional[str] = None
+        self.evidence_history = empty_evidence_history()
+        # Zoom, position and cursors from before the Migration Filter.
+        self.heatmap_view_snapshot: Optional[dict] = None
 
     @property
     def path(self) -> str:
@@ -2651,6 +2666,7 @@ _NB_STEP_LABELS = {
     "question": "Question", "evidence": "Evidence",
     "verify": "Verify", "conclusion": "Conclusion",
 }
+_NB_AI_BUSY_TEXT = "The AI Assistant is still working on the last question."
 
 
 class _NbStepTab(QWidget):
@@ -2799,6 +2815,7 @@ class _InvestigationNotebookDialog(QDialog):
         *,
         investigation=None,
         history=None,
+        question_draft=None,
         findings=None,
         cursor_range=None,
         format_ns=None,
@@ -2807,6 +2824,7 @@ class _InvestigationNotebookDialog(QDialog):
         ai_enabled=False,
         has_second_trace=False,
         ai_panel=None,
+        filters="",
         ui_font_size: int = UI_FONT_SIZE,
         on_change=None,
         on_status=None,
@@ -2836,6 +2854,7 @@ class _InvestigationNotebookDialog(QDialog):
         self._trace = trace
         self._fmt = format_ns or (lambda ns: str(int(ns)))
         self._trace_name = str(trace_name or "")
+        self._trace_ident = trace_identity(trace, self._trace_name)
         self._ai_enabled = bool(ai_enabled)
         self._has_second_trace = bool(has_second_trace)
         self._ai_panel = ai_panel
@@ -2847,14 +2866,21 @@ class _InvestigationNotebookDialog(QDialog):
         self._on_collaborate = on_collaborate
         self._on_restore_scope = on_restore_scope
         self._on_undo_restore_scope = on_undo_restore_scope
-        self._building = False
+        self._filters = str(filters or "")
+        # Of the step shown: what saves the text of each field, and the
+        # buttons that ask the AI directly.
+        self._text_savers: list = []
+        self._ask_btns: list = []
 
         # ---- transient view state (never touches durable investigation
         # data — matches the web dialog's local ``reactive({step, ...})``) ----
         self._step = "question"
         self._selected_evidence_ids: set = set()
         self._expanded_evidence_ids: set = set()
-        self._question_editing = not self._investigation_has_content()
+        self._question_editing = (
+            question_draft is not None or not self._investigation_has_content())
+        # The question as typed but not saved yet; None: not changed.
+        self._question_draft: Optional[str] = question_draft
         self._selected_finding_id = ""
         self._last_ai_reply: Optional[Dict[str, str]] = None
         self._context_details_open = False
@@ -2900,11 +2926,46 @@ class _InvestigationNotebookDialog(QDialog):
     def history(self) -> dict:
         return self._history
 
-    def set_context(self, *, findings=None, cursor_range=None):
+    def set_context(self, *, findings=None, cursor_range=None, ai_enabled=None,
+                    has_second_trace=None):
+        old_range, self._cursor_range = self._cursor_range, cursor_range
+        old = (self._findings, self._ai_enabled, self._has_second_trace)
         if findings is not None:
             self._findings = list(findings)
-        self._cursor_range = cursor_range
+        if ai_enabled is not None:
+            self._ai_enabled = bool(ai_enabled)
+        if has_second_trace is not None:
+            self._has_second_trace = bool(has_second_trace)
+        if old == (self._findings, self._ai_enabled, self._has_second_trace):
+            # Only the Evidence step shows the cursor range.
+            if old_range != cursor_range and self._step == "evidence":
+                self._save_texts()
+                self._render_step_body()
+            return
+        self._save_texts()
         self._render()
+
+    def set_filters(self, label) -> None:
+        """The filters active in the trace (None or "": none)."""
+        self._filters = str(label or "")
+        self._show_filters()
+
+    def question_draft(self) -> Optional[str]:
+        """The question that was typed but not saved (None: not changed)."""
+        return self._question_draft
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        # Enter ends a text in one line; the dialog would also click its
+        # default button, which leads to the next step.
+        if (event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+                and isinstance(self.focusWidget(), QLineEdit)):
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def done(self, result: int) -> None:
+        self._save_texts()
+        super().done(result)
 
     def apply_proposal_result(self, inv: dict) -> None:
         """§10 — the parent applied an accepted AI proposal; adopt the result
@@ -2924,9 +2985,23 @@ class _InvestigationNotebookDialog(QDialog):
         inv = self._inv
         return bool(
             (inv.get("bookmarks") or [])
-            or str(inv.get("title") or "").strip()
+            or self._question_recorded()
             or str(inv.get("conclusion") or "").strip()
+            or (inv.get("unresolved_questions") or [])
         )
+
+    def _question_recorded(self) -> bool:
+        """A new notebook is named after its trace (``_ensure_investigation``);
+        any other title is a question that the user has recorded."""
+        title = str(self._inv.get("title") or "").strip()
+        ident = self._inv.get("trace_identity") or {}
+        return bool(title) and title not in (
+            self._trace_name.strip(), str(ident.get("file") or "").strip())
+
+    def _saved_question(self) -> str:
+        """What the question field starts with."""
+        return (str(self._inv.get("title") or "")
+                if self._investigation_has_content() else "")
 
     def _scaled_font(self, factor: float = 1.0, *, bold: bool = False) -> "QFont":
         """This dialog's own font, *factor* times the base Settings -> UI font
@@ -2974,17 +3049,49 @@ class _InvestigationNotebookDialog(QDialog):
     def _broken(self) -> dict:
         return detect_broken_references(
             self._inv, trace=self._trace,
-            known_rule_ids=[rid for rid, _f, _l in self._finding_options()])
+            known_rule_ids=[rid for rid, _f, _l in self._finding_options()],
+            current_identity=self._trace_ident)
 
     def _sections(self) -> Dict[str, dict]:
         return {s["id"]: s for s in investigation_sections(self._inv, broken=self._broken())}
 
-    def _commit(self, new_inv: dict) -> None:
+    def _commit(self, new_inv: dict, *, rebuild: bool = True) -> None:
         self._inv = load_investigation(new_inv)
         self._history = push_notebook_state(self._history, self._inv)
         if callable(self._on_change):
             self._on_change(self._inv)
-        self._render()
+        if rebuild:
+            self._render()
+        else:
+            self._render_frame()
+
+    def _commit_text(self, new_inv: dict) -> None:
+        """Take the text of a field that lost the focus.
+
+        The step stays as it is: a new one would delete the button or the
+        field that was just clicked.
+        """
+        if load_investigation(new_inv) != self._inv:
+            self._commit(new_inv, rebuild=False)
+
+    def _text_saver(self, text, save):
+        """A callback that saves a field: ``save(text())``, but only if the
+        text was changed since the field was made or saved."""
+        saved = [text()]
+
+        def run() -> None:
+            now = text()
+            if now != saved[0]:
+                saved[0] = now
+                save(now)
+        self._text_savers.append(run)
+        return run
+
+    def _save_texts(self) -> None:
+        """Save what is being typed. Not every control that is clicked takes
+        the focus from the field."""
+        for run in list(self._text_savers):
+            run()
 
     def _bm_label(self, bid: str) -> str:
         for b in self._inv.get("bookmarks", []):
@@ -3011,6 +3118,13 @@ class _InvestigationNotebookDialog(QDialog):
         # Only the AI-assistance side card depends on live busy/status —
         # avoid rebuilding the whole step body on every status tick.
         self._render_ai_side()
+        self._sync_ask_buttons()
+
+    def _sync_ask_buttons(self) -> None:
+        busy = bool(self._ai_status().get("busy"))
+        for btn in self._ask_btns:
+            btn.setEnabled(self._ai_enabled and not busy)
+            btn.setToolTip(_NB_AI_BUSY_TEXT if busy else "")
 
     def _cancel_ai_request(self) -> None:
         if self._ai_panel is not None and hasattr(self._ai_panel, "cancel_request"):
@@ -3025,11 +3139,16 @@ class _InvestigationNotebookDialog(QDialog):
         reason = nb_ai_action_reason(
             action_id, self._inv, ai_enabled=self._ai_enabled,
             has_second_trace=self._has_second_trace)
+        if not reason and self._ai_status().get("busy"):
+            reason = _NB_AI_BUSY_TEXT  # the panel would drop the question
         if reason:
             self._status(reason)
             return
+        inv = self._inv
+        if action_id == "refine_question" and (self._question_draft or "").strip():
+            inv = {**inv, "title": self._question_draft.strip()}
         ctx = collaborate_context(
-            self._inv, action=action_id, findings=self._findings,
+            inv, action=action_id, findings=self._findings,
             selected_evidence_ids=list(selected_evidence_ids or []))
         self._on_collaborate(action_id, ctx, self._step)
 
@@ -3039,6 +3158,9 @@ class _InvestigationNotebookDialog(QDialog):
         ``query-ai`` -> ``queryAnalysisWithAi`` path)."""
         if self._ai_panel is None or not self._ai_enabled:
             self._status(NB_AI_DISABLED_REASON)
+            return
+        if self._ai_status().get("busy"):
+            self._status(_NB_AI_BUSY_TEXT)
             return
         self.reject()  # close: the AI Assistant panel is behind this window
         if hasattr(self._ai_panel, "ask"):
@@ -3192,7 +3314,23 @@ class _InvestigationNotebookDialog(QDialog):
     # render
     # ==================================================================
     def _render(self) -> None:
-        self._building = True
+        # Import, undo and AI proposals can take evidence away.
+        there = {str(b.get("id") or "") for b in self._inv.get("bookmarks") or []}
+        self._selected_evidence_ids &= there
+        self._expanded_evidence_ids &= there
+        self._render_frame()
+        self._render_step_body()
+        self._render_ai_side()
+
+    def _show_filters(self) -> None:
+        said = self._filters or "None"
+        shown = self._ctx_filters_chip.fontMetrics().elidedText(
+            said, Qt.TextElideMode.ElideRight, 26 * self._ui_font_size)
+        self._ctx_filters_chip.setText(shown)
+        self._ctx_filters_chip.setToolTip(said if shown != said else "")
+
+    def _render_frame(self) -> None:
+        """What is around the step: header, step nav, context strip, footer."""
         hdr = investigation_header(self._inv, broken=self._broken())
         self._title_lbl.setText(str(self._inv.get("title") or "Untitled investigation"))
         self._status_pill.setText(str(hdr["status_label"]))
@@ -3201,7 +3339,7 @@ class _InvestigationNotebookDialog(QDialog):
         for w in (self._ctx_trace_name, self._ctx_trace_chip):
             w.setVisible(bool(hdr["trace"]))
         self._ctx_scope_chip.setText(str(hdr["scope"]))
-        self._ctx_filters_chip.setText("None")
+        self._show_filters()
 
         for sid, tab in self._step_tabs.items():
             tab.set_state(active=(sid == self._step), done=self._step_done(sid))
@@ -3219,10 +3357,6 @@ class _InvestigationNotebookDialog(QDialog):
             if has_findings else "No Analysis findings to seed from")
         self._more_history_act.setEnabled(int(hs.get("count") or 0) >= 2)
 
-        self._render_step_body()
-        self._render_ai_side()
-        self._building = False
-
     def _step_done(self, sid: str) -> bool:
         if sid == "question":
             return bool(str(self._inv.get("title") or "").strip())
@@ -3237,6 +3371,7 @@ class _InvestigationNotebookDialog(QDialog):
     def _select_step(self, sid: str) -> None:
         if sid not in _NB_STEPS or sid == self._step:
             return
+        self._save_texts()
         self._step = sid
         self._render()
 
@@ -3251,7 +3386,10 @@ class _InvestigationNotebookDialog(QDialog):
             self._select_step(_NB_STEPS[i + 1])
 
     def _render_step_body(self) -> None:
+        self._save_texts()
         _clear_qlayout(self._main_lay)
+        self._text_savers = []
+        self._ask_btns = []
         getattr(self, f"_render_{self._step}_step")()
         self._main_lay.addStretch(1)
         self._apply_scaled_font_to_text_inputs(self._main_host)
@@ -3517,6 +3655,7 @@ class _InvestigationNotebookDialog(QDialog):
         self._side_lay.addWidget(card)
 
     def _apply_ai_proposal(self, v: dict, *, all_ops: bool) -> None:
+        self._save_texts()
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         if all_ops:
             confirmed = [
@@ -3585,7 +3724,10 @@ class _InvestigationNotebookDialog(QDialog):
         hint.setProperty("tone", "dim")
         self._main_lay.addWidget(hint)
 
-        self._question_edit = QPlainTextEdit(str(self._inv.get("title") or ""))
+        self._question_edit = QPlainTextEdit(
+            self._saved_question() if self._question_draft is None
+            else self._question_draft)
+        self._question_edit.textChanged.connect(self._keep_question_draft)
         self._question_edit.setPlaceholderText(
             "What do you want to understand about this trace?")
         self._question_edit.setFixedHeight(self._box_height(3))
@@ -3649,8 +3791,14 @@ class _InvestigationNotebookDialog(QDialog):
             else:
                 self._render_ai_reply_blocks(reply_text)
 
+    def _keep_question_draft(self) -> None:
+        text = self._question_edit.toPlainText()
+        self._question_draft = (
+            None if text == self._saved_question() else text)
+
     def _edit_question(self) -> None:
         self._question_editing = True
+        self._question_draft = None
         self._render()
 
     def _start_or_save_question(self) -> None:
@@ -3658,23 +3806,26 @@ class _InvestigationNotebookDialog(QDialog):
         if not text:
             return
         was_empty = not self._investigation_has_content()
-        if was_empty:
-            next_inv = load_investigation({**self._inv, "title": text})
-            rid = str(self._selected_finding_id or "")
-            if rid:
-                match = next((f for r, f, _l in self._finding_options() if r == rid), None)
-                if match:
-                    next_inv = scaffold_investigation_from_findings(
-                        next_inv, findings=[match], cursor_range=self._cursor_range_dict(),
-                        limit=1, include_info=True)
-            self._question_editing = False
-            self._commit(next_inv)
+        next_inv = load_investigation({**self._inv, "title": text})
+        had = len(next_inv["bookmarks"])
+        # A new notebook has the name of the trace as its title and so counts
+        # as one with content: the chosen finding is added in either case.
+        rid = str(self._selected_finding_id or "")
+        if rid:
+            match = next((f for r, f, _l in self._finding_options() if r == rid), None)
+            if match:
+                next_inv = scaffold_investigation_from_findings(
+                    next_inv, findings=[match], cursor_range=self._cursor_range_dict(),
+                    limit=1, include_info=True)
+        self._question_editing = False
+        self._question_draft = None
+        self._selected_finding_id = ""
+        self._commit(next_inv)
+        if was_empty or len(next_inv["bookmarks"]) > had:
             self._select_step("evidence")
-        else:
-            self._question_editing = False
-            self._commit(load_investigation({**self._inv, "title": text}))
 
     def _use_refined_question(self, suggestion: str) -> None:
+        self._question_draft = None
         self._commit(load_investigation({**self._inv, "title": suggestion}))
 
     # ==================================================================
@@ -3769,8 +3920,8 @@ class _InvestigationNotebookDialog(QDialog):
         note = QPlainTextEdit(str(item.get("note") or ""))
         note.setPlaceholderText("Explanation (your words)")
         note.setFixedHeight(self._box_height(3))
-        note.focusOutEvent = _wrap_focus_out(
-            note.focusOutEvent, lambda b=bid, w=note: self._ev_note(b, w.toPlainText()))
+        note.focusOutEvent = _wrap_focus_out(note.focusOutEvent, self._text_saver(
+            note.toPlainText, lambda _t, b=bid, w=note: self._ev_note(b, w.toPlainText())))
         lay.addWidget(note)
 
         expanded = bid in self._expanded_evidence_ids
@@ -3790,10 +3941,11 @@ class _InvestigationNotebookDialog(QDialog):
                 lambda: self._ev_open_stats(str(nav["stats_metric"])))
             actions.addWidget(stats_btn)
         ask_btn = QPushButton("Ask AI about this")
-        ask_btn.setEnabled(self._ai_enabled)
+        self._ask_btns.append(ask_btn)
+        self._sync_ask_buttons()
         ask_btn.clicked.connect(
             lambda: self._ask_ai_about(
-                f"About this evidence: {item.get('text')}\n{item.get('note') or ''}"))
+                f"About this evidence: {item.get('text')}\n{note.toPlainText()}"))
         actions.addWidget(ask_btn)
         details_btn = QPushButton("Details")
         details_btn.clicked.connect(lambda: self._toggle_evidence_details(bid))
@@ -3824,6 +3976,9 @@ class _InvestigationNotebookDialog(QDialog):
                 detail_rows.append(("Timestamp", str(card_data["created_at"])))
             detail_rows.append(("Source", src))
             detail_rows.append(("Added", author_label))
+            prov = card_data.get("ai_provenance") or {}
+            detail_rows.append(("Proposed by", " · ".join(
+                str(prov[k]) for k in ("provider", "model") if prov.get(k))))
             for k, v in detail_rows:
                 if not v:
                     continue
@@ -3995,13 +4150,14 @@ class _InvestigationNotebookDialog(QDialog):
             refs.append({"kind": "range", "range": cur})
         if d["finding_rule_id"]:
             refs.append({"kind": "finding", "rule_id": d["finding_rule_id"]})
-        self._commit(add_bookmark(
-            self._inv, type=d["type"], title=title, note=str(d["note"]), refs=refs))
+        # Before the commit, which draws the step again.
         self._ev_draft = {
             "type": EVIDENCE_BOOKMARK_TYPES[1], "title": "", "note": "",
             "use_range": False, "finding_rule_id": "",
         }
         self._evidence_form_open = False
+        self._commit(add_bookmark(
+            self._inv, type=d["type"], title=title, note=str(d["note"]), refs=refs))
 
     def _add_from_findings_bulk(self) -> None:
         rng = self._cursor_range_dict()
@@ -4018,7 +4174,7 @@ class _InvestigationNotebookDialog(QDialog):
     def _ev_note(self, bid: str, note: str) -> None:
         b = next((x for x in self._inv.get("bookmarks", []) if str(x["id"]) == bid), None)
         if b is not None and str(b.get("note") or "") != str(note or ""):
-            self._commit(update_evidence_explanation(self._inv, bid, note))
+            self._commit_text(update_evidence_explanation(self._inv, bid, note))
 
     def _ev_jump(self, nav: dict) -> None:
         if not callable(self._on_ref_jump):
@@ -4130,8 +4286,18 @@ class _InvestigationNotebookDialog(QDialog):
         top = QHBoxLayout()
         top.setSpacing(8)
         title = QLineEdit(str(it.get("text") or ""))
-        title.editingFinished.connect(
-            lambda: self._commit(update_bookmark(self._inv, bid, title=title.text())))
+        save_title = self._text_saver(title.text, lambda text: self._commit_text(
+            update_bookmark(self._inv, bid, title=text)))
+
+        def _title_done() -> None:
+            save_title()
+            if not title.text().strip():  # an empty title is not taken
+                title.setText(next(
+                    (str(b.get("title") or "") for b in self._inv.get("bookmarks", [])
+                     if str(b.get("id")) == bid), ""))
+        title.editingFinished.connect(_title_done)
+        # editingFinished is silent when the window loses the focus.
+        title.focusOutEvent = _wrap_focus_out(title.focusOutEvent, save_title)
         top.addWidget(title, 1)
         status = QLabel(str(it.get("status") or "open").upper())
         status.setObjectName("nb_pill")
@@ -4141,9 +4307,9 @@ class _InvestigationNotebookDialog(QDialog):
         reason = QPlainTextEdit(str(it.get("note") or ""))
         reason.setPlaceholderText("Reasoning")
         reason.setFixedHeight(self._box_height(3))
-        reason.focusOutEvent = _wrap_focus_out(
-            reason.focusOutEvent,
-            lambda: self._commit(update_evidence_explanation(self._inv, bid, reason.toPlainText())))
+        reason.focusOutEvent = _wrap_focus_out(reason.focusOutEvent, self._text_saver(
+            reason.toPlainText, lambda text: self._commit_text(
+                update_evidence_explanation(self._inv, bid, text))))
         lay.addWidget(reason)
 
         supp_ids = self._links_to(bid, {"supports"})
@@ -4273,7 +4439,9 @@ class _InvestigationNotebookDialog(QDialog):
             "What does the evidence support? Leave blank until it does.")
         self._conclusion_edit.setFixedHeight(self._box_height(5))
         self._conclusion_edit.focusOutEvent = _wrap_focus_out(
-            self._conclusion_edit.focusOutEvent, self._commit_conclusion_draft)
+            self._conclusion_edit.focusOutEvent, self._text_saver(
+                self._conclusion_edit.toPlainText,
+                lambda _t: self._commit_conclusion_draft()))
         self._main_lay.addWidget(self._conclusion_edit)
 
         arow = QHBoxLayout()
@@ -4325,7 +4493,7 @@ class _InvestigationNotebookDialog(QDialog):
         stale_box = _NbCard()
         sbl = stale_box.layout()
         sbl.addWidget(self._caption("STALE REFERENCES"))
-        n_issues = len(broken.get("issues") or [])
+        n_issues = len(broken.get("issues") or []) + bool(broken.get("stale_trace"))
         sbl.addWidget(QLabel(
             "None — every citation still resolves to current evidence."
             if not n_issues else f"{n_issues} reference(s) no longer resolve."))
@@ -4334,13 +4502,18 @@ class _InvestigationNotebookDialog(QDialog):
         lim_box = _NbCard()
         ll = lim_box.layout()
         ll.addWidget(self._caption("LIMITATIONS"))
+        limits = []
+        if broken.get("stale_trace"):
+            limits.append("This investigation was recorded against a different trace "
+                          "than the one now open.")
         if open_checks:
-            lim = QLabel(f"{len(open_checks)} unresolved check(s) — the export will label them explicitly.")
-            lim.setProperty("tone", "warn")
-        else:
-            lim = QLabel("None recorded.")
-        lim.setWordWrap(True)
-        ll.addWidget(lim)
+            limits.append(f"{len(open_checks)} unresolved check(s) — the export will label them explicitly.")
+        for text in limits or ["None recorded."]:
+            lim = QLabel(text)
+            if limits:
+                lim.setProperty("tone", "warn")
+            lim.setWordWrap(True)
+            ll.addWidget(lim)
         self._main_lay.addWidget(lim_box)
 
         # Export report — mirrors the web dialog's Export report card.
@@ -4380,11 +4553,9 @@ class _InvestigationNotebookDialog(QDialog):
         self._render_ai_reply_blocks(reply_text)
 
     def _commit_conclusion_draft(self) -> None:
-        if self._building:
-            return
         txt = self._conclusion_edit.toPlainText().strip()
         if txt != (self._inv.get("conclusion") or ""):
-            self._commit(set_conclusion(self._inv, txt))
+            self._commit_text(set_conclusion(self._inv, txt))
 
     # ==================================================================
     # shared: next-action row, More menu actions, undo/redo/history
@@ -4408,14 +4579,19 @@ class _InvestigationNotebookDialog(QDialog):
                 "(Undo restores it).")
             if resp != QMessageBox.StandardButton.Yes:
                 return
+        self._save_texts()
         self._clear_ai_proposal()
+        # The one it replaces may be an import from another trace.
+        foreign = self._broken()["stale_trace"]
         self._commit(new_investigation(
-            title="", trace_identity=self._inv.get("trace_identity"),
-            analysis_range=self._inv.get("analysis_range")))
+            title="",
+            trace_identity=self._trace_ident if foreign else self._inv.get("trace_identity"),
+            analysis_range=None if foreign else self._inv.get("analysis_range")))
         self._step = "question"
         self._selected_evidence_ids = set()
         self._expanded_evidence_ids = set()
         self._question_editing = True
+        self._question_draft = None
         self._selected_finding_id = ""
         self._render()
 
@@ -4458,9 +4634,11 @@ class _InvestigationNotebookDialog(QDialog):
         self._render()
 
     def _undo(self) -> None:
+        self._save_texts()
         self._restore_snapshot(notebook_undo(self._history))
 
     def _redo(self) -> None:
+        self._save_texts()
         self._restore_snapshot(notebook_redo(self._history))
 
     def _emit_evidence_package(self) -> None:
@@ -4480,11 +4658,14 @@ class _InvestigationNotebookDialog(QDialog):
             return
         try:
             with open(path, "r", encoding="utf-8") as fh:
-                data = fh.read()
-            self._clear_ai_proposal()
-            self._commit(load_investigation(data))
+                inv = parse_investigation_file(fh.read())
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Import investigation", f"Could not import:\n{exc}")
+            return
+        self._save_texts()
+        self._clear_ai_proposal()
+        self._question_draft = None
+        self._commit(inv)
 
     def _export_json(self) -> None:
         base = (self._trace_name or "investigation").rsplit(".btf", 1)[0] or "investigation"
@@ -5824,6 +6005,8 @@ class _SteadyLabel(QLabel):
 
 class MainWindow(MvvmSettingsMixin, QMainWindow):
 
+    _demo_thread_ended = Signal(object, str)     # runner, message for the status bar
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
@@ -5860,9 +6043,11 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._pending_workspace: Optional[dict] = None
         self._pending_workspace_path: Optional[str] = None
         self._demo_runner: Optional[InAppDemoRunner] = None
+        self._demo_tab: Optional[_TraceTab] = None
         self._demo_overlay: Optional[DemoPointerOverlay] = None
         self._demo_message_overlay: Optional[DemoMessageOverlay] = None
         self._demo_thread: Optional[threading.Thread] = None
+        self._demo_thread_ended.connect(self._on_demo_thread_done)
         self._demo_nav_armed: bool = False
         self._demo_nav_arm_timer: Optional[QTimer] = None
         self._demo_esc_at: float = 0.0
@@ -5870,7 +6055,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
 
         self._find_marker_items: List[QGraphicsItem] = []
         self._heatmap_dlg: Optional[_CorridorInspectorDialog] = None
-        self._heatmap_view_snapshot: Optional[dict] = None
+        # The tab whose notebook asked the AI last.
+        self._notebook_collab_tab: Optional[_TraceTab] = None
         self._chord_dlg: Optional[_CorridorInspectorDialog] = None
         self._defer_stats_refresh: bool = False
         self._shutting_down: bool = False
@@ -5887,6 +6073,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._pending_open_paths: List[str] = []
         # The tab of the last session that is being opened now.
         self._session_restore_path: str = ""
+        # The tab that comes to the front when all are open ("": go by index).
+        self._session_restore_front: str = ""
         self._cpu_splitter_drag_timer = QTimer(self)
         self._cpu_splitter_drag_timer.setSingleShot(True)
         self._cpu_splitter_drag_timer.setInterval(120)
@@ -5929,6 +6117,12 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         _tab_bwd = QShortcut(QKeySequence("Ctrl+Shift+Tab"), self)
         _tab_bwd.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         _tab_bwd.activated.connect(lambda: self._cycle_trace_tab(False))
+        if sys.platform == "darwin":
+            # Qt's "Ctrl" is the Command key there, and Cmd+Tab never arrives:
+            # macOS switches apps with it. "Meta" is the Control key.
+            _tab_fwd.setKeys([QKeySequence("Ctrl+Tab"), QKeySequence("Meta+Tab")])
+            _tab_bwd.setKeys([QKeySequence("Ctrl+Shift+Tab"),
+                              QKeySequence("Meta+Shift+Tab")])
 
         # Find / Find Next / Find Previous keys live on the Navigate-menu
         # actions (see _build_menus). Standalone QShortcuts here duplicated
@@ -6142,6 +6336,18 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
     def _active_tab_vm(self) -> Optional[TraceTabViewModel]:
         tab = self._active_tab
         return tab.vm if tab is not None else None
+
+    @property
+    def _evidence_history(self) -> dict:
+        """The evidence jumps in the trace in front."""
+        tab = self._active_tab
+        return tab.evidence_history if tab is not None else empty_evidence_history()
+
+    @_evidence_history.setter
+    def _evidence_history(self, value: dict) -> None:
+        tab = self._active_tab
+        if tab is not None:
+            tab.evidence_history = value
 
     @property
     def _bookmarks(self) -> List[TraceBookmark]:
@@ -6632,7 +6838,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         view.set_font_size(self._font_size_val)
         view.set_max_cursors(self._max_cursors_val)
         sc = view._scene
-        sc.set_label_width(self._label_width_val)
+        view.set_label_width(self._label_width_val)
         sc.set_row_height(self._row_height_val)
         sc.set_row_gap(self._row_gap_val)
         sc.set_timescale_per_px_default(self._timescale_per_px_default_val)
@@ -6641,7 +6847,6 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         sc.set_sti_line_style(self._sti_line_style_val)
         sc.set_hover_highlight(self._hover_highlight_val)
         sc.set_time_decimals(self._time_decimals_val)
-        self._cpu_load_graph.set_time_decimals(self._time_decimals_val)
         sc.set_theme(self._is_dark, rebuild=False)
         self._sync_timeline_view_theme(view, self._is_dark)
         view.set_show_sti(self._show_sti)
@@ -6655,6 +6860,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         mode = self._view_mode if hasattr(self, "_view_mode") else "task"
         graph.set_view_mode(mode)
         graph.set_row_h(self._cpu_load_row_h_val)
+        graph.set_time_decimals(self._time_decimals_val)
         # Timeline lock survives tab switch; set_trace() used to wipe the CPU
         # filter. Re-apply so Load shows the highlighted task, not all tasks.
         locked = getattr(tab.view._scene, "_locked_task", None)
@@ -6692,8 +6898,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         mode = self._find_mode_combo.currentData()
         tab.vm.find_mode = str(mode) if mode else normalize_find_mode(
             self._find_mode_combo.currentText())
-        mk, kind, open_, preemptor, interval_id = self._stats_panel.capture_plot_session()
-        tab.vm.set_plot_session(mk, kind, open_, preemptor, interval_id)
+        tab.vm.set_plot_session(*self._stats_panel.capture_plot_session())
         self._persist_trace_state(
             tab.path, tab.bookmarks, tab.annotations, tab.measurements, tab.mark_next_id)
         self._persist_tab_view_state(tab)
@@ -6800,6 +7005,9 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             waiting = [self._session_restore_path, *self._session_restore_queue]
             paths += [p for p in waiting if p and p not in paths]
             active_idx = self._session_restore_active_idx
+            front = getattr(self, "_session_restore_front", "")
+            if front in paths:
+                active_idx = paths.index(front)
         if 0 <= active_idx < len(paths):
             last_file = paths[active_idx]
         elif paths:
@@ -6839,8 +7047,13 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         if not unique:
             self._report_settings_io_failure()
             return
-        saved_active = self._settings.get_int("files", "active_tab_index", 0)
-        self._session_restore_active_idx = min(max(0, saved_active), len(unique) - 1)
+        saved_active = max(0, self._settings.get_int("files", "active_tab_index", 0))
+        # The index counts in the saved list: files that are gone, or that
+        # can't be opened later on, move the tabs after them.
+        front = _normalize_open_path(paths[saved_active]) if saved_active < len(paths) else ""
+        self._session_restore_active_idx = (
+            unique.index(front) if front in unique else min(saved_active, len(unique) - 1))
+        self._session_restore_front = unique[self._session_restore_active_idx]
         self._session_restore_queue = unique[1:]
         self._session_restore_path = unique[0]
         self._open_file(unique[0])
@@ -6856,7 +7069,9 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             return
         self._session_restore_path = ""
         if self._session_restore_active_idx >= 0 and self._tabs:
-            idx = min(self._session_restore_active_idx, len(self._tabs) - 1)
+            idx = self._find_tab_index(self._session_restore_front)
+            if idx < 0:
+                idx = min(self._session_restore_active_idx, len(self._tabs) - 1)
             self._tab_switch_guard = True
             try:
                 self._tab_widget.setCurrentIndex(idx)
@@ -6864,9 +7079,14 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 self._tab_switch_guard = False
             self._previous_tab_index = idx
             self._restore_tab_state(self._tabs[idx])
+            # They still show the trace that was loaded last.
+            self._update_trace_quality_banner()
+            self._update_evidence_inspector_bar()
+            self._update_cursor_scope_banner()
             self._focus_statistics_panel()
             QTimer.singleShot(0, self._focus_statistics_panel)
         self._session_restore_active_idx = -1
+        self._session_restore_front = ""
 
     def _stash_active_tab_state(self) -> None:
         tab = self._active_tab
@@ -6879,26 +7099,37 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._rebuild_bookmark_list()
         self._rebuild_annotation_list()
         self._restore_find_widgets_from_tab(tab)
-        if self._load_in_progress:
-            self._sync_panels_light()
-        else:
-            self._sync_panels_to_active_tab()
-            tab._stats_built = True
+        # Also while another trace is loading: the numbers must be those of the
+        # trace in front, and a load that is cancelled would not update them.
+        self._sync_panels_to_active_tab()
+        tab._stats_built = True
         self._wire_active_tab_vm_signals()
 
-    def _focus_statistics_panel(self, force: bool = False) -> None:
+    def _focus_statistics_panel(
+        self, force: bool = False, *, keep_focus_mode: Optional[bool] = None,
+    ) -> None:
         """Show and activate the Statistics tab in the right panel."""
         if force:
             self._show_stats = True
             self._sync_panel_tab_visibility()
         if not self._show_stats:
             return
-        self._focus_panel_tab(_PANEL_TAB_STATS)
+        self._focus_panel_tab(
+            _PANEL_TAB_STATS,
+            keep_focus_mode=not force if keep_focus_mode is None else keep_focus_mode)
 
-    def _focus_panel_tab(self, tab_index: int) -> None:
-        """Show the right panel dock and switch to *tab_index*."""
-        self._panel_dock.setVisible(True)
-        self._panel_dock.raise_()
+    def _focus_panel_tab(self, tab_index: int, *, keep_focus_mode: bool = False) -> None:
+        """Show the right panel dock and switch to *tab_index*.
+
+        Focus Mode hides the panel. It ends when the user asks for a panel; with
+        *keep_focus_mode* (a trace was opened, a mark added) the panel stays hidden
+        and shows the tab later.
+        """
+        if getattr(self, "_focus_mode", False) and not keep_focus_mode:
+            self._set_focus_mode(False)
+        if not getattr(self, "_focus_mode", False):
+            self._panel_dock.setVisible(True)
+            self._panel_dock.raise_()
         if self._panel_tabs.isTabVisible(tab_index):
             self._panel_tabs.setCurrentIndex(tab_index)
 
@@ -7528,9 +7759,49 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._legend.set_locked_task(task if locked else None)
         self._refresh_task_inspector()
 
+    def _on_trace_tab_moved(self, src: int, dst: int) -> None:
+        """A tab was dragged: keep our lists in the order of the tab bar."""
+        count = len(self._tabs)
+        if not (0 <= src < count and 0 <= dst < count):
+            return
+        order = list(range(count))
+        order.insert(dst, order.pop(src))
+        self._tabs.insert(dst, self._tabs.pop(src))
+        self._vm.move_tab(src, dst)
+        new_index = {old: new for new, old in enumerate(order)}
+        self._previous_tab_index = new_index.get(self._previous_tab_index, -1)
+        self._renumber_compare_tabs(new_index)
+        self._sync_ai_compare_template()
+
+    def _renumber_compare_tabs(self, new_index: Dict[int, int]) -> None:
+        dlg = getattr(self, "_ai_compare_dlg", None)
+        if dlg is not None:
+            try:
+                dlg.renumber_tabs(new_index)
+            except RuntimeError:
+                self._ai_compare_dlg = None
+
+    def _on_current_tab_changed(self, index: int) -> None:
+        # Moving the tab in front changes its index only.
+        if index != self._previous_tab_index:
+            self._on_trace_tab_changed(index)
+
+    def _close_findings_dialog(self) -> None:
+        """The findings and their triage marks belong to one trace."""
+        dlg = getattr(self, "_analysis_findings_dlg", None)
+        if dlg is not None:
+            try:
+                dlg.close()
+            except RuntimeError:
+                pass
+            self._analysis_findings_dlg = None
+        # Only now: a dialog that closes hands its marks over.
+        self._findings_triage_state = {}
+
     def _on_trace_tab_changed(self, index: int) -> None:
         if self._tab_switch_guard:
             return
+        self._stop_demo_off_its_tab()
         prev = self._previous_tab_index
         linked_rel = None
         if (getattr(self, "_link_compare_viewports", False)
@@ -7555,14 +7826,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._capture_legend_filters_to_scene(prev_tab.view._scene)
             self._stash_tab_state(prev_tab)
             self._stats_panel.clear_plot_session()
-            self._findings_triage_state = {}
-            dlg = getattr(self, "_analysis_findings_dlg", None)
-            if dlg is not None:
-                try:
-                    dlg.close()
-                except RuntimeError:
-                    pass
-                self._analysis_findings_dlg = None
+            self._close_findings_dialog()
         if 0 <= index < len(self._tabs):
             tab = self._tabs[index]
             self._vm.set_active_index(index)
@@ -7570,7 +7834,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._stats_panel.restore_plot_session(
                 tab.trace, tab.plot_mk, tab.plot_kind, tab.plot_open,
                 preemptor=tab.plot_preemptor,
-                interval_id=tab.plot_interval_id)
+                interval_id=tab.plot_interval_id,
+                mutex_object=tab.vm.plot_mutex_object)
             if linked_rel is not None and tab.trace is not None:
                 span = max(1, int(tab.trace.time_max) - int(tab.trace.time_min))
                 tmin = int(tab.trace.time_min)
@@ -7594,6 +7859,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._update_tab_actions()
         self._previous_tab_index = index
         self._update_trace_quality_banner()
+        self._update_evidence_inspector_bar()
         self._update_cursor_scope_banner()
         self._sync_ai_compare_template()
         self._finding_overlay_timer.start()
@@ -7606,6 +7872,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         if in_front:
             self._stash_active_tab_state()
             self._stats_panel.clear_plot_session()
+            self._close_findings_dialog()
         tab = self._tabs[index]
         tab.view._zoom_timer.stop()
         tab.view._pan_timer.stop()
@@ -7616,7 +7883,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         if self._bound_scene is sc:
             self._unbind_legend_from_scene()
         sc._trace = None
-        sc.clear()
+        sc.rebuild()   # empties the scene; its lists of items refer to the trace too
         self._tab_switch_guard = True
         try:
             self._tab_widget.removeTab(index)
@@ -7624,6 +7891,15 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._tab_switch_guard = False
         self._tabs.pop(index)
         self._vm.remove_tab(index)
+        self._stop_demo_off_its_tab()
+        if self._demo_tab is tab:
+            self._demo_tab = None
+        self._wire_active_tab_vm_signals()
+        # The window owns the view-model: without this it keeps the whole trace.
+        tab.vm.trace = None
+        tab.vm.deleteLater()
+        self._renumber_compare_tabs({
+            i: i - (i > index) for i in range(len(self._tabs) + 1) if i != index})
         if any(u[0] is tab for u in self._ai_tool_undo):
             self._ai_tool_undo = [u for u in self._ai_tool_undo if u[0] is not tab]
             if not self._ai_tool_undo:
@@ -7659,6 +7935,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._on_trace_tab_changed(new_idx)
         self._update_tab_actions()
         self._sync_ai_compare_template()
+        self._sync_notebook_context()
 
     def _add_trace_tab(self, path: str, trace: BtfTrace) -> _TraceTab:
         tab = _TraceTab(path, trace, self)
@@ -7688,6 +7965,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         # Undo follows this tab from now on; the guard kept the handler from it.
         self._wire_active_tab_vm_signals()
         self._previous_tab_index = idx
+        self._update_evidence_inspector_bar()
         self._sync_ai_compare_template()
         self._notebook_follow_tab()
         return tab
@@ -7863,7 +8141,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._resize_right_dock_column(right_w)
         if label_w >= 60:
             self._label_width_val = label_w
-            self._view._scene.set_label_width(label_w)
+            self._view.set_label_width(label_w)
         self._relax_right_dock_content_widths()
         _wire_splitter_handle_cursors(self)
         self._sync_panel_seam_resizers()
@@ -7874,12 +8152,15 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
 
     def _collect_dock_metrics(self) -> str:
         """Return compact CSV metrics snapshot for dock sizes."""
-        # While collapsed the dock is ~44px — persist the pre-collapse width so
-        # a later expand restores the user's real column size.
-        right_w = int(
-            getattr(self, "_panel_saved_width", 0)
-            if getattr(self, "_panel_collapsed", False)
-            else self._panel_dock.width())
+        # While collapsed the dock is ~44px, with an expanded report ~82% of the
+        # window — persist the width before that, the user's real column size.
+        if getattr(self, "_panel_collapsed", False):
+            right_w = int(getattr(self, "_panel_saved_width", 0))
+        elif getattr(self, "_report_expanded", False):
+            right_w = int(
+                getattr(self, "_panel_pre_expand_width", 0) or _RIGHT_DOCK_DEFAULT_W)
+        else:
+            right_w = int(self._panel_dock.width())
         panel_h = int(self._panel_dock.height())
         label_w = int(self._view._scene._label_width)
         return f"{right_w},0,{panel_h},{panel_h},{label_w}"
@@ -8026,6 +8307,17 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._apply_dock_visibility_from_prefs()
         self._finding_overlay_timer.start()
 
+    @staticmethod
+    def _title_bar_on_screen(x: int, y: int, width: int) -> bool:
+        """Whether a window at *x*, *y* could be seen and dragged: the screen it
+        was on may be gone."""
+        bar = QRect(int(x), int(y), int(width), 40)
+        for screen in QApplication.screens():
+            seen = screen.availableGeometry().intersected(bar)
+            if seen.width() >= 100 and seen.height() >= 10:
+                return True
+        return False
+
     def _restore_settings(self) -> None:
         """Apply all values from btf_viewer.rc after the UI has been built."""
         self._restoring_settings = True
@@ -8039,7 +8331,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self.resize(max(400, w), max(300, h))
         x = s.get_int("window", "x", DEFAULT_WINDOW_X)
         y = s.get_int("window", "y", DEFAULT_WINDOW_Y)
-        if x >= 0 and y >= 0:
+        # Otherwise the system finds a place, as for a first start.
+        if self._title_bar_on_screen(x, y, self.width()):
             self.move(x, y)
         if s.get_bool("window", "maximized", False):
             self.showMaximized()
@@ -8060,7 +8353,9 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._stats_panel.set_section_pins(
                 s.get("stats", "pinned_sections", ""), emit=False)
             self._stats_panel.set_section_order(
-                s.get("stats", "section_order", ""), emit=False)
+                stats_section_order_from_rc(
+                    s.get("stats", "section_order", ""),
+                    s.get("stats", "section_order_version", "")), emit=False)
             self._stats_panel.set_section_collapsed_map(
                 s.get("stats", "section_collapsed", ""), emit=False)
 
@@ -8075,7 +8370,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             _saved_profile_lw = s.get_int("view", "label_width", LABEL_WIDTH)
         if _saved_profile_lw >= 60:
             self._label_width_val = _saved_profile_lw
-            self._view._scene.set_label_width(_saved_profile_lw)
+            self._view.set_label_width(_saved_profile_lw)
 
         _saved_metrics = (
             s.get("window", "dock_metrics", "").strip()
@@ -8273,11 +8568,11 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                     stats_pins_to_rc(self._stats_panel.section_pins()),
                     flush=False,
                 )
-                s.set(
-                    "stats", "section_order",
-                    stats_section_order_to_rc(self._stats_panel.section_order()),
-                    flush=False,
-                )
+                s.set_many("stats", {
+                    "section_order": stats_section_order_to_rc(
+                        self._stats_panel.section_order()),
+                    "section_order_version": STATS_SECTION_ORDER_VERSION,
+                }, flush=False)
                 s.set(
                     "stats", "section_collapsed",
                     section_collapsed_to_rc(self._stats_panel._section_collapsed),
@@ -8424,15 +8719,20 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         return found
 
     def dropEvent(self, event) -> None:
-        opened = False
+        paths: List[str] = []
         for url in event.mimeData().urls():
-            paths = self._drop_candidate_paths(url.toLocalFile())
+            for path in self._drop_candidate_paths(url.toLocalFile()):
+                if path not in paths:
+                    paths.append(path)
+        if paths:
+            # One after the other: each has to be loaded before the next.
             for path in paths:
-                self._open_file(path)
-                opened = True
-            if opened:
-                break
-        if not opened:
+                if path not in self._pending_open_paths:
+                    self._pending_open_paths.append(path)
+            if self._load_in_progress:
+                self._status_file.setText("  Queued — finishing current load…")
+            self._drain_pending_open_paths()
+        else:
             QMessageBox.information(
                 self, "Open",
                 "Drop a .btf / .btf.gz file, a .btfw package (workspace or demo), "
@@ -8840,7 +9140,9 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._settings_cpu_graph = _CpuLoadGraph(self._settings_view)
         self._settings_cpu_graph.set_dark(self._is_dark)
         self._wire_cpu_load_graph(self._settings_view, self._settings_cpu_graph)
-        self._settings_cpu_scroll = QScrollArea()
+        # A child of the window, so that it goes with it: left over, it would be
+        # styled again without the view that its graph draws.
+        self._settings_cpu_scroll = QScrollArea(self)
         self._setup_cpu_load_scroll(self._settings_cpu_scroll, self._settings_cpu_graph)
         self._settings_cpu_scroll.hide()
 
@@ -8911,7 +9213,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._tab_widget.setStyle(_LeftTabStyle())
         self._tab_widget.setMovable(True)
         self._tab_widget.tabCloseRequested.connect(self._close_trace_tab)
-        self._tab_widget.currentChanged.connect(self._on_trace_tab_changed)
+        self._tab_widget.currentChanged.connect(self._on_current_tab_changed)
+        self._tab_widget.tabBar().tabMoved.connect(self._on_trace_tab_moved)
 
         self._load_skeleton = _LoadSkeleton()
         self._central_stack = QStackedWidget()
@@ -8961,7 +9264,6 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._trace_quality_details.setVisible(False)
 
         # Evidence inspector bar (Web parity).
-        self._evidence_history = empty_evidence_history()
         self._evidence_inspector_bar = QWidget()
         self._evidence_inspector_bar.setObjectName("evidence_inspector_bar")
         self._evidence_inspector_bar.setVisible(False)
@@ -9428,6 +9730,9 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             on_gui_state=self._ai_gui_state_for_report,
             get_loaded_tabs=self._ai_list_loaded_tabs,
             build_compare_context=self._ai_build_compare_context,
+            get_active_trace=self._ai_active_trace,
+            get_task_names=lambda: trace_task_names(
+                *(tab.trace for tab in self._tabs if tab.trace is not None)),
         )
 
         # --- Right panel: Statistics / Marks / Find / Legend / AI (web parity) ---
@@ -9563,7 +9868,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._close_heatmap_dialog()
         self._close_chord_dialog()
         self._sync_activity_rail()
-        self._evidence_history = empty_evidence_history()
+        self._update_trace_quality_banner()
         self._update_evidence_inspector_bar()
         self._update_cursor_scope_banner()
 
@@ -9615,6 +9920,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         """Create the statistics panel widget (hosted in the right-panel tab bar)."""
         self._stats_panel = _StatsPanel()
         self._stats_panel.task_clicked.connect(self._on_legend_task_clicked)
+        self._stats_panel.task_select_requested.connect(self._select_task)
         self._stats_panel.segment_jump.connect(self._on_segment_jump)
         self._stats_panel.plot_point_clicked.connect(self._on_stats_plot_point_clicked)
         self._stats_panel.stats_reference_requested.connect(self._open_stats_reference)
@@ -9640,16 +9946,33 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._finding_overlay_timer.setInterval(0)
         self._finding_overlay_timer.timeout.connect(self._refresh_finding_overlays)
         self._stats_panel.rebuilt.connect(self._finding_overlay_timer.start)
+        self._notebook_context_timer = QTimer(self)
+        self._notebook_context_timer.setSingleShot(True)
+        self._notebook_context_timer.setInterval(120)
+        self._notebook_context_timer.timeout.connect(self._sync_notebook_context)
+        self._stats_panel.rebuilt.connect(self._notebook_context_timer.start)
         self._stats_panel._scope_cb.toggled.connect(
             lambda _checked=False: (self._update_cursor_scope_banner(),
                                     self._refresh_trace_health()))
         self.setAcceptDrops(True)
+
+    def _ai_busy_notice(self) -> bool:
+        """Say so if the AI Assistant is still busy: it takes no question then."""
+        panel = getattr(self, "_ai_panel", None)
+        if panel is None or not hasattr(panel, "request_status"):
+            return False
+        if panel.request_status().get("busy") is not True:
+            return False
+        self.statusBar().showMessage(_NB_AI_BUSY_TEXT, 4000)
+        return True
 
     def _on_stats_query_ai(self, template_id: str, extra: str = "") -> None:
         if not self._ai_feature_enabled():
             self._open_settings("AI")
             return
         self._focus_ai_panel()
+        if self._ai_busy_notice():
+            return
         panel = getattr(self, "_ai_panel", None)
         if panel is not None and hasattr(panel, "query_template"):
             QTimer.singleShot(
@@ -9675,11 +9998,11 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         if self._restoring_settings or self._shutting_down:
             return
         try:
-            self._settings.set(
-                "stats", "section_order",
-                stats_section_order_to_rc(self._stats_panel.section_order()),
-                flush=True,
-            )
+            self._settings.set_many("stats", {
+                "section_order": stats_section_order_to_rc(
+                    self._stats_panel.section_order()),
+                "section_order_version": STATS_SECTION_ORDER_VERSION,
+            }, flush=True)
         except Exception:
             pass
 
@@ -10304,7 +10627,18 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         if bar is None or text_lbl is None:
             return
         nav = evidence_nav_state(getattr(self, "_evidence_history", None))
-        text = format_evidence_inspector(nav.get("current"))
+        entry = nav.get("current")
+        if isinstance(entry, dict) and self._trace is not None:
+            # The entry keeps the task's key and the bare time for Back / Forward.
+            entry = dict(entry)
+            task = str(entry.get("task") or "")
+            if task:
+                entry["task"] = _task_display_name(self._trace.task_repr.get(task, task))
+            if entry.get("time") is not None:
+                entry["time"] = _format_time(
+                    int(entry["time"]), self._trace.time_scale,
+                    decimals=self._time_decimals_val)
+        text = format_evidence_inspector(entry)
         if not text:
             bar.setVisible(False)
             text_lbl.clear()
@@ -10332,7 +10666,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._ai_highlight_task(task)
         section = str(entry.get("stats_section") or "").strip()
         if section and hasattr(self, "_stats_panel"):
-            self._focus_panel_tab(_PANEL_TAB_STATS)
+            self._focus_panel_tab(_PANEL_TAB_STATS, keep_focus_mode=True)
             self._stats_panel.scroll_to_section(section)
 
     def _step_evidence_back(self) -> None:
@@ -10534,7 +10868,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             return
         if sb is None:
             return
-        if not self._status_load_lbl.isHidden():
+        # Nor in place of a message, which may be the warning of a workspace.
+        if not self._status_load_lbl.isHidden() or sb.currentMessage():
             QTimer.singleShot(500, self, self._show_interaction_status_hint)
             return
         try:
@@ -10734,12 +11069,17 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._cpu_splitter_drag_timer.start()
 
     def _on_cpu_splitter_drag_end(self) -> None:
-        """Finish CPU load pane drag — overlay height only, no timeline resize."""
+        """Finish CPU load pane drag — overlay height only, no timeline resize
+        in the horizontal layout."""
         self._cpu_splitter_resizing = False
         self._cpu_splitter_user_drag = False
         self._persist_cpu_splitter_prefs()
         if tab := self._active_tab:
             tab.cpu_load_graph._schedule_sync_scroll_size()
+            if not tab.view._scene._horizontal:
+                # There the timeline ends above the graph and got a new height.
+                tab.view._position_virt_trace_bar()
+                tab.view._resize_timer.start()
 
     def _apply_saved_cpu_splitter(
         self, tab: Optional[_TraceTab] = None, *, force: bool = False,
@@ -10794,7 +11134,12 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         while self._pending_open_paths and not self._load_in_progress:
             path = self._pending_open_paths.pop(0)
             self._open_file(path)
-            return
+
+    def _resume_after_failed_load(self) -> None:
+        if self._session_restore_queue or self._session_restore_active_idx >= 0:
+            self._continue_session_restore()    # one bad trace, the others still open
+        self._drain_pending_open_paths()
+        self._start_pending_demo()
 
     def _finish_load_pipeline(self) -> None:
         """Clear the load guard and resume queued opens / session restore."""
@@ -10884,9 +11229,17 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._demo_nav_armed = True
         self._demo_status_banner.set_armed(True)
 
+    def _stop_demo_off_its_tab(self) -> None:
+        """The steps of a demo act on the trace in front: with another one there
+        they would change its cursors and marks."""
+        if self._demo_runner is not None and self._active_tab is not self._demo_tab:
+            self._stop_inapp_demo()
+            self.statusBar().showMessage("Demo stopped: another trace is in front", 4000)
+
     def _stop_inapp_demo(self) -> None:
         runner = self._demo_runner
         self._demo_runner = None
+        self._demo_tab = None
         self._disarm_demo_nav()
         self._demo_esc_at = 0.0
         if runner is not None:
@@ -10909,13 +11262,22 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
 
     def _start_pending_demo(self) -> None:
         pending = self._pending_demo
+        if pending and (self._load_in_progress or self._pending_open_paths):
+            return   # each trace that opens comes to the front: start after the last
         self._pending_demo = None
         if not pending:
             return
         xml_path = pending.get("xml")
         if not xml_path or not os.path.isfile(xml_path):
             return
+        idx = self._find_tab_index(pending.get("trace") or "")
+        if idx < 0:
+            return   # its trace did not open
         self._stop_inapp_demo()
+        self._tab_widget.setCurrentIndex(idx)
+        self._demo_tab = self._active_tab
+        if pending.get("message"):
+            self.statusBar().showMessage(*pending["message"])
 
         # Pre-seed the AI panel with the demo's investigation case, if it
         # ships one (packed under investigation/ai_case.json, or next to a
@@ -10941,20 +11303,24 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._demo_message_overlay = msg_ov
         banner = self._demo_status_banner
         voice = self._preferred_demo_voice_lang()
-        runner = InAppDemoRunner(
-            self,
-            self._demo_handle,
-            overlay,
-            xml_path=Path(xml_path),
-            voice_lang=voice,
-            ai_wait_cap_sec=4.0,
-            on_status=banner.set_status,
-            on_nav=banner.set_nav,
-            on_paused=banner.set_paused,
-            on_voice=self._persist_demo_voice_lang,
-            on_toast=self._demo_toast,
-            press_escape=self._demo_press_escape,
-        )
+        try:
+            runner = InAppDemoRunner(
+                self,
+                self._demo_handle,
+                overlay,
+                xml_path=Path(xml_path),
+                voice_lang=voice,
+                ai_wait_cap_sec=4.0,
+                on_status=banner.set_status,
+                on_nav=banner.set_nav,
+                on_paused=banner.set_paused,
+                on_voice=self._persist_demo_voice_lang,
+                on_toast=self._demo_toast,
+                press_escape=self._demo_press_escape,
+            )
+        except ValueError as exc:
+            self._on_demo_thread_done(None, f"Demo failed: {exc}")
+            return
         self._demo_runner = runner
         banner.set_languages(runner.languages["list"], runner.voice_lang)
         banner.set_paused(False)
@@ -10962,24 +11328,26 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._arm_demo_nav()
 
         def _work() -> None:
+            message = "Demo finished"
             try:
                 runner.run()
-                if not runner.aborted:
-                    QTimer.singleShot(
-                        0, lambda: self.statusBar().showMessage("Demo finished", 4000))
             except Exception as exc:
-                QTimer.singleShot(
-                    0, lambda: self.statusBar().showMessage(f"Demo failed: {exc}", 6000))
-            finally:
-                QTimer.singleShot(0, lambda r=runner: self._on_demo_thread_done(r))
+                message = f"Demo failed: {exc}"
+            # A signal, as a timer started in this thread would never fire.
+            try:
+                self._demo_thread_ended.emit(runner, "" if runner.aborted else message)
+            except RuntimeError:
+                pass    # the window is gone
 
         thread = threading.Thread(target=_work, name="btf-inapp-demo", daemon=True)
         self._demo_thread = thread
         thread.start()
 
-    def _on_demo_thread_done(self, runner: InAppDemoRunner) -> None:
+    def _on_demo_thread_done(self, runner: Optional[InAppDemoRunner], message: str = "") -> None:
         if self._demo_runner is not None and self._demo_runner is not runner:
             return
+        if message:
+            self.statusBar().showMessage(message, 6000)
         if self._demo_runner is runner:
             self._demo_runner = None
         overlay = self._demo_overlay
@@ -11067,6 +11435,12 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._heatmap_dlg.close()
             self._heatmap_dlg = None
 
+    def _sync_inspector_to_cursors(self) -> None:
+        dlg, tab = self._heatmap_dlg, self._active_tab
+        if (dlg is not None and tab is not None
+                and tab.path == getattr(dlg, "_owner_tab_path", None)):
+            dlg.refresh_cursor_scope()
+
     def _sync_heatmap_dialog_to_tab(self) -> None:
         dlg = self._heatmap_dlg
         if dlg is None:
@@ -11135,6 +11509,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         for view in self._iter_tab_views():
             if hasattr(view, "set_ai_enabled"):
                 view.set_ai_enabled(on)
+        self._sync_notebook_context()
 
     # Keys the pre-preset schema used that no longer exist. ``openai_*`` is not
     # listed: those names now belong to the OpenAI preset, and
@@ -11250,6 +11625,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         return {
             "findings_text": text,
             "findings": findings,
+            "tasks": trace_task_names(tr),
             "scope": scope_title or "full trace",
             "span": span,
             "cores": len(tr.core_names or []),
@@ -11258,7 +11634,14 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             "selection": selection,
             "selected_finding": selected_finding,
             "time_scale": getattr(tr, "time_scale", "") or "",
+            "time_min": tr.time_min,
+            "time_max": tr.time_max,
         }
+
+    def _ai_active_trace(self) -> tuple:
+        """The trace in front, where the AI tools run, and its name."""
+        path = self._current_file
+        return self._trace, _trace_display_name(path) if path else ""
 
     def _ai_list_loaded_tabs(self) -> list:
         """Loaded BTF tabs for the Trace Compare AI template."""
@@ -11296,15 +11679,17 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             lo_a = hi_a = lo_b = hi_b = None
         panel = getattr(self, "_stats_panel", None)
         deadlines = dict(getattr(panel, "_task_deadlines_ns", None) or {})
+        # All rows, so that the Overview counts what the dialog counts.
         tables = _build_trace_compare_rows(
-            tr_a, tr_b, lo_a, hi_a, lo_b, hi_b, deadlines=deadlines)
+            tr_a, tr_b, lo_a, hi_a, lo_b, hi_b, deadlines=deadlines,
+            row_limit=None, top_limit=None)
         try:
             self._remember_trace_compare(
                 tr_a, tr_b, lo_a, hi_a, lo_b, hi_b, name_a, name_b,
             )
         except Exception:
             pass
-        csv_text = _build_compare_csv(name_a, name_b, scope_enabled, tables)
+        csv_text = _build_compare_csv(name_a, name_b, scope_enabled, tables, list_limit=15)
         if len(csv_text) > 60000:
             csv_text = csv_text[:60000] + "\n… (truncated for AI context)"
         sec = str(section or "").strip()
@@ -11321,6 +11706,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         )
         return {
             "findings_text": findings,
+            "tasks": trace_task_names(tr_a, tr_b),
             "scope": f"Trace Compare: {name_a} vs {name_b}",
             "span": "",
             "cores": "",
@@ -12122,6 +12508,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             if sid not in panel._section_headers:
                 continue
             panel._set_section_collapsed(sid, not expand)
+            if expand:
+                panel._show_section_category(sid)
 
         app = QApplication.instance()
         if app is not None:
@@ -12294,6 +12682,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             "highlight": getattr(scene, "_locked_task", None) if scene else None,
             "tpp": float(scene._timescale_per_px) if scene is not None else None,
             "fit_mode": bool(getattr(view, "_fit_mode", False)) if view is not None else False,
+            "center_ns": view.view_center_ns() if view is not None else None,
             "hscroll": view.horizontalScrollBar().value() if view is not None else 0,
             "vscroll": view.verticalScrollBar().value() if view is not None else 0,
             "inspector": bool(dlg is not None and dlg.isVisible()),
@@ -12368,10 +12757,15 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             tpp = snap.get("tpp")
             if tpp:
                 scene._timescale_per_px = float(tpp)
+                if snap.get("center_ns") is not None:
+                    view.request_page_around(int(snap["center_ns"]))
                 scene.rebuild()
                 view._fit_mode = False
             view.horizontalScrollBar().setValue(int(snap.get("hscroll") or 0))
             view.verticalScrollBar().setValue(int(snap.get("vscroll") or 0))
+            # Zoomed in, the bar of the time axis only covers the loaded part.
+            if snap.get("center_ns") is not None:
+                view.center_time_on(int(snap["center_ns"]))
         if not snap.get("inspector"):
             dlg = self._heatmap_dlg or self._chord_dlg
             if dlg is not None:
@@ -12498,7 +12892,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
     def _ai_execute_tools(self, calls: list) -> list:
         """Apply validated viewer tools."""
         mutating = any(
-            tool_mutates_gui(str(c.get("name") or ""))
+            tool_mutates_gui(str(c.get("name") or "")) and not c.get("error")
             for c in (calls or []) if isinstance(c, dict)
         )
         undo = next((u for u in self._ai_tool_undo if u[0] is self._active_tab), None)
@@ -12506,6 +12900,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         if mutating:
             self._push_undo_snapshot()
         results = []
+        self._ai_batch_results = results
         for call in calls or []:
             if not isinstance(call, dict):
                 continue
@@ -12530,6 +12925,26 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         if before is not None:
             undo[2].append((before, self._ai_tab_marks(undo[0])))
         return results
+
+    def _ai_current_hypotheses(self) -> list:
+        """Hypotheses of the running investigation, with the statuses set so far."""
+        # The panel gets the results of a round only when all its calls are done.
+        for res in reversed(getattr(self, "_ai_batch_results", None) or []):
+            data = res.get("data")
+            if res.get("ok") and isinstance(data, dict) and data.get("hypotheses"):
+                return list(data["hypotheses"])
+        payload = getattr(self._ai_panel, "_evidence_payload", None) or {}
+        return list(payload.get("hypotheses_managed") or payload.get("hypotheses") or [])
+
+    def _ai_current_investigation(self) -> dict:
+        """``_ai_current_hypotheses`` with the finding that they are about."""
+        payload = getattr(self._ai_panel, "_evidence_payload", None) or {}
+        finding = payload.get("hypotheses_for")
+        for res in getattr(self, "_ai_batch_results", None) or []:
+            data = res.get("data")
+            if res.get("ok") and isinstance(data, dict) and data.get("hypotheses"):
+                finding = data.get("finding") or finding
+        return {"finding": finding, "hypotheses": self._ai_current_hypotheses()}
 
     def _ai_dispatch_one(self, name: str, args: dict) -> str:
         if self._trace is None:
@@ -12644,6 +13059,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 findings,
                 str(args.get("finding_id") or ""),
                 depth=int(args.get("depth") or 2),
+                current=self._ai_current_investigation(),
             )
         if name == AI_TOOL_DETECT_ANOMALIES:
             findings = []
@@ -12657,19 +13073,29 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 findings, limit=int(args.get("limit") or 10),
             )
         if name == AI_TOOL_CORRELATE_EVENTS:
+            panel = getattr(self, "_stats_panel", None)
+            rng = panel._stats_range() if panel is not None and hasattr(panel, "_stats_range") else None
+            lo, hi = rng[:2] if rng else (None, None)
             return correlate_task_events(
                 self._trace,
                 str(args.get("task") or ""),
                 around_time=args.get("around_time"),
                 window=float(args.get("window") or 0),
+                lo=lo,
+                hi=hi,
                 annotations=list(self._annotations or []),
             )
         if name == AI_TOOL_FIND_CRITICAL_PATH:
+            panel = getattr(self, "_stats_panel", None)
+            rng = panel._stats_range() if panel is not None and hasattr(panel, "_stats_range") else None
+            lo, hi = rng[:2] if rng else (None, None)
             return find_critical_path_task(
                 self._trace,
                 str(args.get("task") or ""),
                 timestamp=args.get("timestamp"),
                 window=float(args.get("window") or 2000.0),
+                lo=lo,
+                hi=hi,
                 annotations=list(self._annotations or []),
             )
         if name == AI_TOOL_COMPARE_PERFORMANCE:
@@ -12700,10 +13126,16 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                     findings, _scope = panel.build_analysis_findings()
             except Exception:
                 findings = []
+            panel = getattr(self, "_stats_panel", None)
+            rng = panel._stats_range() if panel is not None and hasattr(panel, "_stats_range") else None
+            lo, hi = rng[:2] if rng else (None, None)
             return check_budget_finding(
                 args.get("tasks"),
                 args.get("budgets"),
                 findings=findings,
+                trace=self._trace,
+                lo=lo,
+                hi=hi,
             )
         if name == AI_TOOL_OPTIMIZE:
             findings = []
@@ -12762,14 +13194,11 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             if not task:
                 # Bundle-safe: fall back to the monolith's already-defined globals.
                 try:
-                    from .ai_investigation import _guess_task_name, parse_what_if_change
+                    from .ai_investigation import parse_what_if_change
                 except ImportError:
-                    _guess_task_name = globals().get("_guess_task_name")
                     parse_what_if_change = globals().get("parse_what_if_change")
                 if parse_what_if_change is not None:
                     task = str(parse_what_if_change(change).get("task") or "").strip()
-                if not task and _guess_task_name is not None:
-                    task = _guess_task_name(change) or ""
             lo = hi = None
             panel = getattr(self, "_stats_panel", None)
             rng = panel._stats_range() if panel is not None and hasattr(panel, "_stats_range") else None
@@ -12897,6 +13326,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 metric=str(args.get("metric") or ""),
                 window=args.get("window"),
                 limit=int(args.get("limit") or 10),
+                time_scale=self._trace.time_scale or "ns",
             )
         if name == AI_TOOL_COMPARE_TASKS:
             lo = hi = None
@@ -12930,6 +13360,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 findings,
                 str(args.get("finding_id") or ""),
                 level=str(args.get("level") or "technical"),
+                current=self._ai_current_investigation(),
             )
         if name == AI_TOOL_INTERPRET_QUERY:
             findings = []
@@ -12976,6 +13407,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 str(args.get("status") or ""),
                 reason=str(args.get("reason") or ""),
                 finding_id=str(args.get("finding_id") or ""),
+                current=self._ai_current_hypotheses(),
             )
         findings = []
         try:
@@ -13150,7 +13582,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             return payload
         if name == AI_TOOL_CLUSTER_INCIDENTS:
             return cluster_incidents_tool(
-                findings, window_ns=float(args.get("window_ns") or 1e6))
+                findings, window_ns=float(args.get("window_ns") or 1e6),
+                time_scale=self._trace.time_scale or "ns")
         if name == AI_TOOL_CLOSE_INVESTIGATION:
             return close_investigation_tool(
                 str(args.get("conclusion") or ""),
@@ -13212,6 +13645,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 release_times=ctx.get("release_times") or [],
                 lo=lo,
                 hi=hi,
+                task=str(ctx.get("task") or ""),
             )
         if name == AI_TOOL_SUMMARIZE_INVESTIGATION_CONTEXT:
             return summarize_investigation_context_tool(
@@ -13230,7 +13664,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             data = json.loads(raw)
         except (TypeError, ValueError):
             return {}
-        return data if isinstance(data, dict) else {}
+        return upgrade_baseline_profile(data) if isinstance(data, dict) else {}
 
     def _ai_save_baseline_profile(self, profile: Dict[str, Any]) -> None:
         try:
@@ -13257,10 +13691,15 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         findings: list = []
         try:
             panel = getattr(self, "_stats_panel", None)
-            if panel is not None and hasattr(panel, "build_analysis_findings"):
+            if trace is not None and hasattr(panel, "_analysis_findings"):
+                # Its own findings: another trace may be the one in front.
+                findings, _scope = panel._analysis_findings(trace, None)
+            elif panel is not None and hasattr(panel, "build_analysis_findings"):
                 findings, _scope = panel.build_analysis_findings()
         except Exception:
             findings = []
+        # query_raw_metric gives durations in the unit of the trace.
+        us_per_unit = _to_ns(1, getattr(tr, "time_scale", "")) / 1000.0
         task_filter = str(task_filter or "").strip()
         if task_filter:
             task_names = [task_filter]
@@ -13279,13 +13718,13 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             if exec_res.get("ok"):
                 d = exec_res.get("data") or {}
                 if d.get("max") is not None:
-                    metrics["wcet_us"] = float(d["max"]) / 1000.0
-                label = str(d.get("task") or label)
+                    metrics["wcet_us"] = float(d["max"]) * us_per_unit
+                label = _task_display_name(str(d.get("task") or label))
             block_res = query_raw_metric(tr, t, "blocking")
             if block_res.get("ok"):
                 d = block_res.get("data") or {}
                 if d.get("max") is not None:
-                    metrics["blocking_us"] = float(d["max"]) / 1000.0
+                    metrics["blocking_us"] = float(d["max"]) * us_per_unit
             mig_res = query_raw_metric(tr, t, "migrations")
             if mig_res.get("ok"):
                 d = mig_res.get("data") or {}
@@ -13295,18 +13734,20 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 tasks[label] = metrics
         return {"tasks": tasks}
 
-    def _ai_update_baseline_from_trace(self, trace: Any) -> None:
-        """Merge *trace*'s current per-task metrics into the stored baseline."""
+    def _ai_update_baseline_from_trace(self, trace: Any) -> bool:
+        """Merge *trace*'s current per-task metrics into the stored baseline.
+        False when there was nothing to store."""
         try:
             snapshot = self._ai_current_task_metrics_snapshot(trace=trace)
             if not snapshot.get("tasks"):
-                return
+                return False
             profile = update_baseline_profile(
                 self._ai_load_baseline_profile(), snapshot,
             )
             self._ai_save_baseline_profile(profile)
+            return True
         except Exception:
-            pass
+            return False
 
     def _remember_trace_compare(
         self,
@@ -13358,11 +13799,14 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             compare["message"] = cmp_payload.get("message")
         if "failed" not in compare and "failed" in cmp_payload:
             compare["failed"] = cmp_payload.get("failed")
+        # Those of the candidate, not of the trace in front.
         findings = []
         try:
-            panel = getattr(self, "_stats_panel", None)
-            if panel is not None and hasattr(panel, "build_analysis_findings"):
-                findings, _scope = panel.build_analysis_findings()
+            idx_b = self._ai_resolve_tab_ref(tab_b, 1)
+            lo, hi = _cursor_range_for_tab(self, idx_b)
+            rng = (lo, hi, 2) if lo is not None and hi is not None else None
+            findings, _scope = self._stats_panel._analysis_findings(
+                self._tabs[idx_b].trace, rng)
         except Exception:
             findings = []
         return regression_explain_from_compare(compare, findings=findings)
@@ -13430,10 +13874,14 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         except ValueError:
             pass
         want = token.lower()
-        for tab in loaded:
-            name = str(tab.get("name") or "").lower()
-            if want == name or want in name:
-                return int(tab["index"])
+        names = [(str(tab.get("name") or "").lower(), int(tab["index"])) for tab in loaded]
+        # "trace.btf" is also a part of "new_trace.btf".
+        for name, idx in names:
+            if want == name:
+                return idx
+        for name, idx in names:
+            if want in name:
+                return idx
         raise RuntimeError(f"No loaded tab matching {token!r}")
 
     def _ai_show_trace_compare(self, idx_a: int, idx_b: int) -> None:
@@ -13558,21 +14006,36 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 snap["mark_next_id"], *(m[0] + 1 for kind in marks for m in kind), 1)
             self._ai_restore_gui_snapshot(snap)
 
-    def _apply_finding_scope(self, finding: dict) -> None:
-        """Place C1–C2 on the recommended window for a selected Analysis finding."""
-        if self._trace is None or not isinstance(finding, dict):
-            return
+    def _scope_ux_events(self) -> List[dict]:
+        """The events in the scope of Statistics."""
         lo = hi = None
         panel = getattr(self, "_stats_panel", None)
         if panel is not None and getattr(panel, "_scope_to_cursors", False):
             times = list(getattr(panel, "_cursor_times", None) or [])
             if len(times) >= 2:
                 lo, hi = min(times), max(times)
-        evs = harvest_ux_events(self._trace, lo, hi)
+        return harvest_ux_events(self._trace, lo, hi)
+
+    def _finding_events(self) -> List[dict]:
+        """The events in the scope the listed findings were computed for.
+
+        Not the scope of now: "Apply cursors" on one finding narrows it, and the
+        next finding would no longer find its task there.
+        """
+        dlg = getattr(self, "_analysis_findings_dlg", None)
+        return dlg._ux_events if dlg is not None else self._scope_ux_events()
+
+    def _apply_finding_scope(self, finding: dict) -> bool:
+        """Place C1–C2 on the recommended window for a selected Analysis finding."""
+        if self._trace is None or not isinstance(finding, dict):
+            return False
         scope = best_finding_scope(
-            finding, evs, self._trace.time_min, self._trace.time_max)
-        if scope:
-            self._on_explore_range(scope)
+            finding, self._finding_events(), self._trace.time_min, self._trace.time_max)
+        if not scope:
+            self.statusBar().showMessage("No cursor window for this finding", 5000)
+            return False
+        self._on_explore_range(scope)
+        return True
 
     def _open_finding_statistics(self, finding: dict, section_id: str) -> None:
         """Step 1.2 — open the finding's Statistics section only.
@@ -13618,15 +14081,9 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         """Step-2 Show Evidence — Timeline jump without changing Scope/Filters."""
         if self._trace is None or not isinstance(finding, dict):
             return
-        lo = hi = None
         panel = getattr(self, "_stats_panel", None)
-        if panel is not None and getattr(panel, "_scope_to_cursors", False):
-            times = list(getattr(panel, "_cursor_times", None) or [])
-            if len(times) >= 2:
-                lo, hi = min(times), max(times)
-        evs = harvest_ux_events(self._trace, lo, hi)
         target = resolve_finding_evidence(
-            finding, evs, self._trace.time_min, self._trace.time_max)
+            finding, self._finding_events(), self._trace.time_min, self._trace.time_max)
         if not target.get("ok"):
             self.statusBar().showMessage(
                 target.get("reason") or "No Timeline Evidence for this finding",
@@ -13877,24 +14334,48 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         inv = getattr(tab, "_investigation", None)
         if self._stats_panel is not None:
             self._stats_panel._export_investigation = inv
+        if self._notebook_collab_tab is not None and self._notebook_collab_tab is not tab:
+            # An answer still on its way belongs to the trace that was left,
+            # whether or not its notebook is still open.
+            self._notebook_collab_tab = None
+            panel = getattr(self, "_ai_panel", None)
+            if panel is not None and hasattr(panel, "set_notebook_collab"):
+                panel.set_notebook_collab(None)
         dlg = getattr(self, "_notebook_dlg", None)
         wanted = getattr(self, "_notebook_wanted", False)
         geometry = None
         if dlg is not None:
             if dlg.owner_tab is tab:
+                self._sync_notebook_context()
                 return
             geometry = dlg.geometry()
             dlg.close()
-            # An answer still on its way belongs to the trace that was left.
-            panel = getattr(self, "_ai_panel", None)
-            if panel is not None and hasattr(panel, "set_notebook_collab"):
-                panel.set_notebook_collab(None)
         # Comes back with the first trace that has a notebook.
         self._notebook_wanted = wanted
         if wanted and inv is not None:
             self._open_investigation_notebook()
             if geometry is not None and self._notebook_dlg is not None:
                 self._notebook_dlg.setGeometry(geometry)
+
+    def _sync_notebook_context(self) -> None:
+        """Tell an open notebook what changed around it: it does not block the
+        timeline, Statistics or Settings."""
+        dlg = getattr(self, "_notebook_dlg", None)
+        panel = getattr(self, "_stats_panel", None)
+        if (dlg is None or panel is None or self._trace is None
+                or dlg.owner_tab is not self._active_tab or panel._trace is not self._trace):
+            return
+        if self._view._dragging_cursor_idx >= 0:
+            self._notebook_context_timer.start()  # again, until it is let go
+            return
+        try:
+            dlg.set_context(
+                findings=panel.build_analysis_findings()[0],
+                cursor_range=self._notebook_cursor_range(),
+                ai_enabled=self._ai_feature_enabled(),
+                has_second_trace=sum(1 for t in self._tabs if getattr(t, "trace", None)) > 1)
+        except RuntimeError:
+            pass  # closed meanwhile
 
     def _open_investigation_notebook(self) -> None:
         if self._trace is None:
@@ -13907,9 +14388,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         if dlg is not None:
             try:
                 if dlg.isVisible():
-                    dlg.set_context(
-                        findings=self._stats_panel.build_analysis_findings()[0],
-                        cursor_range=self._notebook_cursor_range())
+                    self._sync_notebook_context()
                     dlg.raise_()
                     dlg.activateWindow()
                     return
@@ -13921,6 +14400,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self,
             investigation=tab._investigation,
             history=tab._notebook_history,
+            question_draft=tab._question_draft,
             findings=findings,
             cursor_range=self._notebook_cursor_range(),
             format_ns=lambda ns: _format_time(
@@ -13930,6 +14410,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             ai_enabled=self._ai_feature_enabled(),
             has_second_trace=_n_traces > 1,
             ai_panel=getattr(self, "_ai_panel", None),
+            filters=self._active_filter_summary_label(),
             ui_font_size=getattr(self, "_ui_font_size_val", UI_FONT_SIZE),
             on_change=lambda new, t=tab: self._on_investigation_changed(new, t),
             on_status=lambda msg: self.statusBar().showMessage(msg, 3000),
@@ -13949,9 +14430,12 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 self._notebook_wanted = False
                 try:
                     tab._notebook_history = dlg.history()
+                    tab._question_draft = dlg.question_draft()
                 except RuntimeError:
                     pass
                 self._notebook_dlg = None
+            # The closed dialog stays a child of the window: not the trace with it.
+            dlg._trace = None
 
         dlg.finished.connect(_on_closed)
         dlg.show()
@@ -14017,10 +14501,16 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         header = (context or {}).get("header") or collaborate_header(
             self._active_tab._investigation)
         digest = collaborate_digest(context or {})
+        self._notebook_collab_tab = self._active_tab
         if hasattr(panel, "set_notebook_collab"):
             panel.set_notebook_collab(header, digest=digest)
         if hasattr(panel, "set_notebook_proposal_sink"):
-            panel.set_notebook_proposal_sink(self._notebook_open_proposal)
+            # E1 / H1 in the answer count the cards as they were sent; the
+            # Notebook may have changed by the time it arrives.
+            sent = ((context or {}).get("investigation") or {}).get("sections")
+            panel.set_notebook_proposal_sink(
+                lambda p, s=sent: self._notebook_open_proposal(
+                    proposal_with_bookmark_ids(p, s)))
         if hasattr(panel, "set_notebook_reply_sink"):
             panel.set_notebook_reply_sink(
                 lambda text, s=source_step: self._notebook_reply(s, text))
@@ -14098,10 +14588,9 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             "JSON (*.json);;All files (*)")
         if not path:
             return
-        lo = hi = None
-        rng = self._notebook_cursor_range()
-        if rng:
-            lo, hi = rng
+        # The scope of the findings: the cursors only with "Limit to C1–Cn".
+        rng = self._stats_panel._stats_range()
+        lo, hi, n_cursors = rng or (None, None, 0)
         try:
             raw_findings = self._stats_panel.build_analysis_findings()[0]
             pkg_findings = [investigation_finding_export(x)
@@ -14114,17 +14603,20 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             health = None
         package = build_evidence_package(
             question=str(question or ""),
-            scope=f"C1–C{len(self._view._scene.cursor_times())}" if rng else "Full trace",
+            scope=f"C1–C{n_cursors}" if rng else "Full trace",
             analysis_range={"start": lo, "end": hi} if rng else None,
             trace_name=os.path.basename(self._current_file or "trace.btf"),
-            trace_summary=_trace_summary_snapshot(self._trace, lo, hi),
+            trace_summary=snapshot_in_ns(
+                _trace_summary_snapshot(self._trace, lo, hi), self._trace.time_scale),
             health=health,
             findings=pkg_findings,
             investigation=getattr(tab, "_investigation", None),
-            entities=[str(t) for t in list(getattr(self._trace, "tasks", []))[:40]],
+            entities=[_task_display_name(self._trace.task_repr.get(mk, mk))
+                      for mk in self._trace.tasks[:40]],
             cores=[str(c) for c in getattr(self._trace, "core_names", [])],
             # Settings → AI "redact task names" (web passes redactNames too).
             redact_names=self._ai_redact_task_names_enabled(),
+            task_names=trace_task_names(self._trace),
         )
         try:
             with open(path, "w", encoding="utf-8") as fh:
@@ -14161,11 +14653,13 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         """
         tab = self._active_tab
         tab._investigation = inv
+        dlg = getattr(self, "_notebook_dlg", None)
+        # The tab gets the undo steps of an open notebook only when it closes.
+        history = dlg.history() if dlg is not None else tab._notebook_history
         tab._notebook_history = push_notebook_state(
-            tab._notebook_history or empty_notebook_history(), inv)
+            history or empty_notebook_history(), inv)
         self._on_investigation_changed(inv)
         self.statusBar().showMessage(message, 3000)
-        dlg = getattr(self, "_notebook_dlg", None)
         if dlg is not None:
             try:
                 if dlg.isVisible():
@@ -14193,13 +14687,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 self._analysis_findings_dlg = None
         findings, scope_title = self._stats_panel.build_analysis_findings()
         self._finding_overlay_timer.start()
-        lo = hi = None
-        panel = self._stats_panel
-        if getattr(panel, "_scope_to_cursors", False):
-            times = list(getattr(panel, "_cursor_times", None) or [])
-            if len(times) >= 2:
-                lo, hi = min(times), max(times)
-        evs = harvest_ux_events(self._trace, lo, hi)
+        evs = self._scope_ux_events()
+
         def _on_ai_query(
             template_id: str, finding_id: str, level: str, needs_settings: bool,
         ) -> None:
@@ -14208,6 +14697,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 self._open_settings("AI")
                 return
             self._focus_ai_panel()
+            if self._ai_busy_notice():
+                return
             panel = getattr(self, "_ai_panel", None)
             tid = template_id or "findings"
             extra = f"level={level}" if level else ""
@@ -14255,6 +14746,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             if self._trace is None or self._stats_panel is None:
                 return None
             f2, st2 = self._stats_panel.build_analysis_findings()
+            dlg._ux_events = self._scope_ux_events()
             self._finding_overlay_timer.start()
             return f2, st2, _build_findings_ctx()
 
@@ -14284,6 +14776,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 self._analysis_findings_dlg = None
             try:
                 self._findings_triage_state = dlg.triage_state()
+                # A closed dialog stays a child of the window, with all its events.
+                dlg.deleteLater()
             except RuntimeError:
                 pass
 
@@ -14298,6 +14792,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._open_settings("AI")
             return
         self._focus_ai_panel()
+        if self._ai_busy_notice():
+            return
         panel = getattr(self, "_ai_panel", None)
         if panel is not None and hasattr(panel, "query_template"):
             QTimer.singleShot(0, lambda: panel.query_template("explain_region"))
@@ -14323,6 +14819,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._open_settings("AI")
             return
         self._focus_ai_panel()
+        if self._ai_busy_notice():
+            return
         panel = getattr(self, "_ai_panel", None)
         if panel is not None and hasattr(panel, "ask_event"):
             QTimer.singleShot(0, lambda e=dict(event or {}): panel.ask_event(e))
@@ -14335,7 +14833,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         is_horiz = sc._horizontal
         center_ns = sc.scene_to_ns(center.x() if is_horiz else center.y())
         orth = center.y() if is_horiz else center.x()
-        self._heatmap_view_snapshot = {
+        tab.heatmap_view_snapshot = {
             "fit_mode": bool(view._fit_mode),
             "timescale_per_px": sc.timescale_per_px,
             "cursors": list(sc.cursor_times()),
@@ -14348,12 +14846,9 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         if snap.get("fit_mode"):
             return
         view = tab.view
-        sc = view._scene
-        coord = sc.ns_to_scene_coord(int(snap["center_ns"]))
-        if snap["horizontal"]:
-            view.centerOn(coord, float(snap["orth"]))
-        else:
-            view.centerOn(float(snap["orth"]), coord)
+        # The place on the task axis belongs to the layout of that time.
+        same = snap["horizontal"] == view._scene._horizontal
+        view.center_time_on(int(snap["center_ns"]), float(snap["orth"]) if same else None)
 
     def _clear_heatmap_task_filter(self) -> None:
         had_filter = self._heatmap_filter_active()
@@ -14366,9 +14861,11 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
 
         view = tab.view
         sc = view._scene
-        snap = self._heatmap_view_snapshot
+        snap = tab.heatmap_view_snapshot
         restored = snap is not None
         had_highlight = sc._locked_task is not None or sc._hovered_task is not None
+        if snap and list(snap.get("cursors", [])) != sc.cursor_times():
+            self._push_undo_snapshot()
 
         with sc.suspend_rebuild():
             sc._heatmap_filter_mks = None
@@ -14398,15 +14895,13 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                     sc._timescale_per_px = max(
                         sc._timescale_per_px_default,
                         float(snap["timescale_per_px"]))
+                    view.request_page_around(int(snap["center_ns"]))
                 sc._cursor_times = []
                 for ns in snap.get("cursors", []):
                     try:
                         sc._cursor_times.append(int(ns))
                     except (ValueError, TypeError):
                         pass
-            elif not restored:
-                view._fit_mode = False
-                sc._cursor_times = []
 
         if snap:
             self._center_view_on_heatmap_snapshot(tab, snap)
@@ -14436,9 +14931,11 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                     times_copy, refresh_stats=True))
         if had_filter or restored:
             self.statusBar().showMessage("Showing all tasks", 3000)
-        self._heatmap_view_snapshot = None
+        tab.heatmap_view_snapshot = None
 
     def _finish_heatmap_clear_ui(self, dlg: _CorridorInspectorDialog) -> None:
+        if dlg is not self._heatmap_dlg:
+            return   # closed meanwhile
         dlg.refresh_scope()
         dlg.set_filter_banner(None, 0)
 
@@ -14459,7 +14956,9 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._chord_dlg = dlg
             return
         tab = self._active_tab
-        if tab is not None:
+        # With the filter still on, the view from before it is what counts.
+        if tab is not None and not (
+                self._heatmap_filter_active() and tab.heatmap_view_snapshot):
             self._capture_heatmap_view_snapshot(tab)
         dlg = _CorridorInspectorDialog(
             trace, parent=self,
@@ -14488,6 +14987,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._open_settings("AI")
             return
         self._focus_ai_panel()
+        if self._ai_busy_notice():
+            return
         panel = getattr(self, "_ai_panel", None)
         if panel is not None and hasattr(panel, "query_migration_thrash"):
             QTimer.singleShot(0, lambda: panel.query_migration_thrash(extra))
@@ -14510,6 +15011,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 "Choose two different traces to compare.")
             return
         self._focus_ai_panel()
+        if self._ai_busy_notice():
+            return
         panel = getattr(self, "_ai_panel", None)
         if panel is not None and hasattr(panel, "query_trace_compare"):
             a, b, sec = int(idx_a), int(idx_b), str(section or "")
@@ -14531,6 +15034,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 "Choose two different traces to compare.")
             return
         self._focus_ai_panel()
+        if self._ai_busy_notice():
+            return
         panel = getattr(self, "_ai_panel", None)
         if panel is not None and hasattr(panel, "query_validate_experiment"):
             a, b = int(idx_a), int(idx_b)
@@ -14543,8 +15048,12 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._open_corridor_inspector("chord")
 
     def _on_inspector_dlg_closed(self, _result: int = 0) -> None:
+        dlg = self._heatmap_dlg or self._chord_dlg
         self._heatmap_dlg = None
         self._chord_dlg = None
+        if dlg is not None:
+            # A closed dialog stays a child of the window, and it holds the trace.
+            dlg.deleteLater()
 
     def _on_heatmap_dlg_closed(self, _result: int = 0) -> None:
         self._on_inspector_dlg_closed(_result)
@@ -14589,7 +15098,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._tb_cpu_load_btn.setChecked(True)
             self._toggle_cpu_load_graph()
         if lock_task_key:
-            self._on_legend_task_clicked(lock_task_key)
+            self._select_task(lock_task_key)
         if hasattr(self, "_stats_panel"):
             panel = self._stats_panel
             panel._scope_to_cursors = True
@@ -14683,6 +15192,12 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
     def _sync_active_filter_label(self) -> None:
         if hasattr(self, "_stats_panel") and self._stats_panel is not None:
             self._stats_panel.set_active_filter_label(self._active_filter_summary_label())
+        dlg = getattr(self, "_notebook_dlg", None)
+        if dlg is not None and dlg.owner_tab is self._active_tab:
+            try:
+                dlg.set_filters(self._active_filter_summary_label())
+            except RuntimeError:
+                pass
         self._update_filter_badge()
 
     def _sync_migrated_filter_chip(self) -> None:
@@ -14729,6 +15244,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._legend.set_core_filter(None)
         tab.view._scene.set_core_filter(None)
         self._sync_core_filter_chip()
+        self._rebuild_cursor_table()
         if not self._cpu_splitter_user_sized:
             self._autofit_cpu_load_height()
 
@@ -14763,6 +15279,9 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         owner = getattr(dlg, "_owner_tab_path", None) if dlg else None
         if owner is not None and tab.path != owner:
             return
+        if tab.heatmap_view_snapshot is None:
+            # Filtered again after "All tasks", or the filter came from elsewhere.
+            self._capture_heatmap_view_snapshot(tab)
         self._set_view_mode("task")
         self._legend.set_migrated_only_checked(False)
         tab.view._scene.set_heatmap_task_filter(set(merge_keys), label=label)
@@ -14788,7 +15307,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             view.end_programmatic_viewport()
         lock_mk = lock_task_key or (next(iter(merge_keys)) if len(merge_keys) == 1 else None)
         if lock_mk:
-            self._on_legend_task_clicked(lock_mk)
+            self._select_task(lock_mk)
         else:
             view._scene.set_highlighted_task(None)
         self._stats_panel.set_cursor_times(
@@ -14935,9 +15454,6 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 leave_stage(btf_path, self._settings.RC_PATH)
                 QMessageBox.warning(self, "Open Error", f"Cannot stage package trace:\n{exc}")
                 return
-        for w in ws.get("warnings") or []:
-            self.statusBar().showMessage(f"Package: {w}", 6000)
-
         if is_demo:
             script_path = self._stage_demo_tree(demo or {}, tmp) if demo else None
             if not script_path or not os.path.isfile(script_path):
@@ -14945,10 +15461,16 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                     self, "Open Error",
                     "Demo package has no demo/script.xml.")
                 return
-            self.statusBar().showMessage(
-                f"Opened demo pack {os.path.basename(path)} — loaded trace "
-                f"{os.path.basename(btf_path)}", 5000)
-            self._pending_demo = {"xml": script_path, "ai_case": ws.get("ai_case")}
+            msg = (f"Opened demo pack {os.path.basename(path)} — loaded trace "
+                   f"{os.path.basename(btf_path)}")
+            warnings = list(ws.get("warnings") or [])
+            if warnings:
+                msg = f"Warning: {'; '.join(warnings)}. {msg}"
+            message = (msg, 12000 if warnings else 5000)
+            self.statusBar().showMessage(*message)
+            # Once more when the demo starts: loading its trace replaces it.
+            self._pending_demo = {"xml": script_path, "ai_case": ws.get("ai_case"),
+                                  "message": message}
             self._open_file(btf_path)
             return
 
@@ -14973,6 +15495,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             tab._investigation = load_investigation(inv)
             tab._notebook_history = push_notebook_state(
                 empty_notebook_history(), tab._investigation)
+            tab._question_draft = None
             if self._stats_panel is not None:
                 self._stats_panel._export_investigation = tab._investigation
             n = len(tab._investigation.get("bookmarks") or [])
@@ -15063,9 +15586,10 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 except Exception:
                     pass
 
+        # The status bar has one message: the warnings go in front of it.
+        warnings = list(ws.get("warnings") or [])
         if ws.get("read_only"):
-            self.statusBar().showMessage(
-                "Workspace written by a newer BTFViewer — opened read-only.", 6000)
+            warnings.append("workspace written by a newer BTFViewer — opened read-only")
         extras = []
         if ws.get("health"):
             extras.append("trace health")
@@ -15076,7 +15600,9 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         msg = f"Workspace opened — restored {', '.join(notes) or 'trace only'}"
         if extras:
             msg += f"; also carries {', '.join(extras)}"
-        self.statusBar().showMessage(msg, 6000)
+        if warnings:
+            msg = f"Warning: {'; '.join(warnings)}. {msg}"
+        self.statusBar().showMessage(msg, 12000 if warnings else 6000)
 
     def _save_recent_files(self, path: str) -> None:
         # (The trace of a package is a temporary copy: list the package.)
@@ -15290,20 +15816,9 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         sc.zoom_to_range(ns_lo, ns_hi, vp_px)
         sc.set_highlighted_interval(inst, mark_ns)
         center_ns = mark_ns if mark_ns is not None else (inst.start_ns + inst.stop_ns) // 2
-        time_coord = sc.ns_to_scene_coord(center_ns)
         span = sc.interval_orth_scene_span(inst.id)
-        if span is not None:
-            orth = (span[0] + span[1]) / 2
-            if is_horiz:
-                self._view.centerOn(time_coord, orth)
-            else:
-                self._view.centerOn(orth, time_coord)
-        else:
-            cur = self._view.mapToScene(self._view.time_area_center())
-            if is_horiz:
-                self._view.centerOn(time_coord, cur.y())
-            else:
-                self._view.centerOn(cur.x(), time_coord)
+        self._view.center_time_on(
+            center_ns, (span[0] + span[1]) / 2 if span is not None else None)
         self._view.zoom_changed.emit(sc.timescale_per_px)
         self._view.viewport().update()
 
@@ -15321,16 +15836,10 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         ns_hi = min(self._trace.time_max, center_ns + span)
         self._view._fit_mode = False
         sc.zoom_to_range(ns_lo, ns_hi, vp_px)
-        time_coord = sc.ns_to_scene_coord(center_ns)
         orth_span = sc.sti_channel_orth_scene_span(sample.channel)
-        if orth_span is not None:
-            orth = (orth_span[0] + orth_span[1]) / 2
-            if is_horiz:
-                self._view.centerOn(time_coord, orth)
-            else:
-                self._view.centerOn(orth, time_coord)
-        else:
-            self._view.scroll_to_ns(center_ns)
+        self._view.center_time_on(
+            center_ns,
+            (orth_span[0] + orth_span[1]) / 2 if orth_span is not None else None)
         self._view.zoom_changed.emit(sc.timescale_per_px)
         self._view.viewport().update()
 
@@ -15357,21 +15866,13 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             sc.set_highlighted_segment(None)
         self._view._fit_mode = False
         sc.zoom_to_range(ns_lo, ns_hi, vp_px)
-        time_coord = sc.ns_to_scene_coord(center_ns)
+        span = None
         if seg is not None:
             mk = _task_merge_key(seg.task)
             core_name = seg.core if sc._view_mode == "core" else None
             span = sc.task_orth_scene_span(mk, core_name=core_name)
-            if span is not None:
-                orth = (span[0] + span[1]) / 2
-                if is_horiz:
-                    self._view.centerOn(time_coord, orth)
-                else:
-                    self._view.centerOn(orth, time_coord)
-            else:
-                self._view.scroll_to_ns(center_ns)
-        else:
-            self._view.scroll_to_ns(center_ns)
+        self._view.center_time_on(
+            center_ns, (span[0] + span[1]) / 2 if span is not None else None)
         self._view.zoom_changed.emit(sc.timescale_per_px)
         self._view.viewport().update()
 
@@ -15390,20 +15891,9 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         sc.zoom_to_range(ns_lo, ns_hi, vp_px)
         sc.set_highlighted_task(ep.mk, locked=True)
         center_ns = mark_ns if mark_ns is not None else (ep.start_ns + ep.stop_ns) // 2
-        time_coord = sc.ns_to_scene_coord(center_ns)
         span = sc.task_orth_scene_span(ep.mk)
-        if span is not None:
-            orth = (span[0] + span[1]) / 2
-            if is_horiz:
-                self._view.centerOn(time_coord, orth)
-            else:
-                self._view.centerOn(orth, time_coord)
-        else:
-            cur = self._view.mapToScene(self._view.time_area_center())
-            if is_horiz:
-                self._view.centerOn(time_coord, cur.y())
-            else:
-                self._view.centerOn(cur.x(), time_coord)
+        self._view.center_time_on(
+            center_ns, (span[0] + span[1]) / 2 if span is not None else None)
         self._view.zoom_changed.emit(sc.timescale_per_px)
         self._view.viewport().update()
 
@@ -15437,6 +15927,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         view = getattr(self, "_view", None)
         if view is None:
             return
+        if view._scene.cursor_times() != [lo, hi]:
+            self._push_undo_snapshot()
         defer_refresh = self._defer_stats_refresh
         self._defer_stats_refresh = True
         view.begin_programmatic_viewport()
@@ -15494,7 +15986,11 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                              min(self._trace.time_max, b + margin), vp_px)
             self._view.scroll_to_ns((a + b) // 2)
         else:
-            self._view.scroll_to_ns(mark_ns)
+            seg = _plot_point_segment(self._trace, payload)
+            if seg is not None:
+                self._scroll_to_segment(seg)
+            else:
+                self._view.scroll_to_ns(mark_ns)
         ends = _plot_point_endpoints(payload)
         if ends is not None and ends[1] > ends[0]:
             start_note, end_note = _plot_point_endpoint_notes(note)
@@ -15655,7 +16151,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._bookmarks.sort(key=lambda b: b.ns)
         self._rebuild_marks_list()
         self._save_current_trace_state()
-        self._focus_panel_tab(_PANEL_TAB_MARKS)
+        self._focus_panel_tab(_PANEL_TAB_MARKS, keep_focus_mode=True)
 
     def _add_annotation_at_ns(self, ns: int) -> None:
         """Add an annotation at timestamp with an empty note."""
@@ -15684,7 +16180,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         if focus_annotation_tab:
             self._focus_marks_annotation_panel(ann_id)
         elif show_marks_panel:
-            self._focus_panel_tab(_PANEL_TAB_MARKS)
+            self._focus_panel_tab(_PANEL_TAB_MARKS, keep_focus_mode=True)
 
     def _clear_all_bookmarks(self) -> None:
         """Remove every bookmark (undoable)."""
@@ -16064,6 +16560,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         try:
             expanded = _expand_open_paths(path)
         except (OSError, ValueError, zipfile.BadZipFile) as exc:
+            if self._pending_demo is not None and "trace" not in self._pending_demo:
+                self._pending_demo = None
             QMessageBox.warning(self, "Open Error", str(exc))
             if self._session_restore_queue or self._session_restore_active_idx >= 0:
                 self._continue_session_restore()
@@ -16078,12 +16576,17 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self.statusBar().showMessage(
                 f"Opening {len(expanded)} traces from ZIP…", 4000)
 
+        # The trace of a demo is what is opened right after the demo was found.
+        if self._pending_demo is not None and "trace" not in self._pending_demo:
+            self._pending_demo["trace"] = path
+
         existing = self._find_tab_index(path)
         if existing >= 0:
             self._tab_widget.setCurrentIndex(existing)
             self._start_pending_workspace()
-            self._focus_statistics_panel(force=True)
-            QTimer.singleShot(0, lambda: self._focus_statistics_panel(force=True))
+            self._focus_statistics_panel(force=True, keep_focus_mode=True)
+            QTimer.singleShot(0, lambda: self._focus_statistics_panel(
+                force=True, keep_focus_mode=True))
             if self._session_restore_queue or self._session_restore_active_idx >= 0:
                 self._continue_session_restore()
             self._drain_pending_open_paths()
@@ -16150,7 +16653,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 if self._pending_workspace_path == path:
                     self._pending_workspace = None
                     self._pending_workspace_path = None
-                QTimer.singleShot(0, self._drain_pending_open_paths)
+                QTimer.singleShot(0, self._resume_after_failed_load)
             if QApplication.overrideCursor() is not None:
                 QApplication.restoreOverrideCursor()
 
@@ -16163,7 +16666,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                     self._finalize_loaded_trace(trace, path, progress_dialog)
                     load_ok = True
                 except (ValueError, RuntimeError, KeyError, OSError) as exc:
-                    self._status_file.setText("  No file loaded")
+                    self._update_status_for_active_tab()
                     _critical_with_detail(
                         self, "Render Error",
                         f"Failed to display:\n{path}\n\n"
@@ -16176,7 +16679,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
 
         def _on_error(msg):
             try:
-                self._status_file.setText("  No file loaded")
+                self._update_status_for_active_tab()
                 err = format_parse_error(msg, load_label)
                 _critical_with_detail(
                     self, err["title"],
@@ -16188,7 +16691,9 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
 
         def _on_cancelled():
             try:
-                self._status_file.setText("  Load cancelled")
+                # The trace before this one is still in front.
+                self._update_status_for_active_tab()
+                self.statusBar().showMessage("Load cancelled", 3000)
             finally:
                 _teardown_loading_dialog()
                 self._finish_parse_thread()
@@ -16205,7 +16710,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         except Exception as exc:
             _teardown_loading_dialog()
             self._finish_parse_thread()
-            self._status_file.setText("  No file loaded")
+            self._update_status_for_active_tab()
             _critical_with_detail(
                 self, "Load Error",
                 f"Failed to start parser thread:\n{path}\n\n"
@@ -16220,6 +16725,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             os.path.dirname(_split_zip_member_path(path)[0]),
             flush=False)
 
+        self._close_findings_dialog()
         tab = self._add_trace_tab(path, trace)
         _process_ui_events_safely()
         tab.view.load_trace(trace)
@@ -16229,7 +16735,6 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._load_tab_view_state(tab)
         self._close_heatmap_dialog()
         self._close_chord_dialog()
-        self._heatmap_view_snapshot = None
         tab.view._scene.set_heatmap_task_filter(None)
 
         progress_dialog.update_progress(100, "Building legend…")
@@ -16249,7 +16754,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         self._redo_stack.clear()
         self._act_undo.setEnabled(False)
         self._act_redo.setEnabled(False)
-        self._focus_statistics_panel(force=True)
+        self._focus_statistics_panel(force=True, keep_focus_mode=True)
         if self._show_cpu_load and self._active_tab is not None:
             self._active_tab.cpu_splitter.set_cpu_visible(True)
             if self._cpu_splitter_user_sized:
@@ -16460,7 +16965,19 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 self._capture_legend_filters_to_scene(tab.view._scene)
             investigation = getattr(tab, "_investigation", None)
             if amap and investigation is not None:
-                investigation = _anon(load_investigation(investigation))
+                investigation = load_investigation(investigation)
+                # Without a question it is named after the trace (_ensure_investigation).
+                unnamed = str(investigation.get("title") or "").strip() in (
+                    os.path.basename(tab.path or ""),
+                    str((investigation.get("trace_identity") or {}).get("file") or "").strip())
+                investigation = _anon(investigation)
+                if embed:
+                    if unnamed:
+                        investigation["title"] = trace_name
+                    investigation["trace_identity"] = renamed_trace_identity(
+                        investigation.get("trace_identity"), self._trace,
+                        _anon([str(t) for t in getattr(self._trace, "tasks", None) or []]),
+                        trace_name)
             ai_case = None
             try:
                 panel = getattr(self, "_ai_panel", None)
@@ -16524,14 +17041,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         if not path:
             return
         try:
-            export_perfetto(self._trace, path, lo=lo, hi=hi)
-            if anonymize:
-                amap = self._export_task_alias_map()
-                if amap:
-                    with open(path, "r", encoding="utf-8") as fh:
-                        data = json.load(fh)
-                    with open(path, "w", encoding="utf-8") as fh:
-                        json.dump(anonymize_json_strings(data, amap), fh)
+            names = {"alias_map": self._export_task_alias_map()} if anonymize else {}
+            export_perfetto(self._trace, path, lo=lo, hi=hi, **names)
             scope = (
                 f"viewport [{lo}, {hi})" if lo is not None
                 else "full trace"
@@ -16551,7 +17062,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         """Apply *vals* dict to the live UI without writing to disk.
 
         Used for both live preview (called on every dialog change) and
-        cancel-revert (called with the pre-dialog snapshot).
+        cancel-revert (called with the pre-dialog snapshot). Without the
+        cursor limit: a lower one removes cursors, so it waits for OK.
         """
         # Batch theme rebuilds: both is_dark and ui_font_size trigger
         # _apply_theme; accumulate and call once to avoid double-flicker.
@@ -16561,8 +17073,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         _px_before = (_snapshot_px_stylesheets()
                       if vals["ui_font_size"] != _old_ui_pt else None)
         self._follow_system = bool(vals.get("follow_system", self._follow_system))
-        if not self._follow_system:
-            _set_color_scheme(vals["is_dark"])
+        _set_color_scheme(None if self._follow_system else vals["is_dark"])
         if vals["is_dark"] != self._is_dark:
             self._is_dark = vals["is_dark"]
             _need_theme = True
@@ -16587,10 +17098,6 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._font_size_val = vals["font_size"]
             self._view.set_font_size(self._font_size_val)
             self._cpu_load_graph.set_font_size(self._font_size_val)
-        if vals["max_cursors"] != self._max_cursors_val:
-            self._max_cursors_val = vals["max_cursors"]
-            self._view.set_max_cursors(self._max_cursors_val)
-            self._view.cursors_changed.emit(self._view._scene.cursor_times())
         if vals["show_sti"] != self._show_sti:
             self._set_show_sti(vals["show_sti"], persist=False)
         if vals["show_grid"] != self._show_grid:
@@ -16601,7 +17108,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 self._act_show_legend.setChecked(self._show_legend)
             self._sync_panel_tab_visibility()
             if self._show_legend:
-                self._focus_panel_tab(_PANEL_TAB_LEGEND)
+                self._focus_panel_tab(_PANEL_TAB_LEGEND, keep_focus_mode=True)
         if vals["show_stats"] != self._show_stats:
             self._show_stats = vals["show_stats"]
             self._sync_panel_tab_visibility()
@@ -16643,6 +17150,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._cursor_bar.rebuild(self._view._scene.cursor_times(), self._trace,
                                      time_decimals=self._time_decimals_val)
             self._update_status_for_active_tab()
+            self._update_evidence_inspector_bar()
             self._rebuild_bookmark_list()
             self._rebuild_annotation_list()
             self._rebuild_cursor_table()
@@ -16651,7 +17159,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._set_colorblind_safe(self._colorblind_val)
         if vals["label_width"] != self._label_width_val:
             self._label_width_val = vals["label_width"]
-            self._view._scene.set_label_width(self._label_width_val)
+            self._view.set_label_width(self._label_width_val)
             self._cpu_load_graph.update()
         if vals["row_height"] != self._row_height_val:
             self._row_height_val = vals["row_height"]
@@ -16675,6 +17183,18 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         if vals.get("cpu_load_row_h", self._cpu_load_row_h_val) != self._cpu_load_row_h_val:
             self._cpu_load_row_h_val = vals["cpu_load_row_h"]
             self._cpu_load_graph.set_row_h(self._cpu_load_row_h_val)
+
+    def _set_cursor_limit(self, limit: int) -> None:
+        """The oldest cursors over the limit are removed (undoable for the
+        trace in front)."""
+        if limit == self._max_cursors_val:
+            return
+        view = self._view
+        if len(view._scene.cursor_times()) > limit:
+            self._push_undo_snapshot()
+        self._max_cursors_val = limit       # settings_changed: in every tab
+        view.set_max_cursors(limit)
+        view.cursors_changed.emit(view._scene.cursor_times())
 
     def _persist_settings_after_dlg(self, snap: dict) -> None:
         """Write to disk any settings that differ from the pre-dialog snapshot."""
@@ -16881,7 +17401,6 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             "follow_system":            dlg.follow_system,
             "font_size":                dlg.font_size,
             "ui_font_size":             dlg.ui_font_size,
-            "max_cursors":              dlg.max_cursors,
             "show_sti":                 dlg.show_sti,
             "show_grid":                dlg.show_grid,
             "show_legend":              dlg.show_legend,
@@ -16910,6 +17429,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         dlg.stats_layout_reset.connect(
             lambda: self._apply_stats_layout_defaults(persist=False))
         if _exec_centred(dlg, self) == QDialog.Accepted:
+            self._set_cursor_limit(dlg.max_cursors)
             self._persist_settings_after_dlg(_snap)
             _ai_reset = bool(dlg.reset_requested)
             if _ai_reset:
@@ -17010,11 +17530,13 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         else:
             if self._view._scene._trace is None:
                 return
+            center_ns = self._view.view_center_ns()
+            self._view._cancel_pending_zoom()
             self._view._fit_mode = False
             sc = self._view._scene
             sc._timescale_per_px = max(sc._timescale_per_px_default,
                                        min(tpp, sc._timescale_per_px_fit))
-            sc.rebuild()
+            self._view.scroll_to_ns(center_ns)      # rebuilds
             self._view.zoom_changed.emit(sc.timescale_per_px)
 
     def _persist_label_width(self, width: int, *, flush: bool = True) -> None:
@@ -17110,12 +17632,21 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
 
     def _on_cursor_delete(self, ns: int) -> None:
         """Remove the cursor whose timestamp matches *ns* (from a badge drag-out)."""
+        self._push_undo_snapshot()
         self._view._scene.remove_nearest_cursor(ns)
         self._view.cursors_changed.emit(self._view._scene.cursor_times())
 
     def _on_cursors_changed(self, times: list, view: TimelineView = None) -> None:
         if view is not None and view is not self._view:
             return
+        if getattr(self, "_heatmap_dlg", None) is not None:
+            timer = getattr(self, "_inspector_cursor_timer", None)
+            if timer is None:
+                timer = QTimer(self)
+                timer.setSingleShot(True)
+                timer.timeout.connect(self._sync_inspector_to_cursors)
+                self._inspector_cursor_timer = timer
+            timer.start(120)
         placed_n = len(times)
         prev_n = getattr(self, "_placed_cursor_count", 0)
         refresh_stats = False
@@ -17133,6 +17664,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         if hasattr(self, "_cursors_clear_all_btn"):
             self._cursors_clear_all_btn.setEnabled(placed_n > 0)
         has_range = len(times) >= 2
+        if getattr(self, "_notebook_dlg", None) is not None:
+            self._notebook_context_timer.start()
         self._act_zoom_range.setEnabled(has_range)
         self._tb_zoom_range_btn.setEnabled(has_range)
         self._sync_file_export_actions(has_range=has_range)
@@ -17297,11 +17830,15 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             self._cursor_table.setRowCount(0)
             return
         unit = self._current_time_unit()
-        sorted_times = sorted(times)
-        c1 = sorted_times[0]
-        self._cursor_table.setRowCount(len(sorted_times))
-        for row, ns in enumerate(sorted_times):
-            ci = QTableWidgetItem(f"C{row + 1}")
+        # In time order, but named as on the timeline (by order of placement).
+        placed = sorted((ns, slot) for slot, ns in enumerate(times, 1))
+        c1, first_slot = placed[0]
+        delta_hdr = self._cursor_table.horizontalHeaderItem(3)
+        if delta_hdr is not None:
+            delta_hdr.setText(f"Δ C{first_slot}")
+        self._cursor_table.setRowCount(len(placed))
+        for row, (ns, slot) in enumerate(placed):
+            ci = QTableWidgetItem(f"C{slot}")
             ci.setData(Qt.ItemDataRole.UserRole, ns)
             ti = QTableWidgetItem(_format_time_web(ns, unit, decimals=self._time_decimals_val))
             task_text = self._task_at_time(ns)
@@ -17427,8 +17964,12 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         if sc._locked_task == task:
             sc.set_highlighted_task(None)          # second click on same -> cancel
         else:
-            sc.set_highlighted_task(task, locked=True)
-            self._scroll_view_to_task(task)
+            self._select_task(task)
+
+    def _select_task(self, task: str) -> None:
+        """Select *task* and show its row, also when it is selected already."""
+        self._view._scene.set_highlighted_task(task, locked=True)
+        self._scroll_view_to_task(task)
 
     def _on_stats_filter_timeline(self, merge_keys: list, label: str) -> None:
         """Task × Core Filter Timeline — reuse heatmap task-filter APIs."""
@@ -17438,6 +17979,9 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         tab = self._active_tab
         if tab is None:
             return
+        if not self._heatmap_filter_active():
+            # This filter moves neither view nor cursors: nothing to go back to.
+            tab.heatmap_view_snapshot = None
         self._set_view_mode("task")
         self._legend.set_migrated_only_checked(False)
         lab = str(label or keys[0])
@@ -17509,21 +18053,16 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         row_lo = orth - half
         row_hi = orth + half
 
-        vp = self._view.viewport().rect()
+        # The ruler and the CPU load graph cover parts of the viewport.
+        vis_lo, vis_hi = self._view.orth_range_in_sight()
+        if not center and row_lo >= vis_lo - 1 and row_hi <= vis_hi + 1:
+            return                          # row/column fully visible - nothing to do
+        cur = self._view.mapToScene(self._view.time_area_center())
+        target = self._view.orth_center_for(orth)
         if sc._horizontal:
-            vp_lo = self._view.mapToScene(vp.topLeft()).y()
-            vp_hi = self._view.mapToScene(vp.bottomLeft()).y()
-            if not center and row_lo >= vp_lo and row_hi <= vp_hi:
-                return                              # row fully visible - nothing to do
-            cur = self._view.mapToScene(self._view.time_area_center())
-            self._view.centerOn(cur.x(), orth)
+            self._view.centerOn(cur.x(), target)
         else:
-            vp_lo = self._view.mapToScene(vp.topLeft()).x()
-            vp_hi = self._view.mapToScene(vp.topRight()).x()
-            if not center and row_lo >= vp_lo and row_hi <= vp_hi:
-                return                              # column fully visible - nothing to do
-            cur = self._view.mapToScene(self._view.time_area_center())
-            self._view.centerOn(orth, cur.y())
+            self._view.centerOn(target, cur.y())
 
     def _zoom_to_cursor_range(self) -> None:
         """Fit the view tightly between the earliest and latest cursor."""
@@ -17604,7 +18143,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
         find_idx = self._find_mode_combo.currentIndex()
         find_mode = (_PORTABLE_FIND_MODES[find_idx]
                      if 0 <= find_idx < len(_PORTABLE_FIND_MODES) else "contains")
-        mk, kind, plot_open, preemptor, interval_id = self._stats_panel.capture_plot_session()
+        (mk, kind, plot_open, preemptor, interval_id,
+         mutex_object) = self._stats_panel.capture_plot_session()
         plot_payload = None
         if plot_open and kind:
             plot_payload = {
@@ -17613,6 +18153,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 "preemptor": preemptor,
                 "intervalId": interval_id,
             }
+            if mutex_object:
+                plot_payload["object"] = mutex_object  # as the web app names it
         return {
             "version": SESSION_PORTABLE_VERSION,
             "traceName": os.path.basename(tab.path if tab else self._current_file or "trace.btf"),
@@ -17696,6 +18238,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
             })
         if filters:
             sc.apply_tab_filters(filters)
+            if self._active_tab is not None:
+                self._active_tab.heatmap_view_snapshot = None   # of the view before
             self._sync_legend_filters_from_scene(sc)
             self._sync_show_all_tasks_btn()
             self._sync_core_filter_chip()
@@ -17793,6 +18337,7 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 True,
                 plot.get("preemptor"),
                 plot.get("intervalId"),
+                plot.get("object"),
             )
 
         collapsed = data.get("statsSectionCollapsed")
@@ -17957,11 +18502,15 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                 label = _csv_restore_cell(cols[3].strip()) if len(cols) > 3 else ""
                 if kind == "bookmark":
                     if not any(b.ns == ns for b in self._bookmarks):
+                        if not imported:
+                            self._push_undo_snapshot()  # one step for the whole file
                         self._bookmarks.append(TraceBookmark(id=self._mark_next_id, ns=ns, label=label))
                         self._mark_next_id += 1
                         imported += 1
                 elif kind == "annotation":
                     if not any(a.ns == ns for a in self._annotations):
+                        if not imported:
+                            self._push_undo_snapshot()
                         self._annotations.append(TraceAnnotation(id=self._mark_next_id, ns=ns, note=label))
                         self._mark_next_id += 1
                         imported += 1
@@ -17976,6 +18525,8 @@ class MainWindow(MvvmSettingsMixin, QMainWindow):
                     end = _convert_scale(raw_end, csv_scale, trace_scale)
                     ns, end = min(ns, end), max(ns, end)
                     if not any((m.ns, m.end, m.row) == (ns, end, row) for m in self._measurements):
+                        if not imported:
+                            self._push_undo_snapshot()
                         self._measurements.append(TraceMeasurement(
                             id=self._mark_next_id, ns=ns, end=end, label=label, row=row))
                         self._mark_next_id += 1

@@ -1,7 +1,7 @@
 <template>
   <div
+    v-backdrop-close="() => emit('close')"
     class="dialog-overlay"
-    @click.self="emit('close')"
   >
     <div
       class="exp-dialog"
@@ -151,6 +151,7 @@
 
 <script setup>
 import { computed, ref } from 'vue'
+import { vBackdropClose } from '../utils/backdropClose.js'
 
 const props = defineProps({
   targets: { type: Array, required: true },

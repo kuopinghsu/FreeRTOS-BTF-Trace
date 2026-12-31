@@ -17,9 +17,10 @@ from .parser import (
     _is_idle_task_name,
     _parse_task_name,
     _seg_fully_in_range,
+    _seg_open_at_end,
     _task_display_name,
 )
-from .timeline_util import _common_time_scale, _format_time, _from_ns
+from .timeline_util import _common_time_scale, _format_time, _format_time_trim, _from_ns
 
 KIND_SECTION = {
     "exec": "exec",
@@ -102,8 +103,8 @@ def format_burst_reason(count: int, label: str, window_ns: int) -> str:
     stem = str(label or "").replace(" burst", "").strip() or "event"
     return f"{count:,} {stem}s within {format_burst_window_ns(window_ns)}"
 
-_JUMP_RE = re.compile(r"jump:([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
-_TASK_RE = re.compile(r"\b([A-Za-z_][\w.-]*\[\d+\])")
+_JUMP_ANY_CASE_RE = re.compile(r"jump:([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
+_TASK_LINK_RE = re.compile(r"\b([A-Za-z_][\w.-]*\[\d+\])")
 _DELTA_RE = re.compile(
     r"^([+\-−])?\s*([\d.]+)\s*(?:(ns|µs|us|μs|ms|s|/s|%|pp)(/s)?)?$",
     re.IGNORECASE,
@@ -220,16 +221,22 @@ def _deadline_misses(
 
 def detect_timeline_anomalies(
     events: Sequence[dict],
-    limit: int = 12,
+    limit: Optional[int] = 12,
     mutex_waits: Optional[Sequence[dict]] = None,
     deadlines: Optional[dict] = None,
     time_scale: str = "ns",
+    cpu_slices: Optional[Sequence[dict]] = None,
+    lo: Optional[int] = None,
+    hi: Optional[int] = None,
 ) -> List[dict]:
     """Flag long tails (mean+3σ or ≥ p99), bursts and missed *deadlines* (ns).
 
     *time_scale* is the unit of the event times (``trace.time_scale``).
+    The longest *limit* are returned (40 at most), with ``None`` all of them.
+    *cpu_slices* (``harvest_cpu_slices``) and the range *lo* … *hi* are for the
+    busy cores; without them the slices that the range cuts are missing there.
     """
-    lim = max(1, min(40, int(limit or 12)))
+    lim = None if limit is None else max(1, min(40, int(limit or 12)))
     rows = [e for e in (events or []) if isinstance(e, dict)]
     flagged: List[dict] = []
     seen: set = set()
@@ -342,7 +349,7 @@ def detect_timeline_anomalies(
         item["kind"] = "deadline"
         _add(item, f"deadline miss ({_format_time(int(ev['duration']), time_scale)} > "
                    f"{_format_time(limit_tu, time_scale)})")
-    for ev in core_busy_anomalies(rows):
+    for ev in core_busy_anomalies(rows if cpu_slices is None else cpu_slices, lo=lo, hi=hi):
         _add(ev, ev.get("reason") or "CPU utilization spike")
     for ev in idle_gap_anomalies(rows):
         _add(ev, ev.get("reason") or "unusual idle")
@@ -376,14 +383,14 @@ def best_finding_scope(
             except (TypeError, ValueError):
                 continue
     blob = f"{finding.get('title') or ''} {finding.get('text') or ''}"
-    for m in _JUMP_RE.finditer(blob):
+    for m in _JUMP_ANY_CASE_RE.finditer(blob):
         try:
             times.append(float(m.group(1)))
         except (TypeError, ValueError):
             continue
     task = str(finding.get("task") or "").strip()
     if not task:
-        m = _TASK_RE.search(blob)
+        m = _TASK_LINK_RE.search(blob)
         if m:
             task = m.group(1)
     section = "exec"
@@ -401,7 +408,7 @@ def best_finding_scope(
             ]
             if nearby:
                 matched = max(nearby, key=lambda e: float(e.get("duration") or 0))
-        if matched is None and (events or []):
+        if matched is None and not task and (events or []):
             mid = (lo + hi) / 2.0
             matched = min(
                 (e for e in events if isinstance(e, dict)),
@@ -413,7 +420,8 @@ def best_finding_scope(
         if pool:
             matched = max(pool, key=lambda e: float(e.get("duration") or 0))
             reason = f"Worst episode for {task}"
-    if matched is None and (events or []):
+    # Not for a finding about a task: the longest episode is another task's.
+    if matched is None and not task and (events or []):
         matched = max(
             (e for e in events if isinstance(e, dict)),
             key=lambda e: float(e.get("duration") or 0),
@@ -482,7 +490,7 @@ def finding_overlay_times(findings: Optional[Sequence[dict]], limit: int = 80) -
                 seen.add(t)
                 times.append(t)
         blob = f"{finding.get('title') or ''} {finding.get('text') or ''}"
-        for m in _JUMP_RE.finditer(blob):
+        for m in _JUMP_ANY_CASE_RE.finditer(blob):
             try:
                 t = float(m.group(1))
             except (TypeError, ValueError):
@@ -539,7 +547,7 @@ def merge_incident_overlay_times(
 
 def finding_task(finding: dict) -> str:
     """The task a finding is about, or else the one it names first."""
-    named = _TASK_RE.search(f"{finding.get('title') or ''} {finding.get('text') or ''}")
+    named = _TASK_LINK_RE.search(f"{finding.get('title') or ''} {finding.get('text') or ''}")
     return str(finding.get("task") or "").strip() or (named.group(1) if named else "")
 
 
@@ -566,6 +574,9 @@ def incident_overlay_times(
     mutex_waits: Optional[Sequence[dict]] = None,
     deadlines: Optional[dict] = None,
     time_scale: str = "ns",
+    cpu_slices: Optional[Sequence[dict]] = None,
+    lo: Optional[int] = None,
+    hi: Optional[int] = None,
 ) -> List[float]:
     """Times the timeline marks: the findings', then the Timeline Anomalies table's."""
     times = finding_overlay_times(findings)
@@ -576,7 +587,7 @@ def incident_overlay_times(
                 times.append(float(worst["jump_ns"]))
     return merge_incident_overlay_times(
         detect_timeline_anomalies(events or [], mutex_waits=mutex_waits, deadlines=deadlines,
-                                  time_scale=time_scale),
+                                  time_scale=time_scale, cpu_slices=cpu_slices, lo=lo, hi=hi),
         times)
 
 
@@ -745,9 +756,9 @@ def compare_summary_strip(
         if label in _SUMMARY_STRIP_LABELS:
             headline.append({"label": label.replace(" (cursor range)", ""), "delta": str(delta)})
     notable = compare_notable_changes(tables, limit=limit, name_a=name_a, name_b=name_b)
-    rows = list(notable.get("rows") or [])
-    regs = [r for r in rows if r.get("status") == "Regressed"]
-    imps = [r for r in rows if r.get("status") == "Improved"]
+    # Not from notable["rows"]: larger changes the other way can fill those.
+    regs = list(notable.get("regressions") or [])
+    imps = list(notable.get("improvements") or [])
     shared = list((tables or {}).get("shared_patterns") or [])
     why = str(notable.get("verdict") or "").strip()
     hint = compare_why({"regressions": regs, "shared_patterns": shared})
@@ -1327,10 +1338,12 @@ def compare_notable_changes(
         },
         "cards": cards,
         "rows": rows,
+        "regressions": regs[:lim],
+        "improvements": imps[:lim],
         "warnings": warnings,
         "next_investigation": next_investigation,
         "small_omitted_count": small_omitted,
-        "investigate": compare_investigate_target({"rows": rows}),
+        "investigate": compare_investigate_target({"rows": regs[:1] or imps[:1]}),
     }
 
 
@@ -1414,6 +1427,10 @@ def compare_p99_delta_chart_rows(tables: dict, limit: int = 12) -> List[dict]:
     return out[:lim]
 
 
+# Longest row label of a compare chart: "Response P99 (worst task)" has 25.
+COMPARE_CHART_LABEL_CHARS = 26
+
+
 def compare_p99_delta_chart_svg(
     rows: Sequence[dict],
     width: int = 640,
@@ -1434,8 +1451,11 @@ def compare_p99_delta_chart_svg(
     if not items:
         return ""
     w = max(280, int(width or 640))
-    label_w = 96
     pad = 12
+    labels = [str(r.get("label") or "") for r in items]
+    labels = [s if len(s) <= COMPARE_CHART_LABEL_CHARS
+              else s[:COMPARE_CHART_LABEL_CHARS - 1] + "…" for s in labels]
+    label_w = max(96, pad + 6 * max(len(s) for s in labels) + 4)
     row_h = 22
     header = 44
     change_w = max(48, int(change_w or 88))
@@ -1466,7 +1486,7 @@ def compare_p99_delta_chart_svg(
     ]
     for i, row in enumerate(items):
         y = header + i * row_h
-        lab = html.escape(str(row.get("label") or "")[:16])
+        lab = html.escape(labels[i])
         cand = float(row.get("cand") or 0)
         bar_w = abs(cand) / max_v * half
         # Directional blue series (not improved/regressed green/red).
@@ -1725,7 +1745,8 @@ def compare_summary_change_bar_rows(tables: dict, limit: int = 8) -> List[dict]:
             continue
         a_mag = _cell_magnitude(a_raw)
         b_mag = _cell_magnitude(b_raw)
-        base = max(abs(a_mag or 0.0), abs(b_mag or 0.0), abs(signed), 1.0)
+        # signed is not 0 here, and a rate can be far below 1.
+        base = max(abs(a_mag or 0.0), abs(b_mag or 0.0), abs(signed))
         cand = -signed / base
         rel_pct = 100.0 * cand
         status = compare_row_delta_status(label, delta) or "Changed"
@@ -1753,10 +1774,7 @@ def compare_summary_change_bars_svg(rows: Sequence[dict], width: int = 640) -> s
     blue series colours by sign.
     """
     return compare_p99_delta_chart_svg(
-        [
-            {**r, "label": str(r.get("label") or "")[:22]}
-            for r in (rows or []) if isinstance(r, dict)
-        ],
+        rows,
         width=width,
         title="Summary changes",
         axis=("B lower", "B higher"),
@@ -1832,14 +1850,19 @@ def compare_paired_bars_html(
     title: str,
     subtitle: str = "",
     digits: int = 1,
+    time_scale: str = "",
     **opts,
 ) -> str:
     """Paired A/B bars for one compare table: Baseline A above Candidate B on a
     single shared scale, so the pair can be read without doing arithmetic.
-    Reuses the report bar geometry (``--std-bar-*``) and series colours."""
+    Reuses the report bar geometry (``--std-bar-*``) and series colours.
+    *time_scale*: the values are times in this unit."""
     items = _paired_bar_items(rows, **opts)
     if not items:
         return ""
+
+    def _value(val: float) -> str:
+        return _format_time_trim(val, time_scale) if time_scale else f"{val:,.{digits}f}"
     peak = max([1e-9] + [max(r["a"], r["b"]) for r in items])
     parts = [
         '<div class="compare-visual"><div class="compare-visual-head"><div>',
@@ -1856,7 +1879,7 @@ def compare_paired_bars_html(
     )
     for r in items:
         lab = html.escape(str(r["label"]))
-        tip = (f'{lab}: A {r["a"]:,.{digits}f} \u00b7 B {r["b"]:,.{digits}f}')
+        tip = f'{lab}: A {_value(r["a"])} \u00b7 B {_value(r["b"])}'
         parts.append(
             f'<div class="paired-row" title="{tip}">'
             f'<div class="paired-label">{lab}</div>'
@@ -1868,7 +1891,7 @@ def compare_paired_bars_html(
                 f'<div class="paired-line"><span class="paired-tag {tag}">{tag.upper()}</span>'
                 f'<span class="paired-track"><span class="paired-fill {tag}" '
                 f'style="--w:{pct:.1f}%"></span></span>'
-                f'<span class="paired-value">{val:,.{digits}f}</span></div>'
+                f'<span class="paired-value">{_value(val)}</span></div>'
             )
         parts.append("</div></div>")
     parts.append("</div></div>")
@@ -1949,8 +1972,25 @@ def _ux_events_cache(trace: Any) -> Optional[List[dict]]:
     return cached if isinstance(cached, list) else None
 
 
-def _filter_cached_ux_events(events: Sequence[dict], lo: int, hi: int) -> List[dict]:
-    """Apply the same in-range rules as a scoped harvest walk."""
+def _filter_cached_ux_events(
+    events: Sequence[dict], lo: int, hi: int, trace: Any = None,
+) -> List[dict]:
+    """Apply the same in-range rules as a scoped harvest walk.
+
+    An off-CPU gap counts if the slices before and after it are complete, as in
+    Off-CPU Gap and Preemption Chain; *trace* tells the slices that the range cuts.
+    """
+    smap = getattr(trace, "seg_map_by_merge_key", None)
+    if smap is None:
+        smap = getattr(trace, "segByMergeKey", None) or {}
+    cut_ends = set()
+    cut_starts = set()
+    for mk, segs in smap.items():
+        for seg in segs:
+            if seg.start < lo <= seg.end:
+                cut_ends.add((str(mk), int(seg.end)))
+            if seg.start <= hi < seg.end:
+                cut_starts.add((str(mk), int(seg.start)))
     out: List[dict] = []
     for ev in events or []:
         if not isinstance(ev, dict):
@@ -1966,6 +2006,9 @@ def _filter_cached_ux_events(events: Sequence[dict], lo: int, hi: int) -> List[d
             if start >= lo and lo <= jump <= hi:
                 out.append(ev)
         elif start >= lo and stop <= hi:
+            mk = ev.get("mk")
+            if kind == "block" and ((mk, start) in cut_ends or (mk, stop) in cut_starts):
+                continue
             out.append(ev)
     return out
 
@@ -1978,7 +2021,7 @@ def harvest_ux_events(trace: Any, lo: Optional[int] = None, hi: Optional[int] = 
     if cached is not None:
         if lo is None or hi is None:
             return cached
-        return _filter_cached_ux_events(cached, int(lo), int(hi))
+        return _filter_cached_ux_events(cached, int(lo), int(hi), trace)
     return _harvest_ux_events_from_segments(trace, lo, hi)
 
 
@@ -2034,10 +2077,13 @@ def _harvest_ux_events_from_segments(
                     continue
             gap = int(nxt.start) - int(prev.end)
             if gap > 0:
-                events.append(_event(
+                block = _event(
                     "block", name, str(mk), int(prev.end), int(nxt.start), gap,
                     int(nxt.start), getattr(nxt, "core", ""),
-                ))
+                )
+                # Preemptors ran on the core the task left.
+                block["prev_core"] = str(getattr(prev, "core", "") or "")
+                events.append(block)
             arr = int(nxt.start) - int(prev.start)
             if arr > 0:
                 if lo is not None and hi is not None and (
@@ -2075,6 +2121,50 @@ def _harvest_ux_events_from_segments(
             max(gap, 1), ns, "",
         ))
     return events
+
+
+def harvest_cpu_slices(
+    trace: Any, lo: Optional[int] = None, hi: Optional[int] = None,
+    events: Optional[Sequence[dict]] = None,
+) -> List[dict]:
+    """Exec slices for time accounting, clipped to the range.
+
+    ``harvest_ux_events`` (*events*, if at hand) keeps complete slices only, as
+    duration samples need it. CPU time also counts the slices that the range
+    cuts and the ones still running at trace end.
+    """
+    if lo is None or hi is None:
+        lo = hi = None
+    if events is None:
+        events = harvest_ux_events(trace, lo, hi)
+    whole = [e for e in events or [] if isinstance(e, dict) and e.get("kind") == "exec"]
+    if lo is None and not getattr(trace, "open_at_end_tasks", None):
+        return whole
+    smap = getattr(trace, "seg_map_by_merge_key", None) or {}
+    repr_map = getattr(trace, "task_repr", None) or {}
+    first: List[dict] = []
+    last: List[dict] = []
+    for mk, segs in smap.items():
+        raw = str(_map_get(repr_map, mk, mk))
+        _, _, tname = _parse_task_name(raw)
+        if _is_idle_task_name(tname) or tname == "TICK":
+            continue
+        name = _task_display_name(raw)
+        for seg in segs:
+            start, stop = int(seg.start), int(seg.end)
+            if lo is not None:
+                if stop <= lo or start >= hi:
+                    continue
+                complete = start >= lo and stop <= hi
+            else:
+                complete = True
+            if stop <= start or (complete and not _seg_open_at_end(seg, trace)):
+                continue
+            a = start if lo is None else max(start, lo)
+            b = stop if hi is None else min(stop, hi)
+            (first if a > start else last).append(_event(
+                "exec", name, str(mk), a, b, b - a, a, getattr(seg, "core", "")))
+    return first + whole + last
 
 
 def _event(kind, task, mk, start, stop, duration, jump_ns, core) -> dict:
@@ -2408,6 +2498,27 @@ def pair_mutex_waits(
     return waits
 
 
+def mutex_waits_in_range(
+    trace: Any, lo: Optional[int] = None, hi: Optional[int] = None,
+) -> List[dict]:
+    """Mutex waits of *trace*, cut to the range.
+
+    The holds are paired before the cut, so that a wait whose handoff is
+    outside the range counts with its part inside.
+    """
+    waits = pair_mutex_waits(
+        harvest_mutex_holds(trace), time_scale=getattr(trace, "time_scale", None) or "ns")
+    if lo is None or hi is None:
+        return waits
+    out: List[dict] = []
+    for w in waits:
+        start, stop = max(w["start"], lo), min(w["stop"], hi)
+        if stop > start:
+            out.append({**w, "start": start, "stop": stop,
+                        "duration": stop - start, "jump_ns": start})
+    return out
+
+
 def waiter_owner_matrix(waits: Sequence[dict], limit: int = 16) -> dict:
     """Aggregate waiter×owner wait time; keep the busiest tasks."""
     totals: Dict[Tuple[str, str], dict] = {}
@@ -2459,35 +2570,51 @@ def health_inputs_from_events(
     events: Sequence[dict],
     span_ns: int = 0,
     deadline_mks: Optional[Iterable[str]] = None,
+    cpu_slices: Optional[Sequence[dict]] = None,
 ) -> List[dict]:
-    """Fold harvested episodes into the inputs ``task_health_scores`` expects."""
+    """Fold harvested episodes into the inputs ``task_health_scores`` expects.
+
+    *cpu_slices* (``harvest_cpu_slices``) are for the CPU share; without them it
+    comes from the complete slices in *events*.
+    """
     by_mk: Dict[str, dict] = {}
-    for ev in events or []:
-        if not isinstance(ev, dict):
-            continue
+
+    def _record(ev: dict) -> Optional[dict]:
         mk = str(ev.get("mk") or ev.get("task") or "")
         if not mk:
-            continue
-        rec = by_mk.setdefault(mk, {
+            return None
+        return by_mk.setdefault(mk, {
             "task": ev.get("task") or mk, "mk": mk,
             "exec": [], "block": [], "inter": [], "mig": 0, "cpu_ns": 0,
         })
+
+    for ev in events or []:
+        if not isinstance(ev, dict):
+            continue
+        rec = _record(ev)
+        if rec is None:
+            continue
         kind = ev.get("kind")
         dur = int(ev.get("duration") or 0)
         if kind == "exec" and dur > 0:
             rec["exec"].append(dur)
-            rec["cpu_ns"] += dur
+            if cpu_slices is None:
+                rec["cpu_ns"] += dur
         elif kind == "block" and dur > 0:
             rec["block"].append(dur)
         elif kind == "inter" and dur > 0:
             rec["inter"].append(dur)
         elif kind == "migration":
             rec["mig"] += 1
+    for ev in cpu_slices or []:
+        rec = _record(ev)
+        if rec is not None:
+            rec["cpu_ns"] += int(ev.get("duration") or 0)
     span = max(1, int(span_ns or 0))
     dead = {str(x) for x in (deadline_mks or []) if x}
     out: List[dict] = []
     for mk, rec in by_mk.items():
-        if not rec["exec"]:
+        if not rec["exec"] and not rec["cpu_ns"]:
             continue
         e_cv, e_ratio, e_n = _sample_cv_ratio(rec["exec"])
         b_cv, b_ratio, _ = _sample_cv_ratio(rec["block"])
@@ -2819,27 +2946,41 @@ def critical_path_rows(events: Sequence[dict], limit: int = 8) -> List[dict]:
         exec_ev = None
         preempt_ev = None
         pools = [by_core[core]] if core and core in by_core else list(by_core.values())
+        # What kept the task off the CPU ran on the core that it left, as in
+        # PreemptionPairs; the task may have resumed on another one.
+        gap = next((b for b in blocks_by_mk.get(mk, ())
+                    if b.get("prev_core") and int(b.get("start") or 0) == lo), None)
+        off_core, off_hi, off_pools = core, hi, pools
+        if gap:
+            off_core = str(gap.get("prev_core"))
+            off_hi = min(hi, int(gap.get("stop") or hi))
+            off_pools = [by_core[off_core]] if off_core in by_core else []
         for rows, starts in pools:
             for other in _iter_overlapping(rows, starts, lo, hi):
                 a = int(other.get("start") or 0)
                 b = int(other.get("stop") or a)
                 overlap = min(b, hi) - max(a, lo)
-                if overlap <= 0:
+                if overlap <= 0 or str(other.get("mk") or "") != mk:
                     continue
-                if str(other.get("mk") or "") == mk:
-                    exec_ns += overlap
-                    if exec_ev is None or overlap > int(exec_ev.get("duration") or 0):
-                        exec_ev = dict(other)
-                        exec_ev["duration"] = overlap
-                else:
-                    preempt_ns += overlap
-                    if preempt_ev is None or overlap > int(preempt_ev.get("duration") or 0):
-                        preempt_ev = dict(other)
-                        preempt_ev["start"] = max(a, lo)
-                        preempt_ev["stop"] = min(b, hi)
-                        preempt_ev["duration"] = overlap
-                        preempt_ev["jump_ns"] = max(a, lo)
-                        preempt_ev["section"] = "preempt_matrix"
+                exec_ns += overlap
+                if exec_ev is None or overlap > int(exec_ev.get("duration") or 0):
+                    exec_ev = dict(other)
+                    exec_ev["duration"] = overlap
+        for rows, starts in off_pools:
+            for other in _iter_overlapping(rows, starts, lo, off_hi):
+                a = int(other.get("start") or 0)
+                b = int(other.get("stop") or a)
+                overlap = min(b, off_hi) - max(a, lo)
+                if overlap <= 0 or str(other.get("mk") or "") == mk:
+                    continue
+                preempt_ns += overlap
+                if preempt_ev is None or overlap > int(preempt_ev.get("duration") or 0):
+                    preempt_ev = dict(other)
+                    preempt_ev["start"] = max(a, lo)
+                    preempt_ev["stop"] = min(b, off_hi)
+                    preempt_ev["duration"] = overlap
+                    preempt_ev["jump_ns"] = max(a, lo)
+                    preempt_ev["section"] = "preempt_matrix"
         wait_ns = 0
         wait_ev = None
         for blk in blocks_by_mk.get(mk, ()):
@@ -2893,47 +3034,71 @@ def critical_path_rows(events: Sequence[dict], limit: int = 8) -> List[dict]:
     return out
 
 
+class PreemptionPairs:
+    """Victim block × overlapping exec on the core it left (or any core if unknown).
+
+    Makes the pairs anew each time it is read and keeps none: nearly every slice
+    lies in a gap of every other task, so there can be millions.
+    """
+
+    def __init__(self, events: Sequence[dict]) -> None:
+        self._by_core = _index_execs(events)
+        self._blocks = [
+            e for e in events or [] if isinstance(e, dict) and e.get("kind") == "block"]
+        self._by_victim: Dict[str, List[dict]] = {}
+        for block in self._blocks:
+            self._by_victim.setdefault(str(block.get("mk") or ""), []).append(block)
+
+    def __iter__(self) -> Iterator[dict]:
+        return self._scan(self._blocks)
+
+    def for_victim(self, victim_mk: str) -> Iterator[dict]:
+        return self._scan(self._by_victim.get(str(victim_mk or ""), []))
+
+    def _scan(self, blocks: Sequence[dict]) -> Iterator[dict]:
+        by_core = self._by_core
+        for block in blocks:
+            blo = int(block.get("start") or 0)
+            bhi = int(block.get("stop") or blo)
+            if bhi <= blo:
+                continue
+            vmk = str(block.get("mk") or "")
+            core = str(block.get("prev_core") or block.get("core") or "")
+            if core:
+                pools = [by_core[core]] if core in by_core else []
+            else:
+                pools = list(by_core.values())
+            for rows, starts in pools:
+                for other in _iter_overlapping(rows, starts, blo, bhi):
+                    if str(other.get("mk") or "") == vmk:
+                        continue
+                    a = int(other.get("start") or 0)
+                    b = int(other.get("stop") or a)
+                    overlap = min(b, bhi) - max(a, blo)
+                    if overlap <= 0:
+                        continue
+                    yield {
+                        "victim": block.get("task"),
+                        "victim_mk": vmk,
+                        "preemptor": other.get("task"),
+                        "preemptor_mk": str(other.get("mk") or ""),
+                        "core": core or other.get("core") or "",
+                        "start": max(a, blo),
+                        "stop": min(b, bhi),
+                        "duration": overlap,
+                        "jump_ns": max(a, blo),
+                        "section": "preempt_matrix",
+                        "kind": "preempt",
+                    }
+
+
 def preemption_pairs(events: Sequence[dict]) -> List[dict]:
-    """Victim block × overlapping exec on the same core (or any core if unknown)."""
-    by_core = _index_execs(events)
-    pairs: List[dict] = []
-    for block in events or []:
-        if not isinstance(block, dict) or block.get("kind") != "block":
-            continue
-        blo = int(block.get("start") or 0)
-        bhi = int(block.get("stop") or blo)
-        if bhi <= blo:
-            continue
-        vmk = str(block.get("mk") or "")
-        core = str(block.get("core") or "")
-        pools = [by_core[core]] if core and core in by_core else list(by_core.values())
-        for rows, starts in pools:
-            for other in _iter_overlapping(rows, starts, blo, bhi):
-                if str(other.get("mk") or "") == vmk:
-                    continue
-                a = int(other.get("start") or 0)
-                b = int(other.get("stop") or a)
-                overlap = min(b, bhi) - max(a, blo)
-                if overlap <= 0:
-                    continue
-                pairs.append({
-                    "victim": block.get("task"),
-                    "victim_mk": vmk,
-                    "preemptor": other.get("task"),
-                    "preemptor_mk": str(other.get("mk") or ""),
-                    "core": core or other.get("core") or "",
-                    "start": max(a, blo),
-                    "stop": min(b, bhi),
-                    "duration": overlap,
-                    "jump_ns": max(a, blo),
-                    "section": "preempt_matrix",
-                    "kind": "preempt",
-                })
-    return pairs
+    """All pairs as a list; use ``PreemptionPairs`` where a whole trace is added up."""
+    return list(PreemptionPairs(events))
 
 
 def preemption_story(
-    pairs: Sequence[dict],
+    pairs: Iterable[dict],
     victim_mk: str,
     lo: Optional[int] = None,
     hi: Optional[int] = None,
@@ -2948,22 +3113,23 @@ def preemption_story(
         b = int(p.get("stop") or a)
         if lo is not None and hi is not None and (b <= lo or a >= hi):
             continue
-        sel.append(p)
-    sel.sort(key=lambda p: (int(p.get("start") or 0), -int(p.get("duration") or 0)))
+        sel.append((a, -int(p.get("duration") or 0),
+                    str(p.get("preemptor") or p.get("preemptor_mk") or ""), p.get("victim")))
+    sel.sort(key=lambda s: s[:2])
     names: List[str] = []
-    for p in sel:
-        name = str(p.get("preemptor") or p.get("preemptor_mk") or "")
+    for _start, _dur, name, _victim in sel:
         if name and (not names or names[-1] != name):
             names.append(name)
         if len(names) >= 6:
             break
-    victim = str((sel[0].get("victim") if sel else "") or vmk)
+    victim = str((sel[0][3] if sel else "") or vmk)
     if not names:
         return f"{victim} → resumed" if victim else ""
     return f"{victim} → " + " → ".join(names) + " → resumed"
 
 
-def preemptor_ranking(pairs: Sequence[dict], limit: int = 16) -> List[dict]:
+def preemptor_ranking(pairs: Iterable[dict], limit: Optional[int] = 16) -> List[dict]:
+    """Victims with the largest total, at most *limit* (40); with ``None`` all, without story."""
     by_v: Dict[str, dict] = {}
     for p in pairs or []:
         vmk = str(p.get("victim_mk") or "")
@@ -2986,6 +3152,9 @@ def preemptor_ranking(pairs: Sequence[dict], limit: int = 16) -> List[dict]:
         pr["count"] += 1
         pr["total_ns"] += dur
     rows = list(by_v.values())
+    rows.sort(key=lambda r: (-int(r.get("total_ns") or 0), str(r.get("task") or "")))
+    if limit is not None:
+        rows = rows[: max(1, min(40, limit))]
     for rec in rows:
         tops = sorted(
             rec["preemptors"].values(),
@@ -2994,12 +3163,15 @@ def preemptor_ranking(pairs: Sequence[dict], limit: int = 16) -> List[dict]:
         rec["top"] = tops
         rec["top_label"] = ", ".join(
             f"{t.get('task')} ({t.get('count')})" for t in tops)
-        rec["story"] = preemption_story(pairs, str(rec.get("mk") or ""))
-    rows.sort(key=lambda r: (-int(r.get("total_ns") or 0), str(r.get("task") or "")))
-    return rows[: max(1, min(40, limit))]
+        if limit is None:
+            continue
+        mk = str(rec.get("mk") or "")
+        rec["story"] = preemption_story(
+            pairs.for_victim(mk) if isinstance(pairs, PreemptionPairs) else pairs, mk)
+    return rows
 
 
-def preemption_matrix(pairs: Sequence[dict], limit: int = 12) -> dict:
+def preemption_matrix(pairs: Iterable[dict], limit: int = 12) -> dict:
     totals: Dict[Tuple[str, str], dict] = {}
     names: Dict[str, str] = {}
     invol: Dict[str, int] = {}
@@ -3029,6 +3201,7 @@ def preemption_matrix(pairs: Sequence[dict], limit: int = 12) -> dict:
             "count": rec["count"],
             "ns": rec["ns"],
             "start": int(worst.get("start") or 0),
+            "stop": int(worst.get("stop") or 0),
             "jump_ns": int(worst.get("jump_ns") or worst.get("start") or 0),
             "victim": names.get(vk, vk),
             "preemptor": names.get(pk, pk),
@@ -3037,10 +3210,12 @@ def preemption_matrix(pairs: Sequence[dict], limit: int = 12) -> dict:
     return {
         "tasks": [{"mk": mk, "task": names.get(mk, mk)} for mk in tasks],
         "cells": cells,
+        "victims": len({vk for vk, _pk in totals}),
     }
 
 
-def mutex_blocking_table(waits: Sequence[dict], limit: int = 24) -> List[dict]:
+def mutex_blocking_table(waits: Sequence[dict], limit: Optional[int] = 24) -> List[dict]:
+    """Waits per task and mutex: the largest *limit* (60 at most), with ``None`` all."""
     by_key: Dict[Tuple[str, str], dict] = {}
     for w in waits or []:
         if not isinstance(w, dict):
@@ -3063,7 +3238,17 @@ def mutex_blocking_table(waits: Sequence[dict], limit: int = 24) -> List[dict]:
             rec["owner"] = w.get("owner")
     rows = list(by_key.values())
     rows.sort(key=lambda r: (-int(r.get("total_ns") or 0), str(r.get("task") or "")))
-    return rows[: max(1, min(60, limit))]
+    return rows if limit is None else rows[: max(1, min(60, limit))]
+
+
+def _mutex_wait_ns_by_task(waits: Sequence[dict]) -> Dict[str, int]:
+    """Time every task waited, over all its mutexes (the table holds the largest pairs only)."""
+    totals: Dict[str, int] = {}
+    for w in waits or []:
+        if w.get("waiter_mk") and w.get("object"):
+            name = str(w.get("waiter") or w.get("waiter_mk"))
+            totals[name] = totals.get(name, 0) + int(w.get("duration") or 0)
+    return totals
 
 
 def core_util_over_time(
@@ -3128,8 +3313,13 @@ def core_util_over_time(
     }
 
 
-def core_busy_anomalies(events: Sequence[dict], bins: int = CORE_TIME_BINS) -> List[dict]:
-    grid = core_util_over_time(events, bins=bins)
+def core_busy_anomalies(
+    events: Sequence[dict],
+    bins: int = CORE_TIME_BINS,
+    lo: Optional[int] = None,
+    hi: Optional[int] = None,
+) -> List[dict]:
+    grid = core_util_over_time(events, lo=lo, hi=hi, bins=bins)
     out: List[dict] = []
     for row in grid.get("bins") or []:
         if float(row.get("peak_pct") or 0) < 90.0:
@@ -3245,9 +3435,8 @@ def distribution_metric_samples(
     if kind == "preempt":
         return [
             int(p.get("duration") or 0)
-            for p in preemption_pairs(events)
-            if str(p.get("victim_mk") or p.get("mk") or "") == mk
-            and int(p.get("duration") or 0) > 0
+            for p in PreemptionPairs(events).for_victim(mk)
+            if int(p.get("duration") or 0) > 0
         ]
     return [
         int(e.get("duration") or 0)
@@ -3289,7 +3478,9 @@ def distribution_explorer(
 def unified_jitter(
     events: Sequence[dict],
     dispatch_by_mk: Optional[dict] = None,
+    task_repr: Optional[dict] = None,
 ) -> List[dict]:
+    """Jitter per task. *task_repr* names the tasks that have only dispatch samples."""
     by_mk: Dict[str, dict] = {}
     resp = analyze_response_times(events).get("events") or []
 
@@ -3317,7 +3508,7 @@ def unified_jitter(
             if wait > 0:
                 rec["wakeup"].append(wait)
     for mk, samples in (dispatch_by_mk or {}).items():
-        rec = _ensure(str(mk), str(mk))
+        rec = _ensure(str(mk), _task_display_name(str(_map_get(task_repr, mk, mk))))
         rec["dispatch"].extend(int(s) for s in samples or [] if int(s or 0) > 0)
     rows: List[dict] = []
     keys = ("exec", "block", "inter", "response", "dispatch", "wakeup")
@@ -3378,9 +3569,8 @@ def top_blocking_contributors(
     limit: int = 12,
 ) -> List[dict]:
     """Rank tasks by mutex wait, preemption overlap, and leftover idle gap."""
-    pairs = preemption_pairs(events)
     preempt: Dict[str, dict] = {}
-    for p in pairs:
+    for p in PreemptionPairs(events):
         mk = str(p.get("victim_mk") or "")
         if not mk:
             continue
@@ -3534,10 +3724,8 @@ def compare_analysis_tables(
     """
     evs_a = harvest_ux_events(trace_a, lo_a, hi_a)
     evs_b = harvest_ux_events(trace_b, lo_b, hi_b)
-    waits_a = pair_mutex_waits(
-        harvest_mutex_holds(trace_a, lo_a, hi_a), time_scale=trace_a.time_scale)
-    waits_b = pair_mutex_waits(
-        harvest_mutex_holds(trace_b, lo_b, hi_b), time_scale=trace_b.time_scale)
+    waits_a = mutex_waits_in_range(trace_a, lo_a, hi_a)
+    waits_b = mutex_waits_in_range(trace_b, lo_b, hi_b)
     ra = analyze_response_times(evs_a).get("rows") or []
     rb = analyze_response_times(evs_b).get("rows") or []
     by_a = {str(r.get("task") or r.get("mk")): r for r in ra}
@@ -3564,15 +3752,13 @@ def compare_analysis_tables(
                 "name": name, "p99_a": pa, "p99_b": pb, "delta_ns": pa - pb,
             })
     response_rows.sort(key=lambda r: -abs(int(r.get("delta_ns") or 0)))
-    ma = mutex_blocking_table(waits_a)
-    mb = mutex_blocking_table(waits_b)
-    mutex_a = {str(r.get("task") or r.get("mk")): r for r in ma}
-    mutex_b = {str(r.get("task") or r.get("mk")): r for r in mb}
+    mutex_a = _mutex_wait_ns_by_task(waits_a)
+    mutex_b = _mutex_wait_ns_by_task(waits_b)
     mutex_rows = []
     mutex_ns_a = mutex_ns_b = 0
     for name in sorted(set(mutex_a) | set(mutex_b)):
-        ta = int((mutex_a.get(name) or {}).get("total_ns") or 0) * ka
-        tb = int((mutex_b.get(name) or {}).get("total_ns") or 0) * kb
+        ta = mutex_a.get(name, 0) * ka
+        tb = mutex_b.get(name, 0) * kb
         mutex_ns_a += ta
         mutex_ns_b += tb
         mutex_rows.append({
@@ -3587,9 +3773,14 @@ def compare_analysis_tables(
         return sum(1 for _ in _deadline_misses(responses, deadlines, scale))
 
     misses_a, misses_b = _misses(evs_a, scale_a), _misses(evs_b, scale_b)
+    # All anomalies, not the longest only: the table says how often each occurs.
     shared = recurring_patterns_across(
-        detect_timeline_anomalies(evs_a, 12, waits_a, deadlines, scale_a),
-        detect_timeline_anomalies(evs_b, 12, waits_b, deadlines, scale_b),
+        detect_timeline_anomalies(
+            evs_a, None, waits_a, deadlines, scale_a,
+            harvest_cpu_slices(trace_a, lo_a, hi_a, evs_a), lo_a, hi_a),
+        detect_timeline_anomalies(
+            evs_b, None, waits_b, deadlines, scale_b,
+            harvest_cpu_slices(trace_b, lo_b, hi_b, evs_b), lo_b, hi_b),
     )
     unlimited = row_limit is None
     n = 15

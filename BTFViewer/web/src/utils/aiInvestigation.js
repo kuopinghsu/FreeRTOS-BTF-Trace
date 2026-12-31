@@ -3,6 +3,7 @@
  * Keep in sync with btf_viewer_pkg/ai_investigation.py.
  */
 
+import { taskMergeKey } from './colors.js'
 import { roundHalfEven } from './numericFormat.js'
 import { formatTimeTrim } from './timeFormat.js'
 import {
@@ -22,9 +23,13 @@ import {
   mermaidLabelWithTime,
   normalizeNextSteps,
   computeNextSteps,
+  supportingChecks,
   NEXT_STEP_LIMIT_MAX,
 } from './aiCase.js'
-import { AI_TOOL_USAGE_CATEGORIES, summarizeToolUsage } from './aiToolUsage.js'
+import { tasksInFindingText } from './aiPlanner.js'
+import {
+  AI_TOOL_USAGE_CATEGORIES, recordToolUsage, seedToolUsage, summarizeToolUsage,
+} from './aiToolUsage.js'
 
 export const INVESTIGATION_PLAN_STEPS = [
   ['findings', 'Read Analysis Findings'],
@@ -206,7 +211,8 @@ export function markPlanStepsFromTools(plan, toolNames) {
     : defaultInvestigationPlan()
   const byId = Object.fromEntries((out.steps || []).map(s => [s.id, s]))
   for (const name of toolNames || []) {
-    for (const sid of (TOOL_STEP_MAP[String(name || '')] || [])) {
+    // The steps of a mode or a template are the tools themselves.
+    for (const sid of [String(name || ''), ...(TOOL_STEP_MAP[String(name || '')] || [])]) {
       if (byId[sid]) byId[sid].status = 'done'
     }
   }
@@ -328,27 +334,20 @@ export function resolveFinding(findings, findingId = '') {
   return items.find(f => String(f.title || '').toLowerCase().includes(low)) || null
 }
 
+function firstTaskName(names) {
+  const ids = names.filter(n => /\[(?:0[xX][0-9A-Fa-f]+|[0-9]+)\]$/.test(n))
+  return ids.find(n => !n.toLowerCase().startsWith('core')) || ids[0] || ''
+}
+
+/** Best-effort task token from finding text (e.g. CS[28], Tmr Svc[3]).
+ * Keep in sync with btf_viewer_pkg/ai_investigation._guess_task_name */
 function guessTaskName(text) {
-  // Keep in sync with btf_viewer_pkg/ai_investigation._guess_task_name
-  const bracketed = String(text || '').match(/\b[A-Za-z_][\w]*\[[0-9]+\]/g) || []
-  for (const tok of bracketed) {
-    const low = tok.toLowerCase()
-    if (low.startsWith('core') || low === 'tick') continue
-    return tok
-  }
-  const skip = new Set([
-    'max', 'min', 'rate', 'dwell', 'ping', 'load', 'balance',
-    'score', 'tick', 'mode', 'core', 'mutex', 'queue',
-  ])
-  const re = /\b([A-Za-z_][\w]*(?:\[[0-9]+\])?)\b/g
-  let m
-  while ((m = re.exec(String(text || ''))) !== null) {
-    const tok = m[1]
-    const low = tok.toLowerCase()
-    if (skip.has(low)) continue
-    if (tok.includes('[')) return tok
-  }
-  return bracketed[0] || ''
+  return firstTaskName(tasksInFindingText(text))
+}
+
+/** Task token of a sentence somebody wrote: "First, pin CS[28]." names CS[28]. */
+function guessTaskInProse(text) {
+  return firstTaskName(String(text || '').match(/[A-Za-z_][\p{L}\p{N}_.-]*\[[^\]]+\]/gu) || [])
 }
 
 function alternativesFromHypotheses(hypotheses) {
@@ -443,15 +442,42 @@ function suggestedToolsForFinding(title, text, depth) {
   return tools.slice(0, Math.max(3, depth * 2))
 }
 
-export function buildInvestigateContext(findings, findingId = '', { depth = 2 } = {}) {
+/** What identifies the finding that hypotheses are about. */
+function hypothesesSubject(finding) {
+  return Object.fromEntries(['id', 'title', 'text'].map(k => [k, String(finding[k] || '')]))
+}
+
+/**
+ * `hypotheses` of `finding` with the statuses that they have in `current`, the
+ * running investigation: `{ finding, hypotheses }`. The same id with another
+ * text is a finding of another range or trace.
+ */
+function keepHypothesisStatuses(hypotheses, finding, current) {
+  const about = current?.finding
+  if (!about || typeof about !== 'object') return hypotheses
+  const old = hypothesesSubject(about)
+  if (Object.entries(hypothesesSubject(finding)).some(([k, v]) => old[k] !== v)) return hypotheses
+  const known = new Map((current.hypotheses || [])
+    .filter(h => h && typeof h === 'object').map(h => [String(h.hypothesis || ''), h]))
+  return hypotheses.map((h) => {
+    const { status, why } = known.get(h.hypothesis) || {}
+    return { ...h, ...(status && { status }), ...(why && { why }) }
+  })
+}
+
+/** `current`: see keepHypothesisStatuses. */
+export function buildInvestigateContext(findings, findingId = '', { depth = 2, current = null } = {}) {
   const d = Math.max(1, Math.min(5, Number(depth) || 2))
   const items = enrichFindingsWithIds(findings)
   const focus = resolveFinding(items, findingId)
   if (!focus) {
+    const known = items.map(f => ({ id: f.id, severity: f.severity, title: f.title }))
     return {
       ok: false,
-      message: 'No Analysis Findings in scope',
-      findings: [],
+      message: known.length
+        ? `No finding matching '${String(findingId).trim()}' (known: ${known.map(f => f.id).join(', ')})`
+        : 'No Analysis Findings in scope',
+      findings: known,
       focus: null,
       hypotheses: [],
       alternatives: [],
@@ -463,7 +489,7 @@ export function buildInvestigateContext(findings, findingId = '', { depth = 2 } 
   const title = String(focus.title || '')
   const text = String(focus.text || '')
   const sev = String(focus.severity || 'info')
-  const hypotheses = hypothesesForFinding(title, text)
+  const hypotheses = keepHypothesisStatuses(hypothesesForFinding(title, text), focus, current)
   const alternatives = alternativesFromHypotheses(hypotheses)
   const suggested = suggestedToolsForFinding(title, text, d)
   const related = items
@@ -539,6 +565,13 @@ const CRITICAL_PATH_KIND_ORDER = {
   search: 5,
 }
 
+/** How far `at` is from an event row; 0 inside its interval. */
+function eventDistance(row, at) {
+  const end = Number(row.stop ?? row.time)
+  const stop = Number.isFinite(end) ? Math.max(row.time, end) : row.time
+  return Math.max(row.time - at, at - stop, 0)
+}
+
 export function buildCriticalPath(events, {
   task = '', timestamp = null, limit = 20,
 } = {}) {
@@ -579,23 +612,24 @@ export function buildCriticalPath(events, {
     }
   }
   if (timestamp != null && Number.isFinite(Number(timestamp))) {
+    // Keep the nearest events; the path itself runs in time order.
     const ts = Number(timestamp)
     rows.sort((a, b) => {
-      const da = Math.abs(a.time - ts) - Math.abs(b.time - ts)
+      const da = eventDistance(a, ts) - eventDistance(b, ts)
       if (da !== 0) return da
       const ka = CRITICAL_PATH_KIND_ORDER[a.kind] ?? 9
       const kb = CRITICAL_PATH_KIND_ORDER[b.kind] ?? 9
       if (ka !== kb) return ka - kb
       return a.time - b.time
     })
-  } else {
-    rows.sort((a, b) => {
-      const ka = CRITICAL_PATH_KIND_ORDER[a.kind] ?? 9
-      const kb = CRITICAL_PATH_KIND_ORDER[b.kind] ?? 9
-      if (ka !== kb) return ka - kb
-      return a.time - b.time
-    })
+    rows = rows.slice(0, lim)
   }
+  rows.sort((a, b) => {
+    if (a.time !== b.time) return a.time - b.time
+    const ka = CRITICAL_PATH_KIND_ORDER[a.kind] ?? 9
+    const kb = CRITICAL_PATH_KIND_ORDER[b.kind] ?? 9
+    return ka - kb
+  })
   rows = rows.slice(0, lim)
   const kindLabels = {
     blocking: 'Blocked / off-CPU',
@@ -665,6 +699,15 @@ export function buildCriticalPath(events, {
   }
 }
 
+const FAILED_VERDICTS = [
+  'inconclusive', 'rejected', 'refuted', 'contradicted', 'unverified',
+  'fail', 'failed', 'not_verified', 'unproven',
+]
+
+function failedVerdict(verification) {
+  return FAILED_VERDICTS.includes(String(verification?.verdict || '').trim().toLowerCase())
+}
+
 export function extractEvidencePanelPayload(toolName, result) {
   if (!result || typeof result !== 'object' || !result.ok) return null
   const data = result.data && typeof result.data === 'object' ? { ...result.data } : {}
@@ -692,7 +735,10 @@ export function extractEvidencePanelPayload(toolName, result) {
     if (data.evidence_chain) payload.evidence_chain = String(data.evidence_chain)
     payload.alternatives = [...(data.alternatives || [])]
     payload.confidence = String(data.confidence || 'Medium')
-    if (data.hypotheses?.length) payload.hypotheses = [...data.hypotheses]
+    if (data.hypotheses?.length) {
+      payload.hypotheses = [...data.hypotheses]
+      if (Object.keys(finding).length) payload.hypotheses_for = hypothesesSubject(finding)
+    }
     if (data.root_cause_chain?.length) payload.root_cause_chain = [...data.root_cause_chain]
     for (const extra of [
       'evidence_quality', 'evidence_coverage', 'evidence_graph',
@@ -778,9 +824,48 @@ export function extractEvidencePanelPayload(toolName, result) {
         + (task ? ` involving ${task}` : '')
     }
     payload.confidence = String(data.confidence || 'Medium')
+  } else if (name === 'verify_claim' || name === 'challenge_conclusion') {
+    // Structured verification is authoritative: fold the verdict into
+    // payload.validation so an inconclusive / negative result cannot be
+    // displayed as Confirmed regardless of prose confidence.
+    let verdict = String(data.verdict || data.status || '').trim().toLowerCase()
+    if (!verdict && name === 'verify_claim') {
+      verdict = String(result.message || '').trim().toLowerCase() || 'inconclusive'
+    }
+    const checks = (data.checks || []).filter(c => c && typeof c === 'object')
+    const misses = checks.filter(c => c.ok === false).map(c => String(c.detail || ''))
+    // A contradiction, the last check, is what rejects a claim.
+    const miss = misses.at(verdict === 'rejected' ? -1 : 0)
+    const reason = String(data.reason || data.detail || data.summary || miss || '').trim()
+    const claim = String(data.claim || '').trim()
+    payload.conclusion = claim && verdict
+      ? `${verdict[0].toUpperCase()}${verdict.slice(1)}: ${claim}`
+      : String(result.message || data.message || reason || name)
+    payload.confidence = String(data.confidence || 'Medium')
+    if (checks.length) {
+      payload.checks = checks.map(c => ({
+        label: String(c.check === 'contradiction'
+          ? 'agrees with findings'
+          : c.label || c.check || 'check').replace(/_/g, ' '),
+        status: String(c.status || (c.ok ? 'Observed' : 'Not observed')),
+        detail: String(c.detail || ''),
+      }))
+    }
+    if (verdict) {
+      payload.verification = { tool: name, verdict, reason }
+      payload.validation = failedVerdict(payload.verification)
+        ? {
+            ok: false,
+            unverified: 1,
+            issues: [{ kind: 'verification', detail: reason || `${name} was ${verdict}` }],
+          }
+        // Replaces what an earlier check of another claim said.
+        : { ok: true, unverified: 0, issues: [] }
+    }
   } else if (name === 'compare_performance' || data.checks) {
-    const primary = data.primary
-    payload.conclusion = primary && typeof primary === 'object'
+    // Without a regression this is the first check that passed.
+    const primary = data.primary_regression
+    payload.conclusion = primary?.status === 'fail'
       ? String(primary.label || 'Performance comparison')
       : 'Performance comparison'
     payload.confidence = String(data.confidence || 'Medium')
@@ -821,30 +906,6 @@ export function extractEvidencePanelPayload(toolName, result) {
     payload.confidence = resultLabel === 'VALIDATED'
       ? 'High'
       : resultLabel === 'DISPROVED' ? 'Low' : 'Medium'
-  } else if (name === 'verify_claim' || name === 'challenge_conclusion') {
-    // Structured verification is authoritative: fold the verdict into
-    // payload.validation so an inconclusive / negative result cannot be
-    // displayed as Confirmed regardless of prose confidence.
-    const verdict = String(data.verdict || data.status || result.message || '')
-      .trim().toLowerCase()
-    const reason = String(data.reason || data.detail || data.summary || '').trim()
-    payload.conclusion = String(result.message || data.message || reason || name)
-    payload.confidence = String(data.confidence || 'Medium')
-    payload.verification = { tool: name, verdict: verdict || 'inconclusive', reason }
-    const negative = [
-      'inconclusive', 'rejected', 'refuted', 'contradicted', 'unverified',
-      'fail', 'failed', 'not_verified', 'unproven',
-    ].includes(verdict)
-    if (negative) {
-      payload.validation = {
-        ok: false,
-        unverified: 1,
-        issues: [{
-          kind: 'verification',
-          detail: reason || `${name} was ${verdict || 'inconclusive'}`,
-        }],
-      }
-    }
   } else if ([
     'plan_investigation', 'suggest_scope', 'detect_contradictions',
     'assess_evidence_sufficiency', 'cluster_findings', 'generate_fingerprint',
@@ -906,6 +967,8 @@ export function extractEvidencePanelPayload(toolName, result) {
       evidence: payload.evidence || [],
     }
   }
+  // Only what ran: the tools that the result suggests are still to do.
+  const ran = (data.tools_executed || []).filter(t => t !== name)
   const caseObj = buildInvestigationCase({
     finding: finding || {},
     hypotheses: payload.hypotheses || [],
@@ -919,9 +982,10 @@ export function extractEvidencePanelPayload(toolName, result) {
     evidence_score_breakdown: scoreData.breakdown,
     evidence_chain: payload.evidence_chain || '',
     message: payload.conclusion || '',
+    tool_usage: recordToolUsage(seedToolUsage(ran), { name, result }),
   }, {
     scoreData,
-    toolsRun: data.suggested_tools || data.tools_executed,
+    toolsRun: [...ran, name],
     conclusion: String(payload.conclusion || ''),
     confidence: String(payload.confidence || ''),
   })
@@ -930,6 +994,10 @@ export function extractEvidencePanelPayload(toolName, result) {
   payload.falsify = caseObj.falsification || caseObj.falsify
   payload.graph_mermaid = payload.graph_mermaid || caseObj.graph_mermaid
   payload.hypotheses_managed = caseObj.hypotheses
+  if (name === 'manage_hypotheses' && payload.hypotheses?.length) {
+    // Already complete; the case would rate them by this call's evidence only.
+    payload.hypotheses_managed = [...payload.hypotheses]
+  }
   payload.tool_reasons = caseObj.tool_reasons || []
   payload.confidence_evolution = formatConfidenceEvolution(caseObj.confidence_history)
   const hk = data.historical_knowledge || payload.historical_knowledge
@@ -1007,6 +1075,8 @@ export function mergeEvidencePanelPayload(prev, next) {
   if (!evidenceItemsHaveTimes(out.evidence) && evidenceItemsHaveTimes(prev.evidence)) {
     out.evidence = [...(prev.evidence || [])]
     if (prev.trace_time_unit) out.trace_time_unit = prev.trace_time_unit
+    // The verdict on this evidence stays with it.
+    if (prev.verification && !out.verification) out.verification = prev.verification
   }
   if (!String(out.evidence_chain || '').trim() && String(prev.evidence_chain || '').trim()) {
     out.evidence_chain = prev.evidence_chain
@@ -1015,10 +1085,10 @@ export function mergeEvidencePanelPayload(prev, next) {
     out.checks = [...prev.checks]
   }
   for (const key of [
-    'alternatives', 'hypotheses', 'hypotheses_managed', 'root_cause_chain',
+    'alternatives', 'hypotheses', 'hypotheses_managed', 'hypotheses_for', 'root_cause_chain',
     'finding', 'subtitle', 'conclusion', 'confidence', 'coverage',
     'evidence_coverage', 'evidence_quality', 'falsification', 'investigation_case',
-    'graph_mermaid', 'tool_usage',
+    'graph_mermaid', 'tool_usage', 'prose_nextsteps',
   ]) {
     // Match Python falsy lists/strings: empty [] must not wipe prior alts.
     const cur = out[key]
@@ -1855,6 +1925,8 @@ export function conclusionStatusFromPayload(data = null) {
   const validation = payload.validation && typeof payload.validation === 'object'
     ? payload.validation : {}
   const conf = String(payload.confidence || '').trim().toLowerCase()
+  // The check of the final reply replaces the validation, not the verdict.
+  const failed = validation.ok === false || failedVerdict(payload.verification)
   if (band === 'insufficient') return 'insufficient'
   if (!evidence.length && !String(payload.conclusion || '').trim()) return 'insufficient'
   if (!evidence.length && checks.length && checks.every((c) => {
@@ -1862,7 +1934,7 @@ export function conclusionStatusFromPayload(data = null) {
     return ['not observed', 'not_observed', 'absent', 'none', ''].includes(s)
   })) return 'not_observed'
   if (band === 'strong' && (flags.direct_evidence || evidence.length)) {
-    if (validation && validation.ok === false) return 'suspected'
+    if (failed) return 'suspected'
     return 'confirmed'
   }
   if ((band === 'medium-high' || band === 'medium') && evidence.length) return 'correlated'
@@ -1871,7 +1943,7 @@ export function conclusionStatusFromPayload(data = null) {
     // Structured verification is authoritative: an inconclusive / failed
     // verify_claim (validation.ok === false) can never read as Confirmed,
     // even when prose confidence says High.
-    if (validation && validation.ok === false) return 'correlated'
+    if (failed) return 'correlated'
     return band === 'strong' ? 'confirmed' : 'correlated'
   }
   if (evidence.length || String(payload.conclusion || '').trim()) return 'suspected'
@@ -1995,6 +2067,11 @@ function annotateEvidenceLabel(ev, label) {
   return out
 }
 
+/** Text of a trace for one Markdown table cell: a note may hold "|". */
+function evidenceTableCell(text) {
+  return String(text).replace(/\s*[\r\n]+\s*/g, ' ').replace(/\|/g, '\\|')
+}
+
 /**
  * Format direct evidence as a markdown table.
  * Timeline-only hits (no task/core/duration) render as a Time list.
@@ -2043,7 +2120,7 @@ function formatDirectEvidenceTable(evidence, labels, timeUnit = '') {
     `| ${sep} |`,
   ]
   for (const row of fields) {
-    lines.push(`| ${idxs.map(i => row[i]).join(' | ')} |`)
+    lines.push(`| ${idxs.map(i => evidenceTableCell(row[i])).join(' | ')} |`)
   }
   return { lines, timelineOnly: false, count: fields.length }
 }
@@ -2301,7 +2378,8 @@ export function formatEvidencePanelMarkdown(data, responseLanguage = 'English') 
     const checkBody = [
       `| ${labels.check_header || 'Check'} | ${labels.status || 'Status'} |`,
       '| --- | --- |',
-      ...checkRows.slice(0, 12).map(([name, cell]) => `| ${name} | ${cell} |`),
+      ...checkRows.slice(0, 12)
+        .map(([name, cell]) => `| ${evidenceTableCell(name)} | ${evidenceTableCell(cell)} |`),
     ]
     lines.push(
       '',
@@ -3054,7 +3132,7 @@ export function computeEvidenceScore(evidence = [], {
 } = {}) {
   const ev = (evidence || []).filter(e => e && typeof e === 'object')
   const alts = (alternatives || []).filter(a => a && typeof a === 'object')
-  const chks = (checks || []).filter(c => c && typeof c === 'object')
+  const chks = supportingChecks(checks)
   const chainText = String(evidenceChain || '').trim()
   const breakdown = []
   let score = 0
@@ -3156,8 +3234,9 @@ export function buildRootCauseChain(finding) {
   return steps
 }
 
+/** `total`: how many events there are, if `events` does not hold all of them. */
 export function buildCorrelationTimeline(events, {
-  task = '', aroundTime = null, window = 0, limit = 40,
+  task = '', aroundTime = null, window = 0, limit = 40, total = 0,
 } = {}) {
   const lim = Math.max(1, Math.min(80, Number(limit) || 40))
   let rows = []
@@ -3183,11 +3262,16 @@ export function buildCorrelationTimeline(events, {
   }
   rows.sort((a, b) => a.time - b.time)
   if (aroundTime != null && window && window > 0) {
-    const lo = Number(aroundTime) - Number(window)
-    const hi = Number(aroundTime) + Number(window)
-    rows = rows.filter(r => r.time >= lo && r.time <= hi)
+    rows = rows.filter(r => eventDistance(r, Number(aroundTime)) <= Number(window))
   }
-  const truncated = rows.length > lim
+  const count = Math.max(rows.length, total)
+  const truncated = count > Math.min(rows.length, lim)
+  if (truncated && aroundTime != null) {
+    // The nearest events are the ones that were asked for.
+    const at = Number(aroundTime)
+    rows.sort((a, b) => eventDistance(a, at) - eventDistance(b, at) || a.time - b.time)
+    rows = rows.slice(0, lim).sort((a, b) => a.time - b.time)
+  }
   rows = rows.slice(0, lim)
   const kinds = new Set(rows.map(r => r.kind))
   let score = 0
@@ -3222,13 +3306,14 @@ export function buildCorrelationTimeline(events, {
   return {
     ok: true,
     message: (
-      `${rows.length} correlated event(s) for ${task || 'scope'}`
+      `${count} correlated event(s) for ${task || 'scope'}`
       + (truncated ? ' (truncated)' : '')
     ),
     task,
     around_time: aroundTime,
     window,
     events: rows,
+    count,
     correlation: Math.round(score * 100) / 100,
     kinds: [...kinds].sort(),
     truncated,
@@ -3502,7 +3587,8 @@ export function checkTaskBudgets(metricsByTask, budgets = null) {
     if (!item || typeof item !== 'object') continue
     const task = String(item.task || '').trim()
     if (!task) continue
-    const bud = budMap[task] || budMap[task.split('[', 1)[0]] || {}
+    let bud = budMap[task] || budMap[task.split('[', 1)[0]]
+    if (!bud || typeof bud !== 'object') bud = {}
     const checks = []
     for (const [key, label] of [
       ['wcet_us', 'WCET'],
@@ -3842,7 +3928,7 @@ export function estimateWhatIf({
 } = {}) {
   const changeS = String(change || '').trim()
   const taskS = String(task || '').trim()
-  const blob = `${changeS} ${taskS}`.toLowerCase()
+  const blob = whatIfWords(changeS, taskS)
   const items = findings || []
   const focus = items.length
     ? resolveFinding(enrichFindingsWithIds(items), '')
@@ -3850,7 +3936,7 @@ export function estimateWhatIf({
   let effect = '≈'
   let reason = 'Insufficient correlated evidence for a directional estimate'
   let confidence = 'Low'  // desktop default on the neutral path
-  if (/pin|affin|core/.test(blob)) {
+  if (WHAT_IF_PIN_RE.test(blob) || /(?<![a-z])cores?(?![a-z])/.test(blob)) {
     effect = '↓ migrations / cache miss risk'
     reason = 'Affinity reduces cross-core bounce when thrashing dominates'
     confidence = 'Medium'
@@ -3858,7 +3944,7 @@ export function estimateWhatIf({
     effect = '↓ blocking wait for higher-priority waiter (risk: starve lower)'
     reason = 'Priority changes alter preemption and inherit geometry'
     confidence = 'Medium'
-  } else if (/mutex|lock|contention/.test(blob)) {
+  } else if (WHAT_IF_LOCK_RE.test(blob)) {
     effect = '↓ blocking Max / response'
     reason = 'Shorter hold times cut waiters\' off-CPU gaps'
     confidence = 'Medium'
@@ -3943,9 +4029,40 @@ export function analyzeMultiTraces(snapshots) {
 
 // --- Heuristic what-if simulator / optimization experiments ---------------
 
-// "core 1" / "c1" / a bare number — never the id inside Name[id]
-// ("pin CS[7] to core 1" → 1). Same pattern as desktop _CORE_TOKEN_RE.
-const CORE_TOKEN_RE = /\bcore[_\s-]*(\d+)\b|\bc(\d+)\b|(?<![[\w])(\d+)\b(?!\])/i
+// The core to pin to, the surest wording first ("from core 0 to core 1" → 1).
+// Any other number is a percentage, a time or a part of a task's name.
+// Same patterns as desktop _WHAT_IF_CORE_RES.
+const WHAT_IF_CORE_RES = [
+  /\b(?:to|on|onto)\s+(?:core|cpu|c)?[_\s#-]*(\d+)\b(?!\s*(?:%|cores\b)|\.\d)/,
+  /(?<![a-z])(?:core|cpu)[_\s#-]*(\d+)\b/,
+  /\bc(\d+)\b/,
+]
+// Whole words: "spinlock" is not "pin", "clock" is not "lock".
+const WHAT_IF_PIN_RE = /affin|(?<![a-z])(?:(?:re)?pin(?:s|ned|ning)?|bind(?:s|ing)?|stick(?:s|ing|y)?)(?![a-z])/
+const WHAT_IF_LOCK_RE = /mutex|contention|critical|(?<![a-z])(?:spin|dead|rw|b)?lock(?:s|ed|ing)?(?![a-z])/
+
+/** `change` in lower case without the names of tasks: "Ping[5]" is not "pin". */
+function whatIfWords(change, task = '') {
+  const low = String(change || '').trim().toLowerCase()
+  const name = String(task || '').trim().toLowerCase()
+  let out = name.includes('[') ? low.replaceAll(name, ' ') : low
+  out = out.replace(/[\p{L}_][\p{L}\p{N}_.-]*\[[^\]]+\]/gu, ' ')
+  const base = name.split('[', 1)[0].trim()
+  if (out === low && base && !/^\d+$/.test(base)) {
+    // Named without its id. The first word is the verb: "pin to core 1".
+    const word = base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const re = new RegExp(`(?<![\\p{L}\\p{N}_])${word}(?![\\p{L}\\p{N}_])`, 'gu')
+    const last = [...low.matchAll(re)].at(-1)
+    if (last?.index > 0) out = `${low.slice(0, last.index)} ${low.slice(last.index + last[0].length)}`
+  }
+  return out
+}
+
+/** The reduction that a change names in %, as a fraction; 50% without one. */
+function whatIfFactor(words) {
+  const m = words.match(/(\d+(?:\.\d+)?)\s*%/)
+  return m ? Math.max(0.05, Math.min(0.95, Number(m[1]) / 100)) : 0.5
+}
 
 function giniLocal(values) {
   const vals = (values || []).map(Number).filter(v => Number.isFinite(v))
@@ -3970,28 +4087,27 @@ function loadBalanceScoreFromPcts(pcts) {
 
 export function parseWhatIfChange(change, task = '') {
   const text = String(change || '').trim()
-  const blob = text.toLowerCase()
   let taskS = String(task || '').trim()
+  const blob = whatIfWords(text, taskS)
   const action = { kind: 'unknown', task: taskS, raw: text }
-  if (/pin|affin|bind|stick/.test(blob)) {
+  if (WHAT_IF_PIN_RE.test(blob)) {
     action.kind = 'pin'
-    const m = blob.match(CORE_TOKEN_RE)
-    action.core = m ? Number(m[1] || m[2] || m[3]) : null
+    const m = WHAT_IF_CORE_RES.map(re => blob.match(re)).find(Boolean)
+    // null: choose later from slices
+    action.core = m ? Number(m[1]) : null
   } else if (/priorit/.test(blob)) {
     action.kind = 'priority'
     action.direction = /raise|increase|higher|boost|\bup\b/.test(blob)
       ? 'up'
       : (/lower|decrease|reduce|\bdown\b/.test(blob) ? 'down' : 'up')
-  } else if (/mutex|lock|contention|critical/.test(blob)) {
+  } else if (WHAT_IF_LOCK_RE.test(blob)) {
     action.kind = 'reduce_contention'
-    action.factor = 0.5
-    const m = blob.match(/(\d+(?:\.\d+)?)\s*%/)
-    if (m) action.factor = Math.max(0.05, Math.min(0.95, Number(m[1]) / 100))
+    action.factor = whatIfFactor(blob)
   } else if (/migrat/.test(blob)) {
     action.kind = 'reduce_migration'
-    action.factor = 0.5
+    action.factor = whatIfFactor(blob)
   }
-  if (!action.task) action.task = guessTaskName(text)
+  if (!action.task) action.task = guessTaskInProse(text)
   return action
 }
 
@@ -4096,6 +4212,15 @@ export function simulateWhatIf({
 
   if (kind === 'pin') {
     let core = action.core
+    const cores = Object.keys(utilMap)
+    if (core != null && cores.length && !(core in utilMap)) {
+      return {
+        ok: false,
+        message: `No core ${core} in this trace (cores: ${cores.join(', ')})`,
+        change,
+        task: taskS,
+      }
+    }
     if (core == null) core = dominantCoreFromSlices(sliceList)
     if (core == null) core = quietestCore(coreUtils || [])
     action.core = core
@@ -4315,7 +4440,7 @@ export function runOptimizationExperiments({
       coreUtils,
       findings,
     })
-    if (sim.simulator === 'none') continue
+    if (!sim.ok || sim.simulator === 'none') continue
     const costDelta = sim.deltas?.cost
     results.push({
       change: c.change,
@@ -4368,13 +4493,38 @@ export function runOptimizationExperiments({
 
 const BASELINE_METRIC_KEYS = ['wcet_us', 'blocking_us', 'migrations', 'response_us']
 
+const BASELINE_PROFILE_VERSION = 2
+
 function emptyBaselineProfile() {
-  return { version: 1, samples: 0, tasks: {} }
+  return { version: BASELINE_PROFILE_VERSION, samples: 0, tasks: {} }
 }
 
-export function updateBaselineProfile(profile, snapshot) {
+/** Drop the durations of a profile stored by an older version: up to version 1
+ *  those of a trace timed in µs were stored 1000 times too small, and a mean
+ *  does not tell which traces it came from. */
+export function upgradeBaselineProfile(profile) {
+  if ((Number(profile.version) || 1) >= BASELINE_PROFILE_VERSION) return profile
+  const tasks = {}
+  for (const [task, metrics] of Object.entries(profile.tasks || {})) {
+    if (!metrics || typeof metrics !== 'object') continue
+    tasks[task] = { ...metrics }
+    delete tasks[task].wcet_us
+    delete tasks[task].blocking_us
+  }
+  return { ...profile, version: BASELINE_PROFILE_VERSION, tasks }
+}
+
+/** The one of `names` that is `task`, maybe spelled `[core/id]name`. */
+function baselineTaskKey(task, names) {
+  if (names.includes(task)) return task
+  const want = taskMergeKey(task)
+  return names.find(n => taskMergeKey(n) === want)
+}
+
+export function updateBaselineProfile(stored, snapshot) {
   let out
-  if (profile && typeof profile === 'object') {
+  if (stored && typeof stored === 'object') {
+    const profile = upgradeBaselineProfile(stored)
     const tasksIn = (profile.tasks && typeof profile.tasks === 'object') ? profile.tasks : {}
     const tasksOut = {}
     for (const [t, m] of Object.entries(tasksIn)) {
@@ -4386,7 +4536,7 @@ export function updateBaselineProfile(profile, snapshot) {
       tasksOut[String(t)] = bucket
     }
     out = {
-      version: Number(profile.version) || 1,
+      version: Number(profile.version),
       samples: Number(profile.samples) || 0,
       tasks: tasksOut,
     }
@@ -4401,8 +4551,9 @@ export function updateBaselineProfile(profile, snapshot) {
     if (!metrics || typeof metrics !== 'object') continue
     const task = String(taskRaw).trim()
     if (!task) continue
-    if (!out.tasks[task]) out.tasks[task] = {}
-    const bucket = out.tasks[task]
+    const name = baselineTaskKey(task, Object.keys(out.tasks)) ?? task
+    if (!out.tasks[name]) out.tasks[name] = {}
+    const bucket = out.tasks[name]
     for (const key of BASELINE_METRIC_KEYS) {
       const val = metrics[key]
       if (val == null) continue
@@ -4433,8 +4584,8 @@ export function scoreAgainstBaseline(profile, snapshot, { zThreshold = 2.0 } = {
   for (const [taskRaw, metrics] of Object.entries(tasksIn)) {
     if (!metrics || typeof metrics !== 'object') continue
     const task = String(taskRaw).trim()
-    const baseBucket = (tasksProfile[task] && typeof tasksProfile[task] === 'object')
-      ? tasksProfile[task] : {}
+    const known = tasksProfile[baselineTaskKey(task, Object.keys(tasksProfile))]
+    const baseBucket = known && typeof known === 'object' ? known : {}
     for (const key of BASELINE_METRIC_KEYS) {
       const val = metrics[key]
       if (val == null) continue
@@ -4457,19 +4608,25 @@ export function scoreAgainstBaseline(profile, snapshot, { zThreshold = 2.0 } = {
           const z = (x - mean) / std
           row.z = Math.round(z * 1000) / 1000
           row.flag = Math.abs(z) > z_threshold
-        } else {
+        } else if (Math.abs(x - mean) <= 1e-9 * Math.max(1, Math.abs(mean))) {
           row.z = 0.0
+        } else {
+          // All samples were equal: no z-score, but a change.
+          row.flag = true
         }
       }
       scores.push(row)
       if (row.flag) flagged.push(row)
     }
   }
-  flagged.sort((a, b) => Math.abs(b.z || 0) - Math.abs(a.z || 0))
+  // Changes from a constant baseline (no z) first.
+  const rank = r => (r.z == null ? Infinity : Math.abs(r.z))
+  flagged.sort((a, b) => (rank(b) - rank(a)) || 0)
+  const constant = flagged.some(r => r.z == null)
   return {
     ok: true,
     message: `${scores.length} metric score(s); ${flagged.length} flagged `
-      + `(|z|>${z_threshold})`,
+      + `(|z|>${z_threshold}${constant ? ', or changed from a constant baseline' : ''})`,
     scores,
     flagged,
     z_threshold,

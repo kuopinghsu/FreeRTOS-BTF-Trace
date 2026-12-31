@@ -1096,6 +1096,19 @@ class AiInvestigationTests(unittest.TestCase):
         self.assertEqual(profile["samples"], 3)
         self.assertEqual(profile["tasks"], {})
 
+    def test_durations_of_an_old_baseline_profile_are_dropped(self) -> None:
+        """They were 1000 times too small for traces timed in microseconds."""
+        stat = {"n": 3, "mean": 0.3, "m2": 0.0}
+        old = {"version": 1, "samples": 3, "tasks": {
+            "CS[28]": {"wcet_us": stat, "blocking_us": stat, "migrations": stat}}}
+        new = update_baseline_profile(old, {"tasks": {"CS[28]": {"wcet_us": 300.0}}})
+        self.assertEqual(new["samples"], 4)
+        self.assertEqual(new["tasks"]["CS[28]"], {
+            "wcet_us": {"n": 1, "mean": 300.0, "m2": 0.0}, "migrations": stat})
+        # And kept from then on.
+        again = update_baseline_profile(new, {"tasks": {"CS[28]": {"wcet_us": 300.0}}})
+        self.assertEqual(again["tasks"]["CS[28]"]["wcet_us"]["n"], 2)
+
     def test_score_against_baseline_flags_outliers(self) -> None:
         profile = None
         for wcet in (100.0, 102.0, 98.0, 101.0, 99.0):
@@ -1109,6 +1122,26 @@ class AiInvestigationTests(unittest.TestCase):
         self.assertTrue(row["flag"])
         self.assertEqual(len(result["flagged"]), 1)
         self.assertTrue(result["suggested_tools"])
+
+    def test_score_against_a_constant_baseline(self) -> None:
+        """Equal samples have no spread, so any other value is a change."""
+        profile = None
+        for _ in range(3):
+            profile = update_baseline_profile(profile, {"tasks": {
+                "CS[28]": {"wcet_us": 0.1, "migrations": 3}}})
+        same = score_against_baseline(profile, {"tasks": {
+            "CS[28]": {"wcet_us": 0.1, "migrations": 3}}})
+        self.assertEqual([r["z"] for r in same["scores"]], [0.0, 0.0])
+        self.assertEqual(same["flagged"], [])
+        self.assertEqual(same["message"], "2 metric score(s); 0 flagged (|z|>2)")
+        worse = score_against_baseline(profile, {"tasks": {
+            "CS[28]": {"wcet_us": 0.1, "migrations": 500}}})
+        self.assertEqual(
+            [(r["metric"], r["z"], r["mean"]) for r in worse["flagged"]],
+            [("migrations", None, 3.0)])
+        self.assertIn("1 flagged", worse["message"])
+        self.assertIn("constant baseline", worse["message"])
+        self.assertTrue(worse["suggested_tools"])
 
     def test_score_against_baseline_insufficient_samples_returns_none_z(self) -> None:
         profile = update_baseline_profile(None, {"tasks": {"CS[28]": {"wcet_us": 100.0}}})

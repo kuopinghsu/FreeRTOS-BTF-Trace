@@ -683,7 +683,7 @@ watch(displayFindings, (items) => {
   const id = selectedId.value
   if (id && items.some(f => (f.id || '') === id)) return
   selectedId.value = items[0]?.id || ''
-})
+}, { immediate: true })
 
 // Surface the selected finding so the shared AI context builder can carry it
 // (Step 2.3: one context path — selected finding travels with Scope/Filters).

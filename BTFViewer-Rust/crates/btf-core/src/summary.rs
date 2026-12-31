@@ -62,7 +62,7 @@ pub fn trace_summary(t: &BtfTrace) -> Value {
         "sync_object_keys": t.sync_objects.keys().collect::<Vec<_>>(),
         "sync_hold_counts": t.sync_objects.values().map(|o| o.holds.len()).collect::<Vec<_>>(),
         "sync_issues": t.sync_issues.iter().map(|i| json!([i.time_ns, i.kind, i.obj_key, i.detail])).collect::<Vec<_>>(),
-        "lock_bounce": sorted(t.lock_bounce_migration_ns.iter().cloned().collect()),
+        "lock_bounce": sorted(t.lock_bounce_migration_ns.iter().flat_map(|(mk, v)| v.iter().map(move |ns| (mk, *ns))).collect()),
         "task_cpu_ns": t.task_cpu_ns,
         "sched_ctx_switches": t.sched_ctx_switches,
         "sched_gap_sum": t.sched_core_gaps.iter().sum::<i64>(),

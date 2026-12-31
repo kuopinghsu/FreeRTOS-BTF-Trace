@@ -25,8 +25,15 @@ from .ai_case import (
     format_experiment_verdict,
     historical_knowledge_for_finding,
     mermaid_label_with_time,
+    supporting_checks,
 )
-from .ai_tool_usage import AI_TOOL_USAGE_CATEGORIES, summarize_tool_usage
+from .ai_planner import tasks_in_finding_text
+from .ai_tool_usage import (
+    AI_TOOL_USAGE_CATEGORIES,
+    record_tool_usage,
+    seed_tool_usage,
+    summarize_tool_usage,
+)
 
 # Default checklist shown while Investigate / Root cause / agent templates run.
 INVESTIGATION_PLAN_STEPS: Tuple[Tuple[str, str], ...] = (
@@ -224,10 +231,9 @@ def mark_plan_steps_from_tools(
     out = plan if isinstance(plan, dict) else default_investigation_plan()
     steps = list(out.get("steps") or [])
     by_id = {str(s.get("id")): s for s in steps if isinstance(s, dict)}
-    done_ids = set()
     for name in tool_names:
-        for sid in _TOOL_STEP_MAP.get(str(name or ""), ()):
-            done_ids.add(sid)
+        # The steps of a mode or a template are the tools themselves.
+        for sid in (str(name or ""), *_TOOL_STEP_MAP.get(str(name or ""), ())):
             step = by_id.get(sid)
             if step is not None:
                 step["status"] = "done"
@@ -385,21 +391,61 @@ def resolve_finding(
     return None
 
 
+def _hypotheses_subject(finding: dict) -> Dict[str, str]:
+    """What identifies the finding that hypotheses are about."""
+    return {k: str(finding.get(k) or "") for k in ("id", "title", "text")}
+
+
+def keep_hypothesis_statuses(
+    hypotheses: Sequence[dict],
+    finding: dict,
+    current: Optional[Dict[str, Any]] = None,
+) -> List[dict]:
+    """*hypotheses* of *finding* with the statuses that they have in *current*.
+
+    *current* is the running investigation: ``{"finding", "hypotheses"}``. The
+    same id with another text is a finding of another range or trace.
+    """
+    out = [dict(h) for h in hypotheses or [] if isinstance(h, dict)]
+    about = (current or {}).get("finding")
+    if not isinstance(about, dict) or _hypotheses_subject(about) != _hypotheses_subject(finding):
+        return out
+    known = {
+        str(h.get("hypothesis") or ""): h
+        for h in (current or {}).get("hypotheses") or [] if isinstance(h, dict)
+    }
+    for h in out:
+        old = known.get(str(h.get("hypothesis") or "")) or {}
+        h.update({k: old[k] for k in ("status", "why") if old.get(k)})
+    return out
+
+
 def build_investigate_context(
     findings: Sequence[dict],
     finding_id: str = "",
     *,
     depth: int = 2,
+    current: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Structured investigation graph for the ``investigate`` tool."""
+    """Structured investigation graph for the ``investigate`` tool.
+
+    *current*: see ``keep_hypothesis_statuses``."""
     depth = max(1, min(5, int(depth or 2)))
     items = enrich_findings_with_ids(findings)
     focus = resolve_finding(items, finding_id)
     if focus is None:
+        known = [
+            {"id": f.get("id"), "severity": f.get("severity"), "title": f.get("title")}
+            for f in items
+        ]
         return {
             "ok": False,
-            "message": "No Analysis Findings in scope",
-            "findings": [],
+            "message": (
+                f"No finding matching {str(finding_id).strip()!r} (known: "
+                + ", ".join(str(f["id"]) for f in known) + ")"
+                if known else "No Analysis Findings in scope"
+            ),
+            "findings": known,
             "focus": None,
             "hypotheses": [],
             "alternatives": [],
@@ -411,7 +457,8 @@ def build_investigate_context(
     title = str(focus.get("title") or "")
     text = str(focus.get("text") or "")
     sev = str(focus.get("severity") or "info")
-    hypotheses = _hypotheses_for_finding(title, text)
+    hypotheses = keep_hypothesis_statuses(
+        _hypotheses_for_finding(title, text), focus, current)
     alternatives = _alternatives_from_hypotheses(hypotheses)
     suggested = _suggested_tools_for_finding(title, text, depth)
     related = [
@@ -577,29 +624,25 @@ def _suggested_tools_for_finding(
     return tools[: max(3, depth * 2)]
 
 
-_INV_TASK_TOKEN_RE = re.compile(
-    r"\b([A-Za-z_][\w]*(?:\[[0-9]+\])?)\b"
-)
+_BRACKETED_ID_RE = re.compile(r"\[(?:0[xX][0-9A-Fa-f]+|[0-9]+)\]$")
+
+
+def _first_task_name(names: Sequence[str]) -> str:
+    names = [n for n in names if _BRACKETED_ID_RE.search(n)]
+    for name in names:
+        if not name.lower().startswith("core"):
+            return name
+    return names[0] if names else ""
 
 
 def _guess_task_name(text: str) -> str:
-    """Best-effort task token from finding text (e.g. CS[28], High[268])."""
-    # Prefer Name[id] forms.
-    bracketed = re.findall(r"\b[A-Za-z_][\w]*\[[0-9]+\]", text or "")
-    for tok in bracketed:
-        low = tok.lower()
-        if low.startswith("core") or low in ("tick",):
-            continue
-        return tok
-    for m in _INV_TASK_TOKEN_RE.finditer(text or ""):
-        tok = m.group(1)
-        low = tok.lower()
-        if low in ("max", "min", "rate", "dwell", "ping", "load", "balance",
-                     "score", "tick", "mode", "core", "mutex", "queue"):
-            continue
-        if "[" in tok:
-            return tok
-    return bracketed[0] if bracketed else ""
+    """Best-effort task token from finding text (e.g. CS[28], Tmr Svc[3])."""
+    return _first_task_name(tasks_in_finding_text(text))
+
+
+def _guess_task_in_prose(text: str) -> str:
+    """Task token of a sentence somebody wrote: "First, pin CS[28]." names CS[28]."""
+    return _first_task_name(re.findall(r"[A-Za-z_][\w.-]*\[[^\]]+\]", text or ""))
 
 
 def snapshot_from_summary(summary: Dict[str, Any], *, name: str = "") -> Dict[str, Any]:
@@ -623,7 +666,7 @@ def snapshot_from_summary(summary: Dict[str, Any], *, name: str = "") -> Dict[st
 
 
 def load_baseline_json(path: str) -> Dict[str, Any]:
-    with open(path, "r", encoding="utf-8") as fh:
+    with open(path, "r", encoding="utf-8-sig") as fh:
         data = json.load(fh)
     if not isinstance(data, dict) or "metrics" not in data:
         raise ValueError("baseline JSON must contain a metrics object")
@@ -872,7 +915,7 @@ def detect_anomalies(
 _MERMAID_LABEL_STRIP_RE = re.compile(r'["\[\]{}()|]')
 
 
-def _mermaid_safe_label(text: Any, limit: int = 96) -> str:
+def _tree_safe_label(text: Any, limit: int = 96) -> str:
     """Strip mermaid delimiter characters so a label is safe as a node body."""
     cleaned = _MERMAID_LABEL_STRIP_RE.sub("", str(text or "").replace("\n", " ")).strip()
     cleaned = re.sub(r"\s+", " ", cleaned)
@@ -908,7 +951,7 @@ def investigation_tree_mermaid(
     anchor = node_ids[0] if node_ids else None
     for j, h in enumerate(hyp_items):
         nid = f"H{j}"
-        label = _mermaid_safe_label(h.get("hypothesis") or f"Hypothesis {j + 1}")
+        label = _tree_safe_label(h.get("hypothesis") or f"Hypothesis {j + 1}")
         lines.append(f"{nid}({label})")
         if anchor:
             lines.append(f"{anchor} --> {nid}")
@@ -946,13 +989,14 @@ def compute_evidence_score(
       labels, as produced by ``correlate_events`` / ``find_critical_path``),
       or an evidence-chain narrative is present
     - +15 metric correlation — a verification checklist backs the
-      conclusion (``compare_performance`` / ``check_budget`` style checks)
+      conclusion (``compare_performance`` / ``check_budget`` style checks;
+      not the checks of a claim that ``verify_claim`` could not confirm)
     - −5 per untested alternative hypothesis (max −15)
     - −10 no evidence at all (neither items nor a chain)
     """
     ev = [e for e in (evidence or []) if isinstance(e, dict)]
     alts = [a for a in (alternatives or []) if isinstance(a, dict)]
-    chks = [c for c in (checks or []) if isinstance(c, dict)]
+    chks = supporting_checks(checks)
     chain_text = str(evidence_chain or "").strip()
     breakdown: List[Dict[str, Any]] = []
     score = 0
@@ -1045,6 +1089,27 @@ def build_root_cause_chain(finding: Optional[dict]) -> List[Dict[str, Any]]:
     return steps
 
 
+def _event_distance(row: dict, at: float) -> float:
+    """How far *at* is from an event row; 0 inside its interval."""
+    t = row["time"]
+    try:
+        stop = max(t, float(row.get("stop")))
+    except (TypeError, ValueError):
+        stop = t
+    return max(t - at, at - stop, 0.0)
+
+
+def _events_nearest(events: Any, around_time: Any, limit: int) -> List[dict]:
+    """The *limit* event rows nearest to a time, in time order; without one the first."""
+    rows = [e for e in events or [] if isinstance(e, dict)]
+    try:
+        at = float(around_time)
+        near = sorted(rows, key=lambda r: _event_distance(r, at))[:limit]
+        return sorted(near, key=lambda r: r["time"])
+    except (KeyError, TypeError, ValueError):
+        return rows[:limit]
+
+
 def build_correlation_timeline(
     events: Sequence[dict],
     *,
@@ -1080,10 +1145,13 @@ def build_correlation_timeline(
                 pass
     rows.sort(key=lambda r: r["time"])
     if around_time is not None and window and window > 0:
-        lo = float(around_time) - float(window)
-        hi = float(around_time) + float(window)
-        rows = [r for r in rows if lo <= r["time"] <= hi]
+        rows = [r for r in rows if _event_distance(r, float(around_time)) <= float(window)]
     truncated = len(rows) > limit
+    if truncated and around_time is not None:
+        # The nearest events are the ones that were asked for.
+        at = float(around_time)
+        rows.sort(key=lambda r: (_event_distance(r, at), r["time"]))
+        rows = sorted(rows[:limit], key=lambda r: r["time"])
     rows = rows[:limit]
     kinds = {r["kind"] for r in rows}
     score = 0.0
@@ -1182,21 +1250,22 @@ def build_critical_path(
             "preemption_steps": [],
         }
     if timestamp is not None:
+        # Keep the nearest events; the path itself runs in time order.
         ts = float(timestamp)
         rows.sort(
             key=lambda r: (
-                abs(r["time"] - ts),
+                _event_distance(r, ts),
                 _CRITICAL_PATH_KIND_ORDER.get(r["kind"], 9),
                 r["time"],
             ),
         )
-    else:
-        rows.sort(
-            key=lambda r: (
-                r["time"],
-                _CRITICAL_PATH_KIND_ORDER.get(r["kind"], 9),
-            ),
-        )
+        rows = rows[:limit]
+    rows.sort(
+        key=lambda r: (
+            r["time"],
+            _CRITICAL_PATH_KIND_ORDER.get(r["kind"], 9),
+        ),
+    )
     rows = rows[:limit]
     kind_labels = {
         "blocking": "Blocked / off-CPU",
@@ -1276,6 +1345,17 @@ def build_critical_path(
     }
 
 
+_FAILED_VERDICTS = (
+    "inconclusive", "rejected", "refuted", "contradicted", "unverified",
+    "fail", "failed", "not_verified", "unproven",
+)
+
+
+def _failed_verdict(verification: Any) -> bool:
+    return isinstance(verification, dict) and str(
+        verification.get("verdict") or "").strip().lower() in _FAILED_VERDICTS
+
+
 def extract_evidence_panel_payload(
     tool_name: str,
     result: Dict[str, Any],
@@ -1312,6 +1392,8 @@ def extract_evidence_panel_payload(
         payload["confidence"] = str(data.get("confidence") or "Medium")
         if data.get("hypotheses"):
             payload["hypotheses"] = list(data.get("hypotheses") or [])
+            if finding:
+                payload["hypotheses_for"] = _hypotheses_subject(finding)
         if data.get("root_cause_chain"):
             payload["root_cause_chain"] = list(data.get("root_cause_chain") or [])
         for extra in (
@@ -1351,8 +1433,7 @@ def extract_evidence_panel_payload(
                     default_task=task,
                     label=f"{e.get('kind')}: {e.get('detail')}",
                 )
-                for e in (data.get("events") or [])[:15]
-                if isinstance(e, dict)
+                for e in _events_nearest(data.get("events"), data.get("around_time"), 15)
             )
             if item
         ]
@@ -1431,9 +1512,60 @@ def extract_evidence_panel_payload(
                 + (f" involving {task}" if task else "")
             )
         payload["confidence"] = str(data.get("confidence") or "Medium")
+    elif name in ("verify_claim", "challenge_conclusion"):
+        # Structured verification is authoritative: fold the verdict into
+        # payload["validation"] so an inconclusive / negative result cannot
+        # be displayed as Confirmed regardless of prose confidence.
+        verdict = str(data.get("verdict") or data.get("status") or "").strip().lower()
+        if not verdict and name == "verify_claim":
+            verdict = str(result.get("message") or "").strip().lower() or "inconclusive"
+        checks = [c for c in (data.get("checks") or []) if isinstance(c, dict)]
+        misses = [str(c.get("detail") or "") for c in checks if c.get("ok") is False]
+        reason = str(
+            data.get("reason") or data.get("detail") or data.get("summary")
+            # A contradiction, the last check, is what rejects a claim.
+            or (misses[-1 if verdict == "rejected" else 0] if misses else "")
+        ).strip()
+        claim = str(data.get("claim") or "").strip()
+        if claim and verdict:
+            payload["conclusion"] = f"{verdict.capitalize()}: {claim}"
+        else:
+            payload["conclusion"] = str(
+                result.get("message") or data.get("message") or reason or name
+            )
+        payload["confidence"] = str(data.get("confidence") or "Medium")
+        if checks:
+            payload["checks"] = [
+                {
+                    "label": str(
+                        "agrees with findings" if c.get("check") == "contradiction"
+                        else c.get("label") or c.get("check") or "check"
+                    ).replace("_", " "),
+                    "status": str(c.get("status") or (
+                        "Observed" if c.get("ok") else "Not observed")),
+                    "detail": str(c.get("detail") or ""),
+                }
+                for c in checks
+            ]
+        if verdict:
+            payload["verification"] = {
+                "tool": name, "verdict": verdict, "reason": reason,
+            }
+            if _failed_verdict(payload["verification"]):
+                payload["validation"] = {
+                    "ok": False,
+                    "unverified": 1,
+                    "issues": [{
+                        "kind": "verification",
+                        "detail": reason or f"{name} was {verdict}",
+                    }],
+                }
+            else:  # replaces what an earlier check of another claim said
+                payload["validation"] = {"ok": True, "unverified": 0, "issues": []}
     elif name == "compare_performance" or data.get("checks"):
-        primary = data.get("primary")
-        if isinstance(primary, dict):
+        # Without a regression this is the first check that passed.
+        primary = data.get("primary_regression")
+        if isinstance(primary, dict) and primary.get("status") == "fail":
             payload["conclusion"] = str(primary.get("label") or "Performance comparison")
         else:
             payload["conclusion"] = "Performance comparison"
@@ -1484,35 +1616,6 @@ def extract_evidence_panel_payload(
             else "Low" if result_label == "DISPROVED"
             else "Medium"
         )
-    elif name in ("verify_claim", "challenge_conclusion"):
-        # Structured verification is authoritative: fold the verdict into
-        # payload["validation"] so an inconclusive / negative result cannot
-        # be displayed as Confirmed regardless of prose confidence.
-        verdict = str(
-            data.get("verdict") or data.get("status") or result.get("message") or ""
-        ).strip().lower()
-        reason = str(
-            data.get("reason") or data.get("detail") or data.get("summary") or ""
-        ).strip()
-        payload["conclusion"] = str(
-            result.get("message") or data.get("message") or reason or name
-        )
-        payload["confidence"] = str(data.get("confidence") or "Medium")
-        payload["verification"] = {
-            "tool": name, "verdict": verdict or "inconclusive", "reason": reason,
-        }
-        if verdict in (
-            "inconclusive", "rejected", "refuted", "contradicted", "unverified",
-            "fail", "failed", "not_verified", "unproven",
-        ):
-            payload["validation"] = {
-                "ok": False,
-                "unverified": 1,
-                "issues": [{
-                    "kind": "verification",
-                    "detail": reason or f"{name} was {verdict or 'inconclusive'}",
-                }],
-            }
     elif (
         name in (
         "plan_investigation", "suggest_scope", "detect_contradictions",
@@ -1554,6 +1657,8 @@ def extract_evidence_panel_payload(
         or payload.get("checks")
         or payload.get("next_steps") is not None
         or payload.get("stop_reason")
+        # Statuses alone: the investigation is about another than the first finding.
+        or (name == "manage_hypotheses" and payload.get("hypotheses"))
     ):
         return None
     score_data = compute_evidence_score(
@@ -1582,6 +1687,8 @@ def extract_evidence_panel_payload(
             "text": payload.get("subtitle") or "",
             "evidence": payload.get("evidence") or [],
         }
+    # Only what ran: the tools that the result suggests are still to do.
+    ran = [t for t in (data.get("tools_executed") or []) if t != name]
     case = build_investigation_case(
         {
             "finding": finding or {},
@@ -1596,9 +1703,11 @@ def extract_evidence_panel_payload(
             "evidence_score_breakdown": score_data.get("breakdown"),
             "evidence_chain": payload.get("evidence_chain") or "",
             "message": payload.get("conclusion") or "",
+            "tool_usage": record_tool_usage(
+                seed_tool_usage(ran), name=name, result=result),
         },
         score_data=score_data,
-        tools_run=data.get("suggested_tools") or data.get("tools_executed"),
+        tools_run=[*ran, name],
     )
     payload["investigation_case"] = case
     payload["coverage"] = case.get("evidence_coverage") or case.get("coverage")
@@ -1610,6 +1719,9 @@ def extract_evidence_panel_payload(
         or evidence_graph_mermaid(graph.get("nodes"), graph.get("edges"))
     )
     payload["hypotheses_managed"] = case.get("hypotheses")
+    if name == "manage_hypotheses" and payload.get("hypotheses"):
+        # Already complete; the case would rate them by this call's evidence only.
+        payload["hypotheses_managed"] = list(payload["hypotheses"])
     payload["tool_reasons"] = case.get("tool_reasons") or []
     payload["confidence_evolution"] = format_confidence_evolution(
         case.get("confidence_history"))
@@ -1853,6 +1965,9 @@ def merge_evidence_panel_payload(
         out["evidence"] = list(prev.get("evidence") or [])
         if prev.get("trace_time_unit"):
             out["trace_time_unit"] = prev["trace_time_unit"]
+        # The verdict on this evidence stays with it.
+        if prev.get("verification") and not out.get("verification"):
+            out["verification"] = prev["verification"]
     if not str(out.get("evidence_chain") or "").strip() and str(
         prev.get("evidence_chain") or ""
     ).strip():
@@ -1863,6 +1978,7 @@ def merge_evidence_panel_payload(
         "alternatives",
         "hypotheses",
         "hypotheses_managed",
+        "hypotheses_for",
         "root_cause_chain",
         "finding",
         "subtitle",
@@ -1875,6 +1991,7 @@ def merge_evidence_panel_payload(
         "investigation_case",
         "graph_mermaid",
         "tool_usage",
+        "prose_nextsteps",
     ):
         if not out.get(key) and prev.get(key):
             out[key] = prev[key]
@@ -3004,6 +3121,9 @@ def conclusion_status_from_payload(data: Optional[Dict[str, Any]] = None) -> str
     validation = payload.get("validation") if isinstance(
         payload.get("validation"), dict) else {}
     conf = str(payload.get("confidence") or "").strip().lower()
+    # The check of the final reply replaces the validation, not the verdict.
+    failed = bool(validation) and validation.get("ok") is False
+    failed = failed or _failed_verdict(payload.get("verification"))
 
     if band == "insufficient":
         return "insufficient"
@@ -3016,7 +3136,7 @@ def conclusion_status_from_payload(data: Optional[Dict[str, Any]] = None) -> str
     ):
         return "not_observed"
     if band == "strong" and (flags.get("direct_evidence") or evidence):
-        if validation and validation.get("ok") is False:
+        if failed:
             return "suspected"
         return "confirmed"
     if band in ("medium-high", "medium") and evidence:
@@ -3027,7 +3147,7 @@ def conclusion_status_from_payload(data: Optional[Dict[str, Any]] = None) -> str
         # Structured verification is authoritative: an inconclusive / failed
         # verify_claim (validation.ok is False) can never read as Confirmed,
         # even when prose confidence says High.
-        if validation and validation.get("ok") is False:
+        if failed:
             return "correlated"
         return "confirmed" if band == "strong" else "correlated"
     if evidence or str(payload.get("conclusion") or "").strip():
@@ -3177,6 +3297,11 @@ def _next_action_markdown_lines(
     return lines
 
 
+def _evidence_table_cell(text: Any) -> str:
+    """Text of a trace for one Markdown table cell: a note may hold "|"."""
+    return re.sub(r"\s*[\r\n]+\s*", " ", str(text)).replace("|", "\\|")
+
+
 class _DirectEvidenceTable(NamedTuple):
     lines: List[str]
     timeline_only: bool
@@ -3240,7 +3365,7 @@ def _format_direct_evidence_table(
         f"| {sep} |",
     ]
     for row in fields:
-        lines.append(f"| {' | '.join(row[i] for i in idxs)} |")
+        lines.append(f"| {' | '.join(_evidence_table_cell(row[i]) for i in idxs)} |")
     return _DirectEvidenceTable(lines, False, len(fields))
 
 
@@ -3644,7 +3769,8 @@ def format_evidence_panel_markdown(
             "| --- | --- |",
         ]
         for name, cell in check_rows[:12]:
-            check_body.append(f"| {name} | {cell} |")
+            check_body.append(
+                f"| {_evidence_table_cell(name)} | {_evidence_table_cell(cell)} |")
         lines.append("")
         lines.extend(_wrap_evidence_fold(
             f"{labels.get('checks', labels.get('checklist', 'Checks'))} · "
@@ -4540,6 +4666,11 @@ _BOOKMARK_KINDS = {
 }
 
 
+def _budget_num(value: float) -> str:
+    """All digits, as the web app prints them; ``:g`` makes 1.23457e+06 of 1234567.891."""
+    return str(int(value)) if value.is_integer() else str(value)
+
+
 def check_task_budgets(
     metrics_by_task: Sequence[dict],
     budgets: Optional[Dict[str, Dict[str, float]]] = None,
@@ -4560,6 +4691,8 @@ def check_task_budgets(
         if not task:
             continue
         bud = budgets.get(task) or budgets.get(task.split("[", 1)[0]) or {}
+        if not isinstance(bud, dict):
+            bud = {}
         checks = []
         for key, label in (
             ("wcet_us", "WCET"),
@@ -4577,7 +4710,7 @@ def check_task_budgets(
             except (TypeError, ValueError):
                 continue
             status = "info"
-            detail = f"{mval:g} µs"
+            detail = f"{_budget_num(mval)} µs"
             if limit is not None:
                 try:
                     lim = float(limit)
@@ -4588,10 +4721,10 @@ def check_task_budgets(
                     if mval > lim:
                         status = "fail"
                         violations += 1
-                        detail = f"{mval:g} / {lim:g} µs (+{pct:.1f}%)"
+                        detail = f"{_budget_num(mval)} / {_budget_num(lim)} µs (+{pct:.1f}%)"
                     else:
                         status = "pass"
-                        detail = f"{mval:g} / {lim:g} µs"
+                        detail = f"{_budget_num(mval)} / {_budget_num(lim)} µs"
             checks.append({"metric": key, "label": label, "status": status, "detail": detail})
         if checks:
             rows.append({"task": task, "checks": checks})
@@ -4930,13 +5063,13 @@ def estimate_what_if(
     """Labelled what-if estimate (not a deterministic scheduler simulation)."""
     change = str(change or "").strip()
     task = str(task or "").strip()
-    blob = f"{change} {task}".lower()
+    blob = _what_if_words(change, task)
     findings = list(findings or [])
     focus = resolve_finding(enrich_findings_with_ids(findings), "") if findings else None
     effect = "≈"
     reason = "Insufficient correlated evidence for a directional estimate"
     confidence = "Low"
-    if "pin" in blob or "affin" in blob or "core" in blob:
+    if _WHAT_IF_PIN_RE.search(blob) or re.search(r"(?<![a-z])cores?(?![a-z])", blob):
         effect = "↓ migrations / cache miss risk"
         reason = "Affinity reduces cross-core bounce when thrashing dominates"
         confidence = "Medium"
@@ -4944,7 +5077,7 @@ def estimate_what_if(
         effect = "↓ blocking wait for higher-priority waiter (risk: starve lower)"
         reason = "Priority changes alter preemption and inherit geometry"
         confidence = "Medium"
-    elif "mutex" in blob or "lock" in blob or "contention" in blob:
+    elif _WHAT_IF_LOCK_RE.search(blob):
         effect = "↓ blocking Max / response"
         reason = "Shorter hold times cut waiters' off-CPU gaps"
         confidence = "Medium"
@@ -5025,12 +5158,46 @@ def analyze_multi_traces(
 
 # --- Heuristic what-if simulator / optimization experiments ---------------
 
-# "core 1" / "c1" / a bare number — never the id inside a task's Name[id]
-# ("pin CS[7] to core 1" → 1). Same pattern as web CORE_TOKEN_RE.
-_CORE_TOKEN_RE = re.compile(
-    r"\bcore[_\s-]*(\d+)\b|\bc(\d+)\b|(?<![\[\w])(\d+)\b(?!\])",
-    re.IGNORECASE,
-)
+# The core to pin to, the surest wording first ("from core 0 to core 1" → 1).
+# Any other number is a percentage, a time or a part of a task's name.
+_WHAT_IF_CORE_RES = tuple(re.compile(p) for p in (
+    r"\b(?:to|on|onto)\s+(?:core|cpu|c)[_\s#-]*(\d+)\b(?!\s*(?:%|cores\b)|\.\d)",
+    # "from core 0 to 1"
+    r"(?<![a-z])(?:core|cpu|c)[_\s#-]*\d+\s+(?:to|onto)\s+(\d+)\b(?!\s*(?:%|cores\b)|\.\d)",
+    # "pin to 1", not "pin it and lower the priority to 3"
+    r"(?<![a-z])(?:affin|(?:re)?pin|bind|stick)(?:(?! and )[^\d,;])*?\s(?:to|on|onto)\s+(\d+)\b"
+    r"(?!\s*(?:%|cores\b)|\.\d)",
+    r"(?<![a-z])(?:core|cpu)[_\s#-]*(\d+)\b",
+    r"\bc(\d+)\b",
+    r"(?<!priority )\b(?:to|on|onto)\s+(\d+)\b(?!\s*(?:%|cores\b)|\.\d)",
+))
+# Whole words: "spinlock" is not "pin", "clock" is not "lock".
+_WHAT_IF_PIN_RE = re.compile(
+    r"affin|(?<![a-z])(?:(?:re)?pin(?:s|ned|ning)?|bind(?:s|ing)?|stick(?:s|ing|y)?)(?![a-z])")
+_WHAT_IF_LOCK_RE = re.compile(
+    r"mutex|contention|critical"
+    r"|(?<![a-z])(?:spin|dead|rw|b)?lock(?:s|ed|ing)?(?![a-z])")
+
+
+def _what_if_words(change: str, task: str = "") -> str:
+    """*change* in lower case without the names of tasks: "Ping[5]" is not "pin"."""
+    low = str(change or "").strip().lower()
+    name = str(task or "").strip().lower()
+    out = low.replace(name, " ") if "[" in name else low
+    out = re.sub(r"[^\W\d][\w.-]*\[[^\]]+\]", " ", out)
+    base = name.split("[")[0].strip()
+    if out == low and base and not base.isdigit():
+        # Named without its id. The first word is the verb: "pin to core 1".
+        hits = list(re.finditer(rf"(?<!\w){re.escape(base)}(?!\w)", low))
+        if hits and hits[-1].start() > 0:
+            out = low[:hits[-1].start()] + " " + low[hits[-1].end():]
+    return out
+
+
+def _what_if_factor(words: str) -> float:
+    """The reduction that a change names in %, as a fraction; 50% without one."""
+    m = re.search(r"(\d+(?:\.\d+)?)\s*%", words)
+    return max(0.05, min(0.95, float(m.group(1)) / 100.0)) if m else 0.5
 
 
 def _gini_local(values: Sequence[float]) -> float:
@@ -5058,17 +5225,15 @@ def _load_balance_score_from_pcts(pcts: Sequence[float]) -> float:
 def parse_what_if_change(change: str, task: str = "") -> Dict[str, Any]:
     """Parse a natural-language change into a structured action."""
     text = str(change or "").strip()
-    blob = text.lower()
     task = str(task or "").strip()
+    blob = _what_if_words(text, task)
     action = {"kind": "unknown", "task": task, "raw": text}
     # pin / affinity to core
-    if any(k in blob for k in ("pin", "affin", "bind", "stick")):
+    if _WHAT_IF_PIN_RE.search(blob):
         action["kind"] = "pin"
-        m = _CORE_TOKEN_RE.search(blob)
-        if m:
-            action["core"] = int(m.group(1) or m.group(2) or m.group(3))
-        else:
-            action["core"] = None  # choose later from slices
+        hits = [m for m in (rx.search(blob) for rx in _WHAT_IF_CORE_RES) if m]
+        # None: choose later from slices
+        action["core"] = int(hits[0].group(1)) if hits else None
     elif "priorit" in blob:
         action["kind"] = "priority"
         # Whole-word up/down, as web (\bup\b) — "group" is not "up".
@@ -5077,18 +5242,14 @@ def parse_what_if_change(change: str, task: str = "") -> Dict[str, Any]:
         ) else ("down" if re.search(
             r"lower|decrease|reduce|\bdown\b", blob
         ) else "up")
-    elif any(k in blob for k in ("mutex", "lock", "contention", "critical")):
+    elif _WHAT_IF_LOCK_RE.search(blob):
         action["kind"] = "reduce_contention"
-        # default 50% reduction of blocking attributed to contention
-        action["factor"] = 0.5
-        m = re.search(r"(\d+(?:\.\d+)?)\s*%", blob)
-        if m:
-            action["factor"] = max(0.05, min(0.95, float(m.group(1)) / 100.0))
+        action["factor"] = _what_if_factor(blob)
     elif "migrat" in blob:
         action["kind"] = "reduce_migration"
-        action["factor"] = 0.5
+        action["factor"] = _what_if_factor(blob)
     if not action["task"]:
-        action["task"] = _guess_task_name(text)  # web parseWhatIfChange
+        action["task"] = _guess_task_in_prose(text)  # web parseWhatIfChange
     return action
 
 
@@ -5167,6 +5328,7 @@ def simulate_what_if(
 
     Uses measured execution durations and migration counts; reallocates task CPU
     when pinning and scales blocking for contention/priority experiments.
+    The ``gap`` of *blocking_gaps* is in ns, whatever the unit of the trace.
     """
     slices = list(slices or [])
     migrations = list(migrations or [])
@@ -5202,6 +5364,14 @@ def simulate_what_if(
 
     if kind == "pin":
         core = action.get("core")
+        if core is not None and util_map and core not in util_map:
+            return {
+                "ok": False,
+                "message": f"No core {core} in this trace (cores: "
+                           + ", ".join(str(c) for c in sorted(util_map)) + ")",
+                "change": change,
+                "task": task,
+            }
         if core is None:
             core = _dominant_core_from_slices(slices)
         if core is None:
@@ -5434,7 +5604,7 @@ def run_optimization_experiments(
             core_utils=core_utils,
             findings=findings,
         )
-        if sim.get("simulator") == "none":
+        if not sim.get("ok") or sim.get("simulator") == "none":
             continue
         delta_cost = (sim.get("deltas") or {}).get("cost")
         results.append({
@@ -5480,8 +5650,43 @@ _BASELINE_METRIC_KEYS: Tuple[str, ...] = (
 )
 
 
+_BASELINE_PROFILE_VERSION = 2
+
+
 def _empty_baseline_profile() -> Dict[str, Any]:
-    return {"version": 1, "samples": 0, "tasks": {}}
+    return {"version": _BASELINE_PROFILE_VERSION, "samples": 0, "tasks": {}}
+
+
+def upgrade_baseline_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
+    """Drop the durations of a profile stored by an older version.
+
+    Up to version 1 those of a trace timed in µs were stored 1000 times too
+    small. A mean does not tell which traces it came from.
+    """
+    try:
+        version = int(profile.get("version") or 1)
+    except (TypeError, ValueError):
+        version = 1
+    if version >= _BASELINE_PROFILE_VERSION:
+        return profile
+    out = dict(profile)
+    out["version"] = _BASELINE_PROFILE_VERSION
+    tasks = profile.get("tasks")
+    out["tasks"] = {
+        t: {k: v for k, v in m.items() if k not in ("wcet_us", "blocking_us")}
+        for t, m in (tasks if isinstance(tasks, dict) else {}).items()
+        if isinstance(m, dict)
+    }
+    return out
+
+
+def _baseline_task_key(task: str, names: Any) -> Optional[str]:
+    """The one of *names* that is *task*, maybe spelled ``[core/id]name``."""
+    from .parser import _task_merge_key
+    if task in names:
+        return task
+    want = _task_merge_key(task)
+    return next((n for n in names if _task_merge_key(str(n)) == want), None)
 
 
 def update_baseline_profile(
@@ -5495,8 +5700,9 @@ def update_baseline_profile(
     stores ``n`` / ``mean`` / ``m2`` per task/metric — no raw history.
     """
     if isinstance(profile, dict):
+        profile = upgrade_baseline_profile(profile)
         out = {
-            "version": int(profile.get("version") or 1),
+            "version": int(profile["version"]),
             "samples": int(profile.get("samples") or 0),
             "tasks": {
                 str(t): {
@@ -5517,7 +5723,8 @@ def update_baseline_profile(
         task = str(task).strip()
         if not task:
             continue
-        bucket = out["tasks"].setdefault(task, {})
+        bucket = out["tasks"].setdefault(
+            _baseline_task_key(task, out["tasks"]) or task, {})
         for key in _BASELINE_METRIC_KEYS:
             val = metrics.get(key)
             if val is None:
@@ -5549,7 +5756,9 @@ def score_against_baseline(
     """Per-task/metric z-scores of *snapshot* vs a baseline profile.
 
     Flags entries where ``|z| > z_threshold`` (default 2). Tasks/metrics
-    without at least 2 baseline samples are reported with ``z=None``.
+    without at least 2 baseline samples are reported with ``z=None``. If all
+    baseline samples were equal, a different value has no z-score either
+    (``z=None``), but it is flagged.
     """
     z_threshold = float(z_threshold or 2.0)
     tasks_profile = (profile or {}).get("tasks") if isinstance(profile, dict) else {}
@@ -5562,7 +5771,7 @@ def score_against_baseline(
         if not isinstance(metrics, dict):
             continue
         task = str(task).strip()
-        base_bucket = tasks_profile.get(task)
+        base_bucket = tasks_profile.get(_baseline_task_key(task, tasks_profile))
         base_bucket = base_bucket if isinstance(base_bucket, dict) else {}
         for key in _BASELINE_METRIC_KEYS:
             val = metrics.get(key)
@@ -5589,17 +5798,22 @@ def score_against_baseline(
                     z = (x - mean) / std
                     row["z"] = round(z, 3)
                     row["flag"] = abs(z) > z_threshold
-                else:
+                elif abs(x - mean) <= 1e-9 * max(1.0, abs(mean)):
                     row["z"] = 0.0
+                else:
+                    row["flag"] = True
             scores.append(row)
             if row["flag"]:
                 flagged.append(row)
-    flagged.sort(key=lambda r: -abs(r.get("z") or 0.0))
+    # Changes from a constant baseline (no z) first.
+    flagged.sort(key=lambda r: float("-inf") if r["z"] is None else -abs(r["z"]))
+    constant = any(r["z"] is None for r in flagged)
     return {
         "ok": True,
         "message": (
             f"{len(scores)} metric score(s); {len(flagged)} flagged "
-            f"(|z|>{z_threshold:g})"
+            f"(|z|>{z_threshold:g}"
+            + (", or changed from a constant baseline)" if constant else ")")
         ),
         "scores": scores,
         "flagged": flagged,

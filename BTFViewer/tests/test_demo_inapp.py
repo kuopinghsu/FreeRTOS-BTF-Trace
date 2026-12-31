@@ -155,6 +155,38 @@ class DemoInappParseTests(unittest.TestCase):
             ],
         )
 
+    def test_a_folder_above_the_demo_is_called_voice(self) -> None:
+        self.assertEqual(
+            voice_path_candidates("/me/Voice/tour/voice/01_title.mp3", "zh-TW", "en"),
+            [
+                "/me/Voice/tour/voice/zh-tw/01_title.mp3",
+                "/me/Voice/tour/voice/01_title.mp3",
+                "/me/Voice/tour/voice/en/01_title.mp3",
+            ],
+        )
+
+    def test_a_demo_on_a_network_share(self) -> None:
+        self.assertEqual(
+            voice_path_candidates("\\\\srv\\share\\tour//voice/01_title.mp3", "zh-TW", "en"),
+            [
+                "//srv/share/tour/voice/zh-tw/01_title.mp3",
+                "//srv/share/tour/voice/01_title.mp3",
+                "//srv/share/tour/voice/en/01_title.mp3",
+            ],
+        )
+
+    def test_variables_that_multiply_are_refused(self) -> None:
+        meta = "<v0>xxxxxxxxxx</v0>" + "".join(
+            f"<v{i}>{('${v%d}' % (i - 1)) * 10}</v{i}>" for i in range(1, 6))
+        with tempfile.TemporaryDirectory() as tmp:
+            xml = Path(tmp) / "demo.xml"
+            xml.write_text(f"<demo><meta>{meta}</meta></demo>", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                build_variables(load_demo_xml(xml), xml)
+        # A long text of its own is fine.
+        long = "y" * 200_000
+        self.assertEqual(expand_vars(long + "${a}", {"a": "b"}), long + "b")
+
     def test_discover_demo_pack_xml_and_folder(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

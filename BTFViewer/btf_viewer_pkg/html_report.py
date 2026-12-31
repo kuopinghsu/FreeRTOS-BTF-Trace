@@ -581,6 +581,13 @@ details.report-card[open] > :not(summary) { animation: report-content-in 0.24s e
 @media print {
   .theme-toggle, .report-command-bar, .section-link, .back-to-top, .scroll-progress,
   .report-empty-results { display: none !important; }
+  /* What waits for being scrolled into view must be on paper as well. */
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+  .report-card.motion-ready, .kpi.kpi-animate { opacity: 1 !important; transform: none !important; }
+  .metric-animate { opacity: 1 !important; transform: none !important; stroke-dashoffset: 0 !important; }
+  .auto-chart .auto-donut { opacity: 1; transform: rotate(-90deg) scale(1); }
+  .lb-gauge-svg .lb-value-ok, .lb-gauge-svg .lb-value-amber,
+  .lb-gauge-svg .lb-value-red { opacity: 1 !important; transform: none !important; }
 }
 html[data-theme="dark"] body { background: #12161b; }
 html[data-theme="dark"] h2 { color: #cfe1f7; }
@@ -968,6 +975,7 @@ HTML_REPORT_TOC_CSS = """
   align-items: baseline;
   gap: 8px;
 }
+.report-toc li[hidden] { display: none; }
 .report-toc li::before {
   content: counter(toc-item, decimal-leading-zero);
   counter-increment: toc-item;
@@ -1064,13 +1072,16 @@ HTML_REPORT_INTERACTIVE_SCRIPT = """
   var PAGE = 20;
   function textOf(el) { return (el && (el.textContent || '')).replace(/\\s+/g, ' ').trim(); }
   function parseVal(s) {
-    s = String(s || '').trim();
+    // Trace Compare writes differences with the typographic minus sign.
+    s = String(s || '').trim().replace(/\\u2212/g, '-');
     if (!s || s === '—' || s === '-') return NaN;
     var n = Number(s.replace(/[% ,]/g, ''));
     if (!isNaN(n) && /[-+0-9]/.test(s[0] || '')) return n;
-    var m = s.match(/^(-?[0-9.]+)\\s*(ns|µs|us|ms|s)\\b/i);
+    // A time, or a number with 'pp', a rate or a second value after it
+    // ("1007.15/s · 1.462/tick", "4/4").
+    var m = s.match(/^([-+]?[0-9][0-9,]*(?:\\.[0-9]+)?)\\s*(?:(ns|µs|us|ms|s)\\b|(?:%|pp)?(?:\\/s|\\/tick)?(?= [·\\/] |\\/[0-9]|$))/i);
     if (!m) return NaN;
-    var v = Number(m[1]), u = m[2].toLowerCase();
+    var v = Number(m[1].replace(/,/g, '')), u = (m[2] || '').toLowerCase();
     return v * (u === 's' ? 1e9 : u === 'ms' ? 1e6 : (u === 'us' || u === 'µs') ? 1e3 : 1);
   }
   function compactVal(v, duration) {
@@ -1709,7 +1720,8 @@ HTML_REPORT_INTERACTIVE_SCRIPT = """
       });
       var csv = '\\ufeff' + lines.join('\\r\\n') + '\\r\\n';
       var card = table.closest('details.report-card');
-      var sm = card && card.querySelector('summary');
+      // Only the heading: the summary also holds the "Copy link" button.
+      var sm = card && card.querySelector('summary h2');
       var name = (sm ? textOf(sm) : '').toLowerCase()
         .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || ('table-' + (idx + 1));
       var a = document.createElement('a');

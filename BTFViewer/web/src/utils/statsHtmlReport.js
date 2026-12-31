@@ -485,7 +485,7 @@ export function htmlInspectHref(sectionTitle) {
 export function htmlKpi(label, value, { hint = '', kind = '' } = {}) {
   const cls = kind ? `kpi ${kind}` : 'kpi'
   const extra = hint ? `<div class="s">${esc(hint)}</div>` : ''
-  return `<article class="${cls}"><div class="k">${esc(label)}</div><div class="v">${esc(value)}</div>${extra}</article>`
+  return `<article class="${cls}"><div class="k">${escFixed(label)}</div><div class="v">${esc(value)}</div>${extra}</article>`
 }
 
 export function htmlScopeIdentityCard({
@@ -502,7 +502,7 @@ export function htmlScopeIdentityCard({
     ['Filters', filters || 'None'],
     ['Timestamps', timestampMode],
   ]
-  const body = rows.map(([k, v]) => `<tr><th>${esc(k)}</th><td>${esc(v)}</td></tr>`).join('')
+  const body = rows.map(([k, v]) => `<tr><th>${escFixed(k)}</th><td>${esc(v)}</td></tr>`).join('')
   const note = sampleNote ? `<p class="detail-note">${esc(sampleNote)}</p>` : ''
   return '<section class="report-card" id="sec-analysis-scope"><h2>Analysis Scope</h2>'
     + `<table class="meta-table scope-table"><tbody>${body}</tbody></table>${note}</section>`
@@ -576,7 +576,7 @@ export function htmlTraceMetadataCard({
   ]
   if (coreGapAvg) rows.push([`Core gap avg${scopeTitle}`, coreGapAvg])
   if (coreGapMax) rows.push([`Core gap max${scopeTitle}`, coreGapMax])
-  const body = rows.map(([k, v]) => `<tr><th>${esc(k)}</th><td>${esc(v)}</td></tr>`).join('')
+  const body = rows.map(([k, v]) => `<tr><th>${escFixed(k)}</th><td>${esc(v)}</td></tr>`).join('')
   return '<section class="report-card"><h2>Trace Metadata</h2>'
     + '<p class="detail-note">Trace-size counts. Diagnostic KPIs above summarise health.</p>'
     + `<table class="meta-table"><tbody>${body}</tbody></table></section>`
@@ -925,7 +925,7 @@ export function htmlInvestigationSection(investigation, {
   const chainsById = {}
   for (const c of chains || []) if (c && typeof c === 'object') chainsById[String(c.conclusion_id)] = c
 
-  const sub = (label, body) => (body ? `<h3 class="sub">${esc(label)}</h3>${body}` : '')
+  const sub = (label, body) => (body ? `<h3 class="sub">${escFixed(label)}</h3>${body}` : '')
 
   const qItems = sections.question.items
   const questionHtml = qItems.length
@@ -1045,19 +1045,27 @@ export function htmlMatrixHeatmap(rowLabels, colLabels, cells, {
   }
   maxV = (maxValueOverride != null && maxValueOverride > 0) ? Number(maxValueOverride) : Math.max(maxV, 1)
   const head = '<div class="heat-matrix-head">'
-    + `<div class="heat-matrix-title">${esc(title)}</div>`
-    + (subtitle ? `<div class="heat-matrix-subtitle">${esc(subtitle)}</div>` : '')
+    + `<div class="heat-matrix-title">${escFixed(title)}</div>`
+    + (subtitle ? `<div class="heat-matrix-subtitle">${escFixed(subtitle)}</div>` : '')
     + '</div>'
   const colCount = cols.length + (extraLabel ? 1 : 0)
+  let gridStyle = `--col-count:${colCount}`
+  // Core names stay whole (a cut "Core_10" reads "Core_1"), so the columns
+  // must be wide enough for them; the wrapper scrolls if they need more room.
+  const labelLen = Math.min(24, cols.reduce((n, col) => Math.max(n, String(col).length), 0))
+  if (labelLen > 6) {
+    gridStyle += ';grid-template-columns:minmax(90px, 130px) '
+      + `repeat(${colCount}, minmax(calc(${labelLen}ch + 16px), 1fr))`
+  }
   const parts = [
     '<div class="heat-wrap">',
     head,
-    `<div class="heat-grid" style="--col-count:${colCount}">`,
+    `<div class="heat-grid" style="${gridStyle}">`,
     '<div class="heat-grid-corner"></div>',
   ]
   cols.forEach(col => {
     const colS = String(col)
-    parts.push(`<div class="heat-grid-collabel" title="${esc(colS)}">${esc(clip(colS, 6))}</div>`)
+    parts.push(`<div class="heat-grid-collabel" title="${esc(colS)}">${esc(colS)}</div>`)
   })
   if (extraLabel) {
     parts.push(`<div class="heat-grid-collabel" title="${esc(extraLabel)}">${esc(clip(extraLabel, 8))}</div>`)
@@ -1119,8 +1127,8 @@ export function htmlPercentileBars(rows, { title = 'Response P50–P99', width =
   const h = header + items.length * rowH + 10
   const plotW = Math.max(80, width - labelW - pad - 80)
   const parts = [
-    `<div class="heat-wrap"><svg class="pctile-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${h}" width="${width}" height="${h}" role="img" aria-label="${esc(title)}">`,
-    `<text class="pctile-title" x="${pad}" y="16" font-size="12" font-weight="600">${esc(title)}</text>`,
+    `<div class="heat-wrap"><svg class="pctile-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${h}" width="${width}" height="${h}" role="img" aria-label="${escFixed(title)}">`,
+    `<text class="pctile-title" x="${pad}" y="16" font-size="12" font-weight="600">${escFixed(title)}</text>`,
     `<text class="pctile-sub" x="${width - pad}" y="16" text-anchor="end" font-size="11">interval = P50–P99</text>`,
   ]
   items.forEach((r, i) => {
@@ -1163,7 +1171,7 @@ export function htmlHealthBars(rows) {
   }).join('')}</div>`
 }
 
-function sparkline(vals, preferences, times, width = 640, height = 180) {
+function sparkline(vals, preferences, times, timeLabels = ['', ''], width = 640, height = 180) {
   if (!vals?.length) return ''
   const [lo, hi] = tagAxisBounds(vals, preferences)
   const low = tagTransform(lo, preferences), span = tagTransform(hi, preferences) - low
@@ -1174,7 +1182,7 @@ function sparkline(vals, preferences, times, width = 640, height = 180) {
     const y = bottom - (bottom-top)*i/4
     return `<path d="M${left} ${y}H${right}" stroke="#94a3b8" opacity=".3"/><text x="${left-6}" y="${y+4}" text-anchor="end" fill="currentColor" font-size="11">${esc(formatTagValue(tagInverse(low+span*i/4,preferences)))}</text>`
   }).join('')
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="Tag time series, value versus time" style="width:100%;max-width:${width}px">${ticks}<path d="M${left} ${top}V${bottom}H${right}" fill="none" stroke="currentColor"/><polyline class="sparkline-line" fill="none" stroke-width="1.5" points="${points.join(' ')}"/><text x="${left}" y="${height-8}" fill="currentColor" font-size="11">${t0} ns</text><text x="${right}" y="${height-8}" text-anchor="end" fill="currentColor" font-size="11">${t1} ns</text></svg>`
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="Tag time series, value versus time" style="width:100%;max-width:${width}px">${ticks}<path d="M${left} ${top}V${bottom}H${right}" fill="none" stroke="currentColor"/><polyline class="sparkline-line" fill="none" stroke-width="1.5" points="${points.join(' ')}"/><text x="${left}" y="${height-8}" fill="currentColor" font-size="11">${esc(timeLabels[0])}</text><text x="${right}" y="${height-8}" text-anchor="end" fill="currentColor" font-size="11">${esc(timeLabels[1])}</text></svg>`
 }
 
 export function htmlTagOverview(samples, { timeOf = (s) => s.time, maxRows = 12 } = {}) {
@@ -1217,14 +1225,16 @@ export function htmlTagOverview(samples, { timeOf = (s) => s.time, maxRows = 12 
     const shown = []
     if (extrema[0]) shown.push(extrema[0])
     if (extrema[extrema.length - 1] && extrema[extrema.length - 1] !== extrema[0]) shown.push(extrema[extrema.length - 1])
-    shown.push(group[0])
+    if (!shown.includes(group[0])) shown.push(group[0])
     if (!shown.includes(group[group.length - 1])) shown.push(group[group.length - 1])
     const rows = shown.slice(0, maxRows).map(s =>
       `<tr><td>${esc(timeOf(s))}</td><td>${esc(s.value)}</td><td>${esc(s.core || '—')}</td></tr>`).join('')
     blocks.push(
       `<h3 class="sub">${esc(lab)}</h3>`
-      + `<p class="detail-note">${group.length} samples · ${unique} distinct values · ${transitions} transitions · longest plateau ${plateau} · min ${mn} / max ${mx}</p>`
-      + sparkline(vals, group[0]?.preferences, group.map(s => s.timeNs))
+      + `<p class="detail-note">${group.length} samples · ${unique} distinct values · ${transitions} transitions · longest plateau ${plateau} · min ${esc(formatTagValue(mn))} / max ${esc(formatTagValue(mx))}</p>`
+      // `timeNs` is in the unit of the trace, so the axis takes the formatted times.
+      + sparkline(vals, group[0]?.preferences, group.map(s => s.timeNs),
+        [timeOf(group[0]), timeOf(group[group.length - 1])])
       + `<table><thead><tr><th>Time</th><th>Value</th><th>Core</th></tr></thead><tbody>${rows}</tbody></table>`,
     )
   }

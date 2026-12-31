@@ -158,13 +158,20 @@ fn search_id() -> Id {
     Id::unique("theme_search")
 }
 
+/// Cancel: the look is what it was.
+pub(crate) fn cancel(app: &mut BtfApp, ctx: &egui::Context) {
+    let Some(ed) = app.theme_editor.take() else { return };
+    (app.look, app.mode, app.dark) = ed.before;
+    app.apply_theme(ctx);
+}
+
 /// Draws the editor; true when it was closed.
 pub(crate) fn show(app: &mut BtfApp, ctx: &egui::Context) -> bool {
     let Some(mut ed) = app.theme_editor.take() else { return true };
     let id = Id::unique("theme_editor");
     let (tk, px) = (app.tokens(), app.ui_font_px());
     let shown = (ed.theme.clone(), ed.dark);
-    let (mut open, mut ok, mut cancel) = (true, false, false);
+    let (mut open, mut ok, mut back) = (true, false, false);
     if crate::win::is_active(ctx, id) && !egui::Popup::is_any_open(ctx) {
         if ctx.memory(|m| m.focused()).is_none() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
             ok = true;
@@ -184,12 +191,12 @@ pub(crate) fn show(app: &mut BtfApp, ctx: &egui::Context) -> bool {
         let w = (adv(ui, "Cancel", &semi(px)).ceil() + 34.0).max(104.0);
         let r = Rect::from_min_size(Pos2::new(row.right() - w, row.top()), Vec2::new(w, h));
         let sid = ui.scope_id();
-        cancel = qbtn_at(ui, &tk, px, r.translate(Vec2::new(-w - 10.0, 0.0)), "Cancel", true, sid.with("cancel")).clicked();
+        back = qbtn_at(ui, &tk, px, r.translate(Vec2::new(-w - 10.0, 0.0)), "Cancel", true, sid.with("cancel")).clicked();
         ok |= qprimary_at(ui, &tk, px, r, "OK", true, sid.with("ok")).clicked();
     });
-    if cancel || !open {
-        (app.look, app.mode, app.dark) = ed.before;
-        app.apply_theme(ctx);
+    if back || !open {
+        app.theme_editor = Some(ed);
+        cancel(app, ctx);
         return true;
     }
     if ok {

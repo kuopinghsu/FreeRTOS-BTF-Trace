@@ -625,12 +625,17 @@ pub fn build_workflow_analysis_findings(inp: &FindingInputs) -> Vec<Finding> {
             let cv_pct = tick.tick_cv * 100.0;
             findings.push(
                 F::new(
-                    if health != "bad" { Severity::Warning } else { Severity::Error },
+                    if overview::tick_health_severity(tick) == "error" { Severity::Error } else { Severity::Warning },
                     format!("Trace Health (TICK) = {}", health.to_uppercase()),
                     format!(
-                        "Mode={}, CV={}%, missed≈{missed}. Investigate large TICK gaps and long slices.",
+                        "Mode={}, CV={}%, missed≈{missed}. {}",
                         if tick.is_tickless { "TICKLESS" } else { "TICK" },
-                        fx(cv_pct, 2)
+                        fx(cv_pct, 2),
+                        if tick.is_tickless {
+                            "Long gaps are normal while a tickless system idles; investigate those in which tasks ran."
+                        } else {
+                            "Investigate large TICK gaps and long slices."
+                        }
                     ),
                     "tick_health",
                 )

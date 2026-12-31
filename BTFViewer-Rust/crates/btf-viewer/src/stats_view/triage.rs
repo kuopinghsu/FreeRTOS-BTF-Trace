@@ -171,7 +171,7 @@ fn task_health(cx: &StatsCtx) -> Vec<Block> {
             };
             let mut act = vec![];
             if !r.mk.is_empty() {
-                act.push(StatsAction::SelectTask(r.mk.clone()));
+                act.push(StatsAction::ShowTask(r.mk.clone()));
             }
             act.push(StatsAction::Section(sid.into()));
             cells.push(

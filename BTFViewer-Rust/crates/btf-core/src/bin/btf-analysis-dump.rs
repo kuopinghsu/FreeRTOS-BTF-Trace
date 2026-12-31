@@ -6,7 +6,7 @@
 use btf_core::ai::pyjson::{dumps, Opts};
 use btf_core::analysis::{self as an, Context, Filter, Queue, Row, Sort, Triage};
 use btf_core::stats::triage::mutex_waits;
-use btf_core::stats::ux::{harvest, UxEvent};
+use btf_core::stats::ux::{harvest, harvest_cpu_slices, UxEvent};
 use serde_json::{json, Map, Value};
 use std::io::Read;
 
@@ -43,6 +43,7 @@ fn events(v: &Value) -> Vec<UxEvent> {
         duration: n(e, "duration"),
         jump_ns: n(e, "jump_ns"),
         core: String::new(),
+        prev_core: String::new(),
         section: "",
         reason: String::new(),
     };
@@ -132,8 +133,11 @@ fn outputs(c: &Value, trace: Option<&btf_core::BtfTrace>) -> Value {
     let waits = trace.map(|t| mutex_waits(t, i["range"][0].as_i64(), i["range"][1].as_i64())).unwrap_or_default();
     let deadlines = i["deadlines"].as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.as_i64().unwrap())).collect();
     let scale = i["time_scale"].as_str().unwrap();
-    put("marks".into(), j(json!(an::overlay_times(findings, &evs, &waits, &Default::default(), scale))));
-    put("marks deadlines".into(), j(json!(an::overlay_times(findings, &evs, &waits, &deadlines, scale))));
+    let range = i["range"][0].as_i64().zip(i["range"][1].as_i64());
+    let cpu = trace.map(|t| harvest_cpu_slices(t, range.map(|r| r.0), range.map(|r| r.1), &evs));
+    let cpu = cpu.as_deref().unwrap_or(&evs);
+    put("marks".into(), j(json!(an::overlay_times(findings, &evs, &waits, &Default::default(), scale, cpu, range))));
+    put("marks deadlines".into(), j(json!(an::overlay_times(findings, &evs, &waits, &deadlines, scale, cpu, range))));
     let scope = |f: &Value| {
         an::best_finding_scope(f, &evs, tmin, tmax).map(
             |s| json!({"lo": s.lo, "hi": s.hi, "reason": s.reason, "task": s.task, "section": s.section, "mk": s.mk}),

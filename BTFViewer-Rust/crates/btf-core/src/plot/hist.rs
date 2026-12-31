@@ -13,6 +13,7 @@
 
 use crate::names::NumOrd;
 use crate::stats::common::{py_fsum, py_round};
+use crate::stats::triage::percentile_index;
 use crate::timefmt::format_time;
 use serde::Serialize;
 use std::hint::black_box;
@@ -177,16 +178,6 @@ fn py_sorted(values: &[f64]) -> Vec<f64> {
     v
 }
 
-/// `int(x)` as a float, never `-0.0` (`int(-0.5)` is `0`).
-fn py_int_f(x: f64) -> f64 {
-    let t = x.trunc();
-    if t == 0.0 {
-        0.0
-    } else {
-        t
-    }
-}
-
 /// Python `max(a, b)`: `a` unless `b > a`.
 fn py_max(a: f64, b: f64) -> f64 {
     if b > a {
@@ -265,15 +256,12 @@ pub const REF_P5_COLOR: u32 = 0x29B6F6;
 pub const REF_P50_COLOR: u32 = 0x4CAF50;
 pub const REF_P95_COLOR: u32 = 0xFF9800;
 
-/// `_hist_percentile(sorted_vals, p)`: floor-index percentile.
+/// `_hist_percentile(sorted_vals, p)`: nearest rank, as in the tables.
 pub fn hist_percentile(sorted_vals: &[f64], p: f64) -> f64 {
-    let n = sorted_vals.len();
-    if n == 0 {
+    if sorted_vals.is_empty() {
         return 0.0;
     }
-    let idx = (p * (n - 1) as f64).floor();
-    let idx = if idx > 0.0 { idx as usize } else { 0 };
-    sorted_vals[idx.min(n - 1)]
+    sorted_vals[percentile_index(sorted_vals.len(), p)]
 }
 
 /// `_hist_summarize(values)`; `None` for no values (Python `{}`).
@@ -318,11 +306,14 @@ pub fn hist_detect_scale_mode(n: usize, s: &HistSummary) -> &'static str {
     "linear"
 }
 
-/// `_hist_positive_span(lo, hi, value_as_time=…)`.
+/// `_hist_positive_span(lo, hi, value_as_time=…)`. Times that are all the same
+/// get one unit of the trace; those that are not may be less than a unit apart
+/// (interrupt latencies).
 pub fn hist_positive_span(lo: f64, hi: f64, value_as_time: bool) -> f64 {
     let span = hi - lo;
     if value_as_time {
-        return py_max(1.0, span);
+        // Less than this is only the rounding of equal fractions.
+        return if span >= 1.0 || span > hi.abs() * 1e-12 { span } else { 1.0 };
     }
     if span > 0.0 {
         return span;
@@ -887,16 +878,6 @@ fn hist_build_caption(
     parts.join(" · ")
 }
 
-/// `_axis_time_value(val)`: whole trace units, except sub-10-unit values
-/// keep their fraction.
-pub fn axis_time_value(v: f64) -> f64 {
-    if v.abs() < 10.0 {
-        v
-    } else {
-        py_int_f(v)
-    }
-}
-
 /// `_hist_build_model(values, time_scale, scale_mode, value_as_time=…,
 /// show_variability=…, view=…)`; `scale_mode` is `"auto"`, `"linear"`,
 /// `"percentile"` or `"log"` (anything else behaves as `"linear"`).
@@ -954,7 +935,6 @@ pub fn build_model(
     let (_sc, sw, leading, regular_slots, regular_w) = hist_slot_layout(&b, plot_w);
     let region_left = margin_left + (leading as f64 * sw) as i64;
     let scale_x = |v: f64| hist_value_to_x(v, &b, plot_w, margin_left, value_as_time);
-    let fmt = |v: f64| format_axis_value(v, time_scale, value_as_time);
 
     let mut x_ticks: Vec<(i64, String)> = Vec::new();
     let ends = (b.display_min, b.display_max);
@@ -965,15 +945,20 @@ pub fn build_model(
         let name = |v: f64| format_view_value(v, time_scale, value_as_time, decimals);
         x_ticks.extend(ticks.iter().map(|&v| (scale_x(v), name(v))));
     } else {
-        for fi in 0..3 {
-            let part = fi as f64 / 2.0;
-            let val = if b.x_log {
+        let vals = [0.0, 1.0, 2.0].map(|fi| {
+            if b.x_log {
                 let (lo, hi) = (ends.0.log10(), ends.1.log10());
-                py_pow(10.0, lo + (hi - lo) * fi as f64 / 2.0)
+                py_pow(10.0, lo + (hi - lo) * fi / 2.0)
             } else {
-                ends.0 + (ends.1 - ends.0) * fi as f64 / 2.0
-            };
-            x_ticks.push((region_left + (part * regular_w) as i64, fmt(val)));
+                ends.0 + (ends.1 - ends.0) * fi / 2.0
+            }
+        });
+        let apart = value_as_time && vals[0] < vals[1] && vals[1] < vals[2];
+        let decimals = apart.then(|| hist_view_decimals(&vals, time_scale));
+        for (fi, &val) in vals.iter().enumerate() {
+            let part = fi as f64 / 2.0;
+            let name = format_view_value(val, time_scale, value_as_time, decimals);
+            x_ticks.push((region_left + (part * regular_w) as i64, name));
         }
         if b.has_overflow_bin {
             x_ticks.push((
@@ -1195,7 +1180,7 @@ pub fn scatter_axis(
         .map(|fi| {
             let val = inv(chart(y0) + (chart(y1) - chart(y0)) * fi as f64 / 4.0);
             if y_as_time {
-                format_time(axis_time_value(val), time_scale, 1)
+                format_time(val, time_scale, 1)
             } else {
                 format_tag_value(val)
             }
@@ -1204,13 +1189,11 @@ pub fn scatter_axis(
     let x0 = *xs.iter().min().unwrap();
     let x1 = *xs.iter().max().unwrap();
     let xspan = (x1 - x0).max(1);
-    let xlabels = (0..3i64)
-        .map(|fi| {
-            // `int(x0 + xspan * fi / 2)`: int product, true division, float add.
-            let val = x0 as f64 + (xspan * fi) as f64 / 2.0;
-            format_time(py_int_f(val), time_scale, 1)
-        })
-        .collect();
+    // `x0 + span * i / 2`: int product, true division, float add.
+    let xticks = [0, 1, 2].map(|fi| x0 as f64 + (xspan * fi) as f64 / 2.0);
+    // All samples at one time: there is nothing to tell apart.
+    let decimals = if x1 > x0 { hist_view_decimals(&xticks, time_scale) } else { 1 };
+    let xlabels = xticks.iter().map(|v| format_time(*v, time_scale, decimals)).collect();
     ScatterAxis {
         y0,
         y1,
@@ -1267,11 +1250,11 @@ fn format_view_value(v: f64, time_scale: &str, value_as_time: bool, decimals: Op
     }
 }
 
-/// `_hist_format_axis_value`: `_axis_time_value` + `_format_time(…,
-/// decimals=1)` for time axes, or `_format_tag_value` otherwise.
+/// `_hist_format_axis_value`: `_format_time(…, decimals=1)` for time axes, or
+/// `_format_tag_value` otherwise.
 pub fn format_axis_value(v: f64, time_scale: &str, value_as_time: bool) -> String {
     if value_as_time {
-        format_time(axis_time_value(v), time_scale, 1)
+        format_time(v, time_scale, 1)
     } else {
         super::misc::format_tag_value(v)
     }
@@ -1383,14 +1366,16 @@ mod tests {
 
     #[test]
     fn negative_free_form_values() {
-        let vals = [-5.0, -3.5, -1.0, 0.0, 2.0, 7.25];
+        // From 20 samples on there is something above the 95th percentile.
+        let mut vals = [-5.0, -3.5, -1.0, 0.0, 2.0].repeat(4);
+        vals.push(7.25);
         for mode in ["auto", "log", "percentile"] {
             let m = build_model(&vals, "ns", mode, false, false, None).unwrap();
             assert_eq!(m.effective_mode, "percentile", "{mode}");
             assert_eq!(m.caption, "p5–p95 view · 1 above p95 · full range -5–7.25");
             assert_eq!(
                 (m.summary.avg, m.summary.stddev),
-                (-0.041666666666666664, 3.974965059245455)
+                (-1.0833333333333333, 3.062186167917315)
             );
             assert_eq!(
                 (m.summary.p5, m.summary.p50, m.summary.p95),
@@ -1399,9 +1384,9 @@ mod tests {
             assert_eq!(m.bars.len(), 13);
             assert_eq!(
                 bar(&m, 6),
-                (388, 28, 54, 176, "regular", 1, -1.5, -0.9166666666666661)
+                (388, 28, 54, 176, "regular", 4, -1.5, -0.9166666666666661)
             );
-            assert_eq!(bar(&m, 12), (720, 28, 54, 176, "overflow", 1, 2.0, 7.25));
+            assert_eq!(bar(&m, 12), (720, 160, 54, 44, "overflow", 1, 2.0, 7.25));
             assert_eq!(
                 m.x_ticks,
                 ticks(&[(56, "-5"), (388, "-1.5"), (720, "2"), (748, ">p95")])
@@ -1409,17 +1394,17 @@ mod tests {
             assert_eq!(
                 m.cdf_points,
                 vec![
-                    (56, 175),
-                    (198, 146),
-                    (435, 116),
-                    (530, 87),
-                    (720, 58),
+                    (56, 171),
+                    (198, 137),
+                    (435, 104),
+                    (530, 70),
+                    (720, 37),
                     (748, 28)
                 ]
             );
             assert_eq!(
                 refs(&m),
-                vec![(526, "avg"), (56, "p5"), (435, "p50"), (720, "p95")]
+                vec![(427, "avg"), (56, "p5"), (435, "p50"), (720, "p95")]
             );
             assert_eq!(m.sigma_band, None);
         }
@@ -1427,18 +1412,19 @@ mod tests {
 
     #[test]
     fn log_mode_with_zero_minimum_falls_back_to_percentile() {
-        let vals = [0.0, 0.0, 0.0, 1.0, 2.0, 500.0, 1000.0];
+        let mut vals = [0.0, 0.0, 0.0, 1.0, 2.0, 500.0].repeat(4);
+        vals.push(1000.0);
         let m = build_model(&vals, "us", "log", true, true, None).unwrap();
         assert_eq!(m.effective_mode, "percentile");
         assert_eq!(
             m.caption,
             "p5–p95 view · 1 above p95 · full range 0.0 ns–1.0 ms"
         );
-        assert_eq!(m.summary.avg, 214.71428571428572);
-        assert_eq!(m.summary.stddev, 363.9641718182532);
+        assert_eq!(m.summary.avg, 120.48);
+        assert_eq!(m.summary.stddev, 255.90109339352185);
         assert_eq!(m.bars.len(), 81);
-        assert_eq!(bar(&m, 0), (56, 28, 7, 176, "regular", 5, 0.0, 6.25));
-        assert_eq!(bar(&m, 80), (767, 169, 7, 35, "overflow", 1, 500.0, 1000.0));
+        assert_eq!(bar(&m, 0), (56, 28, 7, 176, "regular", 20, 0.0, 6.25));
+        assert_eq!(bar(&m, 80), (767, 196, 7, 8, "overflow", 1, 500.0, 1000.0));
         assert_eq!(
             m.x_ticks,
             ticks(&[
@@ -1450,13 +1436,13 @@ mod tests {
         );
         assert_eq!(
             m.cdf_points,
-            vec![(56, 129), (57, 104), (58, 79), (767, 54), (771, 28)]
+            vec![(56, 120), (57, 92), (58, 64), (767, 36), (771, 28)]
         );
         assert_eq!(
             refs(&m),
-            vec![(361, "avg"), (56, "p5"), (57, "p50"), (767, "p95")]
+            vec![(227, "avg"), (56, "p5"), (57, "p50"), (767, "p95")]
         );
-        assert_eq!(m.sigma_band, Some((56, 771)));
+        assert_eq!(m.sigma_band, Some((56, 591)));
     }
 
     #[test]
@@ -1500,7 +1486,7 @@ mod tests {
         );
         assert_eq!(
             refs(&m),
-            vec![(588, "avg"), (56, "p5"), (318, "p50"), (644, "p95")]
+            vec![(588, "avg"), (56, "p5"), (318, "p50"), (776, "p95")]
         );
     }
 
@@ -1519,7 +1505,7 @@ mod tests {
         let s = |a: &str, b: &str| (a.to_string(), b.to_string());
         assert_eq!(
             bar_tip_lines(&mk("regular", 3, 1.5, 12.7), 7, "us", true, None),
-            s("1.5 µs–12.0 µs", "3 of 7 (43%)")
+            s("1.5 µs–12.7 µs", "3 of 7 (43%)")
         );
         // 12.5 % and 62.5 % round half to even.
         assert_eq!(
@@ -1538,9 +1524,50 @@ mod tests {
 
     #[test]
     fn axis_values() {
-        assert_eq!(format_axis_value(12.7, "us", true), "12.0 µs");
+        assert_eq!(format_axis_value(12.7, "us", true), "12.7 µs");
         assert_eq!(format_axis_value(9.5, "us", true), "9.5 µs");
         assert_eq!(format_axis_value(-0.25, "ns", true), "-0.3 ns");
+    }
+
+    fn names(m: &HistModel) -> Vec<&str> {
+        m.x_ticks.iter().map(|t| t.1.as_str()).collect()
+    }
+
+    /// The same as in BTFViewer/tests/test_histogram_zoom.py.
+    #[test]
+    fn times_less_than_a_unit_apart_fill_the_axis() {
+        let values: Vec<f64> = (0..201).map(|i| 0.3 + f64::from(i) / 400.0).collect(); // interrupt latencies
+        for (scale, last) in [("us", "800.0 ns"), ("ms", "800.0 µs")] {
+            for mode in ["auto", "linear", "percentile"] {
+                let m = build_model(&values, scale, mode, true, false, None).unwrap();
+                assert!(m.bars.iter().all(|b| b.count > 0), "{scale} {mode} {:?}", m.bars);
+                if mode != "percentile" {
+                    assert_eq!(names(&m).last(), Some(&last));
+                }
+            }
+        }
+        // Equal ones still get a unit, also when they differ by rounding only.
+        for same in [&[0.3; 5][..], &[0.3, 0.30000000000000004]] {
+            let m = build_model(same, "us", "linear", true, false, None).unwrap();
+            assert_eq!(names(&m), ["300.0 ns", "800.0 ns", "1.3 µs"]);
+        }
+        assert_eq!(hist_positive_span(5.0, 5.0, true), 1.0);
+        assert_eq!(hist_positive_span(5.0, 7.0, true), 2.0);
+    }
+
+    #[test]
+    fn names_on_the_axis_are_not_cut_to_whole_units() {
+        let model = |values: &[f64], scale| build_model(values, scale, "linear", true, false, None).unwrap();
+        assert_eq!(names(&model(&[27.0; 3], "ms")), ["27.0 ms", "27.5 ms", "28.0 ms"]);
+        assert_eq!(names(&model(&[0.0, 99.0], "us")), ["0.0 ns", "49.5 µs", "99.0 µs"]);
+        // As many decimals as tell them apart.
+        assert_eq!(names(&model(&[1e6, 1e6 + 100.0], "ns")), ["1.00000 ms", "1.00005 ms", "1.00010 ms"]);
+        let caption = model(&[0.3, 19.96], "us").caption;
+        assert!(caption.contains("full range 300.0 ns–20.0 µs"), "{caption}");
+        let ax = scatter_axis(&[1_613_033, 1_622_905], &[99.0, 5.0], "us", true, None);
+        assert_eq!(ax.ylabels, ["0.0 ns", "24.8 µs", "49.5 µs", "74.3 µs", "99.0 µs"]);
+        assert_eq!(ax.xlabels, ["1.613 s", "1.618 s", "1.623 s"]);
+        assert_eq!(scatter_axis(&[1_613_033], &[5.0], "us", true, None).xlabels, ["1.6 s"; 3]);
     }
 
     #[test]
@@ -1567,14 +1594,14 @@ mod tests {
             ["0.0 ns", "1.3 ns", "2.5 ns", "3.8 ns", "5.0 ns"]
         );
         assert_eq!(ax.xlabels, ["100.0 ns", "226.0 ns", "352.0 ns"]);
-        // All-zero durations: y1 = 1; `int(-0.5)` is 0, never "-0.0".
+        // All-zero durations: y1 = 1.
         let ax = scatter_axis(&[-1, 0], &[0.0, 0.0], "us", true, None);
         assert_eq!((ax.y0, ax.y1), (0.0, 1.0));
         assert_eq!(
             ax.ylabels,
             ["0.0 ns", "250.0 ns", "500.0 ns", "750.0 ns", "1.0 µs"]
         );
-        assert_eq!(ax.xlabels, ["-1000.0 ns", "0.0 ns", "0.0 ns"]);
+        assert_eq!(ax.xlabels, ["-1000.0 ns", "-500.0 ns", "0.0 ns"]);
     }
 
     /// What the Python and the web viewer show, too:

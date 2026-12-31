@@ -97,7 +97,6 @@ fn stats_page(ui: &mut Ui, app: &mut BtfApp) {
         app.export_statistics_html(None);
     }
     app.limit_to_cursors = limit;
-    let max = app.cfg.max_cursors;
     let mut section: Option<String> = None;
     let mut plain_section: Option<String> = None;
     let mut plot_req: Option<(String, String)> = None;
@@ -126,8 +125,9 @@ fn stats_page(ui: &mut Ui, app: &mut BtfApp) {
             StatsAction::SelectTask(mk) => {
                 d.toggle_task(&mk);
             }
+            StatsAction::ShowTask(mk) => d.select_task(&mk),
             StatsAction::JumpTask { mk, ns } => {
-                d.locked_task = Some(mk.clone());
+                d.select_task(&mk);
                 d.jump_to(ns as f64);
             }
             StatsAction::Point { payload, ns, note } => {
@@ -149,14 +149,14 @@ fn stats_page(ui: &mut Ui, app: &mut BtfApp) {
             } => {
                 d.ensure_annotation(ns, &note);
                 let hi = hi.max(lo + 1);
-                d.cursors.clear();
-                d.add_cursor(lo, max);
-                d.add_cursor(hi, max);
+                d.set_range_cursors(lo, hi);
                 let pad = ((hi - lo) as f64 * 0.05).max(1.0);
                 let (tmin, tmax) = (d.trace.time_min as f64, d.trace.time_max as f64);
                 d.zoom_to_range((lo as f64 - pad).max(tmin), (hi as f64 + pad).min(tmax));
                 if !mk.is_empty() {
                     d.locked_task = Some(mk.clone());
+                    d.locked_segment = None;
+                    d.show_task_row(&mk, crate::doc::RevealHow::IfCut);
                 }
                 d.center_on(ns as f64);
                 section = Some(sec);
@@ -220,6 +220,20 @@ pub fn recompute_find(d: &mut Doc) {
     d.find_hits = btf_core::ai::exec_trace::recompute_find_hits(&d.trace, &d.find_query, key, &notes).map(|r| r.0).unwrap_or_default();
     d.find_pos = None;
     d.find_marker = None;
+    d.find_notes = notes;
+}
+
+/// Find searches the notes of annotations too: after one was added, changed or
+/// deleted, the hits are worked out again. The current one stays if it still is one.
+pub fn sync_find(d: &mut Doc) {
+    let same = || d.annotations.iter().map(|m| (m.ns, &m.label)).eq(d.find_notes.iter().map(|n| (n.0, &n.1)));
+    if d.find_query.trim().is_empty() || same() {
+        return;
+    }
+    let at = d.find_marker;
+    recompute_find(d);
+    d.find_pos = at.and_then(|ns| d.find_hits.binary_search(&ns).ok());
+    d.find_marker = at.filter(|_| d.find_pos.is_some());
 }
 
 pub fn find_step(d: &mut Doc, forward: bool) {
@@ -533,23 +547,66 @@ pub fn jump_boundary(d: &mut Doc, forward: bool) {
     }
 }
 
+/// `_split_time_input`: the number of a time and how many nanoseconds its unit
+/// has, `None` for a number without a unit.
+pub(crate) fn split_time(s: &str) -> Option<(f64, Option<f64>)> {
+    static RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)\s*(ns?|us?|ms?|s)?$").unwrap());
+    // Two characters look like µ: the micro sign and the Greek letter mu.
+    let s = s.trim().replace(['\u{b5}', '\u{3bc}'], "u");
+    let c = RE.captures(&s)?;
+    let v: f64 = c[1].parse().ok()?;
+    let mult = match c.get(2).map(|m| m.as_str().to_lowercase()) {
+        None => None,
+        Some(u) => Some(match u.chars().next()? {
+            'n' => 1.0,
+            'u' => 1e3,
+            'm' => 1e6,
+            's' => 1e9,
+            _ => return None,
+        }),
+    };
+    (v * mult.unwrap_or(1.0)).is_finite().then_some((v, mult))
+}
+
 /// Parse "1.5 ms", "1500 us", "2 s" or a bare native-unit number.
 pub fn parse_time_input(s: &str, ts: &str) -> Option<f64> {
-    let s = s.trim().replace(',', "");
-    let (num, unit): (String, String) = {
-        let idx = s
-            .find(|c: char| c.is_alphabetic() || c == 'µ')
-            .unwrap_or(s.len());
-        (s[..idx].trim().to_string(), s[idx..].trim().to_lowercase())
-    };
-    let v: f64 = num.parse().ok()?;
-    let ns = match unit.as_str() {
-        "" => return Some(v),
-        "ns" => v,
-        "us" | "µs" => v * 1e3,
-        "ms" => v * 1e6,
-        "s" => v * 1e9,
-        _ => return None,
-    };
-    Some(btf_core::timefmt::from_ns(ns, ts))
+    let (v, mult) = split_time(&s.replace(',', ""))?;
+    let t = mult.map_or(v, |m| btf_core::timefmt::from_ns(v * m, ts));
+    t.is_finite().then(|| t.round_ties_even())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As `JumpTimeInputTests` in Python.
+    #[test]
+    fn times_typed_in_the_unit_of_the_trace() {
+        for (text, scale, want) in [
+            ("1.5 s", "us", Some(1_500_000.0)),
+            ("1.5 s", "ns", Some(1_500_000_000.0)),
+            ("2 ms", "ms", Some(2.0)),
+            ("1.5 ns", "ps", Some(1500.0)),
+            ("1500000", "us", Some(1_500_000.0)),
+            ("1,500,000", "us", Some(1_500_000.0)),
+            (".5 ms", "us", Some(500.0)),
+            ("1e3", "us", Some(1000.0)),
+            ("-4 us", "us", Some(-4.0)),
+            ("abc", "us", None),
+            ("", "us", None),
+            ("1e999", "us", None),
+            ("1e305 s", "ns", None),
+        ] {
+            assert_eq!(parse_time_input(text, scale), want, "{text} {scale}");
+        }
+    }
+
+    #[test]
+    fn both_characters_for_micro() {
+        for text in ["1.5 \u{b5}s", "1.5 \u{3bc}s", "1.5\u{3bc}", "1.5 us", "1.5 US"] {
+            assert_eq!(split_time(text), Some((1.5, Some(1e3))), "{text}");
+            assert_eq!(parse_time_input(text, "ns"), Some(1500.0), "{text}");
+        }
+    }
 }

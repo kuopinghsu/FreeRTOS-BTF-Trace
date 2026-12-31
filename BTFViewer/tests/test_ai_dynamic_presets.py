@@ -452,6 +452,27 @@ class AiDynamicPresetTests(unittest.TestCase):
         self.assertNotIn("or-key", written)
         self.assertNotIn("sk-live", written)
 
+    def test_reset_to_defaults_does_not_move_the_shown_preset_to_ollama(self) -> None:
+        host = self._host()
+        dlg = self._dlg(**host.dialog_kwargs())
+        dlg._ai_preset_combo.setCurrentIndex(dlg._ai_preset_combo.findData("openai"))
+        dlg._ai_api_key_edit.setText("sk-live")
+        host.save_dialog_result(dlg)
+
+        dlg2 = self._dlg(**self._host().dialog_kwargs())
+        self.assertEqual(dlg2.ai_preset, "openai")
+        dlg2._reset_to_defaults()
+        host.save_dialog_result(dlg2)
+
+        cfg = self._host()._ai_read_settings()
+        self.assertEqual(cfg["preset"], DEFAULT_AI_PRESET)
+        for pid, _label, base, model in AI_PRESETS:
+            self.assertEqual(cfg[f"{pid}_api_key"], "")
+            self.assertEqual(cfg[f"{pid}_base_url"], base)
+            self.assertEqual(cfg[f"{pid}_model"], model)
+        with open(self._rc_path, encoding="utf-8") as fh:
+            self.assertNotIn("sk-live", fh.read())
+
     # -- 32: Cancel after import must not persist the dialog's changes -----
 
     def test_cancel_after_import_does_not_persist(self) -> None:

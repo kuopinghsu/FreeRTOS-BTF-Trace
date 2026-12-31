@@ -106,11 +106,7 @@ pub fn build_ai_report_csv(meta: &Value, gui: &Value, findings: &str, annotation
         let text = match cursors {
             Value::Array(a) => a
                 .iter()
-                .map(|c| match c {
-                    Value::Number(n) => g(n.as_f64().unwrap_or(0.0)),
-                    Value::Bool(b) => (if *b { "1" } else { "0" }).to_string(),
-                    other => pystr(other),
-                })
+                .map(crate::ai::tools::fmt_trace_num)
                 .collect::<Vec<_>>()
                 .join(";"),
             other => pystr(other),
@@ -195,6 +191,8 @@ fn evidence_in_scope(ev: &Value, bounds: Option<(f64, f64)>) -> bool {
     let Some((lo, hi)) = bounds else { return true };
     if let (Some(start), Some(stop)) = (present(ev, "start"), present(ev, "stop")) {
         return match (py_float(start), py_float(stop)) {
+            // A point: the cursors themselves are in scope.
+            (Some(a), Some(b)) if a == b => lo <= a && a <= hi,
             (Some(a), Some(b)) => b > lo && a < hi,
             _ => false,
         };
@@ -509,7 +507,11 @@ pub fn build_ai_report_html(r: &HtmlReport) -> String {
     let mut ann_rows: String = anns
         .iter()
         .filter(|a| a.is_object())
-        .map(|a| format!("<tr><td>{}</td><td>{}</td></tr>", esc_v(a.get("time")), esc_v(a.get("note"))))
+        .map(|a| {
+            // Not esc_v: the time 0 is a time.
+            let time = present(a, "time").map_or_else(String::new, |t| esc(&pystr(t)));
+            format!("<tr><td>{time}</td><td>{}</td></tr>", esc_v(a.get("note")))
+        })
         .collect();
     if ann_rows.is_empty() {
         ann_rows = "<tr><td colspan=\"2\">None</td></tr>".into();
@@ -737,6 +739,34 @@ mod tests {
             csv,
             "section,key,value\nmeta,file,\"a,b.btf\"\nmeta,cores,4\ngui,cursors,1200;1.5;x\ngui,view_mode,task\nannotation,5,\"say \"\"hi\"\"\"\nfinding,1,first\nfinding,3,third\nconversation,1,line\nconversation,2,'=1+1\n"
         );
+    }
+
+    #[test]
+    fn csv_and_labels_keep_all_digits() {
+        let csv = build_ai_report_csv(&json!({}), &json!({"cursors": [3087194, 3133007.0, 3133007.5]}), "", &[], "");
+        assert!(csv.contains("gui,cursors,3087194;3133007;3133007.5"), "{csv}");
+        let label = crate::ai::tools::summarise_tool_call("set_cursors", &json!({"timestamps": [3087194.5]}));
+        assert!(label.contains("3087194.5"), "{label}");
+    }
+
+    #[test]
+    fn html_points_at_the_cursors_and_time_zero() {
+        let point = |t: i64| json!({"label": format!("point{t}"), "time": t, "start": t, "stop": t});
+        let payload = json!({"conclusion": "x", "evidence": [point(999), point(1000), point(1500), point(2000)]});
+        let html = build_ai_report_html(&HtmlReport {
+            meta: &json!({}),
+            gui: &json!({"cursors": [1000, 2000]}),
+            findings: "",
+            annotations: &[json!({"time": 0, "note": "begin"}), json!({"note": "no time"})],
+            conversation_html: "",
+            evidence_payload: Some(&payload),
+            analysis_complete: true,
+            report_mode: "",
+            saved_stamp: "",
+        });
+        assert!(html.contains("<tr><td>0</td><td>begin</td></tr>"));
+        assert!(html.contains("<tr><td></td><td>no time</td></tr>"));
+        assert_eq!(html.matches("Excluded").count(), 1);
     }
 
     #[test]

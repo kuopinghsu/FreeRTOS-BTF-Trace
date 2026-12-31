@@ -177,6 +177,35 @@ class SnapshotEditorUxTests(unittest.TestCase):
         self.assertTrue(self.dlg.isVisible())
         self.assertGreaterEqual(self.asked, 1)
 
+    def test_a_slip_with_the_crop_tool_keeps_the_crop(self) -> None:
+        self.dlg._select_tool('crop')
+        self._drag(100, 100, 400, 300)
+        crop = dict(self.dlg._crop)
+        for x, y in ((250, 50), (50, 250)):
+            self._drag(50, 50, x, y)
+            self.assertEqual(self.dlg._crop, crop)
+
+    def test_a_side_dragged_across_the_opposite_one_turns_the_shape_over(self) -> None:
+        dlg = self.dlg
+        for handle, start, end, want in (
+                ('e', (300, 250), (40, 250), (40, 200, 160, 100)),
+                ('w', (200, 250), (460, 250), (300, 200, 160, 100)),
+                ('s', (250, 300), (250, 40), (200, 40, 100, 160)),
+                ('n', (250, 200), (250, 460), (200, 300, 100, 160))):
+            dlg._shapes = []
+            dlg._select_tool('rect')
+            self._drag(200, 200, 300, 300)
+            self.assertEqual(dlg._hit_control_point(*start), handle)
+            self._drag(*start, *end)
+            for key, value in zip('xywh', want):
+                self.assertAlmostEqual(dlg._shapes[0][key], value, delta=2, msg=handle + key)
+
+    def test_a_crop_dragged_beyond_the_picture_ends_at_its_edge(self) -> None:
+        for x, y, want in ((-50, -40, (0, 0, 100, 120)),
+                           (W + 50, H + 40, (100, 120, W - 100, H - 120))):
+            self.dlg._set_crop(min(100, x), min(120, y), abs(x - 100), abs(y - 120))
+            self.assertEqual(tuple(self.dlg._crop[k] for k in 'xywh'), want)
+
     def test_no_question_after_the_picture_is_copied(self) -> None:
         self.dlg._select_tool('badge')
         self._click(200, 200)

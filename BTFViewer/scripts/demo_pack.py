@@ -167,14 +167,14 @@ def filter_xml_languages(
 
     labels = {n: voice_label(n) for n in ids}
     # Prefer labels already declared in the source XML.
-    for m in re.finditer(
-        r'<language\b[^>]*\bid=["\']([^"\']+)["\'][^>]*(?:\blabel=["\']([^"\']*)["\'])?',
-        xml_text,
-        re.I,
-    ):
-        lid = normalize_voice_lang(m.group(1))
-        if lid in labels and (m.group(2) or "").strip():
-            labels[lid] = m.group(2).strip()
+    for tag in re.finditer(r'<language\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*>', xml_text, re.I):
+        attrs = {
+            m.group(1).lower(): m.group(2)[1:-1].replace('"', "&quot;").strip()
+            for m in re.finditer(r'([\w:.-]+)\s*=\s*("[^"]*"|\'[^\']*\')', tag.group(0))
+        }
+        lid = normalize_voice_lang(attrs.get("id", ""))
+        if lid in labels and attrs.get("label"):
+            labels[lid] = attrs["label"]
 
     lines = [f'    <languages default="{default_id}">']
     for lid in ids:
@@ -184,7 +184,7 @@ def filter_xml_languages(
 
     pattern = re.compile(r"[ \t]*<languages\b[^>]*>.*?</languages>\s*", re.S)
     if pattern.search(xml_text):
-        return pattern.sub(block + "\n", xml_text, count=1)
+        return pattern.sub(lambda _m: block + "\n", xml_text, count=1)
     meta_end = re.search(r"[ \t]*</meta>", xml_text)
     if not meta_end:
         raise ValueError("demo XML has no <meta> to insert <languages>")

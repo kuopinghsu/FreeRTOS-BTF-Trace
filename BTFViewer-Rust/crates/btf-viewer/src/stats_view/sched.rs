@@ -202,7 +202,7 @@ fn migrations(cx: &StatsCtx) -> Vec<Block> {
                 "Task × Core".into(),
                 "Open Task × Core for the most migrated task".into(),
                 StatsAction::Multi(vec![
-                    StatsAction::SelectTask(mk.clone()),
+                    StatsAction::ShowTask(mk.clone()),
                     StatsAction::Section("task_core".into()),
                 ]),
             ));
@@ -348,7 +348,7 @@ fn lifecycle(cx: &StatsCtx) -> Vec<Block> {
             "No task create/delete/suspend/resume STI events in trace",
         )];
     }
-    let opt_t = |v: Option<i64>| v.map(|x| ft(cx, x)).unwrap_or_else(|| "—".into());
+    let opt_t = |v: Option<i64>| v.map_or_else(|| TCell::num("—", -1.0), |x| time_cell(cx, x));
     let mut tb = STable::new(
         "lifecycle",
         &[
@@ -356,22 +356,21 @@ fn lifecycle(cx: &StatsCtx) -> Vec<Block> {
         ],
     );
     for r in &rows {
-        // Python sorts every column but Susp/Res by its display text.
         tb.push(
             vec![
                 TCell::text(&r.label).tip(format!(
                     "Click to highlight \u{2018}{}\u{2019} in the timeline",
                     r.label
                 )),
-                rtext(opt_t(r.create_ns)),
-                rtext(opt_t(r.delete_ns)),
+                opt_t(r.create_ns),
+                opt_t(r.delete_ns),
                 TCell::num(
                     format!("{}/{}", r.suspend_count, r.resume_count),
                     (r.suspend_count + r.resume_count) as f64,
                 ),
-                rtext(opt_t(r.alive_ns)),
-                rtext(r.event_count.to_string()),
-                rtext(r.run_count.to_string()),
+                opt_t(r.alive_ns),
+                TCell::num(r.event_count.to_string(), r.event_count as f64),
+                TCell::num(r.run_count.to_string(), r.run_count as f64),
             ],
             Some(match r.create_ns {
                 Some(ns) => StatsAction::JumpTask {

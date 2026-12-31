@@ -36,8 +36,9 @@
             @focus="editingId = m.id; editingLabel = m.label"
             @blur="onLabelBlur(m)"
             @input="editingLabel = $event.target.value"
-            @keydown.enter.stop="$event.target.blur()"
-            @keydown.escape.stop="editingLabel = m.label; $event.target.blur()"
+            @keydown.enter.stop="isImeKey($event) || $event.target.blur()"
+            @keydown.escape.stop="onLabelEscape($event, m)"
+            @keydown.delete.stop
             @click.stop
           >
           <button
@@ -142,6 +143,7 @@ import { computed, nextTick, ref } from 'vue'
 import { formatTime } from '../renderer/TimelineRenderer.js'
 import { emptyStateMessage } from '../utils/emptyState.js'
 import { markKind } from '../utils/marks.js'
+import { isImeKey } from '../utils/imeKeys.js'
 import { marksFromCsv, marksToCsv } from '../utils/marksCsv.js'
 
 const KIND_BADGE = { bookmark: 'B', annotation: 'A', measurement: 'M' }
@@ -169,6 +171,12 @@ const importInputEl = ref(null)
 const sessionImportEl = ref(null)
 const editingId     = ref(null)
 const editingLabel  = ref('')
+
+function onLabelEscape(e, mark) {
+  if (isImeKey(e)) return
+  editingLabel.value = mark.label
+  e.target.blur()
+}
 
 function onLabelBlur(mark) {
   if (editingId.value === mark.id) {
@@ -220,10 +228,7 @@ function onImportFile(e) {
   if (!file) return
   const reader = new FileReader()
   reader.onload = (ev) => {
-    const imported = marksFromCsv(ev.target.result, props.timeScale)
-    if (imported.length > 0) {
-      emit('importMarks', imported)
-    }
+    emit('importMarks', marksFromCsv(ev.target.result, props.timeScale), file.name)
   }
   reader.readAsText(file)
   // Reset input so the same file can be re-imported

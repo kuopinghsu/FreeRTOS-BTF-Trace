@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { beforeEach, describe, it } from 'node:test'
 
 import { useTraceTabs } from '../src/composables/useTraceTabs.js'
-import { buildSessionSnapshot, loadSession, saveSession, sessionTabs, takeTabState } from '../src/utils/sessionStore.js'
+import { buildSessionSnapshot, loadSession, saveSession, sessionForTraceEditor, sessionTabs, takeTabState } from '../src/utils/sessionStore.js'
 import { loadSettings, saveSettings } from '../src/utils/settingsStore.js'
 import { traceKey } from '../src/utils/traceKey.js'
 import { buildWorkspaceBlob } from '../src/utils/workspace.js'
@@ -29,6 +29,26 @@ const tabOf = (key, marks = []) => ({
 const mark = (ns) => ({ id: 1, ns, label: `m${ns}`, type: 'bookmark' })
 const snapshot = (tabs, more = {}) => buildSessionSnapshot({ timelineOptions: options, layout: null, tabs, activeTabId: null, ...more })
 const savedMarks = (key) => loadSession().tabStateByTraceName[key].marks.map(m => m.ns)
+
+describe('Eclipse trace editors, which share one session', () => {
+  it('open only their own trace, and find its marks again', () => {
+    saveSession(snapshot([tabOf('a.btf|1', [mark(3)])], { aiCase: { messages: [1] }, findingsTriage: { reviewed: ['x'] } }))
+    const start = sessionForTraceEditor(loadSession())
+    assert.deepEqual(sessionTabs(start), [])
+    assert.equal(start.activeTabKey, null)
+    assert.equal(start.aiCase, null)
+    assert.equal(start.findingsTriage, null)
+    assert.equal(start.timelineOptions.darkMode, true)
+    assert.equal(takeTabState('a.btf|1', 'a.btf').marks[0].ns, 3)
+
+    // Saving the second editor leaves the marks and the AI case of the first.
+    saveSession(snapshot([tabOf('b.btf|2', [mark(8)])]), start)
+    assert.deepEqual(savedMarks('a.btf|1'), [3])
+    assert.deepEqual(savedMarks('b.btf|2'), [8])
+    assert.deepEqual(loadSession().aiCase, { messages: [1] })
+    assert.equal(sessionForTraceEditor(null), null)
+  })
+})
 
 describe('traces with the same file name', () => {
   it('get a tab each', () => {

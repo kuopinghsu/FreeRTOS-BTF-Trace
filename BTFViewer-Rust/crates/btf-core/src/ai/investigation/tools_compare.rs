@@ -11,7 +11,7 @@
 //! `compare_performance_metrics`, `classify_regression*`,
 //! `format_regression_report`, `explain_regression`, `analyze_multi_traces`,
 //! `update_baseline_profile`).
-use crate::names::NumOrd;
+use crate::names::{task_merge_key, NumOrd};
 use super::findings::{build_root_cause_chain, detect_anomalies};
 use super::host::{arg_str, AiSettings, Effect, ToolHost};
 use super::py::{self, obj};
@@ -69,13 +69,13 @@ fn resolve_tab_ref(h: &ToolHost, r: &str, default: usize) -> Result<usize, Strin
         }
     }
     let want = lower(token);
-    for (i, tab) in h.tabs.iter().enumerate() {
-        let name = lower(&tab.name);
-        if want == name || name.contains(&want) {
-            return Ok(i);
-        }
-    }
-    Err(format!("No loaded tab matching {}", str_repr(token)))
+    let names: Vec<String> = h.tabs.iter().map(|tab| lower(&tab.name)).collect();
+    // "trace.btf" is also a part of "new_trace.btf".
+    names
+        .iter()
+        .position(|name| *name == want)
+        .or_else(|| names.iter().position(|name| name.contains(&want)))
+        .ok_or_else(|| format!("No loaded tab matching {}", str_repr(token)))
 }
 
 fn two_tabs(h: &ToolHost, tab_a: &str, tab_b: &str) -> Result<(usize, usize), String> {
@@ -100,6 +100,8 @@ fn trigger_compare(h: &mut ToolHost, tab_a: &str, tab_b: &str) -> Result<Value, 
         h.task_deadlines_ns,
         "",
     );
+    h.stores.last_compare =
+        Some(compare_payload((ta.trace, ta.cursor_range, ta.name.as_str()), (tb.trace, tb.cursor_range, tb.name.as_str())));
     h.effects.push(Effect::OpenCompare(ia, ib));
     let scope = if ctx.scope.is_empty() { "Trace Compare" } else { ctx.scope.as_str() };
     let mut out = tool_result_payload(true, scope);
@@ -128,15 +130,22 @@ fn snapshot_for(trace: &BtfTrace, range: Option<(i64, i64)>, name: &str) -> Valu
     })
 }
 
+/// `_remember_trace_compare(ta, tb, …)`: what `validate_experiment` reads as
+/// the last compare ([`super::host::Stores::last_compare`]). A side is its
+/// trace, its cursor range and its name.
+pub fn compare_payload(a: (&BtfTrace, Option<(i64, i64)>, &str), b: (&BtfTrace, Option<(i64, i64)>, &str)) -> Value {
+    let (snap_a, snap_b) = (snapshot_for(a.0, a.1, a.2), snapshot_for(b.0, b.1, b.2));
+    wrap(compare_performance_metrics(&snap_a, &snap_b, a.2, b.2))
+}
+
 /// `_ai_compare_performance`.
 fn compare_performance(h: &mut ToolHost, tab_a: &str, tab_b: &str) -> Result<Value, String> {
     let (ia, ib) = two_tabs(h, tab_a, tab_b)?;
-    let (name_a, name_b) = (h.tabs[ia].name.clone(), h.tabs[ib].name.clone());
-    let snap_a = snapshot_for(h.tabs[ia].trace, h.tabs[ia].cursor_range, &name_a);
-    let snap_b = snapshot_for(h.tabs[ib].trace, h.tabs[ib].cursor_range, &name_b);
-    add_to_baseline(h.tabs[ia].trace, h.findings, h.settings);
-    add_to_baseline(h.tabs[ib].trace, h.findings, h.settings);
-    Ok(wrap(compare_performance_metrics(&snap_a, &snap_b, &name_a, &name_b)))
+    let (ta, tb) = (&h.tabs[ia], &h.tabs[ib]);
+    let out = compare_payload((ta.trace, ta.cursor_range, ta.name.as_str()), (tb.trace, tb.cursor_range, tb.name.as_str()));
+    add_to_baseline(ta.trace, h.findings, h.settings);
+    add_to_baseline(tb.trace, h.findings, h.settings);
+    Ok(out)
 }
 
 /// `_ai_regression_explain`.
@@ -146,7 +155,10 @@ fn regression_explain(h: &mut ToolHost, tab_a: &str, tab_b: &str) -> Result<Valu
     if !compare.contains_key("message") {
         compare.insert("message".into(), payload["message"].clone());
     }
-    Ok(wrap(explain_regression(&Value::Object(compare), h.findings)))
+    // Those of the candidate, not of the trace in front.
+    let candidate = &h.tabs[two_tabs(h, tab_a, tab_b)?.1];
+    let findings = h.findings_of(candidate.trace, candidate.cursor_range);
+    Ok(wrap(explain_regression(&Value::Object(compare), &findings)))
 }
 
 /// `_ai_analyze_traces`.
@@ -193,9 +205,51 @@ fn py_int_value(v: &Value) -> Option<i64> {
     }
 }
 
+/// `_BASELINE_PROFILE_VERSION`.
+const BASELINE_PROFILE_VERSION: i64 = 2;
+
+/// `upgrade_baseline_profile(profile)`: drop the durations of a profile stored
+/// by an older version. Up to version 1 those of a trace timed in µs were
+/// stored 1000 times too small, and a mean does not tell which traces it came
+/// from.
+pub(crate) fn upgrade_baseline_profile(profile: &Value) -> Value {
+    let version = match profile.get("version") {
+        Some(v) if truthy(v) => py_int_value(v).unwrap_or(1),
+        _ => 1,
+    };
+    if version >= BASELINE_PROFILE_VERSION {
+        return profile.clone();
+    }
+    let mut tasks = Map::new();
+    for (t, m) in profile.get("tasks").and_then(Value::as_object).into_iter().flatten() {
+        let Value::Object(m) = m else { continue };
+        let kept: Map<String, Value> = m
+            .iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "wcet_us" | "blocking_us"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        tasks.insert(t.clone(), Value::Object(kept));
+    }
+    let mut out = profile.as_object().cloned().unwrap_or_default();
+    out.insert("version".into(), json!(BASELINE_PROFILE_VERSION));
+    out.insert("tasks".into(), Value::Object(tasks));
+    Value::Object(out)
+}
+
+/// `_baseline_task_key(task, names)`: the one of the names in *tasks* that is
+/// *task*, maybe spelled `[core/id]name` (profiles stored by older versions).
+pub(crate) fn baseline_task_key(task: &str, tasks: &Map<String, Value>) -> Option<String> {
+    if tasks.contains_key(task) {
+        return Some(task.to_string());
+    }
+    let want = task_merge_key(task);
+    tasks.keys().find(|n| task_merge_key(n) == want).cloned()
+}
+
 /// `update_baseline_profile(profile, snapshot)` (Welford running mean / m2).
 /// `None` where Python raises (odd types in a hand-edited profile).
 pub(crate) fn update_baseline_profile(profile: &Value, snapshot: &Value) -> Option<Value> {
+    let profile = &upgrade_baseline_profile(profile);
     let or_int = |v: Option<&Value>, default: i64| match v {
         Some(x) if truthy(x) => py_int_value(x),
         _ => Some(default),
@@ -224,7 +278,8 @@ pub(crate) fn update_baseline_profile(profile: &Value, snapshot: &Value) -> Opti
         if task.is_empty() {
             continue;
         }
-        let bucket = tasks.entry(task.to_string()).or_insert_with(|| json!({}));
+        let key = baseline_task_key(task, &tasks).unwrap_or_else(|| task.to_string());
+        let bucket = tasks.entry(key).or_insert_with(|| json!({}));
         let bucket = bucket.as_object_mut()?;
         for key in ["wcet_us", "blocking_us", "migrations", "response_us"] {
             let Some(x) = metrics.get(key).filter(|v| !v.is_null()).and_then(py::py_float) else { continue };
@@ -651,12 +706,91 @@ mod tests {
     fn baseline_profile_is_a_running_mean() {
         let snap = json!({"tasks": {" T[1] ": {"wcet_us": 2.0, "migrations": 4.0}}});
         let p1 = update_baseline_profile(&json!({}), &snap).unwrap();
-        assert_eq!(p1, json!({"version": 1, "samples": 1, "tasks": {"T[1]": {"wcet_us": {"n": 1, "mean": 2.0, "m2": 0.0}, "migrations": {"n": 1, "mean": 4.0, "m2": 0.0}}}}));
+        assert_eq!(p1, json!({"version": 2, "samples": 1, "tasks": {"T[1]": {"wcet_us": {"n": 1, "mean": 2.0, "m2": 0.0}, "migrations": {"n": 1, "mean": 4.0, "m2": 0.0}}}}));
         let p2 = update_baseline_profile(&p1, &json!({"tasks": {"T[1]": {"wcet_us": 4.0}}})).unwrap();
         assert_eq!(p2["tasks"]["T[1]"]["wcet_us"], json!({"n": 2, "mean": 3.0, "m2": 2.0}));
         assert_eq!(p2["samples"], json!(2));
-        assert!(update_baseline_profile(&json!({"tasks": [1]}), &snap).is_none());
-        assert!(update_baseline_profile(&json!({"version": "x"}), &snap).is_none());
+        assert!(update_baseline_profile(&json!({"version": 2, "tasks": [1]}), &snap).is_none());
+        assert_eq!(update_baseline_profile(&json!({"version": "x", "tasks": [1]}), &snap), Some(p1));
+    }
+
+    /// They were 1000 times too small for traces timed in microseconds.
+    #[test]
+    fn durations_of_an_old_baseline_profile_are_dropped() {
+        let stat = json!({"n": 3, "mean": 0.3, "m2": 0.0});
+        let old = json!({"version": 1, "samples": 3, "tasks": {
+            "CS[28]": {"wcet_us": stat, "blocking_us": stat, "migrations": stat}}});
+        let snap = json!({"tasks": {"CS[28]": {"wcet_us": 300.0}}});
+        let new = update_baseline_profile(&old, &snap).unwrap();
+        assert_eq!((&new["version"], &new["samples"]), (&json!(2), &json!(4)));
+        assert_eq!(new["tasks"]["CS[28]"], json!({"migrations": stat, "wcet_us": {"n": 1, "mean": 300.0, "m2": 0.0}}));
+        // And kept from then on.
+        let again = update_baseline_profile(&new, &snap).unwrap();
+        assert_eq!(again["tasks"]["CS[28]"]["wcet_us"]["n"], json!(2));
+    }
+
+    /// Older versions stored `[core/id]name`.
+    #[test]
+    fn a_baseline_stored_under_the_raw_name_is_continued() {
+        let old = json!({"version": 2, "samples": 2, "tasks": {"[0/14]CS": {"wcet_us": {"n": 2, "mean": 10.0, "m2": 2.0}}}});
+        let new = update_baseline_profile(&old, &json!({"tasks": {"CS[14]": {"wcet_us": 100.0}}})).unwrap();
+        assert_eq!(new["tasks"].as_object().unwrap().keys().collect::<Vec<_>>(), ["[0/14]CS"]);
+        assert_eq!(new["tasks"]["[0/14]CS"]["wcet_us"]["n"], json!(3));
+    }
+
+    #[test]
+    fn regression_lists_the_findings_of_the_candidate() {
+        struct NoSettings;
+        impl AiSettings for NoSettings {
+            fn get(&self, _: &str) -> String {
+                String::new()
+            }
+            fn set(&mut self, _: &str, _: &str) {}
+        }
+        let small = "#timeScale us\n0,Core_0,0,T,A[1],0,resume,\n9,Core_0,0,T,A[1],0,preempt,\n";
+        let small = crate::parse_btf_text(small, &mut |_, _| {}).unwrap();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tracedata/example.btf.gz");
+        let example = crate::parser::parse_btf(path, None).unwrap();
+        // The trace in front is the baseline.
+        let front = [json!({"title": "Front problem", "severity": "warning", "text": "t"})];
+        let (deadlines, mut stores, mut settings) = (Default::default(), Default::default(), NoSettings);
+        let tab = |name: &str, trace| super::super::host::TabRef { name: name.into(), trace, cursor_range: None };
+        let mut h = ToolHost {
+            trace: &small,
+            findings: &front,
+            findings_text: "",
+            stats_range: None,
+            cursor_range: None,
+            annotations: vec![],
+            tabs: vec![tab("a", &small), tab("b", &example)],
+            task_deadlines_ns: &deadlines,
+            cpu_budget_pct: 0.0,
+            settings: &mut settings,
+            stores: &mut stores,
+            effects: vec![],
+        };
+        let of_example = detect_anomalies(&h.findings_of(&example, None), 1);
+        let title = py_str(&of_example["anomalies"][0]["title"]);
+        let mut explain = |a: &str, b: &str| {
+            py_str(&regression_explain(&mut h, a, b).unwrap()["data"]["markdown"])
+        };
+        let text = explain("", "");
+        assert!(text.contains("## Related findings on candidate") && text.contains(&title), "{text}");
+        assert!(!text.contains("Front problem"), "{text}");
+        assert!(!explain("1", "0").contains(&title));
+
+        // The whole name wins over a part of the name of an earlier tab.
+        (h.tabs[0].name, h.tabs[1].name) = ("new_trace.btf".into(), "Trace.btf".into());
+        let find = |r: &str, default| resolve_tab_ref(&h, r, default);
+        assert_eq!((find("trace.BTF", 0), find("new_trace.btf", 1), find("new_", 1), find("", 1)), (Ok(1), Ok(0), Ok(0), Ok(1)));
+        assert_eq!(find("other", 0), Err("No loaded tab matching 'other'".into()));
+
+        // The compare of `trigger_compare` is the one that experiments are held against.
+        assert!(h.stores.last_compare.is_none());
+        trigger_compare(&mut h, "0", "1").unwrap();
+        let last = h.stores.last_compare.take().unwrap();
+        assert_eq!((&last["data"]["label_a"], &last["data"]["label_b"]), (&json!("new_trace.btf"), &json!("Trace.btf")));
+        assert_eq!(last, compare_performance(&mut h, "0", "1").unwrap());
     }
 
     #[test]

@@ -3,6 +3,8 @@
 //! the completed-query collapse (`ai_case.py`, `ai_assistant.py`,
 //! `ai_tool_usage.py`, `ai_response_flow.py`, `ai_investigation.py`).
 use super::pyjson::{self, py_str};
+use super::redact::Aliases;
+use super::task_alias::TaskNameSwap;
 use super::settings::{self, ActiveSettings};
 use super::{get_str, templates, truthy};
 use crate::compare::pyfmt::{lower, strip};
@@ -213,7 +215,6 @@ pub fn privacy_chip(p: &Privacy) -> String {
     }
 }
 
-static TASK_NAME_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\b([A-Za-z][A-Za-z0-9_.-]*\[\d+\])").unwrap());
 static ANNOTATION_LINE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?im)^(?:annotation|note|mark)\s*[:=]\s*.+$").unwrap());
 static ANNOTATION_INLINE_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r#"(?i)\b(?:annotation|note)\s*(?:[:=]\s*|"\s*)"[^"]*""#).unwrap());
@@ -222,45 +223,6 @@ static ANNOTATION_INLINE_RE: Lazy<Regex> =
 pub fn sanitize_annotations_text(text: &str) -> String {
     let out = ANNOTATION_LINE_RE.replace_all(text, "[annotation]");
     ANNOTATION_INLINE_RE.replace_all(&out, "[annotation]").into_owned()
-}
-
-fn extract_task_names(text: &str) -> Vec<String> {
-    let mut seen: Vec<String> = vec![];
-    for c in TASK_NAME_RE.captures_iter(text) {
-        let m = c[1].to_string();
-        if !seen.contains(&m) {
-            seen.push(m);
-        }
-    }
-    seen
-}
-
-fn anonymize_text(text: &str, names: &[String], mapping: &mut IndexMap<String, String>) -> String {
-    let mut uniq: Vec<String> = vec![];
-    for n in names {
-        if !uniq.contains(n) {
-            uniq.push(n.clone());
-        }
-    }
-    uniq.sort_by_key(|n| std::cmp::Reverse(n.chars().count()));
-    let mut out = text.to_string();
-    for name in uniq {
-        if name.is_empty() {
-            continue;
-        }
-        let alias = match mapping.get(&name) {
-            Some(a) => a.clone(),
-            None => {
-                let a = format!("Task-{}", mapping.len() + 1);
-                mapping.insert(name.clone(), a.clone());
-                a
-            }
-        };
-        if out.contains(&name) {
-            out = out.replace(&name, &alias);
-        }
-    }
-    out
 }
 
 /// `apply_cloud_privacy` result.
@@ -273,7 +235,16 @@ pub struct CloudPrivacy {
 
 /// `apply_cloud_privacy`: block cloud sends of sensitive traces; strip
 /// annotation notes and optionally anonymize task names for cloud endpoints.
-pub fn apply_cloud_privacy(findings_text: &str, query: &str, endpoint_is_local: bool, redact: bool, sensitive: bool) -> CloudPrivacy {
+/// *aliases* are those the conversation uses already; new ones are added.
+pub fn apply_cloud_privacy(
+    findings_text: &str,
+    query: &str,
+    task_names: &[String],
+    aliases: &mut Aliases,
+    endpoint_is_local: bool,
+    redact: bool,
+    sensitive: bool,
+) -> CloudPrivacy {
     let p = classify_privacy(endpoint_is_local, redact, sensitive);
     let blocked = sensitive && !endpoint_is_local;
     let mut text = findings_text.to_string();
@@ -283,10 +254,10 @@ pub fn apply_cloud_privacy(findings_text: &str, query: &str, endpoint_is_local: 
         q = sanitize_annotations_text(&q);
     }
     if redact && !endpoint_is_local && !blocked {
-        let names = extract_task_names(&format!("{text}\n{q}"));
-        let mut mapping = IndexMap::new();
-        text = anonymize_text(&text, &names, &mut mapping);
-        q = anonymize_text(&q, &names, &mut mapping);
+        // The findings write tasks with their ids. A bare "High" or "Low" there
+        // is a word; in a question it can be a task.
+        text = TaskNameSwap::new(task_names, false, "Task-").swap(&text, aliases);
+        q = TaskNameSwap::new(task_names, true, "Task-").swap(&q, aliases);
     }
     CloudPrivacy {
         blocked,

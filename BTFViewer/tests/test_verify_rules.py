@@ -129,10 +129,39 @@ class RuleEvaluationTests(unittest.TestCase):
             self._run([{"metric": "tick_health", "expect": "BAD"}])
             ["results"][0]["status"], "fail")
 
+    def test_status_metric_in_upper_or_lower_case(self):
+        for actual in ("good", "GOOD"):
+            for want in ("good", "GOOD", "Good"):
+                res = run_verification({"tick_health": actual}, None, parse_rules(json.dumps(
+                    {"rules": [{"metric": "tick_health", "expect": want}]})))
+                self.assertEqual(res["exit_code"], EXIT_PASS, (actual, want))
+
+    def test_expect_on_a_number(self):
+        for metric, expect, status in (
+                ("migrations", {"expect": 610}, "pass"),
+                ("migrations", {"expect": "610"}, "pass"),
+                ("migrations", {"expect": 0}, "fail"),
+                ("missed_ticks", {"expect": 0}, "pass"),
+                ("migrations", {"expect_one_of": [1, 610]}, "pass"),
+                ("migrations", {"expect": 610, "max": 5}, "fail"),
+                ("gap_max_us", {"expect": 17}, "pass"),
+                ("migration_rate_per_s", {"expect": 611}, "fail"),
+                ("migrations", {"expect": "GOOD"}, "error"),
+                ("migrations", {"expect": "nan"}, "error")):
+            res = self._run([{"metric": metric, **expect}])["results"][0]
+            self.assertEqual(res["status"], status, (metric, expect))
+        res = self._run([{"metric": "migrations", "expect": 0}])
+        self.assertEqual(res["results"][0]["message"], "610 not in [0]")
+        self.assertEqual(res["exit_code"], EXIT_FAIL)
+
     def test_per_entity_metric_is_a_data_error(self):
-        res = self._run([{"metric": "wakeup_latency_p99", "entity": "T1", "maximum_us": 50}])
-        self.assertEqual(res["results"][0]["status"], "error")
-        self.assertEqual(res["exit_code"], EXIT_INPUT)
+        for metric in ("wakeup_latency_p99", "migrations", "gap_max_us",
+                       "migration_rate_per_s", "trace_health", "tick_health"):
+            res = self._run([{"metric": metric, "entity": "T1", "max": 5000}])
+            self.assertEqual(res["results"][0]["status"], "error", metric)
+            self.assertIn("not supported", res["results"][0]["message"])
+            self.assertIsNone(res["results"][0]["value"])
+            self.assertEqual(res["exit_code"], EXIT_INPUT)
 
     def test_report_text_is_stable(self):
         txt = format_verification_report(
@@ -188,6 +217,12 @@ class CliVerifyExitCodeTests(unittest.TestCase):
             {"metric": "span_ns", "minimum_ms": 100, "maximum_s": 10},
             {"metric": "migration_rate_per_s", "max": 100_000},
         ])))
+        self.assertEqual(code, 0, out)
+
+    def test_rule_file_with_a_byte_order_mark(self):
+        path = Path(self._rules([{"metric": "tick_health", "expect": "GOOD"}]))
+        path.write_text(path.read_text(encoding="utf-8"), encoding="utf-8-sig")
+        code, out = self._run(self._args(str(path)))
         self.assertEqual(code, 0, out)
 
     def test_exit_2_on_bad_rules(self):

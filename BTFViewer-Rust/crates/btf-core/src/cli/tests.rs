@@ -55,6 +55,24 @@ fn folder(name: &str) -> PathBuf {
 }
 
 #[test]
+fn an_ai_package_names_the_tasks_or_none_of_them() {
+    let dir = folder("ai-package");
+    let path = |n: &str| dir.join(n).to_string_lossy().into_owned();
+    let (trace, html, pkg) = (path("t.btf"), path("r.html"), path("p.json"));
+    let mut args = vec!["report", &trace, "-o", &html, "--ai-package", &pkg, "--question", "Is Move late?"];
+    assert_eq!(cli(&Fake::default(), &args).0, 0);
+    let plain = std::fs::read_to_string(&pkg).unwrap();
+    args.push("--redact-names");
+    assert_eq!(cli(&Fake::default(), &args).0, 0);
+    let redacted = std::fs::read_to_string(&pkg).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let plain: serde_json::Value = serde_json::from_str(&plain).unwrap();
+    assert_eq!(plain["entities"], serde_json::json!(["Move[7]"]));
+    assert!(plain["findings"].to_string().contains("Move[7]"), "{plain}");
+    assert!(!redacted.contains("Move"), "{redacted}");
+}
+
+#[test]
 fn usage_errors_end_with_2_and_name_what_was_meant() {
     let h = Fake::default();
     let (code, out, err) = cli(&h, &["snapshot", "a.btf", "--view", "chrod", "-o", "x"]);
@@ -71,6 +89,22 @@ fn usage_errors_end_with_2_and_name_what_was_meant() {
     let (code, out, err) = cli(&h, &["info", "-h"]);
     assert_eq!((code, err.as_str()), (0, ""));
     assert!(out.starts_with("usage: btf-viewer info"), "{out}");
+}
+
+#[test]
+fn half_a_range_names_the_options() {
+    let h = Fake::default();
+    let two = ["compare", "a.btf", "b.btf", "-o", "c.html"];
+    let gate = ["analyze", "a.btf", "--baseline", "b.btf"];
+    for (args, more, text) in [
+        (&["info", "a.btf"][..], ["--lo", "5"], "range requires both endpoints (--lo and --hi)"),
+        (&two, ["--hi", "5"], "range requires both endpoints (--lo and --hi)"),
+        (&two, ["--lo-a", "5"], "lo-a/hi-a requires both endpoints (--lo-a and --hi-a)"),
+        (&two, ["--hi-b", "5"], "lo-b/hi-b requires both endpoints (--lo-b and --hi-b)"),
+        (&gate, ["--lo-b", "5"], "baseline range requires both endpoints (--lo-b and --hi-b)"),
+    ] {
+        assert_eq!(cli(&h, &[args, &more].concat()), (1, String::new(), format!("error: {text}\n")));
+    }
 }
 
 #[test]
@@ -148,7 +182,7 @@ fn snapshot_picks_the_view_the_size_and_the_file_name() {
     assert!(plot.starts_with("plot pair_gap ") && plot.ends_with(" None (820, 400) dark=true svg=false d.png"), "{plot}");
     for (more, text) in [
         (&["--view", "timeline", "--width", "-5"][..], "error: --width and --height must be positive\n"),
-        (&["--view", "timeline", "--lo", "5"], "error: range requires both endpoints (e.g. --range-lo and --range-hi)\n"),
+        (&["--view", "timeline", "--lo", "5"], "error: range requires both endpoints (--lo and --hi)\n"),
         (&["--view", "plot"], "error: --metric is required for --view plot\n"),
     ] {
         assert_eq!(shoot(&[more, &["-o", "x"]].concat()), (1, String::new(), text.to_string()));

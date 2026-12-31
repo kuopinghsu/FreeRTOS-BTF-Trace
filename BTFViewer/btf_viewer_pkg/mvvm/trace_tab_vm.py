@@ -222,6 +222,10 @@ class TraceTabViewModel(ViewModelBase):
         self.plot_changed.emit()
         self.changed.emit()
 
+    @property
+    def plot_mutex_object(self) -> Optional[str]:
+        return self._model.plot.mutex_object
+
     def capture_plot_session(
         self,
     ) -> tuple[Optional[str], Optional[str], bool, Optional[str], Optional[str]]:
@@ -235,10 +239,11 @@ class TraceTabViewModel(ViewModelBase):
         open_: bool,
         preemptor: Optional[str],
         interval_id: Optional[str] = None,
+        mutex_object: Optional[str] = None,
     ) -> None:
         self._model.plot = PlotSessionState(
             mk=mk, kind=kind, open=open_, preemptor=preemptor,
-            interval_id=interval_id,
+            interval_id=interval_id, mutex_object=mutex_object,
         )
         self.plot_changed.emit()
         self.changed.emit()

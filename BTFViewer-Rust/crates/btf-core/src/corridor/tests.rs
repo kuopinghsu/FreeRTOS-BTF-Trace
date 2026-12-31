@@ -150,7 +150,13 @@ fn ping_pong_trace() {
         (1, 1, 0, -1)
     );
     assert_eq!(q[0].tasks[0].share_pct, 100.0);
+    // The path metrics are those of the task: B[2] moves once and never back.
+    let path = |c: &Corridor| (c.ping_pong, c.ping_pong_pct, c.median_dwell_ns, c.short_dwell_share, c.handoff_count, c.handoff_pct);
+    let whole = m.all_corridors.iter().find(|c| c.label == q[0].label).unwrap();
+    assert_eq!((whole.count, whole.ping_pong, whole.median_dwell_ns), (3, 2, 300));
+    assert_eq!(path(&q[0]), (0, 0.0, 0, 0.0, q[0].bounces, q[0].bounce_pct));
     let pp = filter_by_task_query(&m.all_corridors, "pp");
+    assert_eq!(path(&pp[1]), (2, 100.0, 300, 100.0, pp[1].bounces, pp[1].bounce_pct));
     assert_eq!(
         pp.iter()
             .map(|c| (c.count, c.tasks.len(), c.rev_count, c.net))

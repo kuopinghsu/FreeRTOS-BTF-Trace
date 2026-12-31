@@ -113,17 +113,6 @@ pub(crate) fn cmp_int(t: f64, i: i64) -> Option<Ordering> {
     Some((whole as i64).cmp(&i).then_with(|| (t - whole).partial_cmp(&0.0).unwrap_or(Ordering::Equal)))
 }
 
-/// `min(n - 1, max(0, int(round((p / 100.0) * (n - 1)))))` — the index both
-/// percentile helpers of ai_causal use (`n` ≥ 1).
-pub(crate) fn percentile_index(n: usize, p: f64) -> usize {
-    let raw = ((p / 100.0) * (n - 1) as f64).round_ties_even();
-    if raw.is_nan() || raw <= 0.0 {
-        0
-    } else {
-        (raw as usize).min(n - 1)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,7 +181,7 @@ mod tests {
     }
 
     #[test]
-    fn squares_and_percentiles() {
+    fn squares() {
         assert_eq!(square(3.0).unwrap(), 9.0);
         assert_eq!(square(-1.5).unwrap(), 2.25);
         assert_eq!(square(1e-200).unwrap(), 0.0);
@@ -200,12 +189,5 @@ mod tests {
         assert!(square(f64::NAN).unwrap().is_nan());
         let e = square(1e200).unwrap_err();
         assert!(e.starts_with("(34, '") && e.ends_with("')"), "{e}");
-        // n, p → index
-        assert_eq!(percentile_index(1, 99.0), 0);
-        assert_eq!(percentile_index(2, 50.0), 0); // round(0.5) → 0
-        assert_eq!(percentile_index(4, 50.0), 2); // round(1.5) → 2
-        assert_eq!(percentile_index(6, 50.0), 2); // round(2.5) → 2
-        assert_eq!(percentile_index(101, 99.9), 100);
-        assert_eq!(percentile_index(1000, 99.9), 998);
     }
 }

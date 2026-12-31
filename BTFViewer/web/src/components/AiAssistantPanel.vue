@@ -204,10 +204,10 @@
 
     <div
       v-if="mermaidZoom"
+      v-backdrop-close="closeMermaidZoom"
       class="ai-mermaid-overlay"
       role="dialog"
       aria-label="Diagram"
-      @click.self="closeMermaidZoom"
     >
       <div class="ai-mermaid-zoom-dialog">
         <div class="ai-mermaid-zoom-head">
@@ -566,7 +566,7 @@
             rows="3"
             placeholder="Ask about this trace… (Enter to send, Shift+Enter for a new line)"
             :disabled="busy || !aiEnabled"
-            @keydown.enter.exact.prevent="send()"
+            @keydown.enter.exact.prevent="onDraftEnter"
           />
           <div class="ai-composer-icons">
             <button
@@ -608,6 +608,7 @@
 
     <div
       v-if="logMenu.visible"
+      ref="logMenuEl"
       class="ai-ctx-menu"
       :style="{ left: `${logMenu.x}px`, top: `${logMenu.y}px` }"
       @mousedown.stop
@@ -720,6 +721,7 @@
 <script setup>
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import DomSelect from './DomSelect.vue'
+import { fitMenuPosition } from '../utils/domSelect.js'
 import { emptyStateMessage } from '../utils/emptyState.js'
 import { statusCueText } from '../utils/uiTheme.js'
 import {
@@ -750,7 +752,10 @@ import {
   resolveAiSettings,
 } from '../utils/aiClient.js'
 import {
+  AI_TOOL_ANALYZE_TRACES,
+  AI_TOOL_COMPARE_PERFORMANCE,
   AI_TOOL_EXPORT_INVESTIGATION,
+  AI_TOOL_TRIGGER_COMPARE,
   aiViewerToolsForMode,
   buildAiReportCsv,
   buildAiReportHtml,
@@ -785,7 +790,9 @@ import {
   buildValidationCatalog,
   builtinInvestigationTemplates,
   chatUsageFromResponse,
+  anonymizeChatMessages,
   applyCloudPrivacy,
+  restoreTaskNames,
   applyExperimentToHypotheses,
   classifyTracePrivacy,
   compareHypotheses,
@@ -818,7 +825,7 @@ import {
   investigationTemplatePrompt,
   shouldConfirmInterpretedQuery,
   newUserHistoricalEntry,
-  newUserInvestigationTemplate,
+  addUserInvestigationTemplate,
   parseUserHistoricalKnowledge,
   parseUserInvestigationTemplates,
   toggleInterpretedScope,
@@ -892,6 +899,9 @@ import {
   saveAiUserInvestigationTemplates,
 } from '../utils/settingsStore.js'
 import { templateRefEl } from '../utils/templateRefEl.js'
+import { wheelZoomFactor } from '../utils/zoomPresets.js'
+import { unlessIme } from '../utils/imeKeys.js'
+import { vBackdropClose } from '../utils/backdropClose.js'
 import { extractNotebookProposal, NB_PROPOSAL_REPLY_TOKENS } from '../utils/investigationAi.js'
 
 const props = defineProps({
@@ -912,6 +922,10 @@ const props = defineProps({
   darkMode: { type: Boolean, default: true },
   /** () => Promise|{ findingsText, span, cores, scope } */
   getContext: { type: Function, required: true },
+  /** () => { trace, name } of the tab in front, which is where `executeTools` runs */
+  getActiveTrace: { type: Function, default: null },
+  /** () => the tasks of all open traces, for redaction */
+  getTaskNames: { type: Function, default: null },
   /** () => [{ id, name }, ...] loaded BTF tabs */
   getLoadedTabs: { type: Function, default: null },
   /** (idA, idB) => Promise|{ findingsText, span, cores, scope } */
@@ -1018,6 +1032,7 @@ const loadedTabs = ref([])
 const logMenu = reactive({
   visible: false, x: 0, y: 0, hasSelection: false, canAskAi: false, selectedText: '',
 })
+const logMenuEl = ref(null)
 const comparePickOpen = ref(false)
 const comparePickA = ref(null)
 const comparePickB = ref(null)
@@ -1025,8 +1040,28 @@ const pendingComparePrompt = ref('')
 const mermaidZoom = ref(null)
 let abortCtrl = null
 let chatMessages = []
+/** Task name -> alias, the same for the whole conversation. */
+let taskAliases = {}
 let toolRound = 0
 let lastAnalysisFindings = []
+/** The tasks that the last question was about (Compare: of both traces). */
+let askedTasks = []
+/** All tasks that the conversation can name, also those of traces closed since. */
+let chatTasks = new Set()
+/** First and last time of the trace that the last question was about, null for
+ *  Compare: another tab may be in front when the answer comes. */
+let askedTraceRange = { lo: null, hi: null }
+/** The trace in front when the question was asked (a WeakRef: the tab may be
+ *  closed meanwhile), its name and its context. */
+let askedTrace = null
+let askedTraceName = ''
+let askedContext = {}
+/** What `evidencePayload` was then: anything newer is of this question. */
+let evidenceAtQuestion = null
+/** Tools that name their traces: these run whatever trace is in front. */
+const ANY_TRACE_TOOLS = [AI_TOOL_ANALYZE_TRACES, AI_TOOL_COMPARE_PERFORMANCE, AI_TOOL_TRIGGER_COMPARE]
+/** Counts the conversations: a request of an earlier one must not write into this one. */
+let conversation = 0
 let batchSeq = 0
 /** The batches "Undo" takes back: those of the last answer that did something
  *  to the window. */
@@ -1098,10 +1133,22 @@ function toggleEvidenceSubfolds() {
   nextTick(() => syncEvidenceSubfolds(logRef.value, evidenceSubfoldsExpanded.value))
 }
 
-/** The unit of the times in the active trace. */
+/** Another trace is in front now than when the question was asked. */
+function askedTraceLeft() {
+  if (!askedTrace || !props.getActiveTrace) return false
+  const trace = askedTrace.deref()
+  return !trace || trace !== props.getActiveTrace()?.trace
+}
+
+/** The context of the trace that the question is about. */
+function questionContext() {
+  return askedTraceLeft() ? askedContext : normalizeAiContext(props.getContext?.() || {})
+}
+
+/** The unit of the times in the trace that was asked about. */
 function traceTimeUnit() {
   try {
-    return normalizeAiContext(props.getContext?.() || {}).traceTimeUnit || ''
+    return questionContext().traceTimeUnit || ''
   } catch {
     return ''
   }
@@ -1183,7 +1230,7 @@ function attachResponseValidation(text) {
   if (!src) return
   let ctx
   try {
-    ctx = normalizeAiContext(props.getContext?.() || {})
+    ctx = questionContext()
   } catch {
     ctx = {}
   }
@@ -1191,8 +1238,11 @@ function attachResponseValidation(text) {
   const catalog = buildValidationCatalog({
     findingsText: String(ctx.findings_text || ctx.findingsText || ''),
     evidence: evidencePayload?.evidence,
+    tasks: [...(ctx.tasks || []), ...askedTasks],
     cursorLo: bounds ? bounds.lo : null,
     cursorHi: bounds ? bounds.hi : null,
+    traceLo: askedTraceRange.lo,
+    traceHi: askedTraceRange.hi,
   })
   const report = validateAiResponse(src, catalog)
   evidencePayload = refreshEvidencePanelScores({
@@ -1478,6 +1528,8 @@ function applyLanguage() {
 
 const costMeter = ref(emptyCostMeter())
 let costStarted = 0
+/** The meter's model time when the current question was sent. */
+let costAtQuestion = 0
 const splitBottom = ref(loadAiSplitBottom())
 let splitDrag = null
 
@@ -1602,8 +1654,7 @@ function openMermaidZoom(fromEl) {
 function onMermaidZoomWheel(ev) {
   const cur = mermaidZoom.value
   if (!cur) return
-  const factor = (ev.deltaY || 0) < 0 ? 1.15 : 1 / 1.15
-  const scale = Math.max(0.5, Math.min(6, (Number(cur.scale) || 1) * factor))
+  const scale = Math.max(0.5, Math.min(6, (Number(cur.scale) || 1) * wheelZoomFactor(ev)))
   mermaidZoom.value = { ...cur, scale }
 }
 
@@ -1704,6 +1755,14 @@ function onLogContextMenu(ev) {
   logMenu.x = ev.clientX
   logMenu.y = ev.clientY
   logMenu.visible = true
+  nextTick(() => {
+    const view = panelDocument.value.defaultView
+    if (!logMenuEl.value || !view) return
+    const { width, height } = logMenuEl.value.getBoundingClientRect()
+    Object.assign(logMenu, fitMenuPosition(ev.clientX, ev.clientY, {
+      width, height, viewportWidth: view.innerWidth, viewportHeight: view.innerHeight,
+    }))
+  })
 }
 
 function closeLogMenu() {
@@ -1915,20 +1974,35 @@ async function scrollLog() {
   if (el) el.scrollTop = el.scrollHeight
 }
 
-function clear() {
+/** Drop all that belongs to the conversation, also a running request. */
+function forgetConversation() {
   if (busy.value) stop()
+  conversation += 1
   messages.value = []
   dropUndo()
   chatMessages = []
+  taskAliases = {}
   toolRound = 0
   lastAnalysisFindings = []
+  askedTasks = []
+  chatTasks = new Set()
+  askedTrace = null
+  askedTraceName = ''
+  askedContext = {}
+  evidenceAtQuestion = null
+  failedNotebook = { query: '', context: '' }
   error.value = ''
   mermaidZoom.value = null
   interpretedQuery = null
   evidencePayload = null
   investigationPlan.value = null
   costMeter.value = emptyCostMeter()
+  costAtQuestion = 0
   status.value = ''
+}
+
+function clear() {
+  forgetConversation()
   bumpEvidence()
   emit('sessionChange')
 }
@@ -1956,12 +2030,16 @@ function investigationSnapshot({ anonymize = false } = {}) {
       chat = chat.map(m => (m.role === 'evidence' ? { ...m, content } : m))
     }
   }
-  return parseInvestigationSession(dumpInvestigationSession({
+  // With the keys of the file, which all three apps read.
+  return JSON.parse(dumpInvestigationSession({
     payload,
     plan: investigationPlan.value,
     messages: chat,
   }))
 }
+
+/** The [Run] and [Open Statistics] links that the app adds to a next step. */
+const STEP_LINK_RE = /[ \t]*\[[^\]\n]*\]\(btf(?:next|stats):[^)\n]*\)/g
 
 // `replace: false` (app-boot restore of the user's own last session) won't
 // clobber a chat already in the panel. `replace: true` (explicit .btfw/demo
@@ -1974,6 +2052,7 @@ function restoreInvestigation(raw, { replace = false } = {}) {
     bumpEvidence()
     return
   }
+  if (replace) forgetConversation()
   if (parsed.payload) evidencePayload = parsed.payload
   if (parsed.plan) investigationPlan.value = parsed.plan
   if (msgs.length && (replace || !messages.value.length)) {
@@ -1996,6 +2075,12 @@ function restoreInvestigation(raw, { replace = false } = {}) {
         }
         return out
       })
+    if (replace) {
+      // The next question goes on with the chat on screen.
+      chatMessages = messages.value
+        .filter(m => ['user', 'assistant'].includes(m.role) && String(m.content || '').trim())
+        .map(m => ({ role: m.role, content: String(m.content).replace(STEP_LINK_RE, '') }))
+    }
   }
   bumpEvidence()
 }
@@ -2043,21 +2128,27 @@ async function onInvestigationMode(mode) {
 function onSaveInvestigationTemplate() {
   let steps = []
   if (investigationPlan.value?.steps) {
-    steps = investigationPlan.value.steps.map(s => String(s.id || s)).filter(Boolean)
+    // The plan of an agent template has phases ("narrow", "validate").
+    steps = investigationPlan.value.steps.map(s => String(s.id || s))
+      .filter(s => AI_VIEWER_TOOL_NAMES.includes(s))
+  }
+  if (!steps.length) {
+    // What ran. The case also lists tools that were only suggested.
+    steps = [...new Set(messages.value.flatMap(m => m.tools || [])
+      .filter(t => t.status === 'applied' && t.name)
+      .map(t => String(t.name)))]
   }
   if (!steps.length && evidencePayload?.investigation_case?.tools_executed) {
     steps = [...evidencePayload.investigation_case.tools_executed]
   }
   const name = window.prompt('Template name', 'My Investigation')
   if (name == null) return
-  const tpl = newUserInvestigationTemplate(name, steps)
-  const items = parseUserInvestigationTemplates(
+  const items = addUserInvestigationTemplate(parseUserInvestigationTemplates(
     dumpUserInvestigationTemplates(userInvestigationTemplates.value),
-  ).filter(it => it.id !== tpl.id)
-  items.push(tpl)
+  ), name, steps)
   saveAiUserInvestigationTemplates(items)
   userInvestigationTemplates.value = items
-  status.value = `Saved template “${tpl.label}”.`
+  status.value = `Saved template “${items.at(-1).label}”.`
 }
 
 function runGeneratedNextStep(index) {
@@ -2326,11 +2417,19 @@ async function ask(prompt) {
 // part of the visible user bubble (a person reads the tidy digest in the
 // collaboration banner instead of a wall of context).
 let pendingNotebookContext = ''
+/** The question that failed and its Notebook context, which goes along again
+ *  when the same question is sent again. */
+let failedNotebook = { query: '', context: '' }
+/** What the current question was answered with; empty while it is not, e.g. when it was stopped. */
+let finalReply = ''
+/** @returns the reply to this prompt, or '' if there was none (stopped, blocked) */
 async function askNotebook(prompt, contextText = '') {
   pendingNotebookContext = String(contextText || '')
   skipInterpretOnce = true
   draft.value = String(prompt || '')
+  finalReply = ''
   await send()
+  return finalReply
 }
 
 async function askTemplate(templateId, promptOverride = '') {
@@ -2391,6 +2490,20 @@ async function askValidateExperiment(idA, idB) {
   }
 }
 
+function redactsTaskNames(active) {
+  return !!props.aiRedactTaskNames && !isLocalAiHost(active.baseUrl)
+}
+
+/** What leaves the computer: history and tool results are redacted like the question. */
+function outgoingMessages(list, active) {
+  // Also without redaction: it may be switched on later in the chat.
+  for (const n of [...askedTasks, ...(props.getTaskNames?.() || [])]) chatTasks.add(n)
+  if (!redactsTaskNames(active)) return list
+  const res = anonymizeChatMessages(list, [...chatTasks], taskAliases)
+  taskAliases = res.mapping
+  return res.messages
+}
+
 async function runCompletion(active, finalRound = false) {
   let messages = chatMessages
   const lang = props.responseLanguage
@@ -2409,7 +2522,7 @@ async function runCompletion(active, finalRound = false) {
   }
   costStarted = Date.now()
   return aiChatCompletion({
-    messages,
+    messages: outgoingMessages(messages, active),
     tools: finalRound ? [] : aiViewerToolsForMode(
       props.aiContextMode,
       elevateGuideStageForTemplate(guideStage.value, activeTemplateId),
@@ -2419,6 +2532,7 @@ async function runCompletion(active, finalRound = false) {
     apiKey: active.apiKey,
     apiKeyEnv: active.apiKeyEnv,
     preset: active.preset,
+    authMode: active.authMode,
     tlsVerify: active.tlsVerify,
     responseLanguage: props.responseLanguage,
     signal: abortCtrl?.signal,
@@ -2464,7 +2578,9 @@ function finalizeAssistantText(text) {
       syncEvidenceLogEntry(payload)
     }
   }
-  const prose = []
+  // One list for the whole conversation: a link holds the index in it, and
+  // those in earlier answers must keep their step.
+  const prose = [...(payload.prose_nextsteps || [])]
   const tagged = ensureNextstepLines(text, payload.next_steps)
   const shown = linkifyNextCheckLines(tagged, payload.next_steps, findings, prose)
   if (prose.length) {
@@ -2499,10 +2615,11 @@ function hasProseAssistantReply() {
 }
 
 /** Mark the active query done and stamp its end-to-end analysis time
- *  from the one authoritative timer — the cost meter's accumulated model
- *  time. Rendering flips to the compact block. */
+ *  from the one authoritative timer — what the cost meter's model time grew
+ *  by since the question. Rendering flips to the compact block. */
 function stampQueryComplete() {
-  const elapsed = Number(costMeter.value?.model_time_s || 0)
+  const grown = Number(costMeter.value?.model_time_s || 0) - costAtQuestion
+  const elapsed = Math.round(Math.max(0, grown) * 1000) / 1000
   for (let k = messages.value.length - 1; k >= 0; k -= 1) {
     if (messages.value[k].role === 'user') {
       messages.value[k].analysisElapsedS = elapsed
@@ -2523,6 +2640,7 @@ function completeFinalAssistantReply(text) {
     } catch {
       content = source
     }
+    finalReply = content
     messages.value.push({
       role: 'assistant',
       content,
@@ -2547,12 +2665,17 @@ function maybeEmitNotebookProposal(text) {
   if (obj) emit('notebook-proposal', obj)
 }
 
+/** Evidence of the current question, not of an earlier one. */
+function hasNewEvidence() {
+  return !!evidencePayload && evidencePayload !== evidenceAtQuestion
+}
+
 function snsFallbackReply() {
-  return formatSnsFallbackReply(evidencePayload, props.responseLanguage)
+  return formatSnsFallbackReply(hasNewEvidence() ? evidencePayload : null, props.responseLanguage)
 }
 
 function ingestTurn(turn) {
-  const text = String(turn.content || '').trim()
+  let text = String(turn.content || '').trim()
   const calls = Array.isArray(turn.tool_calls) ? turn.tool_calls : []
   recordTurnUsage(turn, calls)
   if (calls.length) {
@@ -2560,6 +2683,8 @@ function ingestTurn(turn) {
   } else if (text) {
     chatMessages.push({ role: 'assistant', content: text })
   }
+  // The model writes aliases for redacted tasks; only it knows them.
+  text = restoreTaskNames(text, taskAliases, askedTasks)
 
   // §10 — during an agentic Notebook collab (e.g. gather_evidence) the model
   // may emit the structured proposal in a turn that ALSO carries tool calls,
@@ -2576,7 +2701,9 @@ function ingestTurn(turn) {
     })
     .map((c, i) => {
       const name = canonicalToolName(String(c.name || ''))
-      const args = c.arguments && typeof c.arguments === 'object' ? c.arguments : {}
+      // The model knows a redacted task by its alias only.
+      const args = restoreTaskNames(
+        c.arguments && typeof c.arguments === 'object' ? c.arguments : {}, taskAliases, askedTasks)
       const checked = validateToolCall(name, args)
       return {
         id: String(c.id || `call_${i}`),
@@ -2622,6 +2749,15 @@ function commitBatch(batchId, skipped) {
     status.value = 'Skipped GUI actions.'
   } else {
     try {
+      if (askedTraceLeft()) {
+        // The tools would read, and mark, the trace in front.
+        for (const t of msg.tools) {
+          if (!t.error && !ANY_TRACE_TOOLS.includes(t.name)) {
+            t.error = `Not run: the question is about the trace “${askedTraceName}”, but the user has `
+              + 'switched to another one. Ask the user to go back to that trace and to ask again.'
+          }
+        }
+      }
       const hostTools = msg.tools.filter(t => !isExportTool(t.name))
       if (hostTools.some(t => !t.error && toolMutatesGui(t.name))) {
         const answer = lastAnswerBatchIds(messages.value)
@@ -2634,7 +2770,10 @@ function commitBatch(batchId, skipped) {
         : []
       let hi = 0
       results = msg.tools.map((t) => {
-        if (isExportTool(t.name)) return exportAiReport(t.name, t.arguments || {})
+        if (isExportTool(t.name)) {
+          return t.error
+            ? { ok: false, message: t.error } : exportAiReport(t.name, t.arguments || {})
+        }
         const res = hostResults[hi] || { ok: false, message: 'missing tool result' }
         hi += 1
         return res
@@ -2675,8 +2814,10 @@ async function continueAfterTools() {
   busy.value = true
   status.value = `Waiting for ${aiPresetInfo(active.preset).label} (${active.model})…`
   abortCtrl = new AbortController()
+  const asked = conversation
   try {
     const turn = await runCompletion(active, finalRound)
+    if (asked !== conversation) return
     authForced.value = false
     const pending = ingestTurn(turn)
     if (pending && pending.auto) {
@@ -2688,20 +2829,22 @@ async function continueAfterTools() {
       status.value = 'Review GUI actions, then Apply or Skip.'
     }
   } catch (err) {
+    if (asked !== conversation) return
     if (err?.name === 'AbortError') {
       status.value = 'Stopped.'
       error.value = ''
       // Still surface Evidence wrap-up when the user stops mid follow-up.
-      if (evidencePayload && !hasProseAssistantReply() && !pendingBatchId.value) {
+      if (hasNewEvidence() && !hasProseAssistantReply() && !pendingBatchId.value) {
         completeFinalAssistantReply('')
       }
     } else {
       const errMsg = err?.message || String(err)
-      if (evidencePayload) completeFinalAssistantReply('')
-      if (!(evidencePayload && isEmptyAssistantMessageError(errMsg))) {
-        if (!evidencePayload) {
-          messages.value.push({ role: 'assistant', content: `(Error) ${errMsg}` })
-        }
+      const fresh = hasNewEvidence()
+      if (fresh) completeFinalAssistantReply('')
+      if (!(fresh && isEmptyAssistantMessageError(errMsg))) {
+        const content = `(Error) ${errMsg}`
+        if (!fresh) finalReply = content
+        messages.value.push({ role: 'assistant', content })
         stampQueryComplete()
         setErrorStatus(errMsg)
         noteAuthError(errMsg)
@@ -2712,7 +2855,8 @@ async function continueAfterTools() {
     abortCtrl = null
     // Belt-and-suspenders: tools + Evidence with no prose and nothing to Apply.
     if (
-      evidencePayload
+      asked === conversation
+      && hasNewEvidence()
       && !hasProseAssistantReply()
       && !pendingBatchId.value
     ) {
@@ -2721,6 +2865,8 @@ async function continueAfterTools() {
     await scrollLog()
   }
 }
+
+const onDraftEnter = unlessIme(() => send())
 
 async function send(overrideQuery = null, overrideCtx = null) {
   const query = (overrideQuery != null ? String(overrideQuery) : draft.value).trim()
@@ -2763,18 +2909,27 @@ async function send(overrideQuery = null, overrideCtx = null) {
     await scrollLog()
     return
   }
+  let nbContext = pendingNotebookContext
+  pendingNotebookContext = ''
+  if (!nbContext && props.notebookCollab && query === failedNotebook.query) {
+    nbContext = failedNotebook.context // Send again after an error
+  }
   messages.value.push({ role: 'user', content: query })
   draft.value = ''
   busy.value = true
   error.value = ''
   toolRound = 0
   lastAnalysisFindings = []
+  evidenceAtQuestion = evidencePayload
+  costAtQuestion = Number(costMeter.value?.model_time_s || 0)
+  const asked = conversation
   const active = resolveAiSettings({ aiPreset: props.aiPreset, aiPresets: props.aiPresets })
   status.value = `Waiting for ${aiPresetInfo(active.preset).label} (${active.model})…`
   await scrollLog()
 
   abortCtrl = new AbortController()
   try {
+    const front = props.getActiveTrace?.()
     const raw = overrideCtx != null
       ? overrideCtx
       : await Promise.resolve(props.getContext())
@@ -2782,28 +2937,35 @@ async function send(overrideQuery = null, overrideCtx = null) {
     // §9 — the Notebook context is folded into the sent message only (never the
     // bubble). Fold it in *before* cloud privacy so its task names, notes and
     // annotations are redacted too (desktop redacts the whole query).
-    const nbContext = pendingNotebookContext
     const NB_SEP = '\n\n---\nInvestigation context (this is exactly what is shared):\n\n'
     const fullQuery = nbContext ? `${query}${NB_SEP}${nbContext}` : query
     const privacy = applyCloudPrivacy(ctx.findingsText || '', fullQuery, {
+      taskNames: ctx.tasks,
       endpointIsLocal: isLocalAiHost(active.baseUrl),
-      redactTaskNames: !!props.aiRedactTaskNames,
+      redactTaskNames: redactsTaskNames(active),
       sensitive: !!props.aiTraceSensitive,
+      mapping: taskAliases,
     })
     if (privacy.blocked) {
-      pendingNotebookContext = ''
       status.value = privacy.note || 'Cloud AI disabled.'
       messages.value.pop()
       return
     }
+    askedTrace = front?.trace ? new WeakRef(front.trace) : null
+    askedTraceName = front?.name || ''
+    askedContext = { ...ctx }
     ctx.findingsText = privacy.findings_text || ctx.findingsText || ''
-    pendingNotebookContext = ''
+    taskAliases = privacy.mapping
+    askedTasks = ctx.tasks
+    askedTraceRange = { lo: ctx.timeMin, hi: ctx.timeMax }
+    failedNotebook = { query: '', context: '' }
     const sentQuery = privacy.query || fullQuery
     const sepAt = nbContext ? sentQuery.indexOf(NB_SEP) : -1
     const sendQuery = sepAt >= 0 ? sentQuery.slice(0, sepAt) : (nbContext ? query : sentQuery)
-    if (sendQuery !== query) {
+    const shownQuery = restoreTaskNames(sendQuery, taskAliases, askedTasks)
+    if (shownQuery !== query) {
       const last = messages.value[messages.value.length - 1]
-      if (last && last.role === 'user') last.content = sendQuery
+      if (last && last.role === 'user') last.content = shownQuery
     }
     if (overrideCtx == null) refreshLoadedTabs()
     lastAnalysisFindings = Array.isArray(ctx.findings)
@@ -2846,6 +3008,7 @@ async function send(overrideQuery = null, overrideCtx = null) {
       },
     ], mode, invSummary)
     const turn = await runCompletion(active)
+    if (asked !== conversation) return
     authForced.value = false
     const pending = ingestTurn(turn)
     if (pending && pending.auto) {
@@ -2857,18 +3020,21 @@ async function send(overrideQuery = null, overrideCtx = null) {
       status.value = 'Review GUI actions, then Apply or Skip.'
     }
   } catch (err) {
+    if (asked !== conversation) return
     if (err?.name === 'AbortError') {
       status.value = 'Stopped.'
       error.value = ''
     } else {
       const msg = err?.message || String(err)
-      if (evidencePayload) completeFinalAssistantReply('')
-      if (!(evidencePayload && isEmptyAssistantMessageError(msg))) {
-        if (!evidencePayload) {
-          messages.value.push({ role: 'assistant', content: `(Error) ${msg}` })
-        }
+      const fresh = hasNewEvidence()
+      if (fresh) completeFinalAssistantReply('')
+      if (!(fresh && isEmptyAssistantMessageError(msg))) {
+        const content = `(Error) ${msg}`
+        if (!fresh) finalReply = content
+        messages.value.push({ role: 'assistant', content })
         stampQueryComplete()
         draft.value = query
+        failedNotebook = { query, context: nbContext }
         setErrorStatus(`${msg} — prompt restored; Send to retry.`)
         noteAuthError(msg)
       }
@@ -3477,6 +3643,8 @@ defineExpose({
   position: fixed;
   z-index: 10100;
   min-width: 168px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
   padding: var(--sp-1);
   background: var(--panel, #1a2230);
   border: 1px solid var(--border, #3a4658);

@@ -120,9 +120,21 @@ export function nbAiActionReason(actionId, inv, { aiEnabled, hasSecondTrace = fa
  * match (never invent a suggestion from unstructured prose).
  */
 export function parseQuestionSuggestion(replyText) {
-  const m = /Suggested question:\s*(.+)/i.exec(String(replyText || ''))
+  // Models like to write the prefix, or the whole line, in bold.
+  const m = /Suggested question[*_`]*:[*_`]*\s*(.+)/i.exec(String(replyText || ''))
   if (!m) return ''
-  return m[1].trim().replace(/^["']|["']$/g, '')
+  // The title is plain text: Markdown marks would stay visible in it.
+  const question = cleanInlineMarks(m[1]).replace(/^[ *`"']+|[ *`"']+$/g, '')
+  if (!question.startsWith('_') || !question.endsWith('_')) return question
+  return question.replace(/^_+|_+$/g, '').replace(/^[ "']+|[ "']+$/g, '')
+}
+
+function cleanInlineMarks(s) {
+  return String(s)
+    .replace(/\*\*(.+?)\*\*/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/^#{1,6}\s*/, '')
+    .trim()
 }
 
 /**
@@ -136,11 +148,7 @@ export function parseQuestionSuggestion(replyText) {
 export function parseReplyBlocks(replyText) {
   const raw = String(replyText || '')
   if (!raw) return []
-  const clean = (s) => String(s)
-    .replace(/\*\*(.+?)\*\*/g, '$1')
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/^#{1,6}\s*/, '')
-    .trim()
+  const clean = cleanInlineMarks
   const blocks = []
   let cur = null
   for (const rawLine of raw.split('\n')) {
@@ -338,6 +346,47 @@ export function collaborateContext(inv, {
   return ctx
 }
 
+/** `Map { E1 → bookmark id, H1 → … }` as the Notebook numbers its cards. The AI
+ *  sees and cites these numbers, not the bookmark ids. */
+function numberedBookmarks(sections) {
+  const out = new Map()
+  for (const s of sections || []) {
+    const letter = { evidence: 'E', hypotheses: 'H' }[s.id]
+    if (!letter) continue
+    const items = s.items || []
+    items.forEach((it, i) => out.set(`${letter}${i + 1}`, String(it.bookmark_id || '')))
+  }
+  return out
+}
+
+/** `proposal` with the numbers it cites (E1, H1) replaced by the bookmark ids
+ *  they stand for in `sections`; ids that match nothing stay as they are. */
+export function proposalWithBookmarkIds(proposal, sections) {
+  const raw = proposal && typeof proposal === 'object' ? { ...proposal } : {}
+  if (!Array.isArray(raw.operations)) return raw
+  const numbered = numberedBookmarks(sections)
+  const known = new Set((sections || [])
+    .flatMap(s => (s.items || []).map(it => String(it.bookmark_id || ''))).filter(Boolean))
+  const realId = (value) => {
+    const text = String(value ?? '').trim()
+    if (known.has(text)) return text
+    return numbered.get(text.replace(/^[[\] ]+|[[\] ]+$/g, '').toUpperCase()) || text
+  }
+  raw.operations = raw.operations.map((op) => {
+    if (!op || typeof op !== 'object') return op
+    const out = { ...op }
+    for (const key of ['bookmark_id', 'from', 'to', 'hypothesis_id']) {
+      if (out[key]) out[key] = realId(out[key])
+    }
+    if (out.evidence_ids != null) {
+      const ids = typeof out.evidence_ids === 'string' ? [out.evidence_ids] : out.evidence_ids
+      out.evidence_ids = Array.isArray(ids) ? ids.map(realId) : []
+    }
+    return out
+  })
+  return raw
+}
+
 /** Human-readable Markdown digest of a collaborateContext() payload — what the
  *  AI actually receives, formatted for a person to skim (no JSON). Used both as
  *  the message context sent to the model and in the AI panel's "what's sent"
@@ -347,6 +396,11 @@ export function collaborateDigest(ctx) {
   const inv = c.investigation || {}
   const byId = {}
   for (const s of inv.sections || []) byId[s.id] = s.items || []
+  const number = new Map([...numberedBookmarks(inv.sections)].map(([n, id]) => [id, n]))
+  const numbered = (item) => {
+    const n = number.get(String(item.bookmark_id || ''))
+    return n ? `${n} ` : ''
+  }
   const out = []
   const first = (byId.question || [])[0]
   out.push(`**Question** — ${first && first.text ? first.text : '_(untitled)_'}`)
@@ -356,7 +410,7 @@ export function collaborateDigest(ctx) {
   const hyp = byId.hypotheses || []
   if (hyp.length) {
     out.push('', `**Hypotheses (${hyp.length})**`)
-    for (const h of hyp) out.push(`- ${h.text}${h.status ? `  _(${h.status})_` : ''}`)
+    for (const h of hyp) out.push(`- ${numbered(h)}${h.text}${h.status ? `  _(${h.status})_` : ''}`)
   }
 
   const ev = (Array.isArray(c.selected_evidence) && c.selected_evidence.length)
@@ -368,7 +422,7 @@ export function collaborateDigest(ctx) {
       const label = (e.kind && e.kind !== 'note' && EVIDENCE_KIND_LABELS[e.kind])
         || EVIDENCE_KIND_LABELS['']
       const note = String(e.note || '').split('\n')[0].trim()
-      out.push(`- _[${label}]_ ${e.text}${note ? ` — ${note}` : ''}`
+      out.push(`- ${numbered(e)}_[${label}]_ ${e.text}${note ? ` — ${note}` : ''}`
         + `${e.stale ? '  ⚠ stale reference' : ''}`)
     }
   }
@@ -438,8 +492,11 @@ function annotateOp(inv, op, { traceHash, allowOtherTrace }) {
     // citation; it can never be applied as anything but 'open'.
     if (role === BM_HYPOTHESIS) {
       out.status = OP_OK
-      if (!(Array.isArray(op.evidence_ids) && op.evidence_ids.length)
-        && !String(op.rationale || '').trim()) {
+      const cited = Array.isArray(op.evidence_ids) ? op.evidence_ids.map(String) : []
+      const unknown = cited.filter(id => !bidx[id])
+      if (unknown.length) {
+        out.reason = `unknown evidence id: ${unknown.join(', ')}`
+      } else if (!cited.length && !String(op.rationale || '').trim()) {
         out.reason = 'hypothesis cites no evidence id'
       }
       return out
@@ -454,7 +511,7 @@ function annotateOp(inv, op, { traceHash, allowOtherTrace }) {
       out.reason = 'downgraded from Measured — AI prose is not measured'
     }
     if ((role === 'supporting' || role === 'contradicting')
-      && !(op.evidence_ids || op.rationale) && !out.reason) {
+      && !(op.evidence_ids?.length || op.rationale) && !out.reason) {
       out.reason = 'no supporting evidence id cited'
     }
     out.status = OP_OK
@@ -462,20 +519,25 @@ function annotateOp(inv, op, { traceHash, allowOtherTrace }) {
   }
 
   if (kind === 'update') {
+    const changes = op.changes && typeof op.changes === 'object' ? op.changes : {}
+    out.changes = changes
+    // The conclusion belongs to the investigation, not to a bookmark.
+    const concludes = 'conclusion' in changes
     const target = bidx[String(op.bookmark_id || '')]
-    if (!target) {
+    if (!target && !concludes) {
       out.status = OP_REJECTED
       out.reason = 'unknown bookmark_id'
       return out
     }
-    const card = (target.evidence && typeof target.evidence === 'object') ? target.evidence : {}
-    const { rejected } = guardEvidenceChanges(card, op.changes || {})
+    const card = (target?.evidence && typeof target.evidence === 'object') ? target.evidence : {}
+    const { rejected } = guardEvidenceChanges(card, changes)
     if (rejected.length) {
       out.status = OP_REJECTED
       out.reason = `measured data not changed: ${rejected.slice().sort().join(', ')}`
       return out
     }
-    if (target.type === BM_CONCLUSION || 'conclusion' in (op.changes || {})) {
+    if (target?.type === BM_CONCLUSION
+      || (concludes && String(inv.conclusion || '').trim())) {
       out.status = OP_CONFIRM
       out.reason = 'replaces a conclusion'
       return out
@@ -535,7 +597,7 @@ function annotateOp(inv, op, { traceHash, allowOtherTrace }) {
 export function validateProposal(inv, proposal, { findings: _findings = null, allowOtherTrace = false } = {}) {
   inv = loadInvestigation(inv)
   const traceHash = String((inv.trace_identity || {}).hash || '')
-  const raw = proposal && typeof proposal === 'object' ? proposal : {}
+  const raw = proposalWithBookmarkIds(proposal, investigationSections(inv))
   const ops = Array.isArray(raw.operations) ? raw.operations : []
   const annotated = ops.map((op, i) => ({
     ...annotateOp(inv, (op && typeof op === 'object') ? op : {}, { traceHash, allowOtherTrace }),

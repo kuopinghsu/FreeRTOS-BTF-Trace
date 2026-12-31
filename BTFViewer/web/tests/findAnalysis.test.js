@@ -46,6 +46,18 @@ describe('computeFindHits', () => {
     assert.equal(error, 'Regex error')
   })
 
+  // The same cases as tests/test_mvvm.py.
+  it('regex anchors mean the name', () => {
+    const trace = makeTrace({
+      segs: [['\x001\x00Runner', [{ start: 42 }]], ['\x002\x00PreRunner', [{ start: 77 }]]],
+      taskRepr: new Map([['\x001\x00Runner', '[0/1]Runner'], ['\x002\x00PreRunner', '[0/2]PreRunner']]),
+    })
+    for (const [query, want] of [
+      ['^Runner', [42]], ['^Runner\\[1\\]$', [42]], ['^runner$', [42]],
+      ['^\\[0/2\\]', [77]], ['Runner$', [42, 77]], ['^Run$', []],
+    ]) assert.deepEqual(computeFindHits(trace, query, 'regex').hits, want, query)
+  })
+
   it('migrations mode filters by destination core', () => {
     const trace = makeTrace({
       migrations: [{

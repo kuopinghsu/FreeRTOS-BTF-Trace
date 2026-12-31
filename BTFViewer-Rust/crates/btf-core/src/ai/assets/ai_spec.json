@@ -902,11 +902,11 @@
      "properties": {
       "tab_a": {
        "type": "string",
-       "description": "Candidate tab (index or name)."
+       "description": "Baseline A tab (index or name)."
       },
       "tab_b": {
        "type": "string",
-       "description": "Baseline tab (index or name)."
+       "description": "Candidate B tab (index or name)."
       }
      }
     }
@@ -962,11 +962,11 @@
      "properties": {
       "tab_a": {
        "type": "string",
-       "description": "Candidate tab (index or name)."
+       "description": "Baseline A tab (index or name)."
       },
       "tab_b": {
        "type": "string",
-       "description": "Baseline tab (index or name)."
+       "description": "Candidate B tab (index or name)."
       }
      }
     }

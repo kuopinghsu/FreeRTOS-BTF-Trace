@@ -31,17 +31,21 @@ pub(crate) struct ContextStrip {
     details: bool,
     /// The cursor count the scope helper was closed at.
     dismissed: Option<usize>,
-    /// Evidence jumps, and the one shown.
-    jumps: Vec<Evidence>,
-    at: usize,
     /// The trace and cursors of the last frame.
     seen: Option<(u64, Vec<i64>)>,
     /// `trace_quality_report` of the trace at this address.
     quality: Option<(u64, String, Vec<QualityGroup>)>,
 }
 
-impl ContextStrip {
-    pub(crate) fn record(&mut self, e: Evidence) {
+/// The evidence jumps in the trace of a tab, and the one shown.
+#[derive(Default)]
+pub(crate) struct Evidences {
+    jumps: Vec<Evidence>,
+    at: usize,
+}
+
+impl Evidences {
+    fn record(&mut self, e: Evidence) {
         self.jumps.truncate(self.at + 1);
         self.jumps.push(e);
         self.at = self.jumps.len() - 1;
@@ -74,17 +78,18 @@ fn button(ui: &mut Ui, tk: &Tokens, px: f32, r: Rect, text: &str, primary: bool,
 impl BtfApp {
     /// `_record_evidence_jump`
     pub(crate) fn record_evidence(&mut self, ns: i64, task: &str, source: &str) {
-        self.strip.record(Evidence { ns, task: task.into(), source: source.into() });
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            t.evidence.record(Evidence { ns, task: task.into(), source: source.into() });
+        }
         self.suspend_report_expansion_for_evidence();
     }
 
     fn step_evidence(&mut self, by: isize) {
-        let Some(at) = self.strip.at.checked_add_signed(by).filter(|i| *i < self.strip.jumps.len()) else { return };
-        self.strip.at = at;
-        let e = self.strip.jumps[at].clone();
-        if let Some(d) = self.doc_mut() {
-            d.jump_to(e.ns as f64);
-        }
+        let Some(t) = self.tabs.get_mut(self.active) else { return };
+        let Some(at) = t.evidence.at.checked_add_signed(by).filter(|i| *i < t.evidence.jumps.len()) else { return };
+        t.evidence.at = at;
+        let e = t.evidence.jumps[at].clone();
+        t.doc.jump_to(e.ns as f64);
         if !e.task.trim().is_empty() {
             crate::ai_panel::highlight(self, e.task.trim());
         }
@@ -97,10 +102,8 @@ impl BtfApp {
         if now == self.strip.seen {
             return;
         }
-        match &now {
-            Some((_, c)) if c.len() < 2 => self.limit_to_cursors = false,
-            None => self.strip.jumps.clear(),
-            _ => {}
+        if now.as_ref().is_some_and(|(_, c)| c.len() < 2) {
+            self.limit_to_cursors = false;
         }
         self.strip.seen = now;
     }
@@ -122,7 +125,10 @@ impl BtfApp {
         let (_, summary, groups) = self.strip.quality.clone().unwrap_or_default();
         let bad = !summary.is_empty();
         self.strip.details &= bad;
-        let evidence = self.strip.jumps.get(self.strip.at).map(Evidence::text);
+        let (at, len, evidence) = self.tabs.get(self.active).map_or((0, 0, None), |t| {
+            let v = &t.evidence;
+            (v.at, v.jumps.len(), v.jumps.get(v.at).map(Evidence::text))
+        });
         if !bad && !offer && evidence.is_none() {
             return;
         }
@@ -206,7 +212,6 @@ impl BtfApp {
                 hline(ui, r.top());
                 stripe(ui, r, tk.accent_ui);
                 let mut x = r.left() + PAD_X;
-                let (at, len) = (self.strip.at, self.strip.jumps.len());
                 for (s, by, on, tip) in [("Back", -1, at > 0, "Previous evidence jump"), ("Forward", 1, at + 1 < len, "Next evidence jump")] {
                     let br = Rect::from_center_size(Pos2::new(x + bw(ui, s) / 2.0, r.center().y), Vec2::new(bw(ui, s), btn_h));
                     if button(ui, &tk, px(11.0), br, s, false, on) {

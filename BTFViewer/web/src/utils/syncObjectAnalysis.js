@@ -2,9 +2,10 @@
  * Pair mutex/sem STI take/give events by object pointer; detect mispairs and deadlock risk.
  */
 import { formatTime, NS_PER_UNIT } from './timeFormat.js'
-import { taskMergeKey, taskLabelForMergeKey, normalizeSyncPtr } from './colors.js'
+import { taskDisplayName, taskMergeKey, taskLabelForMergeKey, taskReprGet, normalizeSyncPtr } from './colors.js'
 import { bisectLeft } from './bisect.js'
 import { segmentStartsF64 } from './lod.js'
+import { toFixedEven } from './numericFormat.js'
 
 export const SYNC_OBJECT_TARGETS = new Set(['mutex', 'sem', 'queue'])
 
@@ -169,8 +170,13 @@ export function buildSyncObjectData(stiEvents, coreSegs, taskRepr, timeMax, core
 
   for (const { ev, parsed } of events) {
     const key = syncObjectKey(ev.target, parsed.ptr)
-    const taskMk = runningTaskMk(coreSegs, ev.core, ev.time, coreSegStarts)
-    const taskLabel = taskMk ? taskLabelForMergeKey({ taskRepr }, taskMk) : '?'
+    const taskMk = ev.runner
+      ? taskMergeKey(ev.runner)
+      : runningTaskMk(coreSegs, ev.core, ev.time, coreSegStarts)
+    // A task that ran only within one tick has no slice, so no name in taskRepr.
+    const taskLabel = !taskMk ? '?'
+      : ev.runner && !taskReprGet({ taskRepr }, taskMk) ? taskDisplayName(ev.runner)
+        : taskLabelForMergeKey({ taskRepr }, taskMk)
     const { action } = parsed
 
     if (action === 'create') {
@@ -451,7 +457,7 @@ export function syncObjectStatsRows(trace, lo, hi, { kindFilter = null } = {}) {
       h => h.takeCore && h.giveCore && h.takeCore !== h.giveCore,
     ).length
     const bouncePct = holds.length
-      ? Math.round((1000 * bounceCount) / holds.length) / 10
+      ? Number(toFixedEven((100 * bounceCount) / holds.length, 1))
       : 0
     if (status === 'ok' && holds.length >= SYNC_MIN_SAMPLE
         && bouncePct >= SYNC_HIGH_BOUNCE_PCT) {

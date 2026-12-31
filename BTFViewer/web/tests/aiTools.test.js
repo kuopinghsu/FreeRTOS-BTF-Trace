@@ -33,6 +33,9 @@ import {
   distributionTraceContext,
   resolveCoreKey,
   resolveTaskKey,
+  clusterIncidentsTool,
+  detectPriorityInversionHost,
+  findRelatedFindingsFinding,
   searchTimelineHits,
   stripParsedToolMarkup,
   summariseToolCall,
@@ -575,6 +578,11 @@ describe('aiTools', () => {
     assert.equal(btfRangeHref(1000, 2000), 'btfrange:1000/2000')
     assert.deepEqual(parseBtfRangeHref('btfrange:1000/2000'), { lo: 1000, hi: 2000 })
     assert.equal(parseBtfHighlightHref(btfHighlightHref('PS[228]')), 'PS[228]')
+    // The data-highlight attribute of a diagram holds the plain name.
+    for (const name of ['Load50%[7]', 'a%20b']) {
+      assert.equal(parseBtfHighlightHref(btfHighlightHref(name)), name)
+      assert.equal(parseBtfHighlightHref(btfHighlightHref(name), name), name)
+    }
   })
 
   it('fills Gemini function_response.name on tool follow-ups', () => {
@@ -702,5 +710,77 @@ describe('AI tag alias search', () => {
     assert.deepEqual(searchTimelineHits(trace,'tag0_event','tags',[],preferences).data.times,[11])
     delete preferences.tag0_event.alias
     assert.deepEqual(searchTimelineHits(trace,'memory usage','contains',[],preferences).data.times,[22])
+  })
+})
+
+describe('time windows of the AI tools', () => {
+  // Windows are given in ns, evidence times are in the unit of the trace.
+  const findings = (...times) => times.map((t, i) => ({
+    title: ['alpha', 'bravo', 'charlie'][i], text: `jump:${t}`, severity: 'warning', evidence: [{ time: t }],
+  }))
+
+  it('groups incidents', () => {
+    const list = findings(1_500_000, 2_200_000, 2_200_900)
+    const out = clusterIncidentsTool(list, { timeScale: 'us' })
+    assert.deepEqual(out.data.incidents.map(r => r.size), [2, 1])
+    assert.equal(out.data.window_ns, 1e6)
+    assert.deepEqual(clusterIncidentsTool(list, { windowNs: 0, timeScale: 'us' }), out)
+    assert.equal(clusterIncidentsTool(list).data.incidents.length, 1)
+  })
+
+  it('relates findings', () => {
+    const near = window => findRelatedFindingsFinding(findings(1_000, 1_900, 900_000), {
+      findingId: 'alpha', window, timeScale: 'us',
+    }).data.related.filter(r => JSON.stringify(r).includes('within time window')).map(r => r.title)
+    assert.deepEqual(near(1e6), ['bravo'])
+    assert.deepEqual(near(1e3), [])
+  })
+
+  it('finds priority inversions of a minimum duration', () => {
+    const trace = {
+      timeScale: 'us',
+      priorityEpisodes: [{
+        mk: '\x001\x00Runner', startNs: 1000, stopNs: 3000, inherited: true, inversionSuspect: true,
+      }],
+    }
+    const count = window => detectPriorityInversionHost(trace, [], { window }).data.count
+    assert.deepEqual([null, 1e6, 3e6].map(count), [1, 1, 0])
+  })
+})
+
+describe('task names in the AI tools', () => {
+  it('finds a task by its name without the id if it is the only one', () => {
+    const names = ['\x001\x00Runner', '\x0010\x00Sync0', 'Runner[1]', 'Sync0[10]']
+    assert.equal(resolveTaskKey('Runner', names), 'Runner[1]')
+    assert.equal(resolveTaskKey('runn', names), 'Runner[1]')
+    assert.equal(resolveTaskKey('CS', [...names, 'CS[4]', 'CS[14]']), null)
+    // A core or an id is not looked for inside the names of tasks.
+    for (const want of ['C0', 'Core_0', '0']) assert.equal(resolveTaskKey(want, names), null, want)
+
+    const mk = '\x001\x00Runner'
+    const trace = {
+      timeScale: 'us', tasks: [mk], taskRepr: new Map([[mk, 'Runner[1]']]),
+      segByMergeKey: new Map([[mk, [{ task: 'Runner[1]', core: 'Core_0', start: 0, end: 100 }]]]),
+    }
+    const out = queryRawMetric(trace, 'Runner', 'execution')
+    assert.equal(out.ok, true, out.message)
+    assert.equal(out.data.count, 1)
+  })
+})
+
+describe('the AI report at the cursors', () => {
+  it('keeps events that lie exactly on a cursor', () => {
+    const html = buildAiReportHtml({
+      meta: {}, gui: { cursors: [1000, 2000] }, findings: '', conversationHtml: '',
+      evidencePayload: {
+        conclusion: 'x',
+        evidence: [999, 1000, 1500, 2000].map(t => ({ label: `point${t}`, time: t, start: t, stop: t })),
+      },
+    })
+    assert.equal(html.split('Excluded').length - 1, 1)
+  })
+
+  it('writes the cursors in full into the CSV', () => {
+    assert.match(buildAiReportCsv({ gui: { cursors: [3087194, 3133007.5] } }), /3087194;3133007\.5/)
   })
 })

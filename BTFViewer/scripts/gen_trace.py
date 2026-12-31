@@ -171,6 +171,7 @@ class _MutexScenario:
         self._ptrs = ptrs
         self._take_prob = take_prob
         self._held: dict[str, list[str]] = defaultdict(list)
+        self._taken: set[str] = set()  # held by a task on any core
 
     def emit_creates(self, buf: list[str], core_name: str, t: int) -> int:
         n = 0
@@ -191,13 +192,15 @@ class _MutexScenario:
     ) -> int:
         if not self._ptrs or rndf() >= self._take_prob:
             return 0
-        held = self._held[task]
-        available = [p for p in self._ptrs if p not in held]
+        available = [p for p in self._ptrs if p not in self._taken]
         if not available:
             return 0
         ptr = rndch(available)
-        buf.append(f"{t},{core_name},0,STI,mutex,0,trigger,take {ptr}\n")
-        held.append(ptr)
+        # Shortly after the switch: at the same time it would count as the
+        # take of the task that ran before.
+        buf.append(f"{t + 2},{core_name},0,STI,mutex,0,trigger,take {ptr}\n")
+        self._held[task].append(ptr)
+        self._taken.add(ptr)
         return 1
 
     def on_task_stop(self, buf: list[str], core_name: str, task: str, t: int) -> int:
@@ -207,6 +210,7 @@ class _MutexScenario:
         n = 0
         while held:
             ptr = held.pop()
+            self._taken.discard(ptr)
             buf.append(f"{t},{core_name},0,STI,mutex,0,trigger,give {ptr}\n")
             n += 1
             t += 1
@@ -249,9 +253,6 @@ def parse_args():
                         help="Suppress mutex create / take / give STI events")
     parser.add_argument("--no-migration",  action="store_true",
                         help="Pin each task to one core (disable migration)")
-    if len(sys.argv) == 1:
-        parser.print_help()
-        sys.exit(0)
     return parser.parse_args()
 
 def main():
@@ -262,11 +263,14 @@ def main():
                       ("--events", args.events), ("--tick-hz", args.tick_hz),
                       ("--max-burst-ticks", args.max_burst_ticks),
                       ("--interval-ids", args.interval_ids),
-                      ("--mutex-count", args.mutex_count)]:
+                      ("--mutex-count", args.mutex_count),
+                      ("--sti-interval-us", args.sti_interval_us)]:
         if val < 1:
             sys.exit(f"error: {flag} must be >= 1")
     if not (0.0 <= args.idle_prob <= 1.0):
         sys.exit("error: --idle-prob must be between 0.0 and 1.0")
+    if args.no_sti and args.idle_prob == 1.0:
+        sys.exit("error: --idle-prob 1 with --no-sti leaves no events to write")
 
     num_cores        = args.cores
     num_workers      = args.tasks
@@ -297,6 +301,7 @@ def main():
             workers.append(name)
 
     worker_set = set(workers)
+    home_core = {n: i % num_cores for i, n in enumerate(workers)}  # for --no-migration
 
     idle_names = [f"IDLE{c}" for c in range(num_cores)]
     timer_service_name = "Tmr Svc"
@@ -380,7 +385,9 @@ def main():
         emit(f"{time_us},Core_0,0,T,[0/{worker_id_by_name[name]}]{name},0,preempt,task_create")
         time_us += 18
 
-    init_core_tasks = [workers[i % len(workers)] for i in range(num_cores)]
+    # Cores without a task of their own start idle: a task runs on one core only.
+    init_core_tasks = [workers[i] if i < len(workers) else idle_names[i]
+                       for i in range(num_cores)]
 
     for core_idx, first_task in enumerate(init_core_tasks):
         task_label = label_map[(core_idx, first_task)]
@@ -467,7 +474,8 @@ def main():
     next_tick    = sim_start + tick_us
     interval_no  = 0
     mutex_no     = 0
-    next_sti     = sim_start + _rndi(tick_us, sti_interval_us)
+    next_sti     = sim_start + _rndi(min(tick_us, sti_interval_us),
+                                     max(tick_us, sti_interval_us))
     tick_core    = core_names[0]
 
     def _tag0_payload() -> int:
@@ -517,7 +525,7 @@ def main():
             new_task  = pick_next(core, cur_t)
 
             if not enable_migration and new_task in worker_set:
-                if hash(new_task) % num_cores != core:
+                if home_core[new_task] != core:
                     ready_list.append(new_task)
                     new_task = idle_names[core]
 
@@ -531,7 +539,7 @@ def main():
                     heapq.heappush(pending_heap, (cur_t + _bl, old_task))
 
             if old_task == new_task:
-                idle_slice = _rndi(tick_us // 8, tick_us // 2)
+                idle_slice = _rndi(max(1, tick_us // 8), max(1, tick_us // 2))
                 heapq.heappush(sched_heap, (cur_t + idle_slice, core))
                 if len(_buf) >= _FLUSH_EVERY:
                     _flush_buf()
@@ -578,7 +586,7 @@ def main():
             if new_task in worker_set:
                 next_burst = burst_us(new_task)
             else:
-                next_burst = _rndi(tick_us // 8, tick_us)
+                next_burst = _rndi(max(1, tick_us // 8), tick_us)
 
             heapq.heappush(sched_heap, (cur_t + next_burst, core))
 

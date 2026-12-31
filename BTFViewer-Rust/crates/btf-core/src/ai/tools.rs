@@ -352,7 +352,8 @@ fn as_float_list(v: Option<&Value>) -> Vec<f64> {
     v.and_then(Value::as_array).map(|a| a.iter().filter_map(as_scalar_float).collect()).unwrap_or_default()
 }
 
-fn fmt_trace_num(v: &Value) -> String {
+/// `_fmt_trace_num`.
+pub(crate) fn fmt_trace_num(v: &Value) -> String {
     match as_scalar_float(v) {
         None => py_str(v),
         Some(n) => fmt_trace_f64(n),
@@ -364,10 +365,12 @@ fn fmt_trace_num(v: &Value) -> String {
 fn fmt_trace_f64(n: f64) -> String {
     if n.is_nan() {
         "nan".into()
-    } else if n.is_finite() && n.fract() == 0.0 {
+    } else if n.is_infinite() {
+        (if n > 0.0 { "inf" } else { "-inf" }).into()
+    } else if n.fract() == 0.0 {
         crate::ai::investigation::py::int_of_float_str(n)
     } else {
-        crate::compare::pyfmt::g(n)
+        pyjson::float_repr(n)
     }
 }
 
@@ -1824,8 +1827,8 @@ pub fn chat_usage_from_response(body: &Value) -> (i64, i64, i64) {
     (pt, ct, tot)
 }
 
-static CORE_NUM_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)^(?:core[\s_-]*)?(\d+)$").unwrap());
-static CORE_SHORT_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)^c(\d+)$").unwrap());
+pub(super) static CORE_NUM_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)^(?:core[\s_-]*)?(\d+)$").unwrap());
+pub(super) static CORE_SHORT_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)^c(\d+)$").unwrap());
 static CORE_SEP_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[\s_-]+").unwrap());
 
 /// `_core_match_aliases`: Core_0 / Core 0 / 0 / c0 spellings.

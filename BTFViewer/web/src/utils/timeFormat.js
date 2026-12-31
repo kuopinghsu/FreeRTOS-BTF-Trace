@@ -5,6 +5,11 @@
 /** Nanoseconds per one unit of the given trace timeScale. */
 export const NS_PER_UNIT = Object.freeze({ ps: 1e-3, ns: 1, us: 1e3, ms: 1e6, s: 1e9 })
 
+/** Trace units in one second. */
+export function unitsPerSecond(scale = 'ns') {
+  return 1e9 / (NS_PER_UNIT[scale] ?? 1)
+}
+
 /**
  * The unit of a `#timeScale` line as the tables here name it: "µs" and "US"
  * are "us". An unknown one stays as it is; Trace Health reports it.

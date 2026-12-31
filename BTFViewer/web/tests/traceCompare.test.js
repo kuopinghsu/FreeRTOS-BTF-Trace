@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { describe, it } from 'node:test'
 
 import {
@@ -9,6 +10,7 @@ import {
   buildCoreUtilCompareRows,
   buildExecutionCompareRows,
   buildInterArrivalCompareRows,
+  buildMigrationCompareRows,
   buildPreemptionCompareRows,
   buildSummaryCompareRows,
   buildSyncCompareRows,
@@ -16,10 +18,12 @@ import {
   coreUtilPctRows,
   execSliceSamples,
   interArrivalSamples,
+  ksStatistic,
   summarizeTimeSamples,
   traceSummarySnapshot,
 } from '../src/utils/traceCompare.js'
 import { buildMigrationIndex } from '../src/utils/migrationAnalysis.js'
+import { compareAnalysisTables, compareNotableChanges } from '../src/utils/uxExplore.js'
 
 function makeSeg(task, core, start, end) {
   return { task, core, start, end }
@@ -221,6 +225,20 @@ describe('new compare builders', () => {
     assert.ok(worker.runsA >= 2)
     assert.ok(worker.avgA)
     assert.ok(worker.delta != null)
+    // The number of intervals, as on the desktop, not of slices.
+    const segs = traceA.segByMergeKey.get([...traceA.segByMergeKey.keys()].find(k => k.includes('Worker')))
+    assert.equal(worker.runsA, interArrivalSamples(segs, null, null, traceA).length)
+  })
+
+  it('writes the changes of migrations as the desktop', () => {
+    const moving = (dwell, n) => makeTrace({
+      timeMax: 1000000,
+      segments: Array.from({ length: n }, (_, i) => makeSeg('Runner[1]', `Core_${i % 2}`, i * 10000, i * 10000 + dwell)),
+    })
+    const [row] = buildMigrationCompareRows(moving(1000, 2), moving(1129, 6))
+    const text = JSON.stringify(row)
+    assert.match(text, /"\u2212\d+\.\d\d\/s"/)
+    assert.match(text, /"\u2212129 [^"]*s"/)
   })
 
     it('CSV/HTML exports include new sections', () => {
@@ -534,6 +552,96 @@ describe('buildSyncCompareRows', () => {
     assert.deepEqual([rows[3].a, rows[3].b, rows[3].delta], [2, 0, '+2'])
     const tab = { cursors: [150, null, 400, null], scopeToCursors: true }
     assert.equal(buildSyncCompareRows(bouncing, plain, tab, null, true)[3].a, 1)
+  })
+})
+
+describe('ksStatistic', () => {
+  it('compares the curves after all samples of the same value', () => {
+    assert.equal(ksStatistic(Array(100).fill(5), Array(10).fill(5)), 0)
+    // A: half of the samples are 1; B: three of four.
+    assert.equal(ksStatistic([1, 1, 2, 2], [1, 1, 1, 2]), 0.25)
+    assert.equal(ksStatistic([1, 2], [3, 4, 5]), 1)
+  })
+})
+
+describe('Migrated tasks', () => {
+  it('counts only the tasks that changed core in the range', () => {
+    const t = makeTrace({
+      segments: [
+        makeSeg('Early[1]', 'Core_0', 0, 100), makeSeg('Early[1]', 'Core_1', 200, 300),
+        makeSeg('Early[1]', 'Core_1', 5000, 5100),
+        makeSeg('Late[2]', 'Core_0', 5000, 5100), makeSeg('Late[2]', 'Core_1', 5200, 5300),
+      ],
+    })
+    assert.equal(traceSummarySnapshot(t).migratedTasks, 2)
+    assert.equal(traceSummarySnapshot(t, 5000, 6000).migratedTasks, 1)
+    assert.equal(traceSummarySnapshot(t, 0, 10000).migratedTasks, 2)
+  })
+})
+
+describe('Mutex blocking in Trace Compare', () => {
+  // Every task waits 100 at each of two mutexes.
+  const waiting = (tasks) => {
+    const t = makeTrace({ timeScale: 'ns' })
+    const objects = new Map()
+    for (let n = 0; n < tasks; n++) {
+      for (const m of ['a', 'b']) {
+        const key = `mutex:${n}${m}`
+        const hold = (name, startNs, stopNs) => ({ holderMk: name, holderLabel: name, startNs, stopNs })
+        objects.set(key, { kind: 'mutex', key, holds: [hold('O[99]', 1000, 1100), hold(`T${n}[${n}]`, 1100, 1110)] })
+      }
+    }
+    t.syncObjects = objects
+    return t
+  }
+
+  it('counts every wait, not only the pairs that the table shows', () => {
+    const out = compareAnalysisTables(waiting(40), waiting(1), null, null, null, null, null, null)
+    assert.equal(out.metrics.mutex_ns_a, 40 * 200)
+    assert.equal(out.metrics.mutex_ns_b, 200)
+    assert.equal(out.mutex_block.length, 40)
+    assert.deepEqual(out.mutex_block.find(r => r.name === 'T0[0]'),
+      { name: 'T0[0]', total_a: 200, total_b: 200, delta_ns: 0 })
+  })
+})
+
+describe('Trace Compare of many tasks', () => {
+  // Each of 20 tasks runs 1 ms in A and 3 ms in B.
+  const [a, b] = [1_000_000, 3_000_000].map(step => makeTrace({
+    timeScale: 'ns', timeMax: 20 * step,
+    segments: Array.from({ length: 20 }, (_, i) => makeSeg(`W[${i}]`, 'Core_0', i * step, (i + 1) * step)),
+  }))
+  const tables = buildAllCompareTables(a, b, null, null, false, null, 0)
+
+  it('counts all changes in the text for the assistant', () => {
+    const app = readFileSync(new URL('../src/App.vue', import.meta.url), 'utf8')
+    const code = /^function buildAiCompareContext\([\s\S]*?^}$/m.exec(app)[0]
+    const scope = {
+      tabs: { value: [a, b].map((trace, id) => ({ id, name: `T${id}`, trace, cursors: [] })) },
+      appSettings: {}, lastAiCompare: null, compareAiTabs: () => null, traceTaskNames: () => [],
+      buildAllCompareTables, buildCompareCsv,
+    }
+    const build = new Function(...Object.keys(scope), `${code}\nreturn buildAiCompareContext`)(...Object.values(scope))
+    const text = build(0, 1).findingsText
+    const { cards } = compareNotableChanges(tables)
+    assert.ok(cards.regressions >= 20)
+    assert.ok(text.includes(`Status cards,regressions ${cards.regressions},`))
+    // The tables stay short, and say so. Exports list all.
+    const rows = csv => csv.split('\nExecution Time\n')[1].split('\n\n')[0].split('\n').slice(1)
+    assert.equal(rows(text).length, 15 + 1)
+    assert.equal(rows(text).at(-1), '… 5 more row(s) not listed')
+    assert.equal(rows(buildCompareCsv('A', 'B', false, tables)).length, 20)
+    assert.doesNotMatch(buildCompareCsv('A', 'B', false, tables), /not listed/)
+  })
+
+  it('has bars of times with a unit in the report', () => {
+    const html = buildCompareHtml('A', 'B', false, tables)
+    const bars = title => html.split(title)[1].split('<table')[0]
+    const values = text => new Set([...text.matchAll(/paired-value">([^<]*)</g)].map(m => m[1]))
+    const times = bars('Largest execution-time changes')
+    assert.match(times, /title="W\[\d+\]: A 1 ms · B 3 ms"/)
+    assert.deepEqual(values(times), new Set(['1 ms', '3 ms']))
+    assert.deepEqual(values(bars('Top CPU consumers')), new Set(['5.0']))
   })
 })
 

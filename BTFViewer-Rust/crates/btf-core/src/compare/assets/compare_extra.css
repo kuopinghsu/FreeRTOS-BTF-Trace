@@ -558,6 +558,7 @@ thead th.sortable:hover { background: var(--accent-soft); }
   align-items: baseline;
   gap: 8px;
 }
+.report-toc li[hidden] { display: none; }
 .report-toc li::before {
   content: counter(toc-item, decimal-leading-zero);
   counter-increment: toc-item;

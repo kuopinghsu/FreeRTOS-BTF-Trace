@@ -16,8 +16,11 @@ use std::sync::Arc;
 pub enum StatsAction {
     /// Scroll the timeline to this native-unit time.
     JumpNs(i64),
-    /// Select / lock a task (merge key) in the timeline + Legend.
+    /// Select / lock a task (merge key) in the timeline + Legend, or let go
+    /// of it if it is selected: a click on its name.
     SelectTask(String),
+    /// `task_select_requested`: select a task, also when it is selected already.
+    ShowTask(String),
     /// Select a task and centre its segment at `ns`.
     JumpTask { mk: String, ns: i64 },
     /// `plot_point_clicked(payload, ns, note)`: go to what was measured,
@@ -326,6 +329,10 @@ pub struct StatsPanelState {
     /// The line picked has to be brought into view.
     find_moved: bool,
     pub guide_open: bool,
+    /// The symptom that fits the most severe finding, and whether the
+    /// findings may be others now.
+    guide_rec: Option<&'static str>,
+    guide_rec_old: bool,
     /// Footer "Anonymize": redact the exported HTML report.
     pub export_anonymize: bool,
     pub sort: HashMap<String, (usize, bool)>,
@@ -385,6 +392,8 @@ impl Default for StatsPanelState {
             find_sel: 0,
             find_moved: false,
             guide_open: false,
+            guide_rec: None,
+            guide_rec_old: true,
             export_anonymize: false,
             sort: HashMap::new(),
             needs_defaults: true,
@@ -412,6 +421,35 @@ impl Default for StatsPanelState {
 /// `_section_height_bounds`
 fn height_bounds(id: &str) -> (f32, f32) {
     (if matches!(id, "cores" | "tasks") { 24.0 } else { 80.0 }, 640.0)
+}
+
+/// `STATS_SECTION_ORDER_VERSION`: saved with the section order.
+const SECTION_ORDER_VERSION: &str = "2";
+
+/// `stats_section_order_from_rc`: the section order of the settings file.
+///
+/// Older versions put new sections after all others. Such an order, without
+/// the current `version`, becomes the default one. A section dragged to the
+/// end looks the same, so an order saved since then stays as it is.
+fn section_order_from_rc(raw: &str, version: &str) -> Vec<String> {
+    let place = |sid: &str| cat::SECTIONS.iter().position(|s| *s == sid);
+    let mut order: Vec<usize> = vec![];
+    for i in raw.split([',', ';']).filter_map(|s| place(s.trim())) {
+        if !order.contains(&i) {
+            order.push(i);
+        }
+    }
+    let all = cat::SECTIONS.len();
+    if version.trim() != SECTION_ORDER_VERSION && order.len() == all && order[..all - 5].is_sorted() {
+        order.sort();
+    }
+    // New sections go into their own group, unless the user moved some.
+    let by_default = order.is_sorted();
+    order.extend((0..all).filter(|i| !order.contains(i)).collect::<Vec<_>>());
+    if by_default {
+        order.sort();
+    }
+    order.into_iter().map(|i| cat::SECTIONS[i].to_string()).collect()
 }
 
 /// Which sections are pinned, in what order, open and how high.
@@ -458,6 +496,7 @@ impl StatsPanelState {
         self.widths.clear();
         self.util_label_w = None;
         self.pair_sel = None;
+        self.guide_rec_old = true;
     }
 
     /// What is in section `sid`.
@@ -499,18 +538,7 @@ impl StatsPanelState {
             .map(|x| x.trim().to_string())
             .filter(|x| cat::SECTIONS.contains(&x.as_str()))
             .collect();
-        let order = rc.get("stats", "section_order");
-        let mut o: Vec<String> = order
-            .split(',')
-            .map(|x| x.trim().to_string())
-            .filter(|x| cat::SECTIONS.contains(&x.as_str()))
-            .collect();
-        for sid in cat::SECTIONS {
-            if !o.iter().any(|x| x == sid) {
-                o.push(sid.to_string());
-            }
-        }
-        s.order = o;
+        s.order = section_order_from_rc(&rc.get("stats", "section_order"), &rc.get("stats", "section_order_version"));
         for part in rc.get("stats", "section_collapsed").split(',') {
             if let Some((k, v)) = part.split_once(':') {
                 if cat::SECTIONS.contains(&k.trim()) {
@@ -540,6 +568,7 @@ impl StatsPanelState {
     pub fn save(&self, rc: &mut crate::settings::Rc) {
         rc.set("stats", "pinned_sections", self.pins.join(","));
         rc.set("stats", "section_order", self.order.join(","));
+        rc.set("stats", "section_order_version", SECTION_ORDER_VERSION);
         let c: Vec<String> = cat::SECTIONS
             .iter()
             .map(|s| format!("{s}:{}", if self.is_collapsed(s) { 1 } else { 0 }))
@@ -571,13 +600,13 @@ impl StatsPanelState {
         self.tail = false;
     }
 
-    /// `move_stats_section`: puts `src` before `dst`.
+    /// `move_stats_section`: `src` takes the place of `dst`, which moves
+    /// towards where `src` was.
     fn move_section(&mut self, src: &str, dst: &str) {
-        let has = |s: &str| self.order.iter().any(|o| o == s);
-        if src != dst && has(src) && has(dst) {
-            self.order.retain(|s| s != src);
-            let at = self.order.iter().position(|s| s == dst).expect("still there");
-            self.order.insert(at, src.to_string());
+        let place = |s: &str| self.order.iter().position(|o| o == s);
+        if let (Some(from), Some(to)) = (place(src), place(dst)) {
+            let s = self.order.remove(from);
+            self.order.insert(to, s);
         }
     }
 
@@ -592,6 +621,9 @@ impl StatsPanelState {
         }
         for s in ids.iter().filter(|s| cat::SECTIONS.contains(&s.as_str())) {
             self.collapsed.insert(s.clone(), !expand);
+            if expand {
+                self.hidden_cats.remove(cat::category(s));
+            }
         }
     }
 
@@ -765,7 +797,15 @@ pub fn show(
         st.cache_thresholds = inp.thresholds.clone();
         st.rebuild();
     }
+    let mut cx = btf_core::stats::StatsCtx::new(t, inp.scope, inp.n_cursors);
+    cx.cpu_budget_pct = inp.thresholds.cpu_budget_pct;
+    cx.task_deadlines_ns = inp.thresholds.task_deadlines_ns.clone();
     if st.guide_open {
+        // Collecting the findings takes time: not while a cursor is dragged.
+        if st.guide_rec_old && !ui.input(|i| i.pointer.any_down()) {
+            st.guide_rec = cat::recommended_symptom(&cx);
+            st.guide_rec_old = false;
+        }
         y = symptom_guide(ui, st, t, tk, px, l, Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, page.bottom())));
     }
     // ---- scope / filter labels -------------------------------------------
@@ -789,9 +829,6 @@ pub fn show(
     }
     y = categories(ui, st, tk, px, l, Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, page.bottom())));
     // ---- scrolling body ---------------------------------------------------
-    let mut cx = btf_core::stats::StatsCtx::new(t, inp.scope, inp.n_cursors);
-    cx.cpu_budget_pct = inp.thresholds.cpu_budget_pct;
-    cx.task_deadlines_ns = inp.thresholds.task_deadlines_ns.clone();
     let view = Rect::from_min_max(Pos2::new(page.left(), (y + 10.0).min(page.bottom())), page.max);
     let mut area = egui::ScrollArea::vertical().id_salt("stats_scroll").auto_shrink([false, false]);
     if std::mem::take(&mut st.scroll_top) {
@@ -815,7 +852,14 @@ fn symptom_guide(ui: &mut Ui, st: &mut StatsPanelState, t: &btf_core::BtfTrace, 
     let single = t.core_names.len() <= 1;
     let card = Vec2::new((area.width() - 8.0) / 2.0, 2.0 * l + 20.0);
     let rows = cat::SYMPTOM_CARDS.len().div_ceil(2) as f32;
-    let panel = Rect::from_min_size(area.min, Vec2::new(area.width(), rows * (card.y + 8.0)));
+    let mut top = area.min;
+    if let Some(title) = st.guide_rec {
+        let g = wrap_galley(ui, &format!("Recommended from Findings: {title}"), reg(px), tk.fg_dim, area.width(), 0.0);
+        let h = g.size().y.max(l).round();
+        paint_wrapped(ui, top, g, px, tk.fg_dim);
+        top.y += h + 6.0;
+    }
+    let panel = Rect::from_min_size(top, Vec2::new(area.width(), rows * (card.y + 8.0)));
     for (i, c) in cat::SYMPTOM_CARDS.iter().enumerate() {
         let off = (c.requires_sti && !has_sti) || (c.id == "migration" && single);
         let tip = if c.requires_sti && !has_sti {
@@ -1900,9 +1944,9 @@ fn task_core_strip(ui: &mut Ui, tk: &Tokens, px: f32, sel: Option<&CoreCell>) ->
     let hit = strip(ui, tk, px, &text, tk.fg_dim, &NAMES.map(|n| (n, sel.is_some(), "")), 6.0, (0.0, 0.0));
     let c = sel?;
     Some(match hit? {
-        0 => A::SelectTask(c.mk.clone()),
+        0 => A::ShowTask(c.mk.clone()),
         1 => A::FilterTimeline { mks: vec![c.mk.clone()], label: name? },
-        _ => A::Multi(vec![A::SelectTask(c.mk.clone()), A::Section("migrations".into())]),
+        _ => A::Multi(vec![A::ShowTask(c.mk.clone()), A::Section("migrations".into())]),
     })
 }
 
@@ -2022,6 +2066,47 @@ fn distrib_block(ui: &mut Ui, d: &mut DistribUi, m: &DistribModel, tk: &Tokens, 
     ui.add_space(8.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 200.0), Sense::hover());
     crate::plot_dialog::hist_widget(ui, rect, id.with("hist"), samples.is_empty(), hm, tk.accent, tk.dark, ts, true, &mut d.hover, &mut d.zoom);
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+
+    fn default() -> Vec<String> {
+        StatsPanelState::default().order
+    }
+
+    #[test]
+    fn a_dropped_section_takes_the_place_of_the_target() {
+        let all = default();
+        for (i, src) in all.iter().enumerate() {
+            for (j, dst) in all.iter().enumerate() {
+                let mut st = StatsPanelState::default();
+                st.move_section(src, dst);
+                assert_eq!(st.order.iter().position(|s| s == src), Some(j), "{src} onto {dst}");
+                st.order.remove(j);
+                assert_eq!(st.order, [&all[..i], &all[i + 1..]].concat());
+            }
+        }
+    }
+
+    #[test]
+    fn loading_heals_only_the_order_of_an_old_version() {
+        let all = default();
+        let stale = [&all[..22], &all[24..], &all[22..24]].concat();
+        assert_eq!(section_order_from_rc(&stale.join(","), ""), all);
+        assert_eq!(section_order_from_rc(&stale.join(","), SECTION_ORDER_VERSION), stale);
+        let far = [&all[7..8], &all[..7], &all[8..]].concat();
+        assert_eq!(section_order_from_rc(&far.join(","), ""), far, "the user moved it");
+        assert_eq!(section_order_from_rc("", ""), all);
+        // A section that the file does not know yet.
+        let older = [&all[..10], &all[11..]].concat();
+        assert_eq!(section_order_from_rc(&older.join(","), SECTION_ORDER_VERSION), all);
+        let mut moved = older.clone();
+        moved.swap(0, 20);
+        assert_eq!(section_order_from_rc(&moved.join(","), ""), [&moved[..], &all[10..11]].concat());
+        assert_eq!(section_order_from_rc("tags, tags;gone,cores", "2")[..3], ["tags", "cores", "health"]);
+    }
 }
 
 #[cfg(test)]

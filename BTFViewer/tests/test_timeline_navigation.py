@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 BTF_ROOT = Path(__file__).resolve().parents[1]
@@ -20,17 +21,20 @@ from btf_viewer_pkg._bootstrap import install  # noqa: E402
 
 install()
 
-from PySide6.QtCore import QPoint, QPointF, Qt  # noqa: E402
-from PySide6.QtGui import QContextMenuEvent, QWheelEvent  # noqa: E402
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt  # noqa: E402
+from PySide6.QtGui import QContextMenuEvent, QMouseEvent, QWheelEvent  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QTableWidget  # noqa: E402
 
-from btf_viewer_pkg.config import default_section_table_heights  # noqa: E402
+from btf_viewer_pkg.config import RULER_HEIGHT, default_section_table_heights  # noqa: E402
 from btf_viewer_pkg.mainwindow import MainWindow  # noqa: E402
 from btf_viewer_pkg.mvvm.tab_viewport import (  # noqa: E402
     apply_viewport, capture_viewport, viewport_from_json, viewport_to_json,
 )
-from btf_viewer_pkg.stats import _RcSettings  # noqa: E402
+from btf_viewer_pkg.parser import _task_merge_key  # noqa: E402
+from btf_viewer_pkg.stats import (  # noqa: E402
+    _RcSettings, _parse_jump_time, _parse_time_input,
+)
 from btf_viewer_pkg.timeline_util import _cursor_delta_frequency, _format_time  # noqa: E402
 from tests import destroy_main_window  # noqa: E402
 
@@ -149,6 +153,117 @@ class TimelineNavigationTests(unittest.TestCase):
                 self.assertAlmostEqual(
                     self.pos(self.trace.time_max), self.view._time_axis_viewport_px(), delta=2)
 
+    def far_zoomed_in(self, start: float = .1) -> None:
+        """A small part of the trace, the rest is not loaded."""
+        self.zoom(start, start + .002)
+        self.view.scroll_to_ns(self.at(start + .001))
+        QTest.qWait(150)
+
+    def assert_shown(self, ns: int, middle: bool = True) -> None:
+        QTest.qWait(150)
+        lo, hi = self.view._visible_time_ns_range()
+        self.assertTrue(lo <= ns <= hi, (lo, ns, hi))
+        self.assertLessEqual(self.scene._vp_ns_lo, lo)
+        self.assertGreaterEqual(self.scene._vp_ns_hi, hi)
+        if middle:
+            self.assertAlmostEqual(
+                self.view.view_center_ns(), ns, delta=3 * self.scene.timescale_per_px)
+
+    def test_plot_points_far_from_the_loaded_part(self) -> None:
+        win, trace = self.win, self.trace
+        late = [i for i in trace.interval_instances if i.start_ns > self.at(.8)
+                and i.stop_ns < self.at(.95)][-1]
+        episode = [e for e in trace.priority_episodes if e.start_ns > self.at(.8)
+                   and e.stop_ns < self.at(.95)][-1]
+        seg = next(s for s in trace.core_segs[trace.core_names[0]] if s.start > self.at(.8))
+        sample = SimpleNamespace(time_ns=self.at(.85), channel=trace.sti_channels[0])
+        issue = SimpleNamespace(time_ns=seg.start, core=seg.core)
+        jumps = (
+            ("interval", win._scroll_to_interval, late, (late.start_ns + late.stop_ns) // 2),
+            ("episode", win._scroll_to_priority_episode, episode,
+             (episode.start_ns + episode.stop_ns) // 2),
+            ("tag", win._scroll_to_tag_sample, sample, sample.time_ns),
+            ("sync", win._scroll_to_sync_issue, issue, (seg.start + seg.end) // 2),
+        )
+        self.addCleanup(self.scene.set_highlighted_task, None)
+        for horizontal in (True, False):
+            self.layout(horizontal)
+            for name, jump, target, ns in jumps:
+                with self.subTest(horizontal=horizontal, jump=name):
+                    self.far_zoomed_in()
+                    jump(target, ns)
+                    self.assert_shown(ns)
+
+    def test_range_far_from_the_loaded_part(self) -> None:
+        self.addCleanup(self.scene.clear_cursors)
+        for horizontal in (True, False):
+            self.layout(horizontal)
+            left = self.scene._label_width
+            right = self.view._time_axis_viewport_px()
+            for start, lo, hi in ((.1, .93, .95), (.5, .93, .95), (.9, .02, .04), (.1, 0, 1)):
+                with self.subTest(horizontal=horizontal, start=start, lo=lo):
+                    self.far_zoomed_in(start)
+                    self.scene.clear_cursors()
+                    self.scene.add_cursor(self.at(lo))
+                    self.scene.add_cursor(self.at(hi))
+                    self.view.zoom_to_cursor_range()
+                    self.assert_shown(self.at((lo + hi) / 2), middle=False)
+                    self.assertAlmostEqual(self.pos(self.at(lo)), left, delta=2)
+                    self.assertAlmostEqual(self.pos(self.at(hi)), right, delta=2)
+
+    def test_all_tasks_goes_back_to_the_time_before_the_filter(self) -> None:
+        win = self.win
+        for turned in (False, True):
+            with self.subTest(turned=turned):
+                self.layout(True)
+                self.view._view_pos_by_orientation.clear()
+                self.far_zoomed_in(.7)
+                before = self.view.view_center_ns()
+                win._open_migration_heatmap()
+                win._on_heatmap_drill(
+                    "Core_0", "Core_1", "x", self.at(.2), self.at(.21),
+                    set(list(self.trace.migrations_by_mk)[:2]))
+                QTest.qWait(100)
+                if turned:
+                    self.layout(False)
+                win._clear_heatmap_task_filter()
+                self.assert_shown(before)
+                win._heatmap_dlg.close()
+                self.scene.clear_cursors()
+
+    def test_undo_of_an_ai_zoom_goes_back(self) -> None:
+        for horizontal in (True, False):
+            with self.subTest(horizontal=horizontal):
+                self.layout(horizontal)
+                self.far_zoomed_in(.5)
+                before = self.view.view_center_ns()
+                snap = self.win._ai_capture_gui_snapshot()
+                self.far_zoomed_in(.9)
+                self.win._ai_restore_gui_snapshot(snap)
+                self.assert_shown(before)
+
+    def test_jump_to_time_goes_to_the_typed_time(self) -> None:
+        """The trace is in µs; the typed time was used as if it were in ns."""
+        self.assertEqual(self.trace.time_scale, "us")
+        self.layout(True)
+        want = self.at(0.5)
+
+        def go(text):
+            def answer(dlg, _parent):
+                dlg._edit.setText(text)
+                dlg._accept()
+                return dlg.result()
+            self.win._view.scroll_to_ns(self.trace.time_min)
+            with patch("btf_viewer_pkg.mainwindow._exec_centred", side_effect=answer), \
+                    patch.object(self.win, "_jump_to_ns", wraps=self.win._jump_to_ns) as jump:
+                self.win._on_jump_to_time()
+            jump.assert_called_once_with(want)
+
+        for text in (f"{want / 1e6:.6f} s", f"{want / 1e3:.3f} ms", f"{want}us",
+                     f"{want} \u00b5s", f"{want} \u03bcs", str(want)):
+            with self.subTest(text=text):
+                go(text)
+
     def test_the_map_reaches_both_ends(self) -> None:
         for horizontal in (True, False):
             with self.subTest(horizontal=horizontal):
@@ -175,6 +290,14 @@ class TimelineNavigationTests(unittest.TestCase):
             self.assertAlmostEqual(
                 self.view.view_center_ns(), self.at(.5),
                 delta=4 * self.scene.timescale_per_px)
+        # Back to the place this layout showed last, far from the other one's.
+        self.view._view_pos_by_orientation.clear()
+        self.far_zoomed_in(.1)
+        self.layout(False)
+        self.far_zoomed_in(.9)
+        self.layout(True)
+        self.assert_shown(self.at(.101))
+        self.view._view_pos_by_orientation.clear()
 
     def test_the_vertical_timeline_ends_above_the_cpu_graph(self) -> None:
         stack = self.win._active_tab.cpu_splitter
@@ -195,6 +318,42 @@ class TimelineNavigationTests(unittest.TestCase):
         stack.set_cpu_visible(False)
         self.assertEqual(self.win._active_tab._timeline_pane.height(), stack.height())
         self.layout(True)
+
+    def test_the_vertical_timeline_fits_again_after_the_cpu_graph_was_dragged(self) -> None:
+        stack = self.win._active_tab.cpu_splitter
+        self.addCleanup(stack.set_cpu_visible, stack.cpu_visible())
+        self.addCleanup(self.layout, True)
+        self.addCleanup(stack.setSizes, stack.sizes())
+        stack.set_cpu_visible(True)
+        self.layout(False)
+        self.view.zoom_fit()
+        QTest.qWait(100)
+        height = self.view.viewport().height()
+        handle = stack.handle()
+        at = handle.rect().center()
+        QTest.mousePress(handle, Qt.MouseButton.LeftButton, pos=at)
+        for up in (20, 60):
+            QTest.mouseMove(handle, at - QPoint(0, up))
+        QTest.mouseRelease(handle, Qt.MouseButton.LeftButton, pos=handle.rect().center())
+        end = time.monotonic() + 10
+        while (abs(self.pos(self.trace.time_max) - self.view.viewport().height()) > 2
+               and time.monotonic() < end):
+            QTest.qWait(50)
+        self.assertNotEqual(self.view.viewport().height(), height)
+        self.assertAlmostEqual(
+            self.pos(self.trace.time_max), self.view.viewport().height(), delta=2)
+
+    def test_the_label_width_of_the_settings_keeps_the_trace_fitted(self) -> None:
+        self.layout(True)
+        self.view.zoom_fit()
+        width = self.scene._label_width
+        self.addCleanup(self.win._persist_label_width, width)
+        self.addCleanup(self.view.set_label_width, width)
+        self.win._label_width_val = 320
+        self.win._apply_view_settings(self.view)
+        self.assertEqual(self.scene._label_width, 320)
+        self.assertAlmostEqual(
+            self.pos(self.trace.time_max), self.view._time_axis_viewport_px(), delta=2)
 
     def test_task_core_cell_stays_selected(self) -> None:
         panel = self.win._stats_panel
@@ -299,6 +458,203 @@ class TimelineNavigationTests(unittest.TestCase):
                             need = win.statusBar().fontMetrics().horizontalAdvance(message)
                             self.assertGreater(free, need)
 
+    def dbl_click(self, x: float, y: float) -> None:
+        """What Qt sends for a double-click: press, release, double-click, release."""
+        at = QPointF(x, y)
+        for kind, held in ((QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton),
+                           (QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton),
+                           (QEvent.Type.MouseButtonDblClick, Qt.MouseButton.LeftButton),
+                           (QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton)):
+            QApplication.sendEvent(self.view.viewport(), QMouseEvent(
+                kind, at, self.view.viewport().mapToGlobal(at),
+                Qt.MouseButton.LeftButton, held, Qt.KeyboardModifier.NoModifier))
+
+    def test_zoom_presets_keep_the_centre(self) -> None:
+        for horizontal in (True, False):
+            self.layout(horizontal)
+            for index in range(len(self.win._zoom_presets) - 1):   # the last is Fit
+                with self.subTest(horizontal=horizontal, preset=index):
+                    self.zoom(.4, .6)
+                    self.view.scroll_to_ns(self.at(.5))
+                    QTest.qWait(150)
+                    before = self.scene.timescale_per_px
+                    self.win._on_zoom_preset_selected(index)
+                    QTest.qWait(150)
+                    self.assertAlmostEqual(
+                        self.scene.timescale_per_px, self.win._zoom_presets[index][1])
+                    self.assertAlmostEqual(
+                        self.view.view_center_ns(), self.at(.5),
+                        delta=2 * max(before, self.scene.timescale_per_px))
+
+    def test_double_click_zooms_to_a_segment_and_back(self) -> None:
+        self.layout(True)
+        for fit in (False, True):
+            with self.subTest(fit=fit):
+                if fit:
+                    self.view.zoom_fit()
+                else:
+                    self.zoom(.4, .6)
+                    self.view.scroll_to_ns(self.at(.5))
+                QTest.qWait(150)
+                lo, hi = self.view._visible_time_ns_range()
+                seg = max((s for s in self.trace.segments
+                           if s.start > lo and s.end < hi
+                           and _task_merge_key(s.task) in self.trace.tasks),
+                          key=lambda s: s.end - s.start)
+                self.win._select_task(_task_merge_key(seg.task))
+                y = self.view.mapFromScene(
+                    0, self.scene.task_orth_scene_coord(_task_merge_key(seg.task))).y()
+                before = (self.scene.timescale_per_px, self.view.view_center_ns())
+                self.dbl_click(self.pos((seg.start + seg.end) // 2), y)
+                QTest.qWait(150)
+                left = self.scene._label_width
+                self.assertLess(self.scene.timescale_per_px, before[0])
+                self.assertGreater(self.pos(seg.start), left)
+                self.assertLess(self.pos(seg.end), self.view._time_axis_viewport_px())
+                self.dbl_click(self.pos((seg.start + seg.end) // 2), y)
+                QTest.qWait(150)
+                self.assertAlmostEqual(self.scene.timescale_per_px, before[0])
+                self.assertAlmostEqual(self.view.view_center_ns(), before[1],
+                                       delta=2 * before[0])
+        # Left with Fit in between: the next double-click zooms in again.
+        self.dbl_click(self.pos((seg.start + seg.end) // 2), y)
+        QTest.qWait(150)
+        self.view.zoom_fit()
+        QTest.qWait(150)
+        self.dbl_click(self.pos((seg.start + seg.end) // 2), y)
+        QTest.qWait(150)
+        self.assertLess(self.scene.timescale_per_px, before[0])
+        self.assertFalse(self.view._fit_mode)
+        self.scene.clear_cursors()
+
+    def test_a_double_click_elsewhere_keeps_the_cursor(self) -> None:
+        self.layout(True)
+        self.view.zoom_fit()
+        QTest.qWait(80)
+        lw = self.scene._label_width
+        self.addCleanup(self.view.clear_cursors)
+        for x in (lw / 2, lw):      # a task name, the edge of the names
+            with self.subTest(x=x):
+                self.scene.clear_cursors()
+                QTest.mouseClick(self.view.viewport(), Qt.MouseButton.LeftButton,
+                                 Qt.KeyboardModifier.NoModifier, QPoint(int(lw) + 300, 12))
+                placed = self.scene.cursor_times()
+                self.assertEqual(len(placed), 1)
+                self.dbl_click(x, 60)
+                self.assertEqual(self.scene.cursor_times(), placed)
+        # The one a double-click on the ruler places itself still goes.
+        self.scene.clear_cursors()
+        self.dbl_click(lw + 300, 12)
+        self.assertEqual(self.scene.cursor_times(), [])
+        # And the oldest one, which it pushed out, comes back.
+        for part in range(self.scene._max_cursors):
+            self.scene.add_cursor(self.at(.5 + part / 20))
+        placed = self.scene.cursor_times()
+        self.dbl_click(lw + 300, 12)
+        self.assertEqual(self.scene.cursor_times(), placed)
+
+    def test_shift_turns_the_wheel_sideways(self) -> None:
+        # macOS has turned the event itself, the other systems have not.
+        for horizontal in (True, False):
+            self.layout(horizontal)
+            rows = (self.view.verticalScrollBar() if horizontal
+                    else self.view.horizontalScrollBar())
+            for angle in (QPoint(0, -120), QPoint(-120, 0)):
+                with self.subTest(horizontal=horizontal, angle=angle):
+                    self.zoom(.4, .5)
+                    self.view.scroll_to_ns(self.at(.45))
+                    QTest.qWait(150)
+                    rows.setValue(0)
+                    before = self.view.view_center_ns()
+                    at = QPointF(self.view.viewport().rect().center())
+                    QApplication.sendEvent(self.view.viewport(), QWheelEvent(
+                        at, self.view.viewport().mapToGlobal(at), QPoint(), angle,
+                        Qt.MouseButton.NoButton, Qt.KeyboardModifier.ShiftModifier,
+                        Qt.ScrollPhase.NoScrollPhase, False))
+                    QTest.qWait(150)
+                    moved = abs(self.view.view_center_ns() - before)
+                    if horizontal:
+                        self.assertGreater(moved, 5 * self.scene.timescale_per_px)
+                        self.assertEqual(rows.value(), 0)
+                    else:
+                        self.assertLess(moved, 2 * self.scene.timescale_per_px)
+
+    def test_a_row_behind_the_ruler_or_the_cpu_graph_is_shown(self) -> None:
+        self.layout(True)
+        self.view.zoom_fit()
+        bar = self.view.verticalScrollBar()
+        height = self.view.viewport().height()
+        graph = self.view._nav_bottom_inset
+        self.assertGreater(graph, 30, "needs the CPU load graph")
+        self.assertGreater(bar.maximum(), 60, "needs more rows than fit")
+        self.addCleanup(self.scene.set_highlighted_task, None)
+        top = self.view.mapFromScene
+
+        def edges(task: str) -> tuple:
+            mid = top(0, self.scene.task_orth_scene_coord(task)).y()
+            return mid - self.scene._row_height / 2, mid + self.scene._row_height / 2
+
+        def in_sight(task: str) -> bool:
+            lo, hi = edges(task)
+            return lo >= RULER_HEIGHT - 2 and hi <= height - graph + 2
+
+        bar.setValue(0)
+        covered = next(t for t in self.trace.tasks
+                       if not in_sight(t) and edges(t)[1] <= height)
+        self.win._on_legend_task_clicked(covered)
+        self.assertTrue(in_sight(covered), edges(covered))
+        self.scene.set_highlighted_task(None)
+        bar.setValue(60)
+        first = self.trace.tasks[0]
+        self.assertFalse(in_sight(first))
+        self.win._on_legend_task_clicked(first)
+        self.assertTrue(in_sight(first), edges(first))
+        self.scene.set_highlighted_task(None)
+
+    def test_marks_import_and_cursor_delete_can_be_undone(self) -> None:
+        win = self.win
+        win._clear_all_marks()
+        self.scene.clear_cursors()
+        self.addCleanup(win._clear_all_marks)
+        self.addCleanup(self.view.clear_cursors)
+        win._add_bookmark_at_ns(self.at(.1))
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "marks.csv")
+            unit = self.trace.time_scale
+            Path(path).write_text(
+                f"type,time,{unit},label\nbookmark,x,{self.at(.2)},a\n"
+                f"annotation,x,{self.at(.3)},b\n", encoding="utf-8")
+            with patch("btf_viewer_pkg.mainwindow.QFileDialog.getOpenFileName",
+                       return_value=(path, "")):
+                win._import_marks_csv()
+                self.assertEqual((len(win._bookmarks), len(win._annotations)), (2, 1))
+                steps = len(win._undo_stack)
+                win._import_marks_csv()     # nothing new, so no step
+                self.assertEqual(len(win._undo_stack), steps)
+        win._cmd_undo()
+        self.assertEqual([b.ns for b in win._bookmarks], [self.at(.1)])
+        self.assertEqual(win._annotations, [])
+        self.scene.add_cursor(self.at(.5))
+        win._on_cursor_delete(self.at(.5))
+        self.assertEqual(self.scene.cursor_times(), [])
+        win._cmd_undo()
+        self.assertEqual(self.scene.cursor_times(), [self.at(.5)])
+        self.assertEqual(len(win._bookmarks), 1)
+
+    def test_task_at_cursor_names_the_cursors_like_the_timeline(self) -> None:
+        self.addCleanup(self.view.clear_cursors)
+        self.scene.clear_cursors()
+        for f in (.8, .2):
+            self.scene.add_cursor(self.at(f))
+        self.win._rebuild_cursor_table()
+        table = self.win._cursor_table
+        self.assertEqual(
+            [(table.item(r, 0).text(), table.item(r, 0).data(Qt.ItemDataRole.UserRole))
+             for r in range(table.rowCount())],
+            [("C2", self.at(.2)), ("C1", self.at(.8))])
+        self.assertEqual(table.horizontalHeaderItem(3).text(), "Δ C2")
+        self.assertEqual(table.item(0, 3).text(), "—")
+
     def test_status_bar_cursor_buttons_follow_the_cursors(self) -> None:
         bar = self.win._cursor_bar
         self.addCleanup(self.cursors, 0)
@@ -340,6 +696,17 @@ class TimelineNavigationTests(unittest.TestCase):
                     delta=2 * self.scene.timescale_per_px)
                 self.assertAlmostEqual(self.pos(int(left)), self.scene._label_width, delta=2)
         self.layout(True)
+
+    def test_restored_cursors_take_the_place_of_those_there(self) -> None:
+        """Workspaces of version 1.0.0 hold the cursors twice."""
+        self.addCleanup(self.cursors, 0)
+        self.scene.clear_cursors()
+        times = [self.at(.8), self.at(.2)]
+        for ns in times:
+            self.scene.add_cursor(ns)
+        saved = viewport_to_json(capture_viewport(self.view))
+        apply_viewport(self.view, viewport_from_json(saved))
+        self.assertEqual(self.scene.cursor_times(), times)
 
     def test_the_status_bar_shows_the_time_that_can_be_seen(self) -> None:
         """At the zoom that fits, "… visible" is the whole trace: the columns
@@ -419,6 +786,22 @@ class TimelineNavigationTests(unittest.TestCase):
         QTest.qWait(50)
         self.assertLessEqual(card._count.height(), card._count.sizeHint().height())
         card.deleteLater()
+
+
+class JumpTimeInputTests(unittest.TestCase):
+    def test_in_the_unit_of_the_trace(self) -> None:
+        for text, scale, want in (
+                ("1.5 s", "us", 1_500_000), ("1.5 s", "ns", 1_500_000_000),
+                ("2 ms", "ms", 2), ("1.5 ns", "ps", 1500), ("1500000", "us", 1_500_000),
+                ("1e3", "us", 1000), ("-4 us", "us", -4), ("abc", "us", None),
+                ("", "us", None), ("1e999", "us", None), ("1e305 s", "ns", None)):
+            with self.subTest(text=text, scale=scale):
+                self.assertEqual(_parse_jump_time(text, scale), want)
+
+    def test_both_characters_for_micro(self) -> None:
+        for text in ("1.5 \u00b5s", "1.5 \u03bcs", "1.5\u03bc", "1.5 us"):
+            with self.subTest(text=text):
+                self.assertEqual(_parse_time_input(text), 1500)
 
 
 class CursorFrequencyTests(unittest.TestCase):

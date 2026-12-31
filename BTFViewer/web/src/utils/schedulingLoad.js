@@ -8,8 +8,7 @@ import { taskDisplayName, taskReprGet } from './colors.js'
 import { classifyOffCpuGaps, OFFCPU_GAP_KINDS } from './statsAnalysis.js'
 import { coreUtilOverTime } from './uxExplore.js'
 import { giniCoefficient, coreUtilStddev } from './loadBalanceGauge.js'
-
-const SCALE_S = { ns: 1e-9, us: 1e-6, ms: 1e-3, s: 1 }
+import { unitsPerSecond } from './timeFormat.js'
 
 /** Per-task off-CPU switch-reason counts — parity with `_switch_reason_rows` (A1).
  * @returns {Array<{mk, name, preempted, blocked, suspended, periodWait, unknown, total, preemptRate}>}
@@ -18,7 +17,7 @@ export function switchReasonRows(trace, lo = null, hi = null) {
   const span = (lo != null && hi != null)
     ? Math.max(1, hi - lo)
     : Math.max(1, (trace?.timeMax ?? 0) - (trace?.timeMin ?? 0))
-  const spanS = span * (SCALE_S[trace?.timeScale] || 1e-9)
+  const spanS = span / unitsPerSecond(trace?.timeScale)
   const byMk = classifyOffCpuGaps(trace, lo, hi)
   const rows = []
   for (const [mk, gaps] of byMk) {
@@ -54,7 +53,7 @@ export function schedLoadOverTimeRows(trace, events, lo = null, hi = null) {
     const segs = trace?.coreSegs?.get?.(c) || []
     coreSegStarts.set(c, segs.map(s => s.start).sort((a, b) => a - b))
   }
-  const unitS = SCALE_S[trace?.timeScale] || 1e-9
+  const perS = unitsPerSecond(trace?.timeScale)
   return bins.map((b) => {
     const b0 = Math.trunc(b.start || 0)
     const b1 = Math.trunc(b.stop || b0 + 1)
@@ -70,7 +69,7 @@ export function schedLoadOverTimeRows(trace, events, lo = null, hi = null) {
     if (pcts.length >= 2 && pcts.reduce((a, x) => a + x, 0) > 0) {
       lbScore = Math.max(0, 100 * (1 - giniCoefficient(pcts)))
     }
-    const spanS = Math.max(1, b1 - b0) * unitS
+    const spanS = Math.max(1, b1 - b0) / perS
     return {
       start: b0,
       stop: b1,

@@ -647,7 +647,7 @@ ping-pong count, and the Core-Pair Migration Summary.</p>{}</section>",
             table(&event_headers, &or_empty(self.episodes(&anomalies, false), 5, "No timeline anomalies in this scope"));
         let worst = triage::worst_events(&self.cx);
         let worst_table = table(&event_headers, &or_empty(self.episodes(&worst, true), 5, "No episodes in this scope"));
-        let patterns: String = triage::recurring_patterns(&anomalies, 2)
+        let patterns: String = triage::patterns(&self.cx)
             .iter()
             .map(|r| {
                 tr(&[

@@ -23,16 +23,17 @@ Rule file (JSON)::
 
 Thresholds: ``min`` / ``max`` (in the unit the metric's name says),
 ``minimum_us`` / ``maximum_us`` (and ``_ns`` / ``_ms`` / ``_s``) for time
-metrics, ``expect`` / ``expect_one_of`` for status metrics. A metric name may
-itself carry a ``_us`` / ``_ms`` suffix (``gap_max_us``) as a display-unit
-convenience.
+metrics, ``expect`` / ``expect_one_of`` for status metrics (upper or lower
+case) and for exact numbers. A metric name may itself carry a ``_us`` / ``_ms``
+suffix (``gap_max_us``) as a display-unit convenience.
 
 Only trace-wide and structural-health metrics are supported in this version;
-a rule scoped to an ``entity`` on an unsupported metric fails with exit code 2.
+a rule scoped to an ``entity`` fails with exit code 2.
 """
 from __future__ import annotations
 
 import json
+import math
 from typing import Any, Dict, List, Optional, Tuple
 
 from .timeline_util import _to_ns
@@ -80,7 +81,7 @@ def supported_metrics() -> List[str]:
 def load_rule_file(path: str) -> Dict[str, Any]:
     """Parse + validate a JSON rule file. Raises ``ValueError`` on any problem."""
     try:
-        with open(path, "r", encoding="utf-8") as fh:
+        with open(path, "r", encoding="utf-8-sig") as fh:
             raw = fh.read()
     except OSError as exc:  # pragma: no cover - surfaced by the caller
         raise ValueError(f"cannot read rule file: {exc}") from exc
@@ -235,9 +236,8 @@ def evaluate_rule(
         "message": "",
     }
 
-    # Per-entity rules on trace-wide metrics are not supported yet.
-    if rule.get("entity") and metric not in _DERIVED_METRICS \
-            and _canonical_metric(metric) is None:
+    # Every metric is of the whole trace; its value would say nothing about the entity.
+    if rule.get("entity"):
         out["status"] = "error"
         out["message"] = (
             f"per-entity metric '{metric}' for '{rule['entity']}' is not "
@@ -251,14 +251,14 @@ def evaluate_rule(
     if is_status_metric:
         actual = str(snapshot.get(_TRACE_METRICS[metric][0]) or "").strip()
         out["value"] = actual
-        want = [str(x) for x in rule.get("expect", [])]
+        want = [str(x).lower() for x in rule.get("expect", [])]
         if not want:
             out["status"] = "error"
             out["message"] = f"metric '{metric}' needs expect / expect_one_of"
         elif not actual:
             out["status"] = "error"
             out["message"] = "insufficient data for this metric"
-        elif actual not in want:
+        elif actual.lower() not in want:
             out["status"] = "fail"
             out["message"] = f"{actual!r} not in {want}"
         return out
@@ -294,6 +294,20 @@ def evaluate_rule(
         out["status"] = "error"
         out["message"] = reason or "metric could not be resolved"
         return out
+    if "expect" in rule:
+        try:
+            numbers = [float(x) for x in rule["expect"]]
+        except ValueError:
+            numbers = [math.nan]
+        if not all(math.isfinite(x) for x in numbers):
+            out["status"] = "error"
+            out["message"] = f"metric '{metric}' is a number, expect is {rule['expect']}"
+            return out
+        if not any(math.isclose(value, x) for x in numbers):
+            out["status"] = "fail"
+            out["message"] = (
+                f"{_vr_num(value)} not in [{', '.join(_vr_num(x) for x in numbers)}]")
+            return out
     lo = _threshold_in_metric_unit(rule, "min")
     hi = _threshold_in_metric_unit(rule, "max")
     if lo is not None and value < lo:

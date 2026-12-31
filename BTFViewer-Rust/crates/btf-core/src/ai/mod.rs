@@ -14,11 +14,13 @@ pub mod investigation;
 pub mod prompt;
 pub mod client;
 pub mod pyjson;
+pub mod redact;
 pub mod report;
 pub mod settings;
 pub mod settings_page;
 pub mod session;
 pub mod session_blob;
+pub mod task_alias;
 pub mod tools;
 pub mod ui_model;
 

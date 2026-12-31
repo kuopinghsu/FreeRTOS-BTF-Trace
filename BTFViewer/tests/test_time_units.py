@@ -14,7 +14,7 @@ from btf_viewer_pkg._bootstrap import install
 install()
 
 from btf_viewer_pkg.parser import (  # noqa: E402
-    _build_trace_compare_rows, _parse_btf, cross_trace_trends)
+    _build_compare_html, _build_trace_compare_rows, _parse_btf, cross_trace_trends)
 from btf_viewer_pkg.perfetto_export import build_perfetto_chrome_events  # noqa: E402
 from btf_viewer_pkg.timeline_util import _common_time_scale, _format_time  # noqa: E402
 from btf_viewer_pkg.trace_health import build_trace_health_result  # noqa: E402
@@ -83,6 +83,16 @@ class CompareUnitsTest(unittest.TestCase):
                 with self.subTest(a=a.time_scale, table=name):
                     self.assertEqual(got[name], want[name])
             self.assertEqual(got["shape"]["span_a_ns"], got["shape"]["span_b_ns"])
+
+    def test_report_names_the_unit(self) -> None:
+        for unit, per_ms in (("us", 1000), ("ns", 1_000_000)):
+            with self.subTest(unit=unit):
+                trace = _trace(unit, per_ms)
+                report = _build_compare_html("A", "B", False, _tables(trace, trace))
+                self.assertIn(f"Timing values are {unit}.", report)
+        mixed = _build_compare_html(
+            "A", "B", False, _tables(_trace("us", 1000), _trace("ms")))
+        self.assertIn("Timing values are us.", mixed)
 
     def test_trends_of_open_tabs(self) -> None:
         rows = cross_trace_trends([

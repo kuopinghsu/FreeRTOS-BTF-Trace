@@ -25,7 +25,7 @@ fn text_of<'a>(f: &'a Value, keys: &[&str]) -> &'a str {
 
 impl BtfApp {
     /// Statistics' cursor range, when it is limited to the cursors.
-    fn analysis_range(&self) -> Option<(i64, i64)> {
+    pub(crate) fn analysis_range(&self) -> Option<(i64, i64)> {
         self.doc().filter(|_| self.limit_to_cursors).and_then(|d| d.cursor_range())
     }
 
@@ -46,7 +46,10 @@ impl BtfApp {
         let marks = match want {
             Some(r) => {
                 let waits = mutex_waits(&d.trace, r.map(|r| r.0), r.map(|r| r.1));
-                an::overlay_times(&crate::ai_panel::ai_context(self).findings, &self.analysis_events(), &waits, &self.thresholds.task_deadlines_ns, &d.trace.time_scale)
+                let events = self.analysis_events();
+                let cpu = ux::harvest_cpu_slices(&d.trace, r.map(|r| r.0), r.map(|r| r.1), &events);
+                let findings = crate::ai_panel::ai_context(self).findings;
+                an::overlay_times(&findings, &events, &waits, &self.thresholds.task_deadlines_ns, &d.trace.time_scale, &cpu, r)
             }
             None => vec![],
         };
@@ -211,12 +214,9 @@ impl BtfApp {
     /// to them, and the timeline zoomed there.
     fn apply_finding_scope(&mut self, f: &Value) {
         let events = self.analysis_events();
-        let max = self.cfg.max_cursors;
         let Some(d) = self.doc_mut() else { return };
         let Some(s) = an::best_finding_scope(f, &events, d.trace.time_min, d.trace.time_max) else { return };
-        d.cursors.clear();
-        d.add_cursor(s.lo, max);
-        d.add_cursor(s.hi.max(s.lo + 1), max);
+        d.set_range_cursors(s.lo, s.hi.max(s.lo + 1));
         self.limit_to_cursors = true;
         crate::ai_panel::zoom_padded(self, s.lo as f64, s.hi as f64);
         if !s.mk.is_empty() {
@@ -256,6 +256,7 @@ impl BtfApp {
         if !self.ensure_investigation() {
             return;
         }
+        let before = self.notebook_history();
         let Some(d) = self.doc_mut() else { return };
         let mut refs = vec![json!({"kind": "finding", "rule_id": text_of(f, &["rule_id", "id"])})];
         if let Some((lo, hi)) = d.cursor_range() {
@@ -264,7 +265,7 @@ impl BtfApp {
         let title = Some(text_of(f, &["title", "rule_id"])).filter(|t| !t.is_empty()).unwrap_or("Finding");
         let old = d.investigation.take().unwrap_or_default();
         let inv = nb::add_bookmark(&old, "observation", title, text_of(f, &["text", "impact"]), Some(&Value::Array(refs)), "", None);
-        let history = nb::push_notebook_state(d.notebook_history.as_ref(), &inv, 100);
+        let history = nb::push_notebook_state(before.as_ref(), &inv, 100);
         d.investigation = Some(inv.clone());
         d.notebook_history = Some(history.clone());
         self.status("Added to investigation notebook", 3000);

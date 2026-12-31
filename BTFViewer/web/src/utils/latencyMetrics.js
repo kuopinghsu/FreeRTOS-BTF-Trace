@@ -4,6 +4,7 @@
  * `_affinity_change_to_run_samples`, `_suspended_spans`, `_interval_exec_split`).
  */
 import { formatTime } from './timeFormat.js'
+import { roundHalfEven } from './numericFormat.js'
 import { parseTaskName, taskMergeKey, taskDisplayName, isIdleTaskName, taskReprGet } from './colors.js'
 import { coresAllowedByMask } from './coreAffinityAnalysis.js'
 import { bisectLeft } from './bisect.js'
@@ -81,7 +82,7 @@ export function nearestRank(sortedVals, p) {
 }
 
 export function avgInt(vals) {
-  return vals.length ? Math.round(vals.reduce((a, b) => a + b, 0) / vals.length) : 0
+  return vals.length ? roundHalfEven(vals.reduce((a, b) => a + b, 0) / vals.length) : 0
 }
 
 function segMap(trace) {

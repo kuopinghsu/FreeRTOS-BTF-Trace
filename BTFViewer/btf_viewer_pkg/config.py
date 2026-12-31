@@ -1366,31 +1366,36 @@ def stats_pins_to_rc(pins: List[str]) -> str:
     """Serialize pin list for btf_viewer.rc ``[stats] pinned_sections``."""
     return ",".join(normalize_stats_pins(pins))
 
-def normalize_stats_section_order(raw) -> List[str]:
-    """Full statistics section order: preferred IDs first, then catalogue defaults.
+# Saved with the section order, as ``[stats] section_order_version``.
+STATS_SECTION_ORDER_VERSION = "2"
 
-    Self-heals an order that is just the catalogue with a few sections tacked on
-    at the end — what older builds wrote whenever the catalogue gained a section
-    (the new IDs were appended after every existing one instead of dropped into
-    their own group). A deliberately drag-reordered list is left untouched.
+def stats_section_order_from_rc(raw, version="") -> List[str]:
+    """The section order of the settings file.
+
+    Heals an order without the current *version* that is just the catalogue with
+    a few sections tacked on at the end — what older builds wrote whenever the
+    catalogue gained a section (the new IDs were appended after every existing
+    one instead of dropped into their own group). A section dragged to the end
+    looks the same, so an order saved since then is left untouched.
     """
+    preferred = normalize_stats_pins(raw)
+    catalogue = list(STATS_PINNABLE_SECTIONS)
+    if (str(version or "").strip() != STATS_SECTION_ORDER_VERSION
+            and set(preferred) == set(catalogue)):
+        cat_index = {sid: i for i, sid in enumerate(catalogue)}
+        # All but the last five in catalogue order: sorting gives the catalogue.
+        head = preferred[:-5]
+        if head == sorted(head, key=cat_index.__getitem__):
+            return catalogue
+    return normalize_stats_section_order(preferred)
+
+def normalize_stats_section_order(raw) -> List[str]:
+    """Full statistics section order: preferred IDs first, then catalogue defaults."""
     preferred = normalize_stats_pins(raw)
     catalogue = list(STATS_PINNABLE_SECTIONS)
     if not preferred:
         return catalogue
     cat_index = {sid: i for i, sid in enumerate(catalogue)}
-    if set(preferred) == set(catalogue):
-        for k in range(1, min(len(preferred), 6)):
-            head = preferred[:-k]
-            if head != sorted(head, key=cat_index.__getitem__):
-                continue
-            healed = list(head)
-            for sid in sorted(preferred[-k:], key=cat_index.__getitem__):
-                pos = next((j for j, h in enumerate(healed)
-                            if cat_index[h] > cat_index[sid]), len(healed))
-                healed.insert(pos, sid)
-            if healed == catalogue:
-                return catalogue
     seen = set(preferred)
     out = list(preferred)
     # A catalogue-ordered saved list that simply predates a newer section: drop
@@ -1412,15 +1417,17 @@ def stats_section_order_to_rc(order: List[str]) -> str:
     return ",".join(normalize_stats_section_order(order))
 
 def move_stats_section(order, src: str, dst: str) -> List[str]:
-    """Move ``src`` to the catalogue position of ``dst`` (insert before ``dst``)."""
+    """Move ``src`` to the place of ``dst``: before it when it comes from below,
+    after it when it comes from above."""
     cur = normalize_stats_section_order(order)
     src_s = str(src or "").strip()
     dst_s = str(dst or "").strip()
     if (not src_s or not dst_s or src_s == dst_s
             or src_s not in cur or dst_s not in cur):
         return cur
-    cur = [x for x in cur if x != src_s]
-    cur.insert(cur.index(dst_s), src_s)
+    at = cur.index(dst_s)
+    cur.remove(src_s)
+    cur.insert(at, src_s)
     return cur
 
 def default_stats_section_order() -> List[str]:
@@ -2354,9 +2361,13 @@ def _resolve_app_icon_path() -> Optional[str]:
             return env
     rc_path = os.path.join(_APP_DIR, "btf_viewer.rc")
     if os.path.isfile(rc_path):
-        cfg = configparser.ConfigParser()
-        cfg.read(rc_path, encoding="utf-8")
-        custom = cfg.get("app", "icon_path", fallback="").strip()
+        # _RcSettings repairs a damaged file, but only after this.
+        cfg = configparser.ConfigParser(interpolation=None)
+        try:
+            cfg.read(rc_path, encoding="utf-8-sig")
+            custom = cfg.get("app", "icon_path", fallback="").strip()
+        except (OSError, UnicodeDecodeError, configparser.Error):
+            custom = ""
         if custom:
             custom = os.path.expanduser(custom)
             if not os.path.isabs(custom):

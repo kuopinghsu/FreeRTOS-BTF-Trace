@@ -84,6 +84,21 @@ class DemoOnRealWindowTests(unittest.TestCase):
             self.win._demo_thread.join(5)
             self._app.processEvents()
 
+    def test_demo_reports_its_end(self) -> None:
+        trace = self.dir / "demo.btf.gz"
+        shutil.copy(TRACE, trace)
+        (self.dir / "demo.xml").write_text(SCRIPT, encoding="utf-8")
+        self._open_trace(trace)
+        messages: list = []
+        self.win.statusBar().messageChanged.connect(messages.append)
+        for error, text in ((None, "Demo finished"), (RuntimeError("boom"), "Demo failed: boom")):
+            with self.subTest(text), mock.patch.object(
+                    InAppDemoRunner, "run", side_effect=error) as run:
+                self.win._open_file(str(self.dir / "demo.xml"))
+                self._pump(lambda: run.called and self.win._demo_runner is None, 5)
+                self.assertIn(text, messages)
+                self.assertTrue(self.win._demo_status_banner.isHidden())
+
     def test_notebook_step_adds_the_findings(self) -> None:
         self._open_trace(TRACE)
         self.win._stats_panel.rebuild(self.win._active_tab.trace)

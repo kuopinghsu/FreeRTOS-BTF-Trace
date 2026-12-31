@@ -9,7 +9,7 @@ use super::pyx::{
     word_boundary, CI_I, WS,
 };
 use crate::ai::evidence::{evidence_fold_id, EVIDENCE_SUBFOLDS_ALL};
-use crate::compare::pyfmt::{html_escape, lower, strip};
+use crate::compare::pyfmt::{html_escape, lower, py_isspace, strip};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use std::collections::HashSet;
@@ -23,7 +23,9 @@ static JUMP_FULL_RE: Lazy<Regex> = Lazy::new(|| re(r"^jump:([0-9]+(?:\.[0-9]+)?)
 static RANGE_RE: Lazy<Regex> = Lazy::new(|| re(r"range:([0-9]+(?:\.[0-9]+)?)/([0-9]+(?:\.[0-9]+)?)".into()));
 static RANGE_FULL_RE: Lazy<Regex> = Lazy::new(|| re(r"^range:([0-9]+(?:\.[0-9]+)?)/([0-9]+(?:\.[0-9]+)?)$".into()));
 static INLINE_CODE_RE: Lazy<Regex> = Lazy::new(|| re(r"`([^`\n]+)`".into()));
-static LINK_RE: Lazy<Regex> = Lazy::new(|| re(r"\[([^\]]+)\]\(([^)]+)\)".into()));
+/// The text of a link may hold a task's [id].
+static LINK_RE: Lazy<Regex> = Lazy::new(|| re(r"\[((?:[^\[\]]|\[[^\[\]]*\])+)\]\(([^)]+)\)".into()));
+static STASH_RE: Lazy<Regex> = Lazy::new(|| re("\x00MD([0-9]+)\x00".into()));
 static HIGHLIGHT_HREF_RE: Lazy<Regex> =
     Lazy::new(|| re(format!(r"(?i)btfh{CI_I}ghl{CI_I}ght:(?://)?(?:task/)?(.+)$")));
 static TABLE_ALIGN_RE: Lazy<Regex> = Lazy::new(|| re(r"^:?-{1,}:?$".into()));
@@ -33,6 +35,8 @@ static WS_RUN_RE: Lazy<Regex> = Lazy::new(|| re(format!("{WS}+")));
 static MERMAID_BARE_RE: Lazy<Regex> = Lazy::new(|| re(format!(r"(?i)^(?:graph|flowchart){WS}+(?:TB|TD|BT|RL|LR)")));
 static SEQUENCE_BARE_RE: Lazy<Regex> = Lazy::new(|| re(format!(r"(?i)^sequenced{CI_I}agram$")));
 static BLOCK_START_RE: Lazy<Regex> = Lazy::new(|| re(format!(r"^(?:#{{1,4}}{WS}+|[-*+]{WS}+|\d+\.{WS}+)")));
+static DETAILS_TAG_RE: Lazy<Regex> =
+    Lazy::new(|| re(format!(r"(?i)`[^`]*`|(<deta{CI_I}ls\b[^>]*>|</deta{CI_I}ls>|<summary>.*?</summary>)")));
 static DETAILS_RE: Lazy<Regex> = Lazy::new(|| re(format!(r"(?i)^<deta{CI_I}ls")));
 static DETAILS_END_RE: Lazy<Regex> = Lazy::new(|| re(format!(r"(?i)^</deta{CI_I}ls>{WS}*$")));
 static SUMMARY_RE: Lazy<Regex> = Lazy::new(|| re(r"(?i)^<summary>".into()));
@@ -81,6 +85,17 @@ fn in_word(x: char) -> bool {
     x == '_' || x.is_ascii_alphanumeric()
 }
 
+/// Where the `**…**` that opens at `i` closes. Two stars are no mark with a
+/// space inside of them (`char **argv, int **p`).
+fn star_bold_end(c: &[char], i: usize) -> Option<usize> {
+    let stars = |k: usize| c.get(k) == Some(&'*') && c.get(k + 1) == Some(&'*');
+    if c.get(i + 2).map_or(true, |x| py_isspace(*x)) {
+        return None;
+    }
+    let e = (i + 2..c.len()).find(|&k| c[k] == '\n' || stars(k))?;
+    (e > i + 2 && stars(e) && !py_isspace(c[e - 1])).then_some(e)
+}
+
 /// `_MD_BOLD_RE.sub(…)`: `**…**`, or `__…__` at word boundaries → `<strong>…</strong>`.
 fn sub_bold(s: &str) -> String {
     let c: Vec<char> = s.chars().collect();
@@ -90,11 +105,11 @@ fn sub_bold(s: &str) -> String {
     while i < n {
         let open = c[i] == '*' || (c[i] == '_' && (i == 0 || !in_word(c[i - 1])));
         if i + 1 < n && open && c[i + 1] == c[i] {
-            let d = c[i];
+            let star = c[i] == '*';
             let mut k = i + 2;
-            let mut close = None;
-            while k < n && c[k] != '\n' {
-                if k + 2 < n && c[k + 1] == d && c[k + 2] == d && (d == '*' || !c.get(k + 3).is_some_and(|x| in_word(*x))) {
+            let mut close = if star { star_bold_end(&c, i) } else { None };
+            while !star && k < n && c[k] != '\n' {
+                if k + 2 < n && c[k + 1] == '_' && c[k + 2] == '_' && !c.get(k + 3).is_some_and(|x| in_word(*x)) {
                     close = Some(k + 1);
                     break;
                 }
@@ -114,8 +129,9 @@ fn sub_bold(s: &str) -> String {
     out
 }
 
-/// `_MD_ITALIC_RE.sub(…)`: a lone `*…*` or `_…_` → `<em>…</em>`
-/// (`(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)`; `_` also needs a word boundary).
+/// `_MD_ITALIC_RE.sub(…)`: a lone `*…*` or `_…_` at word boundaries →
+/// `<em>…</em>`. A star with a space inside (`3 * 4`) or a word outside
+/// (`vTask*`, `3*4*5`) is no mark.
 fn sub_italic(s: &str) -> String {
     let c: Vec<char> = s.chars().collect();
     let n = c.len();
@@ -123,13 +139,14 @@ fn sub_italic(s: &str) -> String {
     let mut i = 0;
     while i < n {
         let d = c[i];
-        let mark = |x: char| if d == '*' { x == '*' } else { in_word(x) };
-        if (d == '*' || d == '_') && (i == 0 || !mark(c[i - 1])) && c.get(i + 1) != Some(&d) {
+        let mark = |x: char| x == d || in_word(x);
+        let inside = |x: char| x != d && !(d == '*' && py_isspace(x));
+        if (d == '*' || d == '_') && (i == 0 || !mark(c[i - 1])) && c.get(i + 1).is_some_and(|x| inside(*x)) {
             let mut k = i + 1;
             let mut close = None;
             while k < n && c[k] != '\n' {
                 let e = k + 1;
-                if e < n && c[e] == d && c[k] != d && !c.get(e + 1).is_some_and(|x| mark(*x)) {
+                if e < n && c[e] == d && inside(c[k]) && !c.get(e + 1).is_some_and(|x| mark(*x)) {
                     close = Some(e);
                     break;
                 }
@@ -188,57 +205,54 @@ pub fn md_inline_to_html_escaped(text: &str) -> String {
         placeholders.push(frag);
         format!("\x00MD{}\x00", placeholders.len() - 1)
     };
-    let mut result = String::with_capacity(text.len() + 16);
-    let mut last = 0;
-    let mut parts: Vec<(bool, &str)> = Vec::new();
-    for m in INLINE_CODE_RE.captures_iter(text) {
-        let all = m.get(0).unwrap();
-        parts.push((false, &text[last..all.start()]));
-        parts.push((true, m.get(1).map_or("", |g| g.as_str())));
-        last = all.end();
-    }
-    parts.push((false, &text[last..]));
+    // Code first, for the whole line: bold may begin before a name in
+    // backticks and end after it. A NUL would look like a placeholder.
+    let text = text.replace('\0', "");
+    let mut codes: Vec<String> = Vec::new();
+    let seg = INLINE_CODE_RE.replace_all(&text, |m: &regex::Captures| {
+        let val = &m[1];
+        codes.push(val.to_string());
+        // Models often wrap jump:TIME in backticks; those stay links.
+        let v = strip(val);
+        if let Some(rm) = RANGE_FULL_RE.captures(v) {
+            stash(range_link(&rm[1], &rm[2]))
+        } else if let Some(jm) = JUMP_FULL_RE.captures(v) {
+            stash(jump_link(&jm[1]))
+        } else {
+            stash(format!("<code>{}</code>", html_escape(val)))
+        }
+    });
 
-    for (is_code, val) in parts {
-        if is_code {
-            // Models often wrap jump:TIME in backticks; those stay links.
-            let v = strip(val);
-            if let Some(rm) = RANGE_FULL_RE.captures(v) {
-                result.push_str(&stash(range_link(&rm[1], &rm[2])));
-            } else if let Some(jm) = JUMP_FULL_RE.captures(v) {
-                result.push_str(&stash(jump_link(&jm[1])));
-            } else {
-                result.push_str(&stash(format!("<code>{}</code>", html_escape(val))));
+    let mut result = String::with_capacity(seg.len() + 16);
+    let mut seglast = 0;
+    for lm in LINK_RE.captures_iter(&seg) {
+        let all = lm.get(0).unwrap();
+        result.push_str(&html_escape(&seg[seglast..all.start()]));
+        // Code in a link's text stays code: `jump:5` must not be a link in it.
+        let label = html_escape(&lm[1]);
+        let label = STASH_RE.replace_all(&label, |m: &regex::Captures| {
+            let code = m[1].parse::<usize>().ok().and_then(|i| codes.get(i));
+            format!("<code>{}</code>", html_escape(code.map_or("", |c| c.as_str())))
+        });
+        let mut href = strip(&lm[2]).to_string();
+        if !href.contains('\0') && lower(&href).starts_with("btfhighlight:") {
+            let name = parse_btf_highlight_href(&href);
+            if !name.is_empty() {
+                href = btf_highlight_href(&name);
             }
-            continue;
         }
-        let mut chunk = String::new();
-        let mut seglast = 0;
-        for lm in LINK_RE.captures_iter(val) {
-            let all = lm.get(0).unwrap();
-            chunk.push_str(&html_escape(&val[seglast..all.start()]));
-            let label = html_escape(&lm[1]);
-            let mut href = strip(&lm[2]).to_string();
-            if lower(&href).starts_with("btfhighlight:") {
-                let name = parse_btf_highlight_href(&href);
-                if !name.is_empty() {
-                    href = btf_highlight_href(&name);
-                }
-            }
-            let low = lower(&href);
-            if LINK_SCHEMES.iter().any(|p| low.starts_with(p)) {
-                chunk.push_str(&stash(format!("<a href=\"{}\">{label}</a>", html_escape(&href))));
-            } else {
-                chunk.push_str(&html_escape(all.as_str()));
-            }
-            seglast = all.end();
+        let low = lower(&href);
+        if !href.contains('\0') && LINK_SCHEMES.iter().any(|p| low.starts_with(p)) {
+            result.push_str(&stash(format!("<a href=\"{}\">{label}</a>", html_escape(&href))));
+        } else {
+            result.push_str(&html_escape(all.as_str()));
         }
-        chunk.push_str(&html_escape(&val[seglast..]));
-        let chunk = sub_italic(&sub_bold(&chunk));
-        let chunk = RANGE_RE.replace_all(&chunk, |m: &regex::Captures| stash(range_link(&m[1], &m[2]))).into_owned();
-        let chunk = JUMP_RE.replace_all(&chunk, |m: &regex::Captures| stash(jump_link(&m[1]))).into_owned();
-        result.push_str(&chunk);
+        seglast = all.end();
     }
+    result.push_str(&html_escape(&seg[seglast..]));
+    let result = sub_italic(&sub_bold(&result));
+    let result = RANGE_RE.replace_all(&result, |m: &regex::Captures| stash(range_link(&m[1], &m[2])));
+    let mut result = JUMP_RE.replace_all(&result, |m: &regex::Captures| stash(jump_link(&m[1]))).into_owned();
     for (i, frag) in placeholders.iter().enumerate() {
         let key = format!("\x00MD{i}\x00");
         if result.contains(&key) {
@@ -512,6 +526,23 @@ fn starts_diagram(stripped: &str) -> bool {
     starts_word(&MERMAID_BARE_RE, stripped) || SEQUENCE_BARE_RE.is_match(stripped)
 }
 
+/// `_split_details_line(line)`: the tags of a fold on lines of their own;
+/// models also write `<details><summary>Title</summary>text</details>` on one line.
+fn split_details_line(line: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut last = 0;
+    for m in DETAILS_TAG_RE.captures_iter(line).filter_map(|c| c.get(1)) {
+        parts.extend([&line[last..m.start()], m.as_str()]);
+        last = m.end();
+    }
+    parts.push(&line[last..]);
+    parts.retain(|p| !strip(p).is_empty());
+    if parts.is_empty() {
+        parts.push(line);
+    }
+    parts
+}
+
 // ---- blocks -------------------------------------------------------------------------
 
 /// `markdown_to_safe_html(text, as_img=, is_dark=, open_folds=, closed_folds=)`.
@@ -525,8 +556,8 @@ fn to_html(text: &str, o: &MdOptions, fold_depth: usize) -> String {
     if raw.is_empty() {
         return String::new();
     }
-    let lines: Vec<&str> = raw.split('\n').collect();
-    let n = lines.len();
+    let mut lines: Vec<&str> = raw.split('\n').collect();
+    let mut n = lines.len();
     let mut out = String::new();
     let mut para: Vec<&str> = Vec::new();
     let empty = HashSet::new();
@@ -603,13 +634,27 @@ fn to_html(text: &str, o: &MdOptions, fold_depth: usize) -> String {
         // Collapsible Evidence folds: <details class="ai-ev-fold">…</details>
         if starts_word(&DETAILS_RE, stripped) {
             flush(&mut para, &mut out);
+            lines.splice(i..i + 1, split_details_line(line));
+            n = lines.len();
+            let stripped = strip(lines[i]);
             let is_open_attr = has_word(&OPEN_RE, stripped);
             i += 1;
             let mut summary = String::new();
             let mut body: Vec<&str> = Vec::new();
             let mut depth = 1;
+            let mut in_code = false;
             while i < n && depth > 0 {
+                if !in_code {
+                    let pieces = split_details_line(lines[i]);
+                    if pieces.len() > 1 {
+                        lines.splice(i..i + 1, pieces);
+                        n = lines.len();
+                    }
+                }
                 let s = strip(lines[i]);
+                if s.starts_with("```") {
+                    in_code = !in_code;
+                }
                 if starts_word(&DETAILS_RE, s) {
                     depth += 1;
                     body.push(lines[i]);
@@ -885,12 +930,59 @@ mod tests {
         assert_eq!(md_inline_to_html_escaped("a*b c**d"), "a*b c**d");
         // An underscore inside a name is no mark.
         assert_eq!(md_inline_to_html_escaped("Sensor_Task_A, foo__bar__baz _x_ (_y_)"), "Sensor_Task_A, foo__bar__baz <em>x</em> (<em>y</em>)");
-        assert_eq!(md_inline_to_html_escaped("*a*_b_*c* ___d___"), "<em>a</em><em>b</em><em>c</em> <strong><em>d</em></strong>");
+        assert_eq!(md_inline_to_html_escaped("*a*_b_*c* ___d___"), "<em>a*_b_*c</em> <strong><em>d</em></strong>");
         assert_eq!(
             md_inline_to_html_escaped("at jump:12.50 and `jump:7` [x](javascript:1) [T](btfhighlight:Low%5B1%5D)"),
             "at <a href=\"btfjump:time/12.5\" class=\"ai-jump\">jump:12.50</a> and <a href=\"btfjump:time/7\" class=\"ai-jump\">jump:7</a> [x](javascript:1) <a href=\"btfhighlight:task/Low%5B1%5D\">T</a>"
         );
         assert_eq!(md_inline_to_html_escaped("range:1/2.5"), "<a href=\"btfrange:1/2.5\" class=\"ai-jump\">range:1/2.5</a>");
+    }
+
+    #[test]
+    fn marks_around_code_and_task_names() {
+        let line = md_inline_to_html_escaped;
+        // Bold that begins before a name in backticks and ends after it.
+        assert_eq!(
+            line("**`Low[1]`** waits for **`High[2]`** here"),
+            "<strong><code>Low[1]</code></strong> waits for <strong><code>High[2]</code></strong> here"
+        );
+        assert_eq!(line("**Task `Low[1]` blocked**"), "<strong>Task <code>Low[1]</code> blocked</strong>");
+        assert_eq!(line("`a ** b` and `c ** d`"), "<code>a ** b</code> and <code>c ** d</code>");
+        // A star is a mark only at the edge of a word.
+        for plain in [
+            "Load = 3 * 4 * 5 us", "3*4*5", "vTask* and xQueue* calls", "vTask*, xQueue*",
+            "char **argv and int **p here", "a ** b ** c", "**Cause: **x",
+        ] {
+            assert_eq!(line(plain), plain);
+        }
+        assert_eq!(line("f(char **a) and **bold** text"), "f(char **a) and <strong>bold</strong> text");
+        assert_eq!(line("****x** y**"), "*<strong>*x</strong> y**");
+        assert_eq!(line("an *important* one, *two words*"), "an <em>important</em> one, <em>two words</em>");
+        assert_eq!(line("這是*重要*的"), "這是<em>重要</em>的");
+        // A link's text may hold a task's [id], or code.
+        assert_eq!(
+            line("[Open Core Migrations → CS[7]](btfstats:section/migrations)"),
+            "<a href=\"btfstats:section/migrations\">Open Core Migrations → CS[7]</a>"
+        );
+        assert!(line("[Low[266]](btfhighlight:Low%5B266%5D)").contains(">Low[266]</a>"));
+        assert_eq!(line("CS[7]: see [`jump:5`](btfjump:time/5)"), "CS[7]: see <a href=\"btfjump:time/5\"><code>jump:5</code></a>");
+        assert!(!line("[x](http://h/`a`)").contains("<a "));
+        assert_eq!(line("a\0MD0\0 `b`"), "aMD0 <code>b</code>");
+    }
+
+    #[test]
+    fn details_on_one_line() {
+        let folds = |text: &str| md(text).replace(" class=\"ai-ev-fold ai-ev-fold-l1\"", "").replace(" class=\"ai-ev-fold-body\"", "");
+        assert_eq!(
+            folds("<details><summary>Why</summary>The key fact</details>\n\nEnd"),
+            "<details><summary>Why</summary><div><p>The key fact</p></div></details><p>End</p>"
+        );
+        assert_eq!(
+            folds("<details><summary>open it</summary>\n\nBody\nlast</details> End"),
+            "<details><summary>open it</summary><div><p>Body<br>last</p></div></details><p>End</p>"
+        );
+        // Tags that are quoted do not count.
+        assert!(folds("<details open><summary>S</summary>\nThe `</details>` tag\n</details>").contains("<code>&lt;/details&gt;</code> tag"));
     }
 
     #[test]

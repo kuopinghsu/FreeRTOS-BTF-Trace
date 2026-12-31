@@ -35,6 +35,8 @@ static PRIORITY_STI_RE: Lazy<Regex> = Lazy::new(|| {
 static SYNC_OBJECT_NOTE_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)^(create|take|give|delete|send|recv)(?:\s+(0[xX][0-9a-fA-F]+|\d+))?$").unwrap()
 });
+/// `_SLICED_RANGE_RE`: of "#sliced lo-hi".
+static SLICED_RANGE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(-?[0-9]{1,19})-(-?[0-9]{1,19})$").unwrap());
 static INTERVAL_TID_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)^(\S+)\s+tid:((?:0[xX][0-9a-fA-F]+|\d+))\s*$").unwrap());
 
@@ -52,6 +54,14 @@ impl Interner {
         self.0.insert(s.to_string(), a.clone());
         a
     }
+}
+
+/// The two times of a "#sliced lo-hi" line, no further out than `MAX_TIME`.
+fn sliced_range(value: &str) -> Option<(i64, i64)> {
+    let c = SLICED_RANGE_RE.captures(value)?;
+    let max = i128::from(MAX_TIME);
+    let time = |i: usize| c[i].parse::<i128>().ok().map(|t| t.clamp(-max, max) as i64);
+    Some((time(1)?, time(2)?))
 }
 
 pub fn parse_create_priority(note: &str) -> Option<i64> {
@@ -169,6 +179,8 @@ pub fn interval_instances_cull_nested(instances: &[IntervalInstance]) -> Vec<Int
     kept
 }
 
+/// `_make_lod_summary`: of the slices that start in one bin the one that ends
+/// last is kept, so that a short slice does not hide a long one.
 fn lod_summary(
     segs: &[TaskSegment],
     bins: usize,
@@ -179,7 +191,7 @@ fn lod_summary(
         return (segs.to_vec(), segs.iter().map(|s| s.start).collect());
     }
     let safe = bin_span.max(1e-9);
-    let mut out = Vec::new();
+    let mut out: Vec<TaskSegment> = Vec::new();
     let mut starts = Vec::new();
     let mut prev: f64 = -2.0;
     for s in segs {
@@ -188,6 +200,11 @@ fn lod_summary(
             out.push(s.clone());
             starts.push(s.start);
             prev = b;
+        } else if let (Some(last), Some(start)) = (out.last_mut(), starts.last_mut()) {
+            if s.end > last.end {
+                *last = s.clone();
+                *start = s.start;
+            }
         }
     }
     (out, starts)
@@ -219,6 +236,10 @@ pub fn parse_btf_text(text: &str, progress: Progress) -> Result<BtfTrace, String
     let mut skipped_lines: usize = 0;
     let mut task_create_raw: IndexMap<String, i64> = IndexMap::new();
     let mut task_create_pri_raw: IndexMap<String, i64> = IndexMap::new();
+    // The range of a saved slice. A slice of a slice can name both: the inner one.
+    let (mut slice_lo, mut slice_hi) = (-MAX_TIME, MAX_TIME);
+    // tick -> (T events of the tick before it in the file, index of the sync event)
+    let mut sync_in_tick: HashMap<i64, Vec<(usize, usize)>> = HashMap::new();
 
     // ---------------- Phase 1: read ----------------
     for (idx, line) in text.split(['\n', '\r']).enumerate() {
@@ -244,6 +265,12 @@ pub fn parse_btf_text(text: &str, progress: Progress) -> Result<BtfTrace, String
                         meta.insert("timeScale".into(), value.clone());
                         time_scale = crate::timefmt::normalize_time_scale(&value);
                     } else {
+                        if key == "sliced" {
+                            if let Some((lo, hi)) = sliced_range(&value) {
+                                slice_lo = slice_lo.max(lo);
+                                slice_hi = slice_hi.min(hi);
+                            }
+                        }
                         meta.insert(key.to_string(), value);
                     }
                 }
@@ -297,9 +324,23 @@ pub fn parse_btf_text(text: &str, progress: Progress) -> Result<BtfTrace, String
                     target: intern.get(target),
                     event: intern.get(parts[6].trim()),
                     note: intern.get(note_raw),
+                    runner: intern.get(""),
                 });
+                if matches!(target, "mutex" | "sem" | "queue") {
+                    if let Some(group) = t_events_by_time.get(&t) {
+                        sync_in_tick.entry(t).or_default().push((group.len(), sti_events.len() - 1));
+                    }
+                }
             }
         }
+    }
+
+    // Nothing need run or happen at the edges of a slice; what runs at its end
+    // runs up to there.
+    let slice = (-MAX_TIME < slice_lo && slice_lo < slice_hi && slice_hi < MAX_TIME).then_some((slice_lo, slice_hi));
+    if let Some((lo, hi)) = slice {
+        time_min = if first_event { lo } else { time_min.min(lo) };
+        time_max = if first_event { hi } else { time_max.max(hi) };
     }
 
     tick_notes.sort_by_key(|p| p.0);
@@ -338,9 +379,11 @@ pub fn parse_btf_text(text: &str, progress: Progress) -> Result<BtfTrace, String
     for (ts, events) in std::mem::take(&mut t_events_by_time) {
         let mut core_preempts: HashMap<Sym, Sym> = HashMap::new();
         let mut resumed_srcs: HashSet<Sym> = HashSet::new();
+        // task -> (position, source)
+        let mut last_resume: HashMap<Sym, (usize, Sym)> = HashMap::new();
         let multi = events.len() > 1;
         if multi {
-            for (src, ev, tgt) in &events {
+            for (pos, (src, ev, tgt)) in events.iter().enumerate() {
                 if &**ev == "preempt" {
                     let sc = if is_core_entity(src) {
                         Some(src.clone())
@@ -352,9 +395,12 @@ pub fn parse_btf_text(text: &str, progress: Progress) -> Result<BtfTrace, String
                     }
                 } else if &**ev == "resume" {
                     resumed_srcs.insert(src.clone());
+                    last_resume.insert(tgt.clone(), (pos, src.clone()));
                 }
             }
         }
+        let sync_here = sync_in_tick.get(&ts);
+        let mut switched_in: Vec<(Sym, Sym)> = Vec::new(); // (task, core) of each resume
         for (src, ev, tgt) in &events {
             if &**ev != "resume" {
                 continue;
@@ -375,10 +421,34 @@ pub fn parse_btf_text(text: &str, progress: Progress) -> Result<BtfTrace, String
             close_seg(&mut open_seg, &mut segments, tgt, ts);
             seq += 1;
             open_seg.insert(tgt.clone(), (ts, core.clone(), seq));
+            if sync_here.is_some() {
+                switched_in.push((tgt.clone(), core.clone()));
+            }
             last_core.insert(tgt.clone(), core);
         }
-        for (src, ev, tgt) in &events {
-            if &**ev == "preempt" && (resumed_srcs.is_empty() || !resumed_srcs.contains(tgt)) {
+        for &(before, i) in sync_here.into_iter().flatten() {
+            let resumes = events[..before].iter().filter(|e| &*e.1 == "resume").count();
+            let here = switched_in[..resumes].iter().rev().find(|(_, core)| *core == sti_events[i].core);
+            if let Some((tgt, _)) = here {
+                if !tgt.is_empty() && !is_core_entity(tgt) && task_name_part(tgt) != "TICK" {
+                    sti_events[i].runner = tgt.clone();
+                }
+            }
+        }
+        for (pos, (src, ev, tgt)) in events.iter().enumerate() {
+            if &**ev != "preempt" {
+                continue;
+            }
+            // A preempt of the run before the task's resume in this tick must not
+            // close the run that the resume opened. It is one if the resume comes
+            // later in the file, or on another core: files put together per core
+            // may have the lines of a tick reversed.
+            if let Some((resume_pos, resume_src)) = last_resume.get(tgt) {
+                if *resume_pos > pos || (src != resume_src && is_core_entity(src) && is_core_entity(resume_src)) {
+                    continue;
+                }
+            }
+            if !resumed_srcs.contains(tgt) {
                 close_seg(&mut open_seg, &mut segments, tgt, ts);
                 if is_core_entity(src) {
                     last_core.insert(tgt.clone(), src.clone());
@@ -388,6 +458,10 @@ pub fn parse_btf_text(text: &str, progress: Progress) -> Result<BtfTrace, String
             }
         }
     }
+    // Logs joined core by core are not in time order; the lookups by view need
+    // it. Stable: the events of one tick stay as in the file. (Not earlier:
+    // `sync_in_tick` holds places in this list.)
+    sti_events.sort_by_key(|e| e.time);
     let open_at_end_tasks: HashSet<String> = open_seg
         .iter()
         .filter(|(_, (s, _, _))| time_max > *s)
@@ -527,7 +601,11 @@ pub fn parse_btf_text(text: &str, progress: Progress) -> Result<BtfTrace, String
         build_sync_object_data(&sti_events, &core_segs, &mk_repr, time_max, &time_scale);
 
     // ---------------- Phase 4: LOD ----------------
-    if let Some((lo, hi)) = drawable_time_range(&segments, &sti_events, &tick_notes) {
+    let mut drawn = drawable_time_range(&segments, &sti_events, &tick_notes);
+    if let Some((slo, shi)) = slice {
+        drawn = Some(drawn.map_or((slo, shi), |(lo, hi)| (lo.min(slo), hi.max(shi))));
+    }
+    if let Some((lo, hi)) = drawn {
         time_min = lo;
         time_max = hi;
     }
@@ -1018,7 +1096,6 @@ pub fn build_priority_data(
             let prev = effective;
             effective = new_pri;
             let inh = kind == "priority_inherit";
-            let dis = kind == "priority_disinherit";
             if effective > base && prev <= base {
                 open = Some((t, effective, inh));
             } else if let Some((s, mut peak, mut inherited)) = open {
@@ -1029,7 +1106,9 @@ pub fn build_priority_data(
                     inherited = true;
                 }
                 open = Some((s, peak, inherited));
-                if effective <= base || dis {
+                // A disinherit can stop halfway, at the priority of a task
+                // that still waits.
+                if effective <= base {
                     close(&mut open, t, false);
                 }
             }
@@ -1163,9 +1242,13 @@ pub fn build_sync_object_data(
 
     for (ev, action, ptr) in events {
         let key = format!("{}:{}", ev.target, ptr);
-        let task_mk = task_mk_at(&ev.core, ev.time);
+        let task_mk =
+            if ev.runner.is_empty() { task_mk_at(&ev.core, ev.time) } else { Some(task_merge_key(&ev.runner)) };
         let task_label = match &task_mk {
-            Some(mk) => task_display_name(task_repr.get(mk).map(|s| s.as_str()).unwrap_or(mk)),
+            Some(mk) => {
+                let raw = if ev.runner.is_empty() { mk.as_str() } else { &*ev.runner };
+                task_display_name(task_repr.get(mk).map_or(raw, |s| s.as_str()))
+            }
             None => "?".into(),
         };
         let rec = SyncRec {
@@ -1371,11 +1454,13 @@ pub fn build_sync_object_data(
     (out_objs, issues, true)
 }
 
+/// Merge key -> times of the holder's migrations while it held a mutex across
+/// two cores.
 fn build_lock_bounce_migration_set(
     migs_by_mk: &IndexMap<String, Vec<MigrationEvent>>,
     objs: &IndexMap<String, SyncObject>,
-) -> HashSet<i64> {
-    let mut out = HashSet::new();
+) -> HashMap<String, HashSet<i64>> {
+    let mut out: HashMap<String, HashSet<i64>> = HashMap::new();
     for o in objs.values() {
         if o.kind != "mutex" {
             continue;
@@ -1387,7 +1472,7 @@ fn build_lock_bounce_migration_set(
             let Some(mk) = &h.holder_mk else { continue };
             for m in migs_by_mk.get(mk).map(|v| v.as_slice()).unwrap_or(&[]) {
                 if h.start_ns <= m.ns && m.ns <= h.stop_ns {
-                    out.insert(m.ns);
+                    out.entry(mk.clone()).or_default().insert(m.ns);
                 }
             }
         }
@@ -1483,5 +1568,146 @@ mod tests {
         assert!(t.sync_issues.is_empty(), "{:?}", t.sync_issues);
         let holds: Vec<i64> = t.sync_objects[0].holds.iter().map(|h| h.stop_ns - h.start_ns).collect();
         assert_eq!(holds, [0, 30]);
+    }
+
+    fn parse(lines: &[String]) -> BtfTrace {
+        parse_btf_text(&format!("#timeScale us\n{}\n", lines.join("\n")), &mut |_, _| {}).unwrap()
+    }
+
+    fn switch(at: i64, core: &str, task: &str, event: &str) -> String {
+        format!("{at},{core},0,T,{task},0,{event},")
+    }
+
+    fn spans(t: &BtfTrace, task: &str) -> Vec<(i64, i64, String)> {
+        let segs = t.seg_map_by_merge_key.get(&task_merge_key(task));
+        segs.map(|v| v.iter().map(|s| (s.start, s.end, s.core.to_string())).collect()).unwrap_or_default()
+    }
+
+    /// The case of BTFViewer/tests/test_visible_parts.py.
+    #[test]
+    fn a_long_slice_after_a_short_one_stays_in_the_summaries() {
+        let mut lines = vec![];
+        let mut run = |start: i64, end: i64| {
+            lines.push(switch(start, "Core_0", "W[1]", "resume"));
+            lines.push(switch(end, "Core_0", "W[1]", "preempt"));
+        };
+        (0..6000).for_each(|i| run(i * 100, i * 100 + 50));
+        // Interrupted right after its start, then a quarter of the trace long.
+        run(600_000, 600_001);
+        run(600_002, 800_000);
+        let t = parse(&lines);
+        let mk = task_merge_key("W[1]");
+        for (name, segs, starts) in [
+            ("task", &t.seg_lod_by_merge_key[&mk], &t.seg_lod_starts_by_merge_key[&mk]),
+            ("task, small", &t.seg_lod_ultra_by_merge_key[&mk], &t.seg_lod_ultra_starts_by_merge_key[&mk]),
+            ("core", &t.core_seg_lod["Core_0"], &t.core_seg_lod_starts["Core_0"]),
+            ("core, small", &t.core_seg_lod_ultra["Core_0"], &t.core_seg_lod_ultra_starts["Core_0"]),
+        ] {
+            assert!(segs.len() < 6000, "{name}");
+            assert!(segs.iter().any(|s| (s.start, s.end) == (600_002, 800_000)), "{name}");
+            assert_eq!(&segs.iter().map(|s| s.start).collect::<Vec<_>>(), starts, "{name}");
+            assert!(starts.is_sorted(), "{name}");
+        }
+    }
+
+    /// The case of BTFViewer/tests/test_visible_parts.py.
+    #[test]
+    fn sti_events_of_logs_joined_core_by_core() {
+        let mut lines = vec![switch(0, "Core_0", "W[1]", "resume"), switch(1000, "Core_0", "W[1]", "preempt")];
+        for core in 0..2 {
+            lines.extend((0..100).map(|i| format!("{},Core_{core},0,STI,mark,0,trigger,n{core}", i * 10 + core)));
+        }
+        // One tick: as in the file.
+        lines.push("500,Core_0,0,STI,mark,0,trigger,last".into());
+        let t = parse(&lines);
+        let (events, starts) = (&t.sti_events_by_target["mark"], &t.sti_starts_by_target["mark"]);
+        assert_eq!(events.len(), 201);
+        assert!(starts.is_sorted());
+        assert_eq!(&events.iter().map(|e| e.time).collect::<Vec<_>>(), starts);
+        let of_tick: Vec<&str> = events.iter().filter(|e| e.time == 500).map(|e| &*e.note).collect();
+        assert_eq!(of_tick, ["n0", "last"]);
+    }
+
+    /// The cases of BTFViewer/tests/test_same_tick_and_gaps.py.
+    #[test]
+    fn preempted_and_resumed_in_one_tick() {
+        let t = parse(&[
+            switch(0, "Core_0", "W[1]", "resume"),
+            switch(100, "Core_0", "W[1]", "preempt"),
+            switch(100, "Core_0", "Short[2]", "resume"),
+            switch(100, "Core_0", "Short[2]", "preempt"),
+            switch(100, "Core_0", "W[1]", "resume"),
+            switch(900, "Core_0", "W[1]", "preempt"),
+            switch(900, "Core_0", "IDLE0[3]", "resume"),
+            switch(1000, "Core_0", "IDLE0[3]", "preempt"),
+        ]);
+        assert_eq!(spans(&t, "W[1]"), [(0, 100, "Core_0".to_string()), (100, 900, "Core_0".to_string())]);
+        assert!(spans(&t, "Short[2]").is_empty());
+        assert_eq!(t.core_util_pct["Core_0"].round(), 90.0);
+        // Moved to another core; the two lines in either order.
+        let (stop, go) = (switch(100, "Core_1", "W[1]", "preempt"), switch(100, "Core_0", "W[1]", "resume"));
+        for (a, b) in [(&stop, &go), (&go, &stop)] {
+            let t = parse(&[switch(0, "Core_1", "W[1]", "resume"), a.clone(), b.clone(), switch(300, "Core_0", "W[1]", "preempt")]);
+            assert_eq!(spans(&t, "W[1]"), [(0, 100, "Core_1".to_string()), (100, 300, "Core_0".to_string())], "{a}");
+        }
+        // A run within one tick ends there.
+        let t = parse(&[
+            switch(0, "Core_0", "A[1]", "resume"),
+            switch(100, "Core_0", "A[1]", "preempt"),
+            switch(100, "Core_0", "B[2]", "resume"),
+            switch(100, "Core_0", "B[2]", "preempt"),
+            switch(200, "Core_0", "A[1]", "resume"),
+            switch(400, "Core_0", "A[1]", "preempt"),
+        ]);
+        assert!(spans(&t, "B[2]").is_empty());
+        assert_eq!(spans(&t, "A[1]"), [(0, 100, "Core_0".to_string()), (200, 400, "Core_0".to_string())]);
+    }
+
+    /// The cases of BTFViewer/tests/test_metric_validity.py.
+    #[test]
+    fn a_lock_taken_right_after_a_switch_is_the_new_tasks() {
+        let sti = |at: i64, note: &str| format!("{at},Core_0,0,STI,mutex,0,trigger,{note} 0x10");
+        let held = |lines: &[String], want: (&str, i64, i64)| {
+            let t = parse(&[&[switch(0, "Core_0", "A[1]", "resume")], lines].concat());
+            let holds: Vec<_> = t.sync_objects.values().flat_map(|o| &o.holds).collect();
+            assert_eq!(holds.len(), 1);
+            let h = holds[0];
+            assert_eq!((h.holder_label.as_str(), h.start_ns, h.stop_ns, h.cross_task), (want.0, want.1, want.2, false));
+            assert!(t.sync_issues.is_empty());
+        };
+        let (stop, go) = (switch(100, "Core_0", "A[1]", "preempt"), switch(100, "Core_0", "B[2]", "resume"));
+        held(&[stop, go, sti(100, "take"), sti(200, "give"), switch(300, "Core_0", "B[2]", "preempt")], ("B[2]", 100, 200));
+        // The switch on the other core, or after the lock, is not the point.
+        held(
+            &[
+                sti(50, "take"),
+                switch(100, "Core_1", "C[3]", "resume"),
+                sti(100, "give"),
+                switch(100, "A[1]", "B[2]", "resume"),
+                switch(300, "Core_0", "B[2]", "preempt"),
+                switch(300, "Core_1", "C[3]", "preempt"),
+            ],
+            ("A[1]", 50, 100),
+        );
+    }
+
+    /// The case of BTFViewer/tests/test_metric_validity.py.
+    #[test]
+    fn a_boost_lasts_until_the_base_priority() {
+        let create = |task: &str, pri: i64| format!("0,Core_0,0,T,{task},0,preempt,create pri:{pri}");
+        let sti = |at: i64, note: &str| format!("{at},Core_0,0,STI,task,0,trigger,{note}");
+        let t = parse(&[
+            create("L[1]", 1),
+            create("M[2]", 3),
+            create("H[3]", 5),
+            switch(10, "Core_0", "L[1]", "resume"),
+            sti(100, "priority_inherit L[1] pri:3"),
+            sti(200, "priority_inherit L[1] pri:5"),
+            sti(300, "priority_disinherit L[1] pri:3"),
+            sti(900, "priority_disinherit L[1] pri:1"),
+            switch(1000, "Core_0", "L[1]", "preempt"),
+        ]);
+        let eps: Vec<_> = t.priority_episodes.iter().map(|e| (e.start_ns, e.stop_ns, e.peak_pri, e.truncated)).collect();
+        assert_eq!(eps, [(100, 900, 5, false)]);
     }
 }

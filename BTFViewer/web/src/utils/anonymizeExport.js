@@ -14,7 +14,7 @@
  * (`mutex`, `resume`): only the places that can hold a task name are changed.
  */
 
-import { isIdleTaskName, parseTaskName } from './colors.js'
+import { isIdleTaskName, parseTaskName, taskDisplayName, taskMergeKey } from './colors.js'
 import { parseTaskLifecycleNote } from './lifecycleAnalysis.js'
 
 export const ANON_PREFIX = 'Task-'
@@ -25,8 +25,8 @@ const FIXED_META = new Set(['version', 'creator', 'creationdate', 'timescale', '
 const FIXED_CHANNEL_RE = /^(mutex|sem|queue|task|tick|interval_start|interval_stop|interrupt_latency|tag[0-7]?_event)$/i
 const NOTE_VERB_RE = /^\s*(?:create|task_create|take|give|delete|send|recv|suspend|resume|set_priority|priority_inherit|priority_disinherit|affinity_set)(?![\w.-])/i
 const NOTE_NUMBER_RE = /(?<![\w.-])(?:pri|tid|irq|ticks|hz):(?:0[xX][0-9a-fA-F]+|\d+)/gi
-// Perfetto fields that hold a code, not a name.
-const FIXED_JSON_KEYS = new Set(['ph', 'cat'])
+// Fields that hold a code or a time unit, not a name (most are Perfetto's).
+const FIXED_JSON_KEYS = new Set(['ph', 'cat', 's', 'displayTimeUnit', 'timeScale', 'time_scale'])
 
 /**
  * `Map<real_name, "Task-N">` for the unique, sorted, non-empty names.
@@ -67,18 +67,45 @@ export function traceTaskAliasMap(trace) {
   )
 }
 
+const taskNamesOf = new WeakMap()
+
+/** Display names of all tasks in `traces`, also of those that never ran. */
+export function traceTaskNames(...traces) {
+  const all = new Set()
+  for (const trace of traces) {
+    if (!trace) continue
+    // Kept: the AI page asks often, and this reads all events.
+    let names = taskNamesOf.get(trace)
+    if (!names) {
+      const ran = trace.taskRepr || new Map()
+      const others = new Map([...(trace.taskCreateTimes?.keys?.() || [])]
+        .filter((mk) => !ran.has(mk)).map((mk) => [mk, mk]))
+      for (const ev of trace.stiEvents || []) {
+        const label = ev.target === 'task' && parseTaskLifecycleNote(ev.note)?.label
+        const mk = label ? taskMergeKey(label) : ''
+        if (mk && !ran.has(mk) && !others.has(mk)) others.set(mk, label)
+      }
+      names = [...ran.values(), ...others.values()]
+        .map((raw) => taskDisplayName(String(raw))).filter(Boolean)
+      taskNamesOf.set(trace, names)
+    }
+    for (const n of names) all.add(n)
+  }
+  return [...all]
+}
+
 function escapeRe(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-/** Matches a name with no `inWord` character on either side. */
-function aliasRegex(aliasMap, inWord, flags) {
+/** Matches a name with no `inWord` character before it and not followed by `goesOn`. */
+function aliasRegex(aliasMap, inWord, goesOn, flags) {
   const ordered = [...(aliasMap?.keys?.() || [])]
     .filter((n) => String(n))
     .sort((a, b) => b.length - a.length)
     .map(escapeRe)
   if (!ordered.length) return null
-  return new RegExp(`[^${inWord}](${ordered.join('|')})(?![${inWord}])`, flags)
+  return new RegExp(`[^${inWord}](${ordered.join('|')})(?!${goesOn})`, flags)
 }
 
 function replaceNames(text, rx, aliasMap) {
@@ -101,7 +128,9 @@ export function anonymizeWithMap(text, aliasMap) {
   if (text == null || text === '') return text == null ? '' : text
   if (!aliasMap || !aliasMap.size) return text
   // No word char / hyphen / dot on either side → whole-identifier match only.
-  const rx = aliasRegex(aliasMap, '\\w.\\-', 'g')
+  // A dot or hyphen after the name belongs to it only if a word char follows
+  // ("net.rx", but not "net." at the end of a sentence).
+  const rx = aliasRegex(aliasMap, '\\w.\\-', '\\w|[.\\-]\\w', 'g')
   return rx ? replaceNames(text, rx, aliasMap) : text
 }
 
@@ -163,7 +192,7 @@ export function anonymizeBtfText(text, aliasMap) {
  * name keep it (`CS` stays in `CSV`).
  */
 export function reportTextAnonymizer(aliasMap) {
-  const rx = aliasRegex(aliasMap, '\\p{L}\\p{N}', 'gu')
+  const rx = aliasRegex(aliasMap, '\\p{L}\\p{N}', '[\\p{L}\\p{N}]', 'gu')
   return (text) => (rx && text ? replaceNames(text, rx, aliasMap) : text)
 }
 

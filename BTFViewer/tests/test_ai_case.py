@@ -46,6 +46,7 @@ from btf_viewer_pkg.ai_case import (  # noqa: E402
     load_benchmark_dataset,
     load_benchmark_suite_xml,
     match_historical_knowledge,
+    add_user_investigation_template,
     new_user_investigation_template,
     parse_user_investigation_templates,
     quality_bar,
@@ -176,6 +177,24 @@ class InvestigationCaseTests(unittest.TestCase):
         self.assertFalse(investigation_session_has_chat(
             [{"role": "evidence", "content": "CURRENT ISSUE"}]))
 
+    def test_long_session_keeps_the_newest_messages(self) -> None:
+        messages = []
+        for i in range(20):
+            messages.append({"role": "user", "content": f"question {i}"})
+            messages.append({"role": "assistant", "content": f"answer {i} " + "x" * 5000})
+        kept = parse_investigation_session(
+            dump_investigation_session(messages=messages))["messages"]
+        self.assertLess(len(kept), 40)
+        self.assertEqual(
+            [m["content"] for m in kept],
+            [m["content"] for m in messages[-len(kept):]])
+        # Only 8,000 characters of a message are stored, so only they count.
+        kept = parse_investigation_session(dump_investigation_session(messages=[
+            {"role": "user", "content": "y" * 80001},
+            {"role": "assistant", "content": "hi"},
+        ]))["messages"]
+        self.assertEqual([len(m["content"]) for m in kept], [8000, 2])
+
     def test_analysis_dashboard_clusters_and_quality(self) -> None:
         from btf_viewer_pkg.ai_planner import analysis_dashboard
         dash = analysis_dashboard(
@@ -240,6 +259,17 @@ class InvestigationCaseTests(unittest.TestCase):
         self.assertGreater(int(cov.get("percent") or 0), 0)
         empty = compute_evidence_coverage(claims=unverified, evidence=[])
         self.assertEqual(int(empty.get("percent") or 0), 0)
+
+    def test_coverage_does_not_fall_with_more_evidence(self) -> None:
+        def cov(n: int) -> dict:
+            return compute_evidence_coverage(
+                evidence=[{"label": "e", "time": t} for t in range(n)])
+
+        percents = [cov(n)["percent"] for n in range(21)]
+        self.assertEqual(percents, sorted(percents))
+        self.assertEqual(percents[7:], [100] * 14)
+        self.assertEqual(cov(3)["directly_observed"], "3/7")
+        self.assertEqual(cov(20)["directly_observed"], "20/20")
 
     def test_status_with_cost_accumulates_and_hides_when_empty(self) -> None:
         self.assertEqual(status_with_cost("Done.", empty_cost_meter()), "Done.")
@@ -427,6 +457,50 @@ class InvestigationCaseTests(unittest.TestCase):
         self.assertIn("task", kinds)
         self.assertIn("jump", kinds)
 
+    def test_validator_flags_time_outside_the_trace(self) -> None:
+        text = "It stalls at jump:1500 and jump:99999999999999"
+        for times in (None, [1500.0]):
+            report = validate_ai_response(
+                text, known_times=times, trace_lo=1000, trace_hi=2000)
+            self.assertEqual(report["unverified"], 1)
+            self.assertIn("outside the trace", report["flags"][0])
+            cov = compute_evidence_coverage(claims=report["claims"])
+            self.assertEqual(cov["timeline_verified"], 1)
+            self.assertEqual(cov["unverified_assumptions"], 1)
+        self.assertEqual(
+            validate_ai_response(
+                "jump:3000", known_times=[1500.0], cursor_lo=1200, cursor_hi=1800,
+                trace_lo=1000, trace_hi=4000)["flags"],
+            ["jump:3000 outside cursor window"])
+
+    def test_interpret_query_matches_words_not_parts_of_words(self) -> None:
+        for question, kind in (
+            ("Why did the spinlock wait so long?", "diagnose"),
+            ("How long does the spinlock take, it is slow", "diagnose"),
+            ("Why is Ping[4] slow?", "diagnose"),
+            ("Why is Runner slow after boot?", "diagnose"),
+            ("Why does Worker[3] stop after 5 ms?", "diagnose"),
+            ("Why does B run late after A releases the mutex?", "diagnose"),
+            ("What does Compare[1] do?", "quick"),
+            ("Why is Runner still slow although I pinned it?", "diagnose"),
+            ("Should I pin Runner to core 1?", "optimize"),
+            ("Would core pinning help?", "optimize"),
+            ("How can I make the slow task faster?", "optimize"),
+            ("Compare the two traces", "compare"),
+            ("Trace A vs. trace B", "compare"),
+            ("What is the before/after difference?", "compare"),
+            ("What got slower after the new firmware?", "compare"),
+            ("Which tasks were late in the old build but not after?", "compare"),
+            ("Write a report on why it stalls", "report"),
+            ("How do I fix the deadline miss after boot?", "diagnose"),
+            ("How can I fix the long blocking before the deadline?", "diagnose"),
+            ("What got slower after the mutex fix?", "compare"),
+            ("Is Runner late before my patch?", "compare"),
+        ):
+            with self.subTest(question):
+                self.assertEqual(
+                    interpret_investigation_query(question)["kind"], kind)
+
     def test_validator_accepts_in_scope_task(self) -> None:
         report = validate_ai_response(
             "CS[22] migrates at jump:1.5",
@@ -446,12 +520,141 @@ class InvestigationCaseTests(unittest.TestCase):
         self.assertIn(cap["tool_calling"], ("partial", "yes", "no", "unknown"))
         self.assertIn("Chat", format_capability_report(cap))
 
+    def test_only_small_local_models_get_a_recommendation(self) -> None:
+        for name in (
+            "gemini-flash-lite-latest", "gemini-2.5-pro", "gpt-4o-mini",
+            "qwen3:30b-a3b", "qwen3.6:35b-a3b", "dolphin-mixtral:8x7b",
+            "dolphin3:8b", "qwen2.5:7b", "exaone3.5:7.8b",
+        ):
+            with self.subTest(name):
+                self.assertEqual(infer_model_capability(name)["recommended"], "")
+        self.assertEqual(infer_model_capability(
+            "MiniMax-M2", endpoint_is_local=False)["recommended"], "")
+        for name in ("phi4-mini:3.8b", "phi3", "llama3.2:3b", "gemma3:1b",
+                     "qwen3:1.7b", "deepseek-r1:1.5b", "qwen3:0.6b"):
+            with self.subTest(name):
+                cap = infer_model_capability(name)
+                self.assertIn("qwen2.5:7b", cap["recommended"])
+                for key in ("tool_calling", "structured_output", "multi_tool_chaining"):
+                    self.assertEqual(cap[key], "partial", key)
+        for name in ("qwen2.5:7b", "phi3:14b", "qwen3:30b-a3b", "exaone3.5:7.8b"):
+            with self.subTest(name):
+                self.assertEqual(infer_model_capability(name)["tool_calling"], "yes")
+
+    def test_a_task_called_like_an_alias_stays_itself(self) -> None:
+        from btf_viewer_pkg.ai_case import (
+            anonymize_chat_messages, apply_cloud_privacy, restore_task_names)
+        for tasks in (["Net", "Task-1"], ["Net[4]", "Task-1[5]"]):
+            with self.subTest(tasks):
+                res = apply_cloud_privacy(
+                    "", "Why does Net delay Task-1?", tasks,
+                    endpoint_is_local=False, redact_task_names=True)
+                names = res["mapping"]
+                self.assertEqual(
+                    res["query"], f"Why does {names[tasks[0]]} delay {names[tasks[1]]}?")
+                self.assertNotIn("Task-1", names.values())
+                sent, again = anonymize_chat_messages([
+                    {"role": "user", "content": res["query"]},
+                    {"role": "assistant", "content": res["query"]}], tasks, names)
+                self.assertEqual([m["content"] for m in sent], [res["query"]] * 2)
+                self.assertEqual(again, names)
+                self.assertEqual(restore_task_names(res["query"], names, tasks),
+                                 f"Why does {tasks[0]} delay {tasks[1]}?")
+
+    def test_words_around_an_old_question_stay(self) -> None:
+        from btf_viewer_pkg.ai_assistant import build_ai_user_message
+        from btf_viewer_pkg.ai_case import (
+            AI_TOOL_ROUND_LIMIT_PROMPT, anonymize_chat_messages)
+        messages = [
+            {"role": "user", "content": build_ai_user_message(
+                "Why is High late?", findings_text="High load by High[2]",
+                reply_language="Japanese")},
+            {"role": "assistant", "content": "Write waits; confidence High."},
+            {"role": "user", "content": AI_TOOL_ROUND_LIMIT_PROMPT}]
+        sent, names = anonymize_chat_messages(messages, ["High[2]", "Write[3]", "tools[4]"])
+        self.assertEqual(sent[0]["content"], messages[0]["content"].replace(
+            "High[2]", "Task-1").replace("is High late", "is Task-1 late"))
+        self.assertEqual(sent[1]["content"], f"{names['Write[3]']} waits; confidence High.")
+        self.assertEqual(sent[2], messages[2])
+
+    def test_redaction_covers_every_way_to_write_a_task(self) -> None:
+        from btf_viewer_pkg.ai_case import apply_cloud_privacy
+
+        def redact(findings, query, tasks, mapping=None):
+            res = apply_cloud_privacy(
+                findings, query, tasks, mapping=mapping,
+                endpoint_is_local=False, redact_task_names=True)
+            return res["findings_text"], res["query"], res["mapping"]
+
+        tasks = ["Runner[1]", "Tmr Svc[5]", "_pump[6]", "感測[7]", "Net/Rx[8]",
+                 "High[9]", "Work[2]", "Work[3]", "Logger", "IDLE0", "TICK"]
+        text, query, names = redact(
+            "Tmr Svc[5] blocked by Runner[1]; High latency; _pump[6], 感測[7], "
+            "Net/Rx[8], Logger; IDLE0 90%, TICK",
+            "Why does Runner preempt Tmr Svc? 為什麼Runner比感測慢? Runners, "
+            "Work, Work[3], Runner[99], Ghost[4]", tasks)
+        self.assertEqual(
+            text,
+            "Task-1 blocked by Task-2; High latency; Task-3, Task-4, "
+            "Task-5, Task-6; IDLE0 90%, TICK")
+        self.assertEqual(
+            query,
+            "Why does Task-2 preempt Task-1? 為什麼Task-2比Task-4慢? Runners, "
+            "Task-7, Task-8, Task-9, Task-10")
+        self.assertEqual(names["Tmr Svc[5]"], "Task-1")
+        self.assertEqual(len(set(names.values())), len(names))
+
+    def test_aliases_stay_the_same_in_the_next_question(self) -> None:
+        from btf_viewer_pkg.ai_case import apply_cloud_privacy
+
+        def ask(query, mapping):
+            return apply_cloud_privacy(
+                "Med[1] Low[2]", query, ["Low[2]", "Med[1]", "Runner[7]"],
+                endpoint_is_local=False, redact_task_names=True, mapping=mapping)
+
+        first = ask("why Med[1]?", None)
+        second = ask("and Runner[7]?", first["mapping"])
+        self.assertEqual(second["findings_text"], first["findings_text"])
+        self.assertEqual(second["query"], "and Task-3?")
+
+    def test_reply_check_knows_names_with_spaces(self) -> None:
+        report = validate_ai_response(
+            "Tmr Svc[5] waits for Svc[5].", known_tasks=["Tmr Svc[5]"])
+        self.assertEqual(report["flags"], [])
+        report = validate_ai_response(
+            "Svc[5] waits.", known_tasks=["Tmr Svc[5]"])
+        self.assertEqual(report["flags"], ["unknown task Svc[5]"])
+
     def test_experiment_partial(self) -> None:
         result = validate_experiment(
             {"migrations": -70, "blocking": -10, "execution": -3},
             {"migrations": -72, "blocking": 8, "execution": -3},
         )
         self.assertEqual(result["result"], "PARTIALLY VALIDATED")
+
+    def test_history_is_shortened_in_every_reply_language(self) -> None:
+        from btf_viewer_pkg.ai_assistant import build_ai_user_message
+        from btf_viewer_pkg.ai_case import (
+            AI_EMPTY_REPLY_NUDGE, AI_TOOL_ROUND_LIMIT_PROMPT, with_ai_language_reminder)
+
+        for lang in ("English", "Deutsch", "Traditional Chinese (繁體中文)"):
+            chat = []
+            for i in range(10):
+                chat.append({"role": "user", "content": build_ai_user_message(
+                    f"question {i}: why the tool-call limit?", reply_language=lang)})
+                chat.append({"role": "assistant", "content": f"answer {i}"})
+            # Messages of the viewer itself are no questions.
+            for text in ("", AI_TOOL_ROUND_LIMIT_PROMPT, AI_EMPTY_REPLY_NUDGE):
+                chat.append({"role": "user",
+                             "content": with_ai_language_reminder(text, lang) or text})
+            chat = [m for m in chat if m["content"]]
+            for mode, turns in (("compact", 2), ("balanced", 6)):
+                with self.subTest(lang=lang, mode=mode):
+                    sent = " ".join(
+                        m["content"] for m in compact_chat_history(chat, mode))
+                    self.assertEqual(
+                        [i for i in range(10) if f"question {i}:" in sent],
+                        list(range(10 - turns, 10)))
 
     def test_templates_and_history(self) -> None:
         tpls = builtin_investigation_templates()
@@ -493,6 +696,16 @@ class InvestigationCaseTests(unittest.TestCase):
         self.assertEqual(parsed[0]["steps"], ["detect_anomalies", "investigate"])
         self.assertTrue(parsed[0].get("user"))
 
+    def test_saved_templates_are_told_apart_by_name(self) -> None:
+        items: list = []
+        for name in ("中斷延遲", "排程分析", "CPU 延遲", "CPU 分析", "cpu  分析"):
+            items = parse_user_investigation_templates(dump_user_investigation_templates(
+                add_user_investigation_template(items, name, ["investigate"])))
+        self.assertEqual(
+            [it["label"] for it in items],
+            ["中斷延遲", "排程分析", "CPU 延遲", "cpu  分析"])
+        self.assertEqual(len({it["id"] for it in items}), 4)
+
     def test_evidence_panel_includes_quality_and_disprove(self) -> None:
         ctx = build_investigate_context(
             [{"id": "f1", "severity": "warning",
@@ -517,6 +730,51 @@ class InvestigationCaseTests(unittest.TestCase):
         self.assertIn('ai-ev-fold-l1', md)
         self.assertIn("<summary>Investigation details</summary>", md)
         self.assertNotIn("**▸ Investigation details**", md)
+
+    def test_redaction_covers_tool_calls_and_results(self) -> None:
+        import json
+
+        from btf_viewer_pkg.ai_case import anonymize_chat_messages, restore_task_names
+
+        names = ["Motor[7]", "High[3]", "_pump[4]", "感測[5]", "Net/Rx[6]", "idle0"]
+        result = {
+            "ok": True,
+            "message": "3 slices for Motor[7]\nMotor woke _pump[4]",
+            "data": {
+                "task_key": "\x007\x00Motor", "confidence": "High", "idle": "idle0",
+                "tasks": {"感測[5]": 1, "Net/Rx[6]": 2, "High[3]": 3},
+                "mermaid": "A[\"Focus Motor7\"]\nB[\"Motor'7'\"]",
+            },
+        }
+        messages = [
+            {"role": "system", "content": "Name tasks like Motor[7]."},
+            {"role": "user", "content": "Why Task-1?"},
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "c1", "type": "function", "extra": 1,
+                "function": {"name": "investigate", "arguments": '{"task":"Task-1"}'}}]},
+            {"role": "tool", "tool_call_id": "c1", "name": "investigate",
+             "content": json.dumps(result, ensure_ascii=False)},
+            {"role": "assistant", "content": "Motor[7] is late."},
+        ]
+        sent, mapping = anonymize_chat_messages(messages, names, {"Motor[7]": "Task-1"})
+        self.assertEqual(sent[:3], messages[:3])
+        self.assertEqual(sent[4]["content"], "Task-1 is late.")
+        data = json.loads(sent[3]["content"])
+        for name in ("Motor", "pump", "感測", "Net", "Rx", "High["):
+            self.assertNotIn(name, json.dumps(data, ensure_ascii=False))
+        self.assertEqual(data["data"]["confidence"], "High")
+        self.assertEqual(data["data"]["idle"], "idle0")
+        self.assertEqual(data["data"]["mermaid"], 'A["Focus Task-1"]\nB["Task-1"]')
+        # The messages of the caller stay, and a second pass changes nothing.
+        self.assertIn("Motor[7]", messages[3]["content"])
+        self.assertEqual(anonymize_chat_messages(sent, names, mapping), (sent, mapping))
+        # The model asks with the aliases it was given.
+        args = {"task": mapping["_pump[4]"], "change": "pin Task-1 to core 0",
+                "tasks": [{"task": "task-1"}], "limit": 3, "note": "Task-99, Task-1[8]"}
+        self.assertEqual(restore_task_names(args, mapping, ["Task-1[8]"]), {
+            "task": "_pump[4]", "change": "pin Motor[7] to core 0",
+            "tasks": [{"task": "Motor[7]"}], "limit": 3, "note": "Task-99, Task-1[8]"})
+        self.assertEqual(restore_task_names(args, {}), args)
 
     def test_scope_privacy_experiment_and_knowledge(self) -> None:
         from btf_viewer_pkg.ai_case import (
@@ -590,6 +848,12 @@ class InvestigationCaseTests(unittest.TestCase):
             }],
         })
         self.assertEqual(percents["migrations"], -72.0)
+        # The number of migrated tasks is another metric than the migrations.
+        both = experiment_percents_from_compare({"checks": [
+            {"id": "migrations", "baseline": 100, "candidate": 20, "delta": -80},
+            {"id": "migrated_tasks", "baseline": 4, "candidate": 4, "delta": 0},
+        ]})
+        self.assertEqual(both, {"migrations": -80.0, "migrated_tasks": 0.0})
         self.assertIn("Call validate_experiment. Omit actual", VALIDATE_EXPERIMENT_PROMPT)
         from btf_viewer_pkg.ai_investigation import compare_performance_metrics
         from btf_viewer_pkg.ai_tools import compare_performance_tabs
@@ -927,6 +1191,18 @@ class InvestigationCaseTests(unittest.TestCase):
             self.assertEqual([m["id"] for m in forced], ["optional-cloud"])
         finally:
             os.unlink(tmp)
+
+    def test_ollama_on_another_machine_needs_no_key(self) -> None:
+        import tempfile
+        lab = {"id": "m", "base_url": "http://192.168.1.5:11434/v1", "optional": True}
+        for preset, want in (("ollama", ["m"]), ("", [])):
+            picked = select_benchmark_suite_models({"models": [{**lab, "preset": preset}]}, "")
+            self.assertEqual([m["id"] for m in picked], want)
+        with tempfile.TemporaryDirectory() as tmp:
+            low, url = {"content": "I do not know."}, "http://192.168.1.5:11434/v1"
+            floor = "<fail-under>0</fail-under>"
+            self.assertEqual(self._live_rc(tmp, floor, low, base_url=url, preset="ollama"), 0)
+            self.assertEqual(self._live_rc(tmp, floor, low, base_url=url), 1)
 
     def test_live_benchmark_injected_complete(self) -> None:
         root = BTF_ROOT / "tests" / "ai"
@@ -1270,7 +1546,8 @@ class InvestigationCaseTests(unittest.TestCase):
         self.assertEqual([r["prompt_tokens"] for r in rows[:3]], [101, 501, 101])
         self.assertEqual(live["models"][0]["run_id"], again["run_id"])
 
-    def _live_rc(self, root: str, floor: str, answer: dict, **options) -> int:
+    def _live_rc(self, root: str, floor: str, answer: dict, preset: str = "",
+                 **options) -> int:
         """`ai-test --config` with one local model that gives this answer."""
         from argparse import Namespace
         from unittest import mock
@@ -1279,7 +1556,8 @@ class InvestigationCaseTests(unittest.TestCase):
         config = Path(root) / "suite.xml"
         config.write_text(
             f"<ai-benchmark>{floor}<endpoint><base-url>http://127.0.0.1:9/v1"
-            "</base-url></endpoint><model id='m'/></ai-benchmark>", encoding="utf-8")
+            f"</base-url></endpoint><model id='m' preset='{preset}'/></ai-benchmark>",
+            encoding="utf-8")
         options = {"dataset": str(BTF_ROOT / "tests" / "ai"), **options}
         with mock.patch.object(ai_assistant, "live_benchmark_chat", return_value=answer):
             return _cli_ai_test_run(Namespace(config=str(config), **options))

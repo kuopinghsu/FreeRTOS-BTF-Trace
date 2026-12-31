@@ -261,6 +261,17 @@ class AiToolsTests(unittest.TestCase):
             "analyze_distribution", {"metric": "latency", "task": "Low[266]"})
         self.assertIn("interrupt latency", err)
 
+    def test_compare_tools_say_which_tab_is_the_baseline(self) -> None:
+        """compare_performance_tabs() takes tab_a as the baseline."""
+        found = 0
+        for tool in ai_viewer_tools():
+            if tool["function"]["name"] in ("compare_performance", "regression_explain"):
+                props = tool["function"]["parameters"]["properties"]
+                self.assertIn("Baseline A", props["tab_a"]["description"])
+                self.assertIn("Candidate B", props["tab_b"]["description"])
+                found += 1
+        self.assertEqual(found, 2)
+
     def test_validate_clear_search_reset_compare(self) -> None:
         args, err = validate_tool_call(AI_TOOL_CLEAR_MARKS, {})
         self.assertEqual(err, "")

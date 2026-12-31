@@ -2,7 +2,10 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   accumulateCost,
+  addUserInvestigationTemplate,
+  anonymizeChatMessages,
   applyCloudPrivacy,
+  restoreTaskNames,
   applyExperimentToHypotheses,
   experimentPercentsFromCompare,
   formatPrivacyChip,
@@ -11,6 +14,7 @@ import {
   shouldConfirmInterpretedQuery,
   VALIDATE_EXPERIMENT_PROMPT,
   buildInvestigationCase,
+  buildValidationCatalog,
   classifyPrivacy,
   dumpInvestigationSession,
   dumpUserInvestigationTemplates,
@@ -49,7 +53,11 @@ import {
   scoreBenchmarkCase,
   computeNextSteps,
   validateAiResponse,
+  AI_EMPTY_REPLY_NUDGE,
+  AI_TOOL_ROUND_LIMIT_PROMPT,
+  withAiLanguageReminder,
 } from '../src/utils/aiCase.js'
+import { buildAiUserMessage } from '../src/utils/aiClient.js'
 import {
   buildInvestigateContext,
   extractEvidencePanelPayload,
@@ -157,6 +165,27 @@ describe('aiCase investigation lifecycle', () => {
     assert.match(String(cap.recommended), /7b/i)
   })
 
+  it('recommends a larger model only for small local ones', () => {
+    for (const name of [
+      'gemini-flash-lite-latest', 'gemini-2.5-pro', 'gpt-4o-mini', 'qwen3:30b-a3b', 'qwen3.6:35b-a3b',
+      'dolphin-mixtral:8x7b', 'dolphin3:8b', 'qwen2.5:7b', 'exaone3.5:7.8b',
+    ]) assert.equal(inferModelCapability(name).recommended, '', name)
+    assert.equal(inferModelCapability('MiniMax-M2', { endpointIsLocal: false }).recommended, '')
+    for (const name of ['phi4-mini:3.8b', 'phi3', 'llama3.2:3b', 'gemma3:1b']) {
+      assert.match(inferModelCapability(name).recommended, /qwen2\.5:7b/, name)
+    }
+  })
+
+  it('keeps the aliases in the next question', () => {
+    const ask = (query, mapping) => applyCloudPrivacy('Med[1] Low[2]', query, {
+      taskNames: ['Low[2]', 'Med[1]', 'Runner[7]'], endpointIsLocal: false, redactTaskNames: true, mapping,
+    })
+    const first = ask('why Med[1]?')
+    const second = ask('and Runner[7]?', first.mapping)
+    assert.equal(second.findings_text, first.findings_text)
+    assert.equal(second.query, 'and Task-3?')
+  })
+
   it('treats Statistics page aliases as required_metrics hits', () => {
     assert.equal(metricMentioned('Open Period/Jitter next.', 'period / jitter'), true)
     assert.equal(metricMentioned('See Waiter x Owner.', 'waiter × owner'), true)
@@ -180,6 +209,180 @@ describe('aiCase investigation lifecycle', () => {
     assert.ok(claims.tasks.includes('CS[22]'))
     assert.ok(claims.jumps.includes(1083))
     assert.ok(claims.metrics.includes('blocking'))
+  })
+
+  it('knows task names with spaces in a reply', () => {
+    const flags = text => validateAiResponse(text, { knownTasks: ['Tmr Svc[5]'] }).flags
+    assert.deepEqual(flags('Tmr Svc[5] waits for Svc[5].'), [])
+    assert.deepEqual(flags('Svc[5] waits.'), ['unknown task Svc[5]'])
+  })
+
+  it('flags a time outside the trace', () => {
+    const text = 'It stalls at jump:1500 and jump:99999999999999'
+    for (const knownTimes of [[], [1500]]) {
+      const report = validateAiResponse(text, { knownTimes, traceLo: 1000, traceHi: 2000 })
+      assert.equal(report.unverified, 1)
+      assert.match(report.flags[0], /outside the trace/)
+      const cov = computeEvidenceCoverage({ claims: report.claims })
+      assert.equal(cov.timeline_verified, 1)
+      assert.equal(cov.unverified_assumptions, 1)
+    }
+    const catalog = buildValidationCatalog({
+      evidence: [{ time: 1500 }], cursorLo: 1200, cursorHi: 1800, traceLo: 1000, traceHi: 4000,
+    })
+    assert.deepEqual(validateAiResponse('jump:3000', catalog).flags, ['jump:3000 outside cursor window'])
+    assert.deepEqual(validateAiResponse('jump:5000', catalog).flags, ['jump:5000 outside the trace'])
+  })
+
+  it('coverage does not fall with more evidence', () => {
+    const coverage = n => computeEvidenceCoverage({
+      evidence: Array.from({ length: n }, (_, i) => ({ time: i })),
+    })
+    assert.deepEqual([3, 7, 15, 20].map(n => coverage(n).percent), [43, 100, 100, 100])
+    assert.equal(coverage(3).directly_observed, '3/7')
+    assert.equal(coverage(20).directly_observed, '20/20')
+  })
+
+  it('reads the kind of a question from words, not parts of words', () => {
+    for (const [question, kind] of [
+      ['Why did the spinlock wait so long?', 'diagnose'],
+      ['How long does the spinlock take, it is slow', 'diagnose'],
+      ['Why is Ping[4] slow?', 'diagnose'],
+      ['Why is Runner slow after boot?', 'diagnose'],
+      ['Why does Worker[3] stop after 5 ms?', 'diagnose'],
+      ['Why does B run late after A releases the mutex?', 'diagnose'],
+      ['What does Compare[1] do?', 'quick'],
+      ['Why is Runner still slow although I pinned it?', 'diagnose'],
+      ['Should I pin Runner to core 1?', 'optimize'],
+      ['Would core pinning help?', 'optimize'],
+      ['How can I make the slow task faster?', 'optimize'],
+      ['How can I fix the deadline miss after boot?', 'diagnose'],
+      ['How do I fix the jitter after 5 ms?', 'diagnose'],
+      ['Is it still late after the fix?', 'compare'],
+      ['What changed after our last patch?', 'compare'],
+      ['Compare the two traces', 'compare'],
+      ['Trace A vs. trace B', 'compare'],
+      ['What is the before/after difference?', 'compare'],
+      ['What got slower after the new firmware?', 'compare'],
+      ['Which tasks were late in the old build but not after?', 'compare'],
+      ['Write a report on why it stalls', 'report'],
+    ]) assert.equal(interpretQuestion(question).kind, kind, question)
+  })
+
+  it('tells saved templates apart by name', () => {
+    let items = []
+    for (const name of ['中斷延遲', '排程分析', 'CPU 延遲', 'CPU 分析', 'cpu  分析']) {
+      items = parseUserInvestigationTemplates(dumpUserInvestigationTemplates(
+        addUserInvestigationTemplate(items, name, ['investigate'])))
+    }
+    assert.deepEqual(items.map(it => it.label), ['中斷延遲', '排程分析', 'CPU 延遲', 'cpu  分析'])
+    assert.equal(new Set(items.map(it => it.id)).size, 4)
+  })
+
+  it('a long session keeps the newest messages', () => {
+    const messages = []
+    for (let i = 0; i < 20; i++) {
+      messages.push({ role: 'user', content: `question ${i}` })
+      messages.push({ role: 'assistant', content: `answer ${i} ${'x'.repeat(5000)}` })
+    }
+    const restore = list => parseInvestigationSession(
+      dumpInvestigationSession({ messages: list })).messages.map(m => m.content)
+    const kept = restore(messages)
+    assert.ok(kept.length > 0 && kept.length < 40)
+    assert.deepEqual(kept, messages.slice(-kept.length).map(m => m.content))
+    // Only 8,000 characters of a message are stored, so only they count.
+    assert.deepEqual(restore([
+      { role: 'user', content: 'y'.repeat(80001) }, { role: 'assistant', content: 'hi' },
+    ]).map(c => c.length), [8000, 2])
+  })
+
+  it('shortens the history in every reply language', () => {
+    for (const lang of ['English', 'Deutsch', 'Traditional Chinese (繁體中文)']) {
+      const chat = []
+      for (let i = 0; i < 10; i++) {
+        chat.push({ role: 'user', content: buildAiUserMessage(
+          `question ${i}: why the tool-call limit?`, { replyLanguage: lang }) })
+        chat.push({ role: 'assistant', content: `answer ${i}` })
+      }
+      // Messages of the viewer itself are no questions.
+      for (const text of ['', AI_TOOL_ROUND_LIMIT_PROMPT, AI_EMPTY_REPLY_NUDGE]) {
+        const content = withAiLanguageReminder(text, lang)
+        if (content) chat.push({ role: 'user', content })
+      }
+      for (const [mode, turns] of [['compact', 2], ['balanced', 6]]) {
+        const sent = compactChatHistory(chat, mode).map(m => m.content).join(' ')
+        assert.deepEqual(
+          [...Array(10).keys()].filter(i => sent.includes(`question ${i}:`)),
+          [...Array(10).keys()].slice(10 - turns), `${lang} ${mode}`)
+      }
+    }
+  })
+
+  it('redacts every way to write a task', () => {
+    const res = applyCloudPrivacy(
+      'Tmr Svc[5] blocked by Runner[1]; High latency; _pump[6], 感測[7], '
+      + 'Net/Rx[8], Logger; IDLE0 90%, TICK',
+      'Why does Runner preempt Tmr Svc? 為什麼Runner比感測慢? Runners, '
+      + 'Work, Work[3], Runner[99], Ghost[4]', {
+        taskNames: ['Runner[1]', 'Tmr Svc[5]', '_pump[6]', '感測[7]', 'Net/Rx[8]',
+          'High[9]', 'Work[2]', 'Work[3]', 'Logger', 'IDLE0', 'TICK'],
+        endpointIsLocal: false,
+        redactTaskNames: true,
+      })
+    assert.equal(
+      res.findings_text,
+      'Task-1 blocked by Task-2; High latency; Task-3, Task-4, Task-5, Task-6; IDLE0 90%, TICK')
+    assert.equal(
+      res.query,
+      'Why does Task-2 preempt Task-1? 為什麼Task-2比Task-4慢? Runners, Task-7, Task-8, Task-9, Task-10')
+    assert.equal(res.mapping['Tmr Svc[5]'], 'Task-1')
+    assert.equal(new Set(Object.values(res.mapping)).size, 10)
+  })
+
+  it('redaction covers tool calls and results', () => {
+    const names = ['Motor[7]', 'High[3]', '_pump[4]', '感測[5]', 'Net/Rx[6]', 'idle0']
+    const result = {
+      ok: true,
+      message: '3 slices for Motor[7]\nMotor woke _pump[4]',
+      data: {
+        task_key: '\x007\x00Motor',
+        confidence: 'High',
+        idle: 'idle0',
+        tasks: { '感測[5]': 1, 'Net/Rx[6]': 2, 'High[3]': 3 },
+        mermaid: 'A["Focus Motor7"]\nB["Motor\'7\'"]',
+      },
+    }
+    const messages = [
+      { role: 'system', content: 'Name tasks like Motor[7].' },
+      { role: 'user', content: 'Why Task-1?' },
+      { role: 'assistant', content: null, tool_calls: [{
+        id: 'c1', type: 'function', extra: 1,
+        function: { name: 'investigate', arguments: '{"task":"Task-1"}' },
+      }] },
+      { role: 'tool', tool_call_id: 'c1', name: 'investigate', content: JSON.stringify(result) },
+      { role: 'assistant', content: 'Motor[7] is late.' },
+    ]
+    const { messages: sent, mapping } = anonymizeChatMessages(messages, names, { 'Motor[7]': 'Task-1' })
+    assert.deepEqual(sent.slice(0, 3), messages.slice(0, 3))
+    assert.equal(sent[4].content, 'Task-1 is late.')
+    assert.doesNotMatch(sent[3].content, /Motor|pump|感測|Net|Rx|High\[/)
+    const { data } = JSON.parse(sent[3].content)
+    assert.equal(data.confidence, 'High')
+    assert.equal(data.idle, 'idle0')
+    assert.equal(data.mermaid, 'A["Focus Task-1"]\nB["Task-1"]')
+    // The messages of the caller stay, and a second pass changes nothing.
+    assert.match(messages[3].content, /Motor\[7\]/)
+    assert.deepEqual(anonymizeChatMessages(sent, names, mapping), { messages: sent, mapping })
+    // The model asks with the aliases it was given.
+    const args = {
+      task: mapping['_pump[4]'], change: 'pin Task-1 to core 0', tasks: [{ task: 'task-1' }],
+      limit: 3, note: 'Task-99, Task-1[8]',
+    }
+    assert.deepEqual(restoreTaskNames(args, mapping, ['Task-1[8]']), {
+      task: '_pump[4]', change: 'pin Motor[7] to core 0', tasks: [{ task: 'Motor[7]' }],
+      limit: 3, note: 'Task-99, Task-1[8]',
+    })
+    assert.deepEqual(restoreTaskNames(args, {}), args)
   })
 
   it('scores an offline benchmark dataset', async () => {
@@ -325,6 +528,12 @@ describe('aiCase investigation lifecycle', () => {
     assert.equal(experimentPercentsFromCompare({
       checks: [{ id: 'migrations', delta: -72, detail: '-72.0% (threshold 20%)' }],
     }).migrations, -72)
+    assert.deepEqual(experimentPercentsFromCompare({
+      checks: [
+        { id: 'migrations', delta: -80, detail: '-80.0% (threshold 20%)' },
+        { id: 'migrated_tasks', baseline: 4, candidate: 4, delta: 0 },
+      ],
+    }), { migrations: -80, migrated_tasks: 0 })
     assert.match(VALIDATE_EXPERIMENT_PROMPT, /Call validate_experiment\. Omit actual/)
     assert.equal(formatPrivacyChip({ level: 'sensitive' }), '🔴 Sensitive')
     assert.match(sanitizeAnnotationsText('note: "leak"'), /\[annotation\]/)

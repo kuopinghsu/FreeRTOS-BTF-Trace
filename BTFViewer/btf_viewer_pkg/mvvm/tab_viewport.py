@@ -37,6 +37,9 @@ def apply_viewport(view: "TimelineView", vp: TabViewportModel) -> None:
     else:
         view.zoom_changed.emit(sc.timescale_per_px)
 
+    # Workspaces of version 1.0.0 hold the cursors twice: here and on their own.
+    if vp.cursors:
+        sc.clear_cursors()
     for ns in vp.cursors:
         try:
             sc.add_cursor(int(ns))

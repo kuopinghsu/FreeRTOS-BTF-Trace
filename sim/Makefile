@@ -10,9 +10,12 @@ BUILD_DIR ?= ../build/sim
 TARGET := $(BUILD_DIR)/riscv64-sim
 OBJS := $(BUILD_DIR)/main.o $(BUILD_DIR)/simulator.o $(BUILD_DIR)/gdb_stub.o $(BUILD_DIR)/riscv-dis.o
 
-.PHONY: all clean
+.PHONY: all clean test
 
 all: $(TARGET)
+
+test: $(TARGET)
+	SIMULATOR=$(abspath $(TARGET)) python3 -m unittest discover -s . -p 'test_*.py' -v
 
 $(TARGET): $(OBJS)
 	mkdir -p $(dir $@)

@@ -37,14 +37,17 @@ constexpr uint64_t kMtimeBase = kClintBase + 0xBFF8ull;
 constexpr uint64_t kMtimecmpBase = kClintBase + 0x4000ull;
 constexpr uint64_t kPageSize = 4096ull;
 constexpr int kMaxHarts = 128;
-/** Sweeps per outer-loop iteration when GDB is off (reduces poll/fflush overhead). */
+/** Sweeps per outer-loop iteration (reduces poll/fflush overhead). */
 constexpr unsigned kRunSweepBatch = 4;
+/** Sweeps between two looks for Ctrl-C from GDB while the program runs. */
+constexpr unsigned kGdbPollSweeps = 256;
 
 struct Options {
     int cores = 1;
     uint64_t ram_base = kDefaultRamBase;
     uint64_t ram_size = kDefaultRamSize;
     uint16_t gdb_port = 0;
+    std::string gdb_address = "127.0.0.1";
     uint64_t max_instructions = 0;
     bool trace = false;
     std::string elf_path;
@@ -238,11 +241,16 @@ private:
     std::deque<uint64_t> fromhost_queue_;
     int focus_hart_ = 0;
     int stop_hart_ = 0;
+    gdb_context_t *gdb_ctx_ = nullptr;   // set while a debugger is connected
+    bool reservations_active_ = false;   // false: no hart holds an LR reservation
     bool running_ = true;
     bool exit_requested_ = false;
     bool htif_tohost_dirty_ = false;  // set when test writes a non-zero value to tohost
     int exit_code_ = 0;
-    int stdin_flags_ = -1;
+    /* Bytes of tohost written by stores narrower than 64 bits, and the sweeps
+     * left until such a value is taken although the rest was not written. */
+    uint8_t htif_tohost_bytes_ = 0;
+    unsigned htif_tohost_delay_ = 0;
 
     struct CommitEntry {
         enum class Kind : uint8_t { Reg, MemR, MemW, Csr } kind;
@@ -267,10 +275,16 @@ private:
 
     bool read_mmio(uint64_t addr, unsigned size, uint64_t &value);
     bool write_mmio(uint64_t addr, uint64_t value, unsigned size);
+    void break_reservations(int storing_hart, uint64_t addr, uint64_t len);
     void write_blob(uint64_t addr, const void *data, size_t len);
     void zero_fill(uint64_t addr, size_t len);
     void load_symbols_from_elf(const std::vector<uint8_t> &image, uint64_t shoff,
                                uint16_t shentsize, uint16_t shnum, uint16_t shstrndx);
+
+    bool in_ram(uint64_t offset, uint64_t len) const {
+        return offset < options_.ram_size && len <= options_.ram_size - offset;
+    }
+    void note_tohost_store(uint64_t addr, unsigned size);
 
     void service_htif();
     void queue_fromhost(uint64_t value);
@@ -278,6 +292,7 @@ private:
     void handle_htif_command(uint64_t value);
     void handle_htif_console(uint8_t cmd, uint64_t payload);
     void handle_htif_syscall(uint64_t payload);
+    uint64_t run_syscall(const std::array<uint64_t, 8> &magic);
     void complete_htif_request(uint8_t dev, uint8_t cmd, uint64_t payload);
     void set_exit_code(int code);
     int host_openat(int dirfd, const std::string &path, int flags, int mode) const;
@@ -286,6 +301,10 @@ private:
     void write_stat(uint64_t addr, const HostStat &host_stat);
     void write_mainvars(uint64_t addr, uint64_t limit);
     void dump_all_hart_registers(FILE *out) const;
+
+    bool service_gdb(gdb_context_t *ctx);
+    bool at_breakpoint(gdb_context_t *ctx, int hart_id);
+    void report_gdb_stop(gdb_context_t *ctx, int hart_id);
 
     void tick();  // advance global mtime_ by one clock tick; refresh MTIP when due
     bool hart_steppable(int hart_id) const;

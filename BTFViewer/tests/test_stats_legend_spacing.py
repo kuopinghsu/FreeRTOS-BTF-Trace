@@ -16,13 +16,14 @@ from btf_viewer_pkg._bootstrap import install  # noqa: E402
 
 install()
 
+from PySide6.QtCore import QTimer  # noqa: E402
 from PySide6.QtWidgets import QApplication, QTableWidget  # noqa: E402
 
 from btf_viewer_pkg.config import (  # noqa: E402
     STATS_TABLE_HEADER_H,
     STATS_TABLE_ROW_H,
 )
-from btf_viewer_pkg.parser import _parse_btf  # noqa: E402
+from btf_viewer_pkg.parser import BtfTrace, _parse_btf  # noqa: E402
 from btf_viewer_pkg.stats import _LegendWidget, _StatsPanel  # noqa: E402
 
 from tests import without_app_style  # noqa: E402
@@ -104,6 +105,22 @@ class TestStatsLegendSpacing(unittest.TestCase):
 
         legend.close()
         self._app.processEvents()
+
+    def test_legend_rebuilt_while_it_fills_shows_one_trace(self) -> None:
+        def trace(prefix: str, n: int) -> BtfTrace:
+            return BtfTrace(
+                time_scale="us", tasks=[f"{prefix}{i}" for i in range(n)], segments=[],
+                sti_events=[], sti_channels=[], sti_events_by_target={}, time_min=0, time_max=1)
+        first, other = trace("A", 600), trace("B", 10)
+        for second in (other, first):
+            legend = _LegendWidget()
+            QTimer.singleShot(0, lambda t=second: legend.rebuild(t))
+            legend.rebuild(first)
+            self._app.processEvents()
+            items = legend._task_list
+            self.assertEqual([items.item(i).text() for i in range(items.count())], second.tasks)
+            self.assertEqual(list(legend._task_items), second.tasks)
+            legend.close()
 
     def test_legend_empty_placeholder_survives_rebuild(self) -> None:
         # rebuild() clears the QListWidget (deleting the C++ item); the stale

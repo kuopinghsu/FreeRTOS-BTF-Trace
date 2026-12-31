@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { installViewerHostApi, notifyViewerHost } from '../src/utils/viewerHost.js'
+import { installViewerHostApi, isEclipseHost, notifyViewerHost } from '../src/utils/viewerHost.js'
 
 test('standalone host exposes only the explicit API', async () => {
   globalThis.window = {}
@@ -10,6 +10,7 @@ test('standalone host exposes only the explicit API', async () => {
     setTheme: value => calls.push(value),
   })
   assert.equal(window.BTFViewerHost.type, 'standalone')
+  assert.equal(isEclipseHost(), false)
   assert.deepEqual(Object.keys(window.BTFViewerHost).sort(), [
     'notify', 'openPanel', 'openStatistics', 'openTraceCompare', 'openTraceUrl',
     'returnPanel', 'setTheme', 'type',
@@ -26,6 +27,7 @@ test('eclipse host emits structured messages through the registered bridge', () 
   globalThis.window = {
     btfviewerEclipseBridge: value => messages.push(JSON.parse(value)),
   }
+  assert.equal(isEclipseHost(), true)
   const uninstall = installViewerHostApi({})
   assert.equal(window.BTFViewerHost.type, 'eclipse')
   assert.equal(notifyViewerHost('viewerReady', { ok: true }), true)

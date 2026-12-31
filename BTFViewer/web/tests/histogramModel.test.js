@@ -10,12 +10,25 @@ import {
   zoomHistogramView,
   summarizeNumericSamples,
 } from '../src/utils/histogramModel.js'
+import { percentileSampleIndex } from '../src/utils/statsAnalysis.js'
+import { formatTime } from '../src/utils/timeFormat.js'
 
 describe('histogram variability overlays', () => {
   it('calculates population standard deviation', () => {
     const summary = summarizeNumericSamples([10, 20, 30])
     assert.ok(summary)
     assert.ok(Math.abs(summary.stddev - Math.sqrt(200 / 3)) < 1e-9)
+  })
+
+  it('has the percentiles of the tables', () => {
+    const { p5, p50, p95, p99 } = summarizeNumericSamples([10, 20, 30, 40, 50, 60, 70, 80, 90, 1000])
+    assert.deepEqual([p5, p50, p95, p99], [10, 50, 1000, 1000])
+    for (const n of [1, 2, 19, 20, 21, 100, 999]) {
+      const summary = summarizeNumericSamples(Array.from({ length: n }, (_, i) => i))
+      for (const [key, p] of [['p5', 0.05], ['p50', 0.5], ['p95', 0.95], ['p99', 0.99]]) {
+        assert.equal(summary[key], percentileSampleIndex(n, p), `${key} of ${n}`)
+      }
+    }
   })
 
   it('adds the sigma band only when requested', () => {
@@ -193,6 +206,26 @@ describe('histogram zoom', () => {
     assert.ok(names.length > 1)
     assert.equal(new Set(names).size, names.length)
     assert.notEqual(model.formatEdge(model.bars[0].edgeLo), model.formatEdge(model.bars[0].edgeHi))
+  })
+
+  it('fills the axis with times less than a unit apart', () => {
+    const ends = (values, scale, scaleMode) => {
+      const model = buildHistogramModel(values, { scaleMode, formatValue: (v, decimals = 1) => formatTime(v, scale, decimals) })
+      return { names: model.xTicks.map(tick => tick.label), empty: model.bars.filter(bar => !bar.count).length }
+    }
+    const values = Array.from({ length: 201 }, (_, i) => 0.3 + i / 400) // interrupt latencies
+    for (const [scale, last] of [['us', '800.0 ns'], ['ms', '800.0 µs']]) {
+      for (const mode of ['auto', 'linear', 'percentile']) {
+        const { names, empty } = ends(values, scale, mode)
+        assert.equal(empty, 0, `${scale} ${mode}`)
+        if (mode !== 'percentile') assert.equal(names[2], last)
+      }
+    }
+    // Equal ones still get a unit, also when they differ by rounding only.
+    for (const same of [[0.3, 0.3, 0.3, 0.3, 0.3], [0.3, 0.30000000000000004]]) {
+      assert.deepEqual(ends(same, 'us', 'linear').names, ['300.0 ns', '800.0 ns', '1.3 µs'])
+    }
+    assert.deepEqual(ends([27, 27, 27], 'ms', 'linear').names, ['27.0 ms', '27.5 ms', '28.0 ms'])
   })
 
   it('has nothing to zoom without samples', () => {

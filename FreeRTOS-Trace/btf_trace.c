@@ -280,8 +280,25 @@ void btf_trace_increment_tick( uint32_t xTickCount )
 #define TIMESCALE     1000000000LL
 #endif
 
-#define get_taskname(n,i) n.d.task_lists[i]
+#define get_taskname(n,i) dump_taskname(i)
 #define get_event(n,i) (&n.d.event_lists[i])
+
+// Task name for a BTF row: empty for an ID without a slot in the table, and
+// without the characters that would break the row.
+static const char *dump_taskname(uint32_t task_id) {
+    static char name[ALIGN4(configMAX_TRACE_TASK_NAME_LEN+1)];
+    uint32_t i = 0;
+
+    if (task_id < configMAX_TRACE_TASKS) {
+        while (i < sizeof(name) - 1 && trace_data.d.task_lists[task_id][i] != 0) {
+            uint8_t c = trace_data.d.task_lists[task_id][i];
+
+            name[i++] = (c < ' ' || c == 0x7f || c == ',') ? '_' : (char)c;
+        }
+    }
+    name[i] = 0;
+    return name;
+}
 
 // Reconstruct monotonic BTF time from xGetCycles() 32-bit raw stamps (wrap at 2^32).
 static uint64_t cyc_to_time(uint32_t timestamp) {

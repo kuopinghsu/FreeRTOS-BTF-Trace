@@ -27,6 +27,34 @@ export function roundHalfEven(x) {
   return Math.round(v)
 }
 
+/** Python's `f"{x:.{digits}f}"`: as toFixed(), but exact halves go to the even digit. */
+export function toFixedEven(x, digits) {
+  const v = Number(x)
+  const text = v.toFixed(digits)
+  // toFixed() is exact, so 25 more digits tell a half from its neighbours.
+  const long = Math.abs(v).toFixed(digits + 25)
+  if (!/50{24}$/.test(long)) return text
+  const down = long.slice(0, -25).replace(/\.$/, '')
+  return '02468'.includes(down.at(-1)) ? `${v < 0 ? '-' : ''}${down}` : text
+}
+
+/** Mimic Python's `f"{value:g}"` (6 significant digits, switches to
+ * scientific notation outside the fixed-point exponent range), so
+ * non-integer averages/min/max/p95 render the same on desktop and web. */
+export function formatGeneral(value, precision = 6) {
+  if (value === 0) return '0'
+  const sign = value < 0 ? '-' : ''
+  const abs = Math.abs(value)
+  const [mantissaRaw, expRaw] = abs.toExponential(precision - 1).split('e')
+  // The exponent of the rounded value: 999999.5 is 1e+06.
+  const e = parseInt(expRaw, 10)
+  const trimZeros = s => (s.includes('.') ? s.replace(/0+$/, '').replace(/\.$/, '') : s)
+  if (e < -4 || e >= precision) {
+    return `${sign}${trimZeros(mantissaRaw)}e${e < 0 ? '-' : '+'}${String(Math.abs(e)).padStart(2, '0')}`
+  }
+  return sign + trimZeros(toFixedEven(abs, Math.max(0, precision - 1 - e)))
+}
+
 export function formatPercentile(value, scale, kind = '') {
   if (value == null) return '—'
   const v = Number(value)

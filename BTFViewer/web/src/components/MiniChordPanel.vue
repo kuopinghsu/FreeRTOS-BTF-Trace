@@ -138,6 +138,20 @@ function geometry(w, h) {
   return { cx, cy, radius }
 }
 
+/** True for a path that Egress Only / Ingress Only leaves out. */
+function directionHides(i, j) {
+  const core = props.focusCores?.[0]
+  if (core == null) return false
+  return (props.directionMode === 'egress' && i !== core)
+    || (props.directionMode === 'ingress' && j !== core)
+}
+
+/** Side of a matrix cell: all cores fit, there is nothing to scroll. */
+function matrixCell(w, h) {
+  const n = Math.max(1, props.cores.length)
+  return Math.max(0.1, Math.min((w - MATRIX_PAD_L - 8) / n, (h - MATRIX_PAD_T - 8) / n))
+}
+
 function isDim(i, j) {
   const fc = props.focusCores
   const corr = props.focusCorridor
@@ -175,9 +189,7 @@ function paintCircle(ctx, w, h, labelColor) {
     for (let j = 0; j < cores.length; j++) {
       if (i === j) continue
       const count = grid[i]?.[j] || 0
-      if (!count) continue
-      if (props.directionMode === 'egress' && props.focusCores?.[0] != null && i !== props.focusCores[0]) continue
-      if (props.directionMode === 'ingress' && props.focusCores?.[0] != null && j !== props.focusCores[0]) continue
+      if (!count || directionHides(i, j)) continue
 
       const bidir = (grid[j]?.[i] || 0) > 0
       const a0 = lay.egressTickAngle(i, j)
@@ -260,7 +272,8 @@ function paintMatrix(ctx, w, h, labelColor) {
   if (!n) return
   const padL = MATRIX_PAD_L
   const padT = MATRIX_PAD_T
-  const cell = Math.max(4, Math.min((w - padL - 8) / n, (h - padT - 8) / n))
+  const cell = matrixCell(w, h)
+  const gap = Math.min(1, cell / 4)
   const maxC = maxCount.value
   ctx.font = '9px monospace'
   ctx.fillStyle = labelColor
@@ -280,7 +293,9 @@ function paintMatrix(ctx, w, h, labelColor) {
   for (let i = 0; i < n; i++) {
     if (!chordLabelVisible(i, step, extra)) continue
     ctx.textAlign = 'right'
-    ctx.fillText(coreShortName(cores[i]), padL - 4, padT + i * cell + cell * 0.7)
+    ctx.textBaseline = 'middle'
+    ctx.fillText(coreShortName(cores[i]), padL - 4, padT + (i + 0.5) * cell)
+    ctx.textBaseline = 'alphabetic'
     ctx.save()
     ctx.translate(padL + i * cell + cell / 2, padT - 4)
     ctx.rotate(-Math.PI / 4)
@@ -290,7 +305,7 @@ function paintMatrix(ctx, w, h, labelColor) {
   }
   for (let i = 0; i < n; i++) {
     for (let j = 0; j < n; j++) {
-      const v = i === j ? 0 : (grid[i]?.[j] || 0)
+      const v = i === j || directionHides(i, j) ? 0 : (grid[i]?.[j] || 0)
       const x = padL + j * cell
       const y = padT + i * cell
       const dim = isDim(i, j)
@@ -302,7 +317,11 @@ function paintMatrix(ctx, w, h, labelColor) {
         ctx.fillStyle = coreColor(cores[i])
         ctx.globalAlpha *= Math.min(1, 0.25 + 0.75 * (v / maxC))
       }
-      ctx.fillRect(x, y, cell - 1, cell - 1)
+      if (v && cell < 4) { // still to be seen among 128 cores
+        ctx.fillRect(x + cell / 2 - 1.5, y + cell / 2 - 1.5, 3, 3)
+      } else {
+        ctx.fillRect(x, y, cell - gap, cell - gap)
+      }
     }
   }
   ctx.globalAlpha = 1
@@ -353,16 +372,25 @@ function matrixHit(mx, my) {
   const { cores, grid } = props
   const n = cores.length
   if (!n) return null
-  const w = wrap.clientWidth
-  const h = wrap.clientHeight
-  const padL = MATRIX_PAD_L
-  const padT = MATRIX_PAD_T
-  const cell = Math.max(4, Math.min((w - padL - 8) / n, (h - padT - 8) / n))
-  const j = Math.floor((mx - padL) / cell)
-  const i = Math.floor((my - padT) / cell)
-  if (i < 0 || j < 0 || i >= n || j >= n || i === j) return null
-  if (!(grid[i]?.[j])) return null
-  return { i, j }
+  const cell = matrixCell(wrap.clientWidth, wrap.clientHeight)
+  const j = Math.floor((mx - MATRIX_PAD_L) / cell)
+  const i = Math.floor((my - MATRIX_PAD_T) / cell)
+  if (i < 0 || j < 0 || i >= n || j >= n) return null
+  // Cells of a pixel or two are met from next to them as well.
+  const reach = cell >= 4 ? 0 : Math.ceil(2 / cell)
+  let best = null
+  let bestD = Infinity
+  for (let bi = Math.max(0, i - reach); bi <= Math.min(n - 1, i + reach); bi++) {
+    for (let bj = Math.max(0, j - reach); bj <= Math.min(n - 1, j + reach); bj++) {
+      if (bi === bj || !(grid[bi]?.[bj]) || directionHides(bi, bj)) continue
+      const d = (bi - i) ** 2 + (bj - j) ** 2
+      if (d < bestD) {
+        bestD = d
+        best = { i: bi, j: bj }
+      }
+    }
+  }
+  return best
 }
 
 function corridorNear(mx, my) {
@@ -378,7 +406,7 @@ function corridorNear(mx, my) {
   const maxC = maxCount.value || 1
   for (let i = 0; i < cores.length; i++) {
     for (let j = 0; j < cores.length; j++) {
-      if (i === j || !(grid[i]?.[j])) continue
+      if (i === j || !(grid[i]?.[j]) || directionHides(i, j)) continue
       const a0 = lay.egressTickAngle(i, j)
       const a1 = lay.ingressTickAngle(j, i)
       const { srcHalf, dstHalf } = lay.ribbonHalfWidths(i, j, maxC)
@@ -484,7 +512,7 @@ watch(() => props.cores.length, (n) => {
   if (n > MATRIX_CORE_LIMIT) viewMode.value = 'matrix'
 }, { immediate: true })
 
-watch(() => [props.cores, props.grid, props.focusCorridor, props.focusCores, props.directionMode, viewMode.value, hoverCore.value, hoverCorridor.value],
+watch(() => [props.cores, props.grid, props.focusCorridor, props.focusCores, props.directionMode, viewMode.value, hoverCore.value, hoverSide.value, hoverCorridor.value],
   () => scheduleDraw(), { deep: true })
 
 onMounted(() => {

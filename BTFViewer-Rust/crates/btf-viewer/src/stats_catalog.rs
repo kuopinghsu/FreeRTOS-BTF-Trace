@@ -201,6 +201,61 @@ pub const SYMPTOM_CARDS: &[SymptomCard] = &[
     SymptomCard { id: "deadline", title: "Deadline miss", section: "deadline", path: &["Deadline / CPU Budget", "Response Time", "Execution"], requires_sti: false },
 ];
 
+/// `recommend_symptom_from_finding`: the id of the card that fits a finding.
+fn symptom_of(finding: &serde_json::Value) -> &'static str {
+    let get = |k: &str| finding[k].as_str().unwrap_or_default();
+    // No card is about these; missed ticks are not a missed deadline.
+    if matches!(get("id"), "irq_latency" | "tick_health" | "missed_ticks") {
+        return "unknown";
+    }
+    let text = format!("{} {}", get("title"), get("text")).to_lowercase();
+    const WORDS: [(&str, &[&str]); 8] = [
+        ("deadline", &["deadline", "budget", "miss"]),
+        ("migration", &["migrat", "thrash", "bounce", "affinity"]),
+        ("blocking", &["block", "mutex", "semaphore", "wait"]),
+        ("jitter", &["jitter", "period", "interval"]),
+        ("dispatch", &["dispatch", "latency", "ready"]),
+        ("spike", &["wcet", "execution", "cpu", "slice"]),
+        ("load", &["load", "balance", "gini"]),
+        ("late", &["response", "late", "slow"]),
+    ];
+    WORDS.iter().find(|(_, words)| words.iter().any(|w| text.contains(w))).map_or("unknown", |(id, _)| id)
+}
+
+/// The title of the card for the most severe of the findings. An "info" is no
+/// problem to look into, such as a load in good balance.
+fn symptom_of_top(findings: &[serde_json::Value]) -> Option<&'static str> {
+    let top = btf_core::notebook::top_findings_for_start(Some(findings), 1).into_iter().find(|f| f["severity"] != "info")?;
+    let id = symptom_of(&top);
+    SYMPTOM_CARDS.iter().find(|c| c.id == id).map(|c| c.title)
+}
+
+/// What "Where should I start?" recommends for the findings of `cx`.
+pub fn recommended_symptom(cx: &btf_core::stats::StatsCtx) -> Option<&'static str> {
+    let findings: Vec<_> = btf_core::stats::findings::analysis_findings(cx).iter().map(btf_core::ai::context::finding_value).collect();
+    symptom_of_top(&findings)
+}
+
+#[cfg(test)]
+mod symptom_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_guide_names_the_symptom_of_the_top_finding() {
+        let mut found = vec![
+            json!({"id": "a", "severity": "info", "title": "Period jitter"}),
+            json!({"id": "b", "severity": "warning", "title": "Migration thrashing"}),
+        ];
+        assert_eq!(symptom_of_top(&found), Some("Migration / thrash"));
+        found[1] = json!({"id": "tick_health", "severity": "error", "title": "Missed ticks"});
+        assert_eq!(symptom_of_top(&found), Some("Unknown issue"));
+        found.pop();
+        assert_eq!(symptom_of_top(&found), None, "what is left is no problem");
+        assert_eq!(symptom_of_top(&[]), None);
+    }
+}
+
 pub const TABLE_DEFAULT_H: f32 = 210.0;
 pub const TABLE_MIG_DEFAULT_H: f32 = 234.0;
 pub const TABLE_ROW_H: f32 = 22.0;

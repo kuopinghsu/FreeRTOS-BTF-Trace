@@ -22,7 +22,7 @@ fn text(m: Map<String, Value>) -> String {
 #[test]
 fn events_from_odd_metric_payloads() {
     let cases: [(&str, &str, &str); 8] = [
-        ("blocking", r##"{"ok": true, "data": {"gaps": [{"start": 0, "time": 5, "gap": 3}, {"start": 7, "duration": null, "gap": 3}, {"time": null}, {"start": 2, "gap": "x"}]}}"##, r##"[{"time": 5, "kind": "blocking", "detail": "3", "task": "T", "start": 5, "stop": 8.0, "duration": 3}, {"time": 7, "kind": "blocking", "detail": "block", "task": "T", "start": 7, "stop": null, "duration": null}, {"time": 2, "kind": "blocking", "detail": "x", "task": "T", "start": 2, "stop": null, "duration": "x"}]"##),
+        ("blocking", r##"{"ok": true, "data": {"gaps": [{"start": 0, "time": 5, "gap": 3}, {"start": 7, "duration": null, "gap": 3}, {"time": null}, {"start": 2, "gap": "x"}]}}"##, r##"[{"time": 0, "kind": "blocking", "detail": "3", "task": "T", "start": 0, "stop": 3.0, "duration": 3}, {"time": 7, "kind": "blocking", "detail": "block", "task": "T", "start": 7, "stop": null, "duration": null}, {"time": 2, "kind": "blocking", "detail": "x", "task": "T", "start": 2, "stop": null, "duration": "x"}]"##),
         ("priority_inheritance", r##"{"ok": true, "data": {"episodes": [{"start": null}, {"start": 1, "duration": 4, "inversion_suspect": 0}, {"start": 2, "stop": 9, "duration": 1, "base_pri": 1, "peak_pri": 2.5, "inversion_suspect": "y"}, {"start": "a", "duration": 2}]}}"##, r##"[{"time": 1, "kind": "priority", "detail": "PI base=None peak=None", "task": "T", "start": 1, "stop": 5.0, "duration": 4}, {"time": 2, "kind": "priority", "detail": "PI base=1 peak=2.5 inversion_suspect", "task": "T", "start": 2, "stop": 9, "duration": 1}, {"time": "a", "kind": "priority", "detail": "PI base=None peak=None", "task": "T", "start": "a", "stop": null, "duration": 2}]"##),
         ("execution", r##"{"ok": true, "data": {"slices": [{"start": 1, "duration": 4, "core": null}, {"start": 2, "stop": 0, "core": 0}, {"stop": 3}]}}"##, r##"[{"time": 1, "kind": "execution", "detail": "dur=4 core=None", "task": "T", "core": "", "start": 1, "stop": 5.0, "duration": 4}, {"time": 2, "kind": "execution", "detail": "dur=None core=0", "task": "T", "core": "", "start": 2, "stop": 0, "duration": null}]"##),
         ("migrations", r##"{"ok": true, "data": {"events": [], "migrations": [{"time": 1, "from": "A", "to": null}, {"time": null}, {"time": 0, "to": "B"}]}}"##, r##"[{"time": 1, "kind": "migration", "detail": "A→None", "task": "T", "core": ""}, {"time": 0, "kind": "migration", "detail": "None→B", "task": "T", "core": "B"}]"##),
@@ -60,7 +60,7 @@ fn critical_path_reads_odd_events() {
     let corr = rows(r##"[{"time": 1.0, "kind": "migration", "detail": "", "task": "T", "core": "C1", "start": 1.0, "stop": null, "duration": null}, {"time": 3.0, "kind": "event", "detail": "e1", "task": "T", "core": "", "start": 3.0, "stop": null, "duration": null}, {"time": 5.0, "kind": "event", "detail": "", "task": "T", "core": "", "start": 5.0, "stop": null, "duration": "abc"}, {"time": 7.0, "kind": "k", "detail": "d", "task": "T2", "core": "", "start": null, "stop": 9, "duration": "x"}, {"time": 12.5, "kind": "m1", "detail": "n1", "task": "T", "core": "", "start": 12.5, "stop": 16.5, "duration": 4}]"##);
     assert_eq!(text(build_critical_path(&corr, "T", &Value::Null)), r##"{"ok": true, "message": "5 step critical path for T", "task": "T", "timestamp": null, "path": [{"step": 1, "time": 1.0, "start": 1.0, "stop": 3.0, "detail": "Core migration", "kind": "migration", "task": "T", "core": "C1"}, {"step": 2, "time": 3.0, "start": 3.0, "stop": 5.0, "detail": "event: e1", "kind": "event", "task": "T", "core": ""}, {"step": 3, "time": 5.0, "start": 5.0, "stop": 7.0, "detail": "event", "kind": "event", "task": "T", "core": ""}, {"step": 4, "time": 7.0, "start": 7.0, "stop": 12.5, "detail": "k: d", "kind": "k", "task": "T2", "core": ""}, {"step": 5, "time": 12.5, "start": 12.5, "stop": 16.5, "detail": "m1: n1", "kind": "m1", "task": "T", "core": ""}], "confidence": "High", "mermaid": "graph LR\n  S1[\"Core migration\"]\n  S2[\"event: e1\"]\n  S3[\"event\"]\n  S4[\"k: d\"]\n  S5[\"m1: n1\"]\n  S1 --> S2\n  S2 --> S3\n  S3 --> S4\n  S4 --> S5", "graph_nodes": [{"id": "S1", "label": "Core migration", "kind": "migration", "time": 1.0}, {"id": "S2", "label": "event: e1", "kind": "event", "time": 3.0}, {"id": "S3", "label": "event", "kind": "event", "time": 5.0}, {"id": "S4", "label": "k: d", "kind": "k", "time": 7.0}, {"id": "S5", "label": "m1: n1", "kind": "m1", "time": 12.5}], "blocking_steps": [], "preemption_steps": [{"step": 1, "time": 1.0, "start": 1.0, "stop": 3.0, "detail": "Core migration", "kind": "migration", "task": "T", "core": "C1"}]}"##);
     let more = rows(r##"[{"time": 1.0, "kind": "migration", "detail": "", "task": "T", "core": "C1", "start": 1.0, "stop": null, "duration": null}, {"time": 3.0, "kind": "event", "detail": "e1", "task": "T", "core": "", "start": 3.0, "stop": null, "duration": null}, {"time": 5.0, "kind": "event", "detail": "", "task": "T", "core": "", "start": 5.0, "stop": null, "duration": "abc"}, {"time": 7.0, "kind": "k", "detail": "d", "task": "T2", "core": "", "start": null, "stop": 9, "duration": "x"}, {"time": 12.5, "kind": "m1", "detail": "n1", "task": "T", "core": "", "start": 12.5, "stop": 16.5, "duration": 4}, {"time": 6, "kind": "blocking", "gap": 2, "core": 3}, "x", {"time": "bad"}]"##);
-    assert_eq!(text(build_critical_path(&more, "", &json!(6.5))), r##"{"ok": true, "message": "6 step critical path for task", "task": "", "timestamp": 6.5, "path": [{"step": 1, "time": 6.0, "start": 6.0, "stop": 8.0, "detail": "Blocked / off-CPU", "kind": "blocking", "task": "", "core": "3"}, {"step": 2, "time": 7.0, "start": 7.0, "stop": 7.0, "detail": "k: d", "kind": "k", "task": "T2", "core": ""}, {"step": 3, "time": 5.0, "start": 5.0, "stop": 5.0, "detail": "event", "kind": "event", "task": "T", "core": ""}, {"step": 4, "time": 3.0, "start": 3.0, "stop": 3.0, "detail": "event: e1", "kind": "event", "task": "T", "core": ""}, {"step": 5, "time": 1.0, "start": 1.0, "stop": 12.5, "detail": "Core migration", "kind": "migration", "task": "T", "core": "C1"}, {"step": 6, "time": 12.5, "start": 12.5, "stop": 16.5, "detail": "m1: n1", "kind": "m1", "task": "T", "core": ""}], "confidence": "High", "mermaid": "graph LR\n  S1[\"Blocked / off-CPU\"]\n  S2[\"k: d\"]\n  S3[\"event\"]\n  S4[\"event: e1\"]\n  S5[\"Core migration\"]\n  S6[\"m1: n1\"]\n  S1 --> S2\n  S2 --> S3\n  S3 --> S4\n  S4 --> S5\n  S5 --> S6", "graph_nodes": [{"id": "S1", "label": "Blocked / off-CPU", "kind": "blocking", "time": 6.0}, {"id": "S2", "label": "k: d", "kind": "k", "time": 7.0}, {"id": "S3", "label": "event", "kind": "event", "time": 5.0}, {"id": "S4", "label": "event: e1", "kind": "event", "time": 3.0}, {"id": "S5", "label": "Core migration", "kind": "migration", "time": 1.0}, {"id": "S6", "label": "m1: n1", "kind": "m1", "time": 12.5}], "blocking_steps": [{"step": 1, "time": 6.0, "start": 6.0, "stop": 8.0, "detail": "Blocked / off-CPU", "kind": "blocking", "task": "", "core": "3"}], "preemption_steps": [{"step": 5, "time": 1.0, "start": 1.0, "stop": 12.5, "detail": "Core migration", "kind": "migration", "task": "T", "core": "C1"}]}"##);
+    assert_eq!(text(build_critical_path(&more, "", &json!(6.5))), r##"{"ok": true, "message": "6 step critical path for task", "task": "", "timestamp": 6.5, "path": [{"step": 1, "time": 1.0, "start": 1.0, "stop": 3.0, "detail": "Core migration", "kind": "migration", "task": "T", "core": "C1"}, {"step": 2, "time": 3.0, "start": 3.0, "stop": 5.0, "detail": "event: e1", "kind": "event", "task": "T", "core": ""}, {"step": 3, "time": 5.0, "start": 5.0, "stop": 6.0, "detail": "event", "kind": "event", "task": "T", "core": ""}, {"step": 4, "time": 6.0, "start": 6.0, "stop": 8.0, "detail": "Blocked / off-CPU", "kind": "blocking", "task": "", "core": "3"}, {"step": 5, "time": 7.0, "start": 7.0, "stop": 12.5, "detail": "k: d", "kind": "k", "task": "T2", "core": ""}, {"step": 6, "time": 12.5, "start": 12.5, "stop": 16.5, "detail": "m1: n1", "kind": "m1", "task": "T", "core": ""}], "confidence": "High", "mermaid": "graph LR\n  S1[\"Core migration\"]\n  S2[\"event: e1\"]\n  S3[\"event\"]\n  S4[\"Blocked / off-CPU\"]\n  S5[\"k: d\"]\n  S6[\"m1: n1\"]\n  S1 --> S2\n  S2 --> S3\n  S3 --> S4\n  S4 --> S5\n  S5 --> S6", "graph_nodes": [{"id": "S1", "label": "Core migration", "kind": "migration", "time": 1.0}, {"id": "S2", "label": "event: e1", "kind": "event", "time": 3.0}, {"id": "S3", "label": "event", "kind": "event", "time": 5.0}, {"id": "S4", "label": "Blocked / off-CPU", "kind": "blocking", "time": 6.0}, {"id": "S5", "label": "k: d", "kind": "k", "time": 7.0}, {"id": "S6", "label": "m1: n1", "kind": "m1", "time": 12.5}], "blocking_steps": [{"step": 4, "time": 6.0, "start": 6.0, "stop": 8.0, "detail": "Blocked / off-CPU", "kind": "blocking", "task": "", "core": "3"}], "preemption_steps": [{"step": 1, "time": 1.0, "start": 1.0, "stop": 3.0, "detail": "Core migration", "kind": "migration", "task": "T", "core": "C1"}]}"##);
     assert_eq!(text(build_critical_path(&[], "", &json!(1))), r##"{"ok": false, "message": "No events in scope for critical path", "task": "", "path": [], "confidence": "Low", "mermaid": "", "graph_nodes": [], "blocking_steps": [], "preemption_steps": []}"##);
     let labels = rows(r##"[{"time": 2, "kind": "sync", "note": "a\"b[c]{d}(e)zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"}, {"time": 2, "kind": "blocking", "start": "1", "stop": "x"}]"##);
     assert_eq!(text(build_critical_path(&labels, "Tk", &Value::Null)), r##"{"ok": true, "message": "2 step critical path for Tk", "task": "Tk", "timestamp": null, "path": [{"step": 1, "time": 2.0, "start": 2.0, "stop": 2.0, "detail": "Blocked / off-CPU", "kind": "blocking", "task": "Tk", "core": ""}, {"step": 2, "time": 2.0, "start": 2.0, "stop": 2.0, "detail": "Sync / mutex: a\"b[c]{d}(e)zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "kind": "sync", "task": "Tk", "core": ""}], "confidence": "Medium", "mermaid": "graph LR\n  S1[\"Blocked / off-CPU\"]\n  S2[\"Sync / mutex: a'b'c''d''e'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"]\n  S1 --> S2", "graph_nodes": [{"id": "S1", "label": "Blocked / off-CPU", "kind": "blocking", "time": 2.0}, {"id": "S2", "label": "Sync / mutex: a\"b[c]{d}(e)zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "kind": "sync", "time": 2.0}], "blocking_steps": [{"step": 1, "time": 2.0, "start": 2.0, "stop": 2.0, "detail": "Blocked / off-CPU", "kind": "blocking", "task": "Tk", "core": ""}], "preemption_steps": []}"##);
@@ -69,7 +69,143 @@ fn critical_path_reads_odd_events() {
     // 25 events around a timestamp: the 20 nearest stay, ties by kind order.
     let kinds = ["blocking", "sync", "priority", "execution", "migration", "search", "other"];
     let many: Vec<Value> = (0..25).map(|i| json!({"time": 50 - i, "kind": kinds[i as usize % 7]})).collect();
-    assert_eq!(text(build_critical_path(&many, "Tk", &json!(40))), r##"{"ok": true, "message": "20 step critical path for Tk", "task": "Tk", "timestamp": 40, "path": [{"step": 1, "time": 40.0, "start": 40.0, "stop": 41.0, "detail": "On-CPU execution", "kind": "execution", "task": "Tk", "core": ""}, {"step": 2, "time": 41.0, "start": 41.0, "stop": 41.0, "detail": "Priority inheritance", "kind": "priority", "task": "Tk", "core": ""}, {"step": 3, "time": 39.0, "start": 39.0, "stop": 42.0, "detail": "Core migration", "kind": "migration", "task": "Tk", "core": ""}, {"step": 4, "time": 42.0, "start": 42.0, "stop": 42.0, "detail": "Sync / mutex", "kind": "sync", "task": "Tk", "core": ""}, {"step": 5, "time": 38.0, "start": 38.0, "stop": 43.0, "detail": "Timeline match", "kind": "search", "task": "Tk", "core": ""}, {"step": 6, "time": 43.0, "start": 43.0, "stop": 43.0, "detail": "Blocked / off-CPU", "kind": "blocking", "task": "Tk", "core": ""}, {"step": 7, "time": 37.0, "start": 37.0, "stop": 37.0, "detail": "other", "kind": "other", "task": "Tk", "core": ""}, {"step": 8, "time": 36.0, "start": 36.0, "stop": 44.0, "detail": "Blocked / off-CPU", "kind": "blocking", "task": "Tk", "core": ""}, {"step": 9, "time": 44.0, "start": 44.0, "stop": 44.0, "detail": "other", "kind": "other", "task": "Tk", "core": ""}, {"step": 10, "time": 35.0, "start": 35.0, "stop": 45.0, "detail": "Sync / mutex", "kind": "sync", "task": "Tk", "core": ""}, {"step": 11, "time": 45.0, "start": 45.0, "stop": 45.0, "detail": "Timeline match", "kind": "search", "task": "Tk", "core": ""}, {"step": 12, "time": 34.0, "start": 34.0, "stop": 46.0, "detail": "Priority inheritance", "kind": "priority", "task": "Tk", "core": ""}, {"step": 13, "time": 46.0, "start": 46.0, "stop": 46.0, "detail": "Core migration", "kind": "migration", "task": "Tk", "core": ""}, {"step": 14, "time": 33.0, "start": 33.0, "stop": 47.0, "detail": "On-CPU execution", "kind": "execution", "task": "Tk", "core": ""}, {"step": 15, "time": 47.0, "start": 47.0, "stop": 48.0, "detail": "On-CPU execution", "kind": "execution", "task": "Tk", "core": ""}, {"step": 16, "time": 48.0, "start": 48.0, "stop": 48.0, "detail": "Priority inheritance", "kind": "priority", "task": "Tk", "core": ""}, {"step": 17, "time": 32.0, "start": 32.0, "stop": 49.0, "detail": "Core migration", "kind": "migration", "task": "Tk", "core": ""}, {"step": 18, "time": 49.0, "start": 49.0, "stop": 49.0, "detail": "Sync / mutex", "kind": "sync", "task": "Tk", "core": ""}, {"step": 19, "time": 31.0, "start": 31.0, "stop": 50.0, "detail": "Timeline match", "kind": "search", "task": "Tk", "core": ""}, {"step": 20, "time": 50.0, "start": 50.0, "stop": 50.0, "detail": "Blocked / off-CPU", "kind": "blocking", "task": "Tk", "core": ""}], "confidence": "High", "mermaid": "graph LR\n  S1[\"On-CPU execution\"]\n  S2[\"Priority inheritance\"]\n  S3[\"Core migration\"]\n  S4[\"Sync / mutex\"]\n  S5[\"Timeline match\"]\n  S6[\"Blocked / off-CPU\"]\n  S7[\"other\"]\n  S8[\"Blocked / off-CPU\"]\n  S9[\"other\"]\n  S10[\"Sync / mutex\"]\n  S11[\"Timeline match\"]\n  S12[\"Priority inheritance\"]\n  S13[\"Core migration\"]\n  S14[\"On-CPU execution\"]\n  S15[\"On-CPU execution\"]\n  S16[\"Priority inheritance\"]\n  S17[\"Core migration\"]\n  S18[\"Sync / mutex\"]\n  S19[\"Timeline match\"]\n  S20[\"Blocked / off-CPU\"]\n  S1 --> S2\n  S2 --> S3\n  S3 --> S4\n  S4 --> S5\n  S5 --> S6\n  S6 --> S7\n  S7 --> S8\n  S8 --> S9\n  S9 --> S10\n  S10 --> S11\n  S11 --> S12\n  S12 --> S13\n  S13 --> S14\n  S14 --> S15\n  S15 --> S16\n  S16 --> S17\n  S17 --> S18\n  S18 --> S19\n  S19 --> S20", "graph_nodes": [{"id": "S1", "label": "On-CPU execution", "kind": "execution", "time": 40.0}, {"id": "S2", "label": "Priority inheritance", "kind": "priority", "time": 41.0}, {"id": "S3", "label": "Core migration", "kind": "migration", "time": 39.0}, {"id": "S4", "label": "Sync / mutex", "kind": "sync", "time": 42.0}, {"id": "S5", "label": "Timeline match", "kind": "search", "time": 38.0}, {"id": "S6", "label": "Blocked / off-CPU", "kind": "blocking", "time": 43.0}, {"id": "S7", "label": "other", "kind": "other", "time": 37.0}, {"id": "S8", "label": "Blocked / off-CPU", "kind": "blocking", "time": 36.0}, {"id": "S9", "label": "other", "kind": "other", "time": 44.0}, {"id": "S10", "label": "Sync / mutex", "kind": "sync", "time": 35.0}, {"id": "S11", "label": "Timeline match", "kind": "search", "time": 45.0}, {"id": "S12", "label": "Priority inheritance", "kind": "priority", "time": 34.0}, {"id": "S13", "label": "Core migration", "kind": "migration", "time": 46.0}, {"id": "S14", "label": "On-CPU execution", "kind": "execution", "time": 33.0}, {"id": "S15", "label": "On-CPU execution", "kind": "execution", "time": 47.0}, {"id": "S16", "label": "Priority inheritance", "kind": "priority", "time": 48.0}, {"id": "S17", "label": "Core migration", "kind": "migration", "time": 32.0}, {"id": "S18", "label": "Sync / mutex", "kind": "sync", "time": 49.0}, {"id": "S19", "label": "Timeline match", "kind": "search", "time": 31.0}, {"id": "S20", "label": "Blocked / off-CPU", "kind": "blocking", "time": 50.0}], "blocking_steps": [{"step": 6, "time": 43.0, "start": 43.0, "stop": 43.0, "detail": "Blocked / off-CPU", "kind": "blocking", "task": "Tk", "core": ""}, {"step": 8, "time": 36.0, "start": 36.0, "stop": 44.0, "detail": "Blocked / off-CPU", "kind": "blocking", "task": "Tk", "core": ""}, {"step": 20, "time": 50.0, "start": 50.0, "stop": 50.0, "detail": "Blocked / off-CPU", "kind": "blocking", "task": "Tk", "core": ""}], "preemption_steps": [{"step": 2, "time": 41.0, "start": 41.0, "stop": 41.0, "detail": "Priority inheritance", "kind": "priority", "task": "Tk", "core": ""}, {"step": 3, "time": 39.0, "start": 39.0, "stop": 42.0, "detail": "Core migration", "kind": "migration", "task": "Tk", "core": ""}, {"step": 12, "time": 34.0, "start": 34.0, "stop": 46.0, "detail": "Priority inheritance", "kind": "priority", "task": "Tk", "core": ""}, {"step": 13, "time": 46.0, "start": 46.0, "stop": 46.0, "detail": "Core migration", "kind": "migration", "task": "Tk", "core": ""}, {"step": 16, "time": 48.0, "start": 48.0, "stop": 48.0, "detail": "Priority inheritance", "kind": "priority", "task": "Tk", "core": ""}, {"step": 17, "time": 32.0, "start": 32.0, "stop": 49.0, "detail": "Core migration", "kind": "migration", "task": "Tk", "core": ""}]}"##);
+    let near = Value::Object(build_critical_path(&many, "Tk", &json!(40)));
+    let steps: Vec<_> = near["path"].as_array().unwrap().iter().map(|p| (p["time"].as_f64(), p["stop"].as_f64())).collect();
+    let want: Vec<_> = (31..=50).map(|t| (Some(t as f64), Some((t + 1).min(50) as f64))).collect();
+    assert_eq!(steps, want);
+    let times = |key: &str| near[key].as_array().unwrap().iter().map(|p| p["time"].as_f64().unwrap()).collect::<Vec<_>>();
+    assert_eq!(times("blocking_steps"), [36.0, 43.0, 50.0]);
+    assert_eq!(times("preemption_steps"), [32.0, 34.0, 39.0, 41.0, 46.0, 48.0]);
+}
+
+const RUNNER: &str = "\u{0}1\u{0}Runner";
+
+/// `Runner[1]` with these slices, on Core_0 and Core_1 in turn.
+fn runner(slices: &[(i64, i64)]) -> BtfTrace {
+    let segs = slices.iter().enumerate().map(|(i, &(start, end))| crate::model::TaskSegment {
+        task: "[0/1]Runner".into(),
+        start,
+        end,
+        core: format!("Core_{}", i % 2).into(),
+    });
+    BtfTrace {
+        time_scale: "us".into(),
+        time_max: slices.last().map_or(0, |s| s.1),
+        tasks: vec![RUNNER.into()],
+        task_repr: [(RUNNER.to_string(), "[0/1]Runner".to_string())].into_iter().collect(),
+        seg_map_by_merge_key: [(RUNNER.to_string(), segs.collect())].into_iter().collect(),
+        ..Default::default()
+    }
+}
+
+fn data_rows(out: &Value, key: &str) -> Vec<Value> {
+    assert_eq!(out["ok"], true, "{out}");
+    out["data"][key].as_array().unwrap().clone()
+}
+
+#[test]
+fn a_gap_is_where_the_task_was_off_cpu() {
+    for (first, want) in [((0, 100), (100, 400)), ((-5, 0), (0, 400))] {
+        let t = runner(&[first, (400, 500)]);
+        let gaps = query_raw_metric_rows(&t, "Runner[1]", "blocking", None, None, "", 40);
+        assert_eq!(gaps["data"]["gaps"][0], json!({"time": want.1, "start": want.0, "gap": want.1 - want.0}));
+        let events = data_rows(&correlate_task_events(&t, "Runner[1]", &Value::Null, 0.0, None, &[]), "events");
+        let blocked = events.iter().find(|e| e["kind"] == "blocking").unwrap();
+        assert_eq!((blocked["start"].as_f64(), blocked["stop"].as_f64()), (Some(want.0 as f64), Some(want.1 as f64)));
+    }
+    // A gap that ends near the asked time is kept.
+    let events = [json!({"time": 1000, "stop": 9000, "kind": "blocking"}), json!({"time": 1000, "stop": 2000, "kind": "execution"})];
+    assert_eq!(build_correlation_timeline(&events, "", &json!(9100), 200.0)["kinds"], json!(["blocking"]));
+}
+
+#[test]
+fn path_inside_a_long_wait_or_slice() {
+    let t = runner(&[(0, 100), (20_000, 40_000)]);
+    for (at, kind) in [(10_000, "blocking"), (30_000, "execution")] {
+        let path = data_rows(&find_critical_path_task(&t, "Runner[1]", &json!(at), 0.0, None, &[]), "path");
+        assert_eq!(path.iter().map(|p| p["kind"].as_str().unwrap()).collect::<Vec<_>>(), [kind], "{at}");
+    }
+}
+
+/// More rows than the 40 that a tool result shows.
+#[test]
+fn events_around_a_late_time() {
+    let mut t = runner(&(0..200).map(|i| (i * 1000, i * 1000 + 100)).collect::<Vec<_>>());
+    let moves = (1..200).map(|i| crate::model::MigrationEvent {
+        ns: i * 1000,
+        from_core: format!("Core_{}", (i + 1) % 2),
+        to_core: format!("Core_{}", i % 2),
+        merge_key: RUNNER.into(),
+        gap_ns: 0,
+    });
+    t.migrations_by_mk = [(RUNNER.to_string(), moves.collect())].into_iter().collect();
+    let times = |rows: Vec<Value>| rows.iter().map(|r| r["time"].as_f64().unwrap()).collect::<Vec<_>>();
+    for at in [100_000, 190_000] {
+        let path = times(data_rows(&find_critical_path_task(&t, "Runner[1]", &json!(at), 0.0, None, &[]), "path"));
+        assert!(path.contains(&(at as f64)) && path.iter().all(|x| (x - at as f64).abs() <= 3000.0), "{path:?}");
+    }
+    // Too many events in the window, or no window: the nearest ones.
+    for window in [0.0, 150_000.0] {
+        let out = correlate_task_events(&t, "Runner[1]", &json!(150_000), window, None, &[]);
+        let near = times(data_rows(&out, "events"));
+        assert_eq!(out["data"]["truncated"], true);
+        assert!(near.is_sorted() && near.iter().all(|x| (x - 150_000.0).abs() < 15_000.0), "{near:?}");
+    }
+    // The path around a time runs forward too.
+    let path = times(data_rows(&find_critical_path_task(&t, "Runner[1]", &json!(100_050), 5000.0, None, &[]), "path"));
+    assert!(path.len() > 3 && path.is_sorted(), "{path:?}");
+}
+
+/// The case of tests/test_trace_tabs.py: Statistics limited to the cursors.
+#[test]
+fn correlation_tools_keep_to_the_cursors() {
+    let t = runner(&(0..200).map(|i| (i * 1000, i * 1000 + 100)).collect::<Vec<_>>());
+    let marks = [(500, "Runner[1] early".to_string()), (150_700, "Runner[1] late".to_string())];
+    // The gap that ends at 150000 begins before the first cursor.
+    let range = Some((149_500, 155_000));
+    for at in [Value::Null, json!(150_000)] {
+        for (tool, key) in [("correlate_events", "events"), ("find_critical_path", "path")] {
+            let run = |range| match tool {
+                "correlate_events" => correlate_task_events(&t, "Runner[1]", &at, 0.0, range, &marks),
+                _ => find_critical_path_task(&t, "Runner[1]", &at, 0.0, range, &marks),
+            };
+            let out = run(range);
+            assert_eq!(out["data"]["scope"], json!({"lo": 149_500, "hi": 155_000}), "{tool}");
+            let times: Vec<f64> = data_rows(&out, key).iter().map(|r| r["time"].as_f64().unwrap()).collect();
+            assert!(times.contains(&149_500.0) && times.contains(&150_700.0), "{tool} {times:?}");
+            assert!(times.iter().all(|x| (149_500.0..=155_000.0).contains(x)), "{tool} {times:?}");
+            assert!(run(None)["data"].get("scope").is_none());
+        }
+    }
+}
+
+#[test]
+fn priority_inversion_of_the_low_and_the_medium_task() {
+    let (low, med) = ("\u{0}3\u{0}Low", "\u{0}14\u{0}CS");
+    let mut t = runner(&[(0, 100)]);
+    t.priority_episodes = vec![crate::model::PriorityEpisode {
+        mk: low.into(),
+        base_pri: 1,
+        peak_pri: 3,
+        start_ns: 1000,
+        stop_ns: 3000,
+        inherited: true,
+        inversion_suspect: true,
+        medium_tasks: vec!["CS[14]".into()],
+        pattern: "L/M/H (CS[14])".into(),
+        task_label: "Low[3]".into(),
+        truncated: false,
+    }];
+    t.tasks.push(low.into());
+    t.task_repr.insert(low.into(), "[0/3]Low".into());
+    t.task_repr.insert(med.into(), "[1/14]CS".into());
+    for (task, count) in [("", 1), ("CS[14]", 1), ("CS", 1), ("Low[3]", 1), ("Runner[1]", 0), ("nobody", 0)] {
+        let out = detect_priority_inversion_host(&t, &[], task, &Value::Null, None, None);
+        assert_eq!(out["data"]["count"], count, "{task}");
+        if count > 0 {
+            assert_eq!(out["data"]["inversions"][0]["low"], "Low[3]");
+        }
+    }
 }
 
 #[test]

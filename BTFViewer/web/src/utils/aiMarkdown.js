@@ -70,8 +70,10 @@ const JUMP_RE = /jump:([0-9]+(?:\.[0-9]+)?)/g
 const RANGE_RE = /range:([0-9]+(?:\.[0-9]+)?)\/([0-9]+(?:\.[0-9]+)?)/g
 const INLINE_CODE_RE = /`([^`\n]+)`/g
 const BOLD_RE = /\*\*(.+?)\*\*|__(.+?)__(?![A-Za-z0-9_])/g
-const ITALIC_RE = /\*(?!\*)(.*?(?!\*).)\*(?!\*)|_(?!_)(.*?(?!_).)_(?![A-Za-z0-9_])/g
-const LINK_RE = /\[([^\]]+)\]\(([^)]+)\)/g
+// A star before an underscore ends the mark only if that opens the next one (*a*_b_).
+const ITALIC_RE = /\*(?![\s*])(.*?(?![\s*]).)\*(?![A-Za-z0-9*]|_(?![^\s_]+_(?![A-Za-z0-9_])))|_(?!_)(.*?(?!_).)_(?![A-Za-z0-9_])/g
+// The text of a link may hold a task's [id].
+const LINK_RE = /\[((?:[^[\]]|\[[^[\]]*\])+)\]\(([^)]+)\)/g
 
 /**
  * Wrap marked text in `tag`. `notAfter` names the characters that must not come
@@ -83,7 +85,9 @@ function wrapMarked(text, pattern, tag, notAfter) {
   pattern.lastIndex = 0
   for (let match; (match = pattern.exec(text));) {
     const before = text[match.index - 1]
-    if (before !== undefined && notAfter[match[0][0]]?.test(before)) {
+    // In _b_*c* the underscore is the end of a mark, not of a name.
+    const closed = match.index === end && before === '_' && match[0][0] === '*'
+    if (before !== undefined && !closed && notAfter[match[0][0]]?.test(before)) {
       pattern.lastIndex = match.index + 1
       continue
     }
@@ -93,10 +97,13 @@ function wrapMarked(text, pattern, tag, notAfter) {
   return result + text.slice(end)
 }
 
-/** An underscore inside a word (Sensor_Task_A) is part of the name, not a mark. */
+/**
+ * An underscore inside a word (Sensor_Task_A) is part of the name, not a mark.
+ * Nor is a star with a space inside (3 * 4) or a word outside (vTask*, 3*4*5).
+ */
 function renderInlineEmphasis(text) {
   const bold = wrapMarked(text, BOLD_RE, 'strong', { _: /[A-Za-z0-9_]/ })
-  return wrapMarked(bold, ITALIC_RE, 'em', { '*': /\*/, _: /[A-Za-z0-9_]/ })
+  return wrapMarked(bold, ITALIC_RE, 'em', { '*': /[A-Za-z0-9_*]/, _: /[A-Za-z0-9_]/ })
 }
 
 function escapeHtml(s) {
@@ -118,90 +125,73 @@ function inlineToHtml(text) {
     return `\0MD${placeholders.length - 1}\0`
   }
 
-  const src = text || ''
-  const parts = []
-  let last = 0
-  INLINE_CODE_RE.lastIndex = 0
-  let m
-  while ((m = INLINE_CODE_RE.exec(src))) {
-    parts.push(['t', src.slice(last, m.index)])
-    parts.push(['c', m[1]])
-    last = m.index + m[0].length
-  }
-  parts.push(['t', src.slice(last)])
-
-  const out = []
-  for (const [kind, val] of parts) {
-    if (kind === 'c') {
-      // Models often wrap jump:TIME in backticks; keep those clickable.
-      const rm = String(val || '').trim().match(/^range:([0-9]+(?:\.[0-9]+)?)\/([0-9]+(?:\.[0-9]+)?)$/)
-      if (rm) {
-        out.push(stash(
-          `<a href="${btfRangeHref(rm[1], rm[2])}" class="ai-jump">range:${rm[1]}/${rm[2]}</a>`,
-        ))
-        continue
-      }
-      const jm = String(val || '').trim().match(/^jump:([0-9]+(?:\.[0-9]+)?)$/)
-      if (jm) {
-        out.push(stash(
-          `<a href="${btfJumpHref(jm[1])}" class="ai-jump" data-jump="${jm[1]}">jump:${jm[1]}</a>`,
-        ))
-      } else {
-        out.push(stash(`<code>${escapeHtml(val)}</code>`))
-      }
-      continue
+  // Code first, for the whole line: bold may begin before a name in backticks
+  // and end after it. A NUL in the text would look like a placeholder.
+  const codes = []
+  const seg = String(text || '').split('\0').join('').replace(INLINE_CODE_RE, (_, val) => {
+    codes.push(val)
+    // Models often wrap jump:TIME in backticks; keep those clickable.
+    const rm = val.trim().match(/^range:([0-9]+(?:\.[0-9]+)?)\/([0-9]+(?:\.[0-9]+)?)$/)
+    if (rm) {
+      return stash(
+        `<a href="${btfRangeHref(rm[1], rm[2])}" class="ai-jump">range:${rm[1]}/${rm[2]}</a>`,
+      )
     }
-    let seg = val
-    let seglast = 0
-    const buf = []
-    LINK_RE.lastIndex = 0
-    let lm
-    while ((lm = LINK_RE.exec(seg))) {
-      buf.push(escapeHtml(seg.slice(seglast, lm.index)))
-      const label = escapeHtml(lm[1])
-      let href = String(lm[2] || '').trim()
-      let low = href.toLowerCase()
-      if (low.startsWith('btfhighlight:')) {
-        const name = parseBtfHighlightHref(href)
-        if (name) href = btfHighlightHref(name)
-        low = href.toLowerCase()
-      }
-      if (low.startsWith('http://') || low.startsWith('https://')) {
-        // Same-tab navigation would discard every loaded trace.
-        buf.push(stash(
-          `<a href="${escapeAttr(href)}" target="_blank" rel="noopener noreferrer">${label}</a>`,
-        ))
-      } else if (
-        low.startsWith('btfjump:')
-        || low.startsWith('btfrange:')
-        || low.startsWith('btfhighlight:')
-        || low.startsWith('btfhyp:')
-        || low.startsWith('btfscope:')
-        || low.startsWith('btfexp:')
-        || low.startsWith('btfnext:')
-        || low.startsWith('btftool:')
-        || low.startsWith('btfstats:')
-        || low.startsWith('mailto:')
-      ) {
-        buf.push(stash(`<a href="${escapeAttr(href)}">${label}</a>`))
-      } else {
-        buf.push(escapeHtml(lm[0]))
-      }
-      seglast = lm.index + lm[0].length
+    const jm = val.trim().match(/^jump:([0-9]+(?:\.[0-9]+)?)$/)
+    if (jm) {
+      return stash(
+        `<a href="${btfJumpHref(jm[1])}" class="ai-jump" data-jump="${jm[1]}">jump:${jm[1]}</a>`,
+      )
     }
-    buf.push(escapeHtml(seg.slice(seglast)))
-    let chunk = buf.join('')
-    chunk = renderInlineEmphasis(chunk)
-    chunk = chunk.replace(RANGE_RE, (_, lo, hi) => stash(
-      `<a href="${btfRangeHref(lo, hi)}" class="ai-jump">range:${lo}/${hi}</a>`,
-    ))
-    chunk = chunk.replace(JUMP_RE, (_, n) => stash(
-      `<a href="${btfJumpHref(n)}" class="ai-jump" data-jump="${n}">jump:${n}</a>`,
-    ))
-    out.push(chunk)
+    return stash(`<code>${escapeHtml(val)}</code>`)
+  })
+  let seglast = 0
+  const buf = []
+  LINK_RE.lastIndex = 0
+  let lm
+  while ((lm = LINK_RE.exec(seg))) {
+    buf.push(escapeHtml(seg.slice(seglast, lm.index)))
+    // Code in a link's text stays code: `jump:5` must not be a link in it.
+    const label = escapeHtml(lm[1])
+      .replace(/\0MD(\d+)\0/g, (_, n) => `<code>${escapeHtml(codes[n])}</code>`)
+    let href = lm[2].trim()
+    let low = href.includes('\0') ? '' : href.toLowerCase()
+    if (low.startsWith('btfhighlight:')) {
+      const name = parseBtfHighlightHref(href)
+      if (name) href = btfHighlightHref(name)
+      low = href.toLowerCase()
+    }
+    if (low.startsWith('http://') || low.startsWith('https://')) {
+      // Same-tab navigation would discard every loaded trace.
+      buf.push(stash(
+        `<a href="${escapeAttr(href)}" target="_blank" rel="noopener noreferrer">${label}</a>`,
+      ))
+    } else if (
+      low.startsWith('btfjump:')
+      || low.startsWith('btfrange:')
+      || low.startsWith('btfhighlight:')
+      || low.startsWith('btfhyp:')
+      || low.startsWith('btfscope:')
+      || low.startsWith('btfexp:')
+      || low.startsWith('btfnext:')
+      || low.startsWith('btftool:')
+      || low.startsWith('btfstats:')
+      || low.startsWith('mailto:')
+    ) {
+      buf.push(stash(`<a href="${escapeAttr(href)}">${label}</a>`))
+    } else {
+      buf.push(escapeHtml(lm[0]))
+    }
+    seglast = lm.index + lm[0].length
   }
-
-  let result = out.join('')
+  buf.push(escapeHtml(seg.slice(seglast)))
+  let result = renderInlineEmphasis(buf.join(''))
+  result = result.replace(RANGE_RE, (_, lo, hi) => stash(
+    `<a href="${btfRangeHref(lo, hi)}" class="ai-jump">range:${lo}/${hi}</a>`,
+  ))
+  result = result.replace(JUMP_RE, (_, n) => stash(
+    `<a href="${btfJumpHref(n)}" class="ai-jump" data-jump="${n}">jump:${n}</a>`,
+  ))
   placeholders.forEach((frag, i) => {
     result = result.split(`\0MD${i}\0`).join(frag)
   })
@@ -371,6 +361,25 @@ function sanitizeHtmlTableBlock(block, dark = true) {
   return html
 }
 
+const DETAILS_TAG_RE = /`[^`]*`|(<details\b[^>]*>|<\/details>|<summary>.*?<\/summary>)/gi
+
+/**
+ * Give the tags of a fold lines of their own; models also write
+ * `<details><summary>Title</summary>text</details>` on one line.
+ */
+function splitDetailsLine(line) {
+  const parts = []
+  let last = 0
+  for (const m of line.matchAll(DETAILS_TAG_RE)) {
+    if (!m[1]) continue
+    parts.push(line.slice(last, m.index), m[1])
+    last = m.index + m[0].length
+  }
+  parts.push(line.slice(last))
+  const kept = parts.filter(p => p.trim())
+  return kept.length ? kept : [line]
+}
+
 /** @param {string} text @param {{ inlineSvg?: boolean, zoomable?: boolean, dark?: boolean }} [opts] */
 // The first line of a diagram; prose may begin with "Graph …" as well.
 const BARE_MERMAID_RE = /^(?:(?:graph|flowchart)\s+(?:TB|TD|BT|RL|LR)\b|sequencediagram$)/i
@@ -437,13 +446,21 @@ export function markdownToSafeHtml(text, { inlineSvg = true, zoomable = true, da
     // Collapsible Evidence folds: <details class="ai-ev-fold">…</details>
     if (/^<details\b/i.test(stripped)) {
       flushPara()
-      const open = /\bopen\b/i.test(stripped)
+      lines.splice(i, 1, ...splitDetailsLine(line))
+      const detailsTag = lines[i].trim()
+      const open = /\bopen\b/i.test(detailsTag)
       i += 1
       let summary = ''
       const bodyLines = []
       let depth = 1
+      let inCode = false
       while (i < lines.length && depth > 0) {
+        if (!inCode) {
+          const pieces = splitDetailsLine(lines[i])
+          if (pieces.length > 1) lines.splice(i, 1, ...pieces)
+        }
         const s = lines[i].trim()
+        if (s.startsWith('```')) inCode = !inCode
         if (/^<details\b/i.test(s)) {
           depth += 1
           bodyLines.push(lines[i])
@@ -466,7 +483,7 @@ export function markdownToSafeHtml(text, { inlineSvg = true, zoomable = true, da
       }
       const title = summary || 'Details'
       let levelClass = 'ai-ev-fold-l1'
-      const classMatch = stripped.match(/\bclass="([^"]*)"/i)
+      const classMatch = detailsTag.match(/\bclass="([^"]*)"/i)
       if (classMatch) {
         if (/\bai-ev-fold-l2\b/.test(classMatch[1])) levelClass = 'ai-ev-fold-l2'
         else if (/\bai-ev-fold-l1\b/.test(classMatch[1])) levelClass = 'ai-ev-fold-l1'

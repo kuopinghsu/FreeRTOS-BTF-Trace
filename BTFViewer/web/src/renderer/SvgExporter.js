@@ -8,7 +8,7 @@
 
 import {
   RULER_H, MIN_SEG_W,
-  buildRowLayout, formatTime,
+  buildRowLayout, coreViewTaskFilterActive, formatTime, gridTicks,
 } from './TimelineRenderer.js'
 import { getTimelineLayout } from '../utils/timelineLayout.js'
 import { taskColor, taskDisplayName, taskMergeKey, stiNoteColor, stiMarkerShape, lighterColor } from '../utils/colors.js'
@@ -99,8 +99,11 @@ function appendIntervalRowBars(els, trace, row, timeStart, timeEnd, pxPerNs, can
 
 // ---- Helpers ---------------------------------------------------------------
 
-function esc(s) {
+/** Text for XML, without the characters that XML 1.0 does not allow at all. */
+export function esc(s) {
   return String(s)
+    .replace(/[\p{Cc}\uFFFE\uFFFF]/gu, c => (
+      (c < ' ' && !'\t\n\r'.includes(c)) || c > '\uFFFD' ? '' : c))
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -191,7 +194,8 @@ function appendPriorityBoostBands(els, trace, mk, rowY, rowH, timeStart, timeEnd
  *
  * @param {object} trace     BtfTrace from parseBtf()
  * @param {object} viewport  { timeStart, timeEnd, scrollY, canvasW, canvasH }
- * @param {object} options   { viewMode, expanded, darkMode, showGrid, cursors, marks, measurements, showSti }
+ * @param {object} options   { viewMode, expanded, darkMode, showGrid, cursors, marks, measurements, showSti },
+ *                           and rowLayout and the row filters as for render()
  * @returns {string}         SVG markup ready for download
  */
 export function renderToSvg(trace, viewport, options = {}) {
@@ -209,6 +213,10 @@ export function renderToSvg(trace, viewport, options = {}) {
     stiExpanded = new Set(),
     tagRepresentations = {},
     highlightInterval = null,
+    migratedOnlyFilter = false,
+    taskFilterKeys = null,
+    taskFilterText = '',
+    coreFilterKeys = null,
   } = options
 
   const timeSpan = timeEnd - timeStart
@@ -233,8 +241,13 @@ export function renderToSvg(trace, viewport, options = {}) {
   const defs = []
   let clipId = 0
 
-  // Row layout (mirrors TimelineRenderer.js buildRowLayout call)
-  const { rows } = buildRowLayout(trace, viewMode, expanded, RULER_H - scrollY, showSti, stiExpanded)
+  // Row layout (as in render(): the rows on screen, moved by the scroll position)
+  const layoutRows = options.rowLayout?.rows
+    ?? buildRowLayout(trace, viewMode, expanded, 0, showSti, stiExpanded,
+      migratedOnlyFilter, taskFilterKeys, taskFilterText, coreFilterKeys).rows
+  const rows = layoutRows.map(row => ({ ...row, y: row.y + RULER_H - scrollY }))
+  // The summary bar of a core would show the tasks that the filter hides.
+  const skipCoreSummarySegs = coreViewTaskFilterActive(migratedOnlyFilter, taskFilterKeys, taskFilterText)
 
   // Compute the actual rendered height — the bottom of the last visible row.
   // Using canvasH (the full window height) leaves blank space when the task list
@@ -242,7 +255,7 @@ export function renderToSvg(trace, viewport, options = {}) {
   let svgH = RULER_H
   for (const row of rows) {
     const rowH = rowBandHeightSvg(row)
-    if (row.y >= canvasH || row.y + rowH < 0) continue
+    if (row.y >= canvasH || row.y + rowH <= RULER_H) continue
     const bottom = Math.min(row.y + rowH + L().rowGap, canvasH)
     if (bottom > svgH) svgH = bottom
   }
@@ -250,15 +263,12 @@ export function renderToSvg(trace, viewport, options = {}) {
   // Full background
   els.push(`<rect width="${svgW}" height="${svgH}" fill="${bgColor}"/>`)
 
-  // Ruler background (full width)
-  els.push(`<rect x="0" y="0" width="${svgW}" height="${RULER_H}" fill="${rulerBg}"/>`)
-
   // ---- Grid lines (optional) ----
   if (showGrid) {
     const step = niceStep(timeSpan)
     const origin = tickOrigin(trace)
     const startSnap = firstTickOnOrAfter(timeStart, step, origin)
-    for (let t = startSnap; t <= timeEnd; t += step) {
+    for (const t of gridTicks(startSnap, step, timeEnd)) {
       const rawX = (t - timeStart) * pxPerNs
       if (rawX >= 0 && rawX <= canvasW) {
         const x = (OX + rawX).toFixed(1)
@@ -271,7 +281,7 @@ export function renderToSvg(trace, viewport, options = {}) {
   for (let i = 0; i < rows.length; i++) {
     const row  = rows[i]
     const rowH = rowBandHeightSvg(row)
-    if (row.y + rowH < 0 || row.y >= canvasH) continue
+    if (row.y + rowH <= RULER_H || row.y >= canvasH) continue
     const bg = stripeColorForBand(row, darkMode, i)
     // Row background covers only the timeline area (label column drawn separately)
     els.push(`<rect x="${OX}" y="${row.y.toFixed(1)}" width="${canvasW}" height="${rowH}" fill="${bg}"/>`)
@@ -286,15 +296,17 @@ export function renderToSvg(trace, viewport, options = {}) {
   for (const row of rows) {
     if (row.type === 'sti' || row.type === 'interval') continue
     const rowH = L().rowH
-    if (row.y + rowH < 0 || row.y > canvasH) continue
+    if (row.y + rowH <= RULER_H || row.y > canvasH) continue
 
-    const segs = getSegsForRow(trace, row)
+    const segs = row.type === 'core' && skipCoreSummarySegs ? null : getSegsForRow(trace, row)
 
     if (segs) {
       for (const seg of segs) {
         if (seg.end <= timeStart || seg.start >= timeEnd) continue
-        const rawX1 = (seg.start - timeStart) * pxPerNs
-        const rawX2 = (seg.end   - timeStart) * pxPerNs
+        // Cut to the view: SVG has single precision, and an end far outside
+        // would move the visible one.
+        const rawX1 = Math.max(-50, (seg.start - timeStart) * pxPerNs)
+        const rawX2 = Math.min(canvasW + 50, (seg.end - timeStart) * pxPerNs)
         const w     = Math.max(MIN_SEG_W, rawX2 - rawX1)
         if (rawX1 + w < 0 || rawX1 > canvasW) continue
 
@@ -308,9 +320,12 @@ export function renderToSvg(trace, viewport, options = {}) {
         )
 
         const label = segmentLabelText(row, seg)
-        if (label && w >= 40) {
-          const textX = Math.round(x1) + 3
-          const clipW = Math.ceil(w) - 6
+        // The name starts at the visible part of the bar, as on the canvas.
+        const visX = Math.max(x1, OX)
+        const visW = Math.min(x1 + w, svgW) - visX
+        if (label && visW >= 40) {
+          const textX = Math.round(visX) + 3
+          const clipW = Math.ceil(visW) - 6
           if (clipW > 0) {
             const textY = row.y + rowH / 2
             const currentClipId = `seg-label-${clipId++}`
@@ -343,7 +358,7 @@ export function renderToSvg(trace, viewport, options = {}) {
   for (const row of rows) {
     if (row.type !== 'sti') continue
     const rowH = row.isExpanded ? L().stiWaveformH : L().stiRowH
-    if (row.y + rowH < 0 || row.y > canvasH) continue
+    if (row.y + rowH <= RULER_H || row.y > canvasH) continue
 
     const evs = trace.stiEventsByTarget?.get(row.key) ?? []
 
@@ -388,21 +403,28 @@ export function renderToSvg(trace, viewport, options = {}) {
       const wfClipId = `wf-${clipId++}`
       defs.push(`<clipPath id="${wfClipId}"><rect x="${OX}" y="${row.y.toFixed(1)}" width="${canvasW}" height="${rowH}"/></clipPath>`)
 
-      // Polyline (include one event before range for step-hold continuity)
+      // Polyline (with one event before and one after the range, as on the canvas)
       const lineColor = darkMode ? '#5BC8FF' : '#0070CC'
       const dotColor  = darkMode ? '#80DFFF' : '#0050AA'
       let prevEv = null
+      let nextEv = null
       const rangeEvs = []
       for (const ev of evs) {
         if (ev.time < timeStart) { prevEv = ev }
         else if (ev.time <= timeEnd) { rangeEvs.push(ev) }
+        else { nextEv = ev; break }
       }
+      const steps = L().stiLineStyle === 'step'
       const pts = []
-      if (prevEv) { const pv = evVal(prevEv); if (Number.isFinite(pv)) pts.push(`${OX},${valToY(pv).toFixed(1)}`) }
-      for (const ev of rangeEvs) {
-        const v = evVal(ev)
-        if (Number.isFinite(v)) pts.push(`${(OX + (ev.time - timeStart) * pxPerNs).toFixed(1)},${valToY(v).toFixed(1)}`)
+      let heldY = null
+      const addPoint = (x, v) => {
+        if (!Number.isFinite(v)) return
+        const y = valToY(v).toFixed(1)
+        if (steps && heldY !== null) pts.push(`${x},${heldY}`)
+        pts.push(`${x},${y}`)
+        heldY = y
       }
+      for (const ev of [prevEv, ...rangeEvs, nextEv]) if (ev) addPoint((OX + (ev.time - timeStart) * pxPerNs).toFixed(1), evVal(ev))
       if (pts.length >= 2) {
         els.push(`<polyline points="${pts.join(' ')}" fill="none" stroke="${lineColor}" stroke-width="1.5" stroke-linejoin="round" clip-path="url(#${wfClipId})"/>`)
       }
@@ -417,9 +439,10 @@ export function renderToSvg(trace, viewport, options = {}) {
       for (const ev of evs) {
         if (ev.time < timeStart || ev.time > timeEnd) continue
         const x     = OX + (ev.time - timeStart) * pxPerNs
-        const color = stiNoteColor(ev.note)
+        const noteKey = ev.note || ev.event || 'trigger' // as on the canvas
+        const color = stiNoteColor(noteKey)
         const hw = 4, h = 6
-        const shape = stiMarkerShape(ev.note)
+        const shape = stiMarkerShape(noteKey)
         let pts
         if (shape === 'take') {
           pts = `${x.toFixed(1)},${(midY + h).toFixed(1)} ${(x + hw).toFixed(1)},${(midY - h).toFixed(1)} ${(x - hw).toFixed(1)},${(midY - h).toFixed(1)}`
@@ -437,18 +460,20 @@ export function renderToSvg(trace, viewport, options = {}) {
   for (const row of rows) {
     if (row.type !== 'interval') continue
     const rowH = L().rowH
-    if (row.y + rowH < 0 || row.y > canvasH) continue
+    if (row.y + rowH <= RULER_H || row.y > canvasH) continue
     appendIntervalRowBars(
       els, trace, row, timeStart, timeEnd, pxPerNs, canvasW, darkMode, OX, highlightInterval,
     )
   }
 
   // ---- Ruler ticks and labels ----
+  // The background comes after the rows: it covers a row that is half scrolled out.
+  els.push(`<rect x="0" y="0" width="${svgW}" height="${RULER_H}" fill="${rulerBg}"/>`)
   {
     const step = niceStep(timeSpan)
     const origin = tickOrigin(trace)
     const startSnap = firstTickOnOrBefore(timeStart, step, origin)
-    for (let t = startSnap; t <= timeEnd + step; t += step) {
+    for (const t of gridTicks(startSnap, step, timeEnd + step)) {
       if (t < origin - step * 0.01) continue
       const rawX = (t - timeStart) * pxPerNs
       if (rawX < 0 || rawX > canvasW) continue
@@ -466,7 +491,7 @@ export function renderToSvg(trace, viewport, options = {}) {
   for (let i = 0; i < rows.length; i++) {
     const row  = rows[i]
     const rowH = rowBandHeightSvg(row)
-    if (row.y + rowH < 0 || row.y > canvasH) continue
+    if (row.y + rowH <= RULER_H || row.y > canvasH) continue
 
     const midY       = row.y + rowH / 2
     const maxChars   = Math.floor(L().labelW / 7)
@@ -494,6 +519,7 @@ export function renderToSvg(trace, viewport, options = {}) {
     }
   }
 
+
   // Corner (ruler × label column)
   els.push(`<rect x="0" y="0" width="${L().labelW}" height="${RULER_H}" fill="${darkMode ? '#1A1A1A' : '#E8E8E8'}"/>`)
   els.push(
@@ -514,7 +540,7 @@ export function renderToSvg(trace, viewport, options = {}) {
       `<line x1="${x.toFixed(1)}" y1="0" x2="${x.toFixed(1)}" y2="${svgH}" ` +
       `stroke="${color}" stroke-width="1.5" stroke-dasharray="4,3"/>`
     )
-    const timeLabel = `C${slotIndex + 1}: ${formatTime(t, trace.timeScale, 3)}`
+    const timeLabel = `C${slotIndex + 1}: ${formatTime(t, trace.timeScale, timeDecimals)}`
     const badgeW = timeLabel.length * 6 + 8
     const lx = Math.min(x + 2, svgW - badgeW - 2)
     const ly = 2 + (slotIndex + 1) * 18
@@ -524,7 +550,7 @@ export function renderToSvg(trace, viewport, options = {}) {
     if (order > 0) {
       const prevT = sortedCursors[order - 1].t
       const delta = Math.abs(t - prevT)
-      const dStr = `Δ ${formatTime(delta, trace.timeScale, 3)}`
+      const dStr = `Δ ${formatTime(delta, trace.timeScale, timeDecimals)}`
       const midX = OX + ((t + prevT) / 2 - timeStart) * pxPerNs
       if (midX >= OX && midX <= OX + canvasW) {
         const dBadgeW = dStr.length * 6 + 6
@@ -595,7 +621,7 @@ export function renderToSvg(trace, viewport, options = {}) {
     }
 
     // Time badge at top of ruler area
-    const timeLabel = formatTime(ns, trace.timeScale)
+    const timeLabel = formatTime(ns, trace.timeScale, timeDecimals)
     const timeW = timeLabel.length * 6 + 8
     const tx = Math.min(x + 2, svgW - timeW - 2)
     els.push(`<rect x="${tx.toFixed(1)}" y="2" width="${timeW}" height="14" fill="${color}" rx="2" opacity="0.85"/>`)

@@ -14,7 +14,6 @@
 
 import { taskColor, taskDisplayName, taskMergeKey, parseTaskName, coreTint, coreColor, stiNoteColor, stiMarkerShape, lighterColor, complementaryColor } from '../utils/colors.js'
 import { bisectLeft, bisectRight } from '../utils/bisect.js'
-import { visibleSegs } from '../parser/btfParser.js'
 import {
   accelVisibleRowRange,
   accelVisibleSegIndices,
@@ -238,11 +237,6 @@ function mergeColumnSpans(segs, timeStart, nsPerPx, indices = null, bucketKey = 
   return result
 }
 
-/** Viewport-aware lodReduce: merge to one span per pixel column. */
-function lodReduceViewport(segs, nsPerPx, timeStart) {
-  return mergeColumnSpans(segs, timeStart, nsPerPx)
-}
-
 /**
  * Join coarse spans whose gap is within mergePx (desktop `_make_coarse_data`).
  * Keeps short CS-style bursts visible at fit / moderate zoom instead of 1px dust.
@@ -275,24 +269,17 @@ function coarseDrawList(segs, timeStart, nsPerPx, indices = null, bucketKey = nu
 }
 
 /** Merge segments further when a row has more than its per-frame paint allowance. */
-function segmentsForBudget(segs, nsPerPx, timeStart, timeEnd, budgetMax, forceCoarse) {
+function segmentsForBudget(segs, nsPerPx, timeStart, timeEnd, budgetMax, forceCoarse, bucketKey = null) {
   let reduced = forceCoarse
-    ? coarseDrawList(segs, timeStart, nsPerPx)
+    ? coarseDrawList(segs, timeStart, nsPerPx, null, bucketKey)
     : segs
   if (reduced.length > budgetMax) {
     const span = Math.max(timeEnd - timeStart, 1)
     const coarseTpp = Math.max(nsPerPx, span / budgetMax)
-    reduced = lodReduceViewport(reduced, coarseTpp, timeStart)
-    if (forceCoarse) reduced = mergeProximitySpans(reduced, nsPerPx)
+    reduced = mergeColumnSpans(reduced, timeStart, coarseTpp, null, bucketKey)
+    if (forceCoarse) reduced = mergeProximitySpans(reduced, nsPerPx, PAINT_LOD_MERGE_PX, bucketKey)
   }
   return reduced
-}
-
-/** Pick segment LOD tier from the live zoom (raw / 4096 / 1024), matching desktop `_visible_segs`. */
-function segsForPaint(lodData, timeStart, timeEnd, nsPerPx, lodTpp, ultraTpp) {
-  const raw = visibleSegs(lodData, timeStart, timeEnd, 0, Infinity, Infinity)
-  if (raw.length && raw.length <= PAINT_INDEX_CAP) return raw
-  return visibleSegs(lodData, timeStart, timeEnd, nsPerPx, lodTpp, ultraTpp)
 }
 
 const TICK_COLOR = '#E8C84A'
@@ -335,6 +322,18 @@ function firstTickOnOrAfter(timeStart, step, origin) {
   if (rel <= 0) return origin
   const k = Math.ceil(rel / step - 1e-12)
   return origin + k * step
+}
+
+/**
+ * Grid ticks from *first* up to *end*. Counted, not added up: at large times
+ * (epoch µs) a step below the spacing of doubles would leave t where it is, forever.
+ */
+export function* gridTicks(first, step, end) {
+  let last = null
+  for (let i = 0, t = first; t <= end; t = first + ++i * step) {
+    if (t !== last) yield t
+    last = t
+  }
 }
 
 // ---- Row layout helper -----------------------------------------------------
@@ -625,7 +624,7 @@ export function render(ctx, trace, viewport, options = {}) {
     const startSnap = firstTickOnOrAfter(timeStart, step, origin)
     ctx.strokeStyle = darkMode ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.06)'
     ctx.lineWidth = 1
-    for (let t = startSnap; t <= timeEnd; t += step) {
+    for (const t of gridTicks(startSnap, step, timeEnd)) {
       const x = Math.round((t - timeStart) * pxPerNs) + 0.5
       ctx.beginPath()
       ctx.moveTo(x, RULER_H)
@@ -667,12 +666,12 @@ export function render(ctx, trace, viewport, options = {}) {
     }
   }
 
-  ctx.restore()
-
-  // ---- Locked segment enlarged pass (unclipped, draws over row gap) ----
+  // ---- Locked segment enlarged pass (draws over row gap, not over the ruler) ----
   if (!paintFast) {
     drawLockedSegmentHoriz(ctx, trace, rows, yOff, highlightSegment, timeStart, timeEnd, pxPerNs, nsPerPx, darkMode)
   }
+
+  ctx.restore()
   // Marks, cursors, and hover line are drawn on the overlay canvas (TimelinePanel).
 }
 
@@ -698,7 +697,7 @@ function drawRuler(ctx, trace, timeStart, timeEnd, pxPerNs, canvasW, darkMode, f
     const minorStart = firstTickOnOrAfter(timeStart, minorStep, origin)
     ctx.strokeStyle = minorTickColor
     ctx.lineWidth = 1
-    for (let t = minorStart; t <= timeEnd + minorStep; t += minorStep) {
+    for (const t of gridTicks(minorStart, minorStep, timeEnd + minorStep)) {
       // Skip major positions; they are rendered below with longer ticks.
       const k = Math.round((t - origin) / step)
       if (Math.abs(t - (origin + k * step)) < minorStep * 0.08) continue
@@ -711,7 +710,7 @@ function drawRuler(ctx, trace, timeStart, timeEnd, pxPerNs, canvasW, darkMode, f
     }
   }
 
-  for (let t = startSnap; t <= timeEnd + step; t += step) {
+  for (const t of gridTicks(startSnap, step, timeEnd + step)) {
     if (t < origin - step * 0.01) continue
     const x = Math.round((t - timeStart) * pxPerNs)
     if (x < -10 || x > canvasW + 50) continue
@@ -1039,15 +1038,17 @@ function rowMatchesLockedSegment(row, mk, hlSeg) {
 
 /**
  * Draw the locked (highlighted) segment enlarged by 10% vertically,
- * unclipped, over the body area. Called after ctx.restore() in render().
+ * over the rows. Called inside the clip to the body area in render().
  */
 function drawLockedSegmentHoriz(ctx, trace, rows, yOff, hlSeg, timeStart, timeEnd, pxPerNs, nsPerPx, darkMode) {
   if (!hlSeg) return
   const mk = taskMergeKey(hlSeg.task)
   for (const row of rows) {
     if (!rowMatchesLockedSegment(row, mk, hlSeg)) continue
-    const x1        = (hlSeg.start - timeStart) * pxPerNs
-    const x2        = (hlSeg.end   - timeStart) * pxPerNs
+    // Cut to the view: the canvas has single precision, and an end far outside
+    // would move the visible one.
+    const x1        = Math.max(-50, (hlSeg.start - timeStart) * pxPerNs)
+    const x2        = Math.min((timeEnd - timeStart) * pxPerNs + 50, (hlSeg.end - timeStart) * pxPerNs)
     const w         = Math.max(MIN_SEG_W, x2 - x1)
     if (x1 > (timeEnd - timeStart) * pxPerNs + 2 || x1 + w < -2) return
     const baseColor = row.type === 'core'
@@ -1068,15 +1069,17 @@ function drawLockedSegmentHoriz(ctx, trace, rows, yOff, hlSeg, timeStart, timeEn
       ctx.lineWidth   = 2.5
       ctx.strokeRect(drawX + 0.5, drawY + 0.5, drawW - 1, newH - 1)
     }
-    // Redraw label on top of enlarged segment
-    if (label && drawW >= 40) {
+    // Redraw label on top of enlarged segment, at the start of its visible part
+    const visX = Math.max(0, drawX)
+    const visW = Math.min(drawX + drawW, (timeEnd - timeStart) * pxPerNs) - visX
+    if (label && visW >= 40) {
       ctx.save()
       ctx.font = '10px sans-serif'
       ctx.fillStyle = darkMode ? 'rgba(255,255,255,0.85)' : 'rgba(0,0,0,0.75)'
       ctx.textBaseline = 'middle'
-      const tx = drawX + 3
+      const tx = visX + 3
       ctx.beginPath()
-      ctx.rect(tx, drawY, drawW - 6, newH)
+      ctx.rect(tx, drawY, visW - 6, newH)
       ctx.clip()
       ctx.fillText(label, tx, drawY + newH / 2)
       ctx.restore()
@@ -1090,16 +1093,15 @@ function drawLockedSegmentVert(ctx, trace, cols, hlSeg, timeStart, timeEnd, pxPe
   const mk = taskMergeKey(hlSeg.task)
   for (const col of cols) {
     if (!rowMatchesLockedSegment(col, mk, hlSeg)) continue
-    const y1        = headerH + (hlSeg.start - timeStart) * pxPerNs
-    const y2        = headerH + (hlSeg.end   - timeStart) * pxPerNs
+    const y1        = headerH + Math.max(-50, (hlSeg.start - timeStart) * pxPerNs)
+    const y2        = Math.min(canvasH + 50, headerH + (hlSeg.end - timeStart) * pxPerNs)
     const h         = Math.max(1, y2 - y1)
     if (y1 > canvasH + 2 || y1 + h < headerH - 2) return
     const baseColor = col.type === 'core'
       ? taskColor(mk, hlSeg.task)
       : col.color
     const label     = col.type === 'core' ? taskDisplayName(hlSeg.task) : col.label
-    const slot       = COL_W + L().rowGap            // full column slot including gap
-    const newW       = slot * 1.10
+    const newW       = COL_W * 1.10                  // a column includes its gap
     const colCenter  = col.x + COL_W / 2
     const drawX     = colCenter - newW / 2
     const drawY     = Math.round(y1)
@@ -1112,15 +1114,15 @@ function drawLockedSegmentVert(ctx, trace, cols, hlSeg, timeStart, timeEnd, pxPe
       ctx.strokeRect(drawX + 0.5, drawY + 0.5, newW - 1, drawH - 1)
     }
     // Redraw label on top of enlarged segment (rotated, as in vertical mode)
-    if (label && drawH >= 40) {
+    const visY = Math.max(headerH, drawY)
+    if (label && Math.min(drawY + drawH, canvasH) - visY >= 40) {
       ctx.save()
       ctx.font = '10px sans-serif'
       ctx.fillStyle = darkMode ? 'rgba(255,255,255,0.85)' : 'rgba(0,0,0,0.75)'
       ctx.textBaseline = 'middle'
       ctx.textAlign = 'left'
       const cx = drawX + newW / 2
-      const topY = drawY + 3
-      ctx.translate(cx, topY)
+      ctx.translate(cx, visY + 3)
       ctx.rotate(Math.PI / 2)
       ctx.fillText(label, 0, 0)
       ctx.restore()
@@ -1178,7 +1180,7 @@ function drawCoreRow(ctx, trace, row, canvasRowY, timeStart, timeEnd, pxPerNs, n
 
   const drawList = indices
     ? coarseDrawList(segs, timeStart, nsPerPx, indices, s => s.task)
-    : segmentsForBudget(segs, nsPerPx, timeStart, timeEnd, budget.max, true)
+    : segmentsForBudget(segs, nsPerPx, timeStart, timeEnd, budget.max, true, s => s.task)
 
   for (const seg of drawList) {
     if (budgetFull(budget)) break
@@ -1916,9 +1918,8 @@ export function hitTestSti(trace, viewport, options, cx, cy, radius = 8) {
   for (let i = i0; i < i1; i++) {
     const row = rows[i]
     if (row.type !== 'sti') continue
-    const rowH = rowBandHeight(row)
-    const cyRow = row.y + yOff + rowH / 2
-    if (Math.abs(cy - cyRow) > rowH) continue
+    const top = row.y + yOff
+    if (cy < top || cy >= top + rowBandHeight(row)) continue
 
     const evs = trace.stiEventsByTarget.get(row.key) || []
     const starts = trace.stiStartsByTarget.get(row.key) || []
@@ -1963,6 +1964,11 @@ export function hitTestRow(trace, viewport, options, cx, cy) {
 // MARKS (bookmarks + annotations)
 // ===========================================================================
 
+/** With a task filter the rows of the cores are drawn empty: nothing to hit there. */
+function coreSegsHidden(options) {
+  return coreViewTaskFilterActive(options.migratedOnlyFilter, options.taskFilterKeys, options.taskFilterText)
+}
+
 /**
  * Return the exact segment (raw object) under canvas point (cx, cy) in
  * horizontal mode, or null if no segment bar was clicked.
@@ -1986,9 +1992,9 @@ export function hitTestSegment(trace, viewport, options, cx, cy) {
     const rh = rowBandHeight(r)
     if (targetY >= r.y && targetY < r.y + rh) { row = r; break }
   }
-  if (!row) return null
+  if (!row || (row.type === 'core' && coreSegsHidden(options))) return null
 
-  const tAtCx = timeStart + cx / pxPerNs
+  const tAtCx =timeStart + cx / pxPerNs
   const { segs, starts } = segsForRowHit(trace, row)
   return segmentAtTime(segs, starts, tAtCx, row.type)
 }
@@ -2014,7 +2020,7 @@ export function hitTestSegmentVertical(trace, viewport, options, cx, cy) {
     const cw = c.colWidth ?? COL_W
     if (cx >= x && cx < x + cw) { col = c; break }
   }
-  if (!col) return null
+  if (!col || (col.type === 'core' && coreSegsHidden(options))) return null
 
   const { segs, starts } = segsForRowHit(trace, col)
   return segmentAtTime(segs, starts, tAtCy, col.type)
@@ -2027,9 +2033,9 @@ function markColor(mark) {
   return markKind(mark) === 'annotation' ? ANNOTATION_COLOR : BOOKMARK_COLOR
 }
 
-function markLabel(mark, trace) {
+function markLabel(mark, trace, decimals) {
   const txt = mark?.label || mark?.note || ''
-  return txt || formatTime(mark.ns, trace.timeScale)
+  return txt || formatTime(mark.ns, trace.timeScale, decimals)
 }
 
 function drawMarkFlagHorizontal(ctx, x, kind) {
@@ -2079,7 +2085,7 @@ function drawMarkFlagVertical(ctx, y, kind) {
 /**
  * Draw marks as vertical lines in horizontal mode.
  */
-export function drawMarksHorizontal(ctx, marks, trace, timeStart, pxPerNs, canvasW, canvasH, _darkMode, selectedId = null) {
+export function drawMarksHorizontal(ctx, marks, trace, timeStart, pxPerNs, canvasW, canvasH, _darkMode, selectedId = null, decimals = 3) {
   if (!marks || marks.length === 0) return
   ctx.save()
   ctx.font = '10px monospace'
@@ -2116,7 +2122,7 @@ export function drawMarksHorizontal(ctx, marks, trace, timeStart, pxPerNs, canva
     drawMarkFlagHorizontal(ctx, x, kind)
 
     // Label on ruler
-    const label = markLabel(mark, trace)
+    const label = markLabel(mark, trace, decimals)
     const tw = ctx.measureText(label).width + 8
     const lx = Math.min(x + 3, canvasW - tw - 2)
     ctx.fillStyle = color
@@ -2273,7 +2279,7 @@ function drawVerticalRuler(ctx, trace, timeStart, timeEnd, pxPerNs, canvasH, hea
     const minorStart = firstTickOnOrAfter(timeStart, minorStep, origin)
     ctx.strokeStyle = minorTickColor
     ctx.lineWidth = 1
-    for (let t = minorStart; t <= timeEnd + minorStep; t += minorStep) {
+    for (const t of gridTicks(minorStart, minorStep, timeEnd + minorStep)) {
       const k = Math.round((t - origin) / step)
       if (Math.abs(t - (origin + k * step)) < minorStep * 0.08) continue
       const y = headerH + (t - timeStart) * pxPerNs
@@ -2285,7 +2291,7 @@ function drawVerticalRuler(ctx, trace, timeStart, timeEnd, pxPerNs, canvasH, hea
     }
   }
 
-  for (let t = startSnap; t <= timeEnd + step; t += step) {
+  for (const t of gridTicks(startSnap, step, timeEnd + step)) {
     if (t < origin - step * 0.01) continue
     const y = headerH + (t - timeStart) * pxPerNs
     if (y < headerH - 5 || y > canvasH + 5) continue
@@ -2559,14 +2565,21 @@ function drawTaskColumn(ctx, trace, col, timeStart, timeEnd, pxPerNs, nsPerPx, h
 
 function drawCoreColumn(ctx, trace, col, timeStart, timeEnd, pxPerNs, nsPerPx, canvasH, darkMode, budget, skipSummarySegs = false, gpuBatch = null) {
   const headerH = vertHeaderBand()
+  const fast = budget.fast
   if (skipSummarySegs) return
 
   const ld = coreLodData(trace, col.key)
-  const segs = segsForPaint(ld, timeStart, timeEnd, nsPerPx, trace.lodTimescalePerPx, trace.lodUltraTimescalePerPx)
+  const { segs, indices } = queryPaintIndices(
+    trace, 'core', col.key, ld, timeStart, timeEnd, nsPerPx,
+    trace.lodTimescalePerPx, trace.lodUltraTimescalePerPx, budget.max, true, fast,
+  )
 
-  const forceCoarse = budgetLite(budget) || nsPerPx > PAINT_LOD_COARSE
+  const forceCoarse = fast || budgetLite(budget) || nsPerPx > PAINT_LOD_COARSE
   const drawLabels = !forceCoarse && !budgetLite(budget)
-  const reduced = segmentsForBudget(segs, nsPerPx, timeStart, timeEnd, budget.max, true)
+  // Only slices of the same task merge: on a core they follow each other without a gap.
+  const reduced = indices
+    ? coarseDrawList(segs, timeStart, nsPerPx, indices, s => s.task)
+    : segmentsForBudget(segs, nsPerPx, timeStart, timeEnd, budget.max, true, s => s.task)
   const segX = col.x + 1
   const segW = COL_W - 2
   const cx = segX + segW / 2
@@ -2777,10 +2790,12 @@ function drawStiColumnWaveform(ctx, trace, col, colW, timeStart, timeEnd, pxPerN
   ctx.lineWidth = 1.5
   ctx.lineJoin = 'round'
 
-  // Build polyline connecting events with straight lines.
+  // Build polyline connecting events with straight lines, or with steps.
   // When the first event in 'slice' has a predecessor above the viewport,
   // interpolate the line back to y=headerH so there is no gap at the top.
   ctx.beginPath()
+  const steps = L().stiLineStyle === 'step'
+  let lastCx = null
   let firstPoint = true
   for (let i = 0; i < slice.length; i++) {
     const ev  = slice[i]
@@ -2789,6 +2804,8 @@ function drawStiColumnWaveform(ctx, trace, col, colW, timeStart, timeEnd, pxPerN
 
     const cy = headerH + (ev.time - timeStart) * pxPerNs
     const cx = valToX(val)
+    const heldCx = lastCx
+    lastCx = cx
 
     if (firstPoint) {
       if (lo > 0) {
@@ -2809,6 +2826,7 @@ function drawStiColumnWaveform(ctx, trace, col, colW, timeStart, timeEnd, pxPerN
       ctx.moveTo(cx, cy)
       firstPoint = false
     } else {
+      if (steps) ctx.lineTo(heldCx, cy)
       ctx.lineTo(cx, cy)
     }
   }
@@ -2928,7 +2946,7 @@ export function drawHoverLineVertical(ctx, t, trace, timeStart, pxPerNs, canvasW
 
 // ---- Marks in vertical mode (horizontal dashed lines) ----------------------
 
-export function drawMarksVertical(ctx, marks, trace, timeStart, pxPerNs, canvasW, canvasH, headerH, _darkMode, selectedId = null) {
+export function drawMarksVertical(ctx, marks, trace, timeStart, pxPerNs, canvasW, canvasH, headerH, _darkMode, selectedId = null, decimals = 3) {
   if (!marks || marks.length === 0) return
   ctx.save()
   ctx.font = '10px monospace'
@@ -2966,7 +2984,7 @@ export function drawMarksVertical(ctx, marks, trace, timeStart, pxPerNs, canvasW
     drawMarkFlagVertical(ctx, y, kind)
 
     // Label on ruler
-    const label = markLabel(mark, trace)
+    const label = markLabel(mark, trace, decimals)
     const tw = ctx.measureText(label).width + 8
     const ly = Math.max(headerH + 3, Math.min(y - 7, canvasH - 17))
     ctx.fillStyle = color
@@ -3093,7 +3111,7 @@ export function renderVertical(ctx, trace, viewport, options = {}) {
     const startSnap = firstTickOnOrAfter(timeStart, step, origin)
     ctx.strokeStyle = darkMode ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.06)'
     ctx.lineWidth = 1
-    for (let t = startSnap; t <= timeEnd; t += step) {
+    for (const t of gridTicks(startSnap, step, timeEnd)) {
       const y = headerH + (t - timeStart) * pxPerNs
       ctx.beginPath()
       ctx.moveTo(RULER_W, Math.round(y) + 0.5)
@@ -3138,12 +3156,12 @@ export function renderVertical(ctx, trace, viewport, options = {}) {
       drawIntervalColumn(ctx, trace, col, timeStart, timeEnd, pxPerNs, canvasH, darkMode, options.highlightInterval ?? null)
     }
   }
-  ctx.restore()
-
-  // ---- Locked segment enlarged pass (unclipped, draws over column gap) ----
+  // ---- Locked segment enlarged pass (draws over column gap, not over the time column) ----
   if (!paintFast) {
     drawLockedSegmentVert(ctx, trace, cols, highlightSegment, timeStart, timeEnd, pxPerNs, nsPerPx, headerH, canvasH, darkMode)
   }
+
+  ctx.restore()
   // Marks, cursors, hover — overlay canvas (TimelinePanel).
 
   // Column headers (DOM ColumnHeaderRow in TimelinePanel; canvas fallback for export)
@@ -3178,16 +3196,15 @@ export function hitTestStiVertical(trace, viewport, options, cx, cy, radius = 8)
   const { timeStart, timeEnd, scrollX = 0, canvasH } = viewport
   const { viewMode = 'task', expanded = new Set(), showSti = true, stiExpanded = new Set(), migratedOnlyFilter = false } = options
   const headerH = options.vertHeaderH ?? HEADER_H
-  if (!showSti || cy < headerH) return null
+  if (!showSti || cy < headerH || cx < RULER_W) return null
   const pxPerNs = (canvasH - headerH) / (timeEnd - timeStart)
   const tAtCy = timeStart + (cy - headerH) / pxPerNs
 
   const cols = resolveCols(trace, options, viewMode, expanded, showSti, stiExpanded, migratedOnlyFilter)
   for (const col of cols) {
     if (col.type !== 'sti') continue
-    const cw = col.colWidth ?? COL_W
-    const colCx = col.x - scrollX + cw / 2
-    if (Math.abs(cx - colCx) > cw) continue
+    const left = col.x - scrollX
+    if (cx < left || cx >= left + colBandWidth(col)) continue
 
     const evs    = trace.stiEventsByTarget.get(col.key) || []
     const starts = trace.stiStartsByTarget.get(col.key) || []

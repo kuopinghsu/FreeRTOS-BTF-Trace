@@ -622,9 +622,9 @@ The notebook records **why** you reached a conclusion, not just what you looked 
 
 **Keeping and reusing it.**
 
-- **Export… / Import…** save and load the notebook on its own as JSON (`btf-viewer-investigation/1` schema: `title`, `trace_identity`, `analysis_range`, `bookmarks[]`, `links[]`, `conclusion`, `unresolved_questions[]`).
+- **Export… / Import…** save and load the notebook on its own as JSON (`btf-viewer-investigation/2` schema: `title`, `trace_identity`, `analysis_range`, `bookmarks[]`, `links[]`, `conclusion`, `unresolved_questions[]`). Files with the older `/1` schema can still be imported. A file that is not an investigation is refused with a message.
 - It is embedded in the portable workspace (`investigation/bookmarks.json`) and rendered as the **Investigation** section of the exported HTML report — one self-contained offline file.
-- **Evidence pack…** builds a compact, provider-independent AI evidence package (`.json`) from the notebook plus the current question, scope, trace-health status, findings and required statistics — with a token estimate — so a model gets only the evidence needed to answer, with stable ids to cite. The headless equivalent is `btfviewer report trace.btf --ai-package pkg.json --question "…"`.
+- **Evidence pack…** builds a compact, provider-independent AI evidence package (`.json`) from the notebook plus the current question, scope, trace-health status, findings and required statistics — with a token estimate — so a model gets only the evidence needed to answer, with stable ids to cite. The headless equivalent is `btfviewer report trace.btf --ai-package pkg.json --question "…"`. With **Anonymize task names for cloud** on (command line: `--redact-names`), task names become `task_N` everywhere in the file, also in your question and notes, and bookmarks are numbered B1, B2, ….
 
 Headless: `btfviewer report trace.btf --investigation notes.json -o report.html` adds the section from a saved notebook JSON; the report's JSON output echoes it back with resolved `chains` and `broken_references`.
 
@@ -683,7 +683,7 @@ The rule file is versioned JSON:
 }
 ```
 
-Thresholds are `min` / `max` (native units), `minimum_us` / `maximum_us` (also `_ms` / `_ns`) for time metrics, or `expect` / `expect_one_of` for status metrics. `btfviewer verify --list-metrics` prints every supported metric name. `--lo` / `--hi` scope the check to a cursor range; `--json` emits the full result for a build log. This release covers trace-wide and structural-health metrics; a rule scoped to an `entity` on a per-task timing metric is reported as a data error (exit 2).
+Thresholds are `min` / `max` (native units), `minimum_us` / `maximum_us` (also `_ms` / `_ns`) for time metrics, or `expect` / `expect_one_of` for status metrics and exact numbers. The values of `tick_health` are `good`, `warning`, `critical`, and `unknown`. `btfviewer verify --list-metrics` prints every supported metric name. `--lo` / `--hi` scope the check to a cursor range; `--json` emits the full result for a build log. This release covers trace-wide and structural-health metrics; any rule with an `entity` is reported as a data error (exit 2).
 
 For baseline regression instead of fixed limits, use `btfviewer analyze candidate.btf --baseline baseline.btf --fail-on-regression` (record a baseline with `--save-baseline base.json`).
 

@@ -113,6 +113,14 @@ pub fn seg_overlap_ns(s: &TaskSegment, lo: i64, hi: i64) -> i64 {
     }
 }
 
+/// `_segs_cpu_ns`: on-CPU time; a slice cut by the range counts with the part inside.
+pub fn segs_cpu_ns(segs: &[TaskSegment], lo: Option<i64>, hi: Option<i64>) -> i64 {
+    match (lo, hi) {
+        (Some(lo), Some(hi)) => segs.iter().map(|s| seg_overlap_ns(s, lo, hi)).sum(),
+        _ => segs.iter().map(|s| (s.end - s.start).max(0)).sum(),
+    }
+}
+
 pub fn seg_fully_in_range(s: &TaskSegment, lo: i64, hi: i64) -> bool {
     s.start >= lo && s.end <= hi
 }

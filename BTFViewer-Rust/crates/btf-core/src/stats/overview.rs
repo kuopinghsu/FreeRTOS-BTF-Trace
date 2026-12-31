@@ -438,6 +438,17 @@ pub fn tick_health_report(t: &BtfTrace, lo: Option<i64>, hi: Option<i64>) -> Tic
     }
 }
 
+/// `_tick_health_severity`: `ok` / `warning` / `error`. Tickless idle leaves
+/// long gaps, so these alone are no error in that mode.
+pub fn tick_health_severity(tick: &TickHealth) -> &'static str {
+    match tick.health {
+        _ if tick.tick_count == 0 => "ok",
+        "" | "good" => "ok",
+        "critical" if !tick.is_tickless => "error",
+        _ => "warning",
+    }
+}
+
 pub fn csv_health(cx: &StatsCtx, w: &mut Csv) {
     let ts = cx.ts();
     let tick = tick_health_rows(cx);
@@ -899,8 +910,8 @@ pub fn classify_offcpu_gaps(
             let cstarts = core_starts.get(core).unwrap_or(&empty);
             let mut non_idle: i64 = 0;
             let mut idle: i64 = 0;
-            // bisect_right(cstarts, g1 - 1) - 1, clamped at 0
-            let mut j = cstarts.partition_point(|&x| x < g1).saturating_sub(1);
+            // From the slice that runs when the gap begins: bisect_right(cstarts, g0) - 1
+            let mut j = cstarts.partition_point(|&x| x <= g0).saturating_sub(1);
             while j < cslist.len() {
                 let cs = &cslist[j];
                 j += 1;
@@ -1217,10 +1228,10 @@ pub struct SchedLoadRow {
     pub peak_pct: f64,
 }
 
-/// `_sched_load_over_time_rows(trace, ux_events, lo, hi)`.
+/// `_sched_load_over_time_rows(trace, cpu_slices, lo, hi)`.
 pub fn sched_load_rows(cx: &StatsCtx) -> Vec<SchedLoadRow> {
     let t = cx.t;
-    let grid = core_util_over_time(cx.ux_events(), &t.core_names, cx.lo, cx.hi, CORE_TIME_BINS);
+    let grid = core_util_over_time(cx.cpu_slices(), &t.core_names, cx.lo, cx.hi, CORE_TIME_BINS);
     if grid.bins.is_empty() {
         return vec![];
     }
@@ -1386,7 +1397,15 @@ pub fn idle_rows(cx: &StatsCtx) -> IdleAnalysis {
     if n > 0 && idle_by_core.iter().all(|v| !v.is_empty()) {
         let mut evts: Vec<(i64, i64)> = vec![];
         for spans in &idle_by_core {
+            // One idle task directly after another keeps the core idle.
+            let mut joined: Vec<(i64, i64)> = vec![];
             for &(a, b) in spans {
+                match joined.last_mut() {
+                    Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                    _ => joined.push((a, b)),
+                }
+            }
+            for (a, b) in joined {
                 evts.push((a, 1));
                 evts.push((b, -1));
             }
@@ -1509,5 +1528,65 @@ pub fn csv_tasks(cx: &StatsCtx, w: &mut Csv) {
     }
     for r in &rows {
         w.row([Cell::S(r.name.clone()), Cell::S(format!("{:.1}%", r.pct))]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One slice per (core, task, start, end).
+    fn trace(runs: &[(&str, &str, i64, i64)]) -> BtfTrace {
+        let mut text = String::from("#timeScale us\n");
+        for (core, task, start, end) in runs {
+            text += &format!("{start},{core},0,T,{task},0,resume,\n{end},{core},0,T,{task},0,preempt,\n");
+        }
+        crate::parser::parse_btf_text(&text, &mut |_, _| {}).unwrap()
+    }
+
+    /// The same gaps as every_task_of_a_gap_preempts in timing.rs.
+    #[test]
+    fn switch_reason_sees_every_slice_of_a_gap() {
+        let c = "Core_0";
+        for (runs, preempted, period_wait) in [
+            (vec![(c, "V[1]", 0, 100), (c, "A[2]", 100, 200), (c, "IDLE0[4]", 200, 1300), (c, "V[1]", 1300, 1400)], 1, 0),
+            (vec![(c, "A[2]", 0, 100), (c, "V[1]", 100, 200), (c, "IDLE0[4]", 200, 900), (c, "V[1]", 900, 1000)], 0, 1),
+        ] {
+            let t = trace(&runs);
+            let rows = switch_reason_rows(&StatsCtx::new(&t, None, 0));
+            let v = rows.iter().find(|r| r.name == "V[1]").unwrap();
+            assert_eq!((v.preempted, v.period_wait, v.total), (preempted, period_wait, 1));
+        }
+    }
+
+    /// The case of test_idle_all_cores_window in BTFViewer/tests/test_stats_new_metrics.py.
+    #[test]
+    fn all_cores_idle_window_spans_two_idle_tasks() {
+        let t = trace(&[
+            ("Core_0", "W[1]", 0, 30),
+            ("Core_1", "W[2]", 0, 20),
+            ("Core_1", "IDLE1[4]", 20, 80),
+            ("Core_0", "IDLE0[3]", 30, 50),
+            ("Core_0", "IDLE2[5]", 50, 70),
+            ("Core_0", "W[1]", 70, 100),
+            ("Core_1", "W[2]", 80, 100),
+        ]);
+        let ia = idle_rows(&StatsCtx::new(&t, None, 0));
+        assert_eq!((ia.all_idle_span_ns, ia.all_idle_start_ns), (40, 30));
+        let frags: Vec<(&str, usize)> = ia.rows.iter().map(|r| (r.core.as_str(), r.frags)).collect();
+        assert_eq!(frags, [("Core_1", 1), ("Core_0", 2)]);
+    }
+
+    #[test]
+    fn critical_tick_is_an_error_unless_tickless() {
+        let mut tick = tick_health_report(&trace(&[("Core_0", "A[1]", 0, 10)]), None, None);
+        assert_eq!(tick_health_severity(&tick), "ok");
+        tick.tick_count = 9;
+        for (health, is_tickless, want) in
+            [("good", false, "ok"), ("warning", false, "warning"), ("critical", false, "error"), ("critical", true, "warning")]
+        {
+            (tick.health, tick.is_tickless) = (health, is_tickless);
+            assert_eq!(tick_health_severity(&tick), want, "{health} {is_tickless}");
+        }
     }
 }

@@ -39,6 +39,10 @@ pub struct StiEvent {
     pub target: Sym,
     pub event: Sym,
     pub note: Sym,
+    /// For a mutex, sem or queue event right after a task switch, in the same
+    /// tick: the task switched in, as only the order in the file tells.
+    #[serde(skip)]
+    pub runner: Sym,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -183,6 +187,8 @@ pub struct BtfTrace {
 
     pub task_create_times: IndexMap<String, i64>,
     pub task_create_repr: IndexMap<String, String>,
+    /// Filled by [`crate::ai::task_alias::trace_task_names`].
+    pub task_names: std::sync::OnceLock<Vec<String>>,
     pub tick_sti_times: Vec<i64>,
     pub tick_sti_counts: Vec<Option<i64>>,
     pub sti_event_times: Vec<i64>,
@@ -215,11 +221,18 @@ pub struct BtfTrace {
     pub sync_objects: IndexMap<String, SyncObject>,
     pub sync_issues: Vec<SyncIssue>,
     pub has_sync_object_instrumentation: bool,
-    pub lock_bounce_migration_ns: HashSet<i64>,
+    /// Merge key -> times of migrations of a mutex holder while it held the mutex
+    /// across cores. The time alone would also match other tasks migrating at
+    /// that tick. Ask with [`BtfTrace::is_lock_bounce`].
+    pub lock_bounce_migration_ns: HashMap<String, HashSet<i64>>,
     pub task_affinity_mask: IndexMap<String, i64>,
 }
 
 impl BtfTrace {
+    pub fn is_lock_bounce(&self, mk: &str, ns: i64) -> bool {
+        self.lock_bounce_migration_ns.get(mk).is_some_and(|times| times.contains(&ns))
+    }
+
     /// What to keep results of this trace under; never 0.
     pub fn uid(&self) -> u64 {
         self.id.0

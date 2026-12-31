@@ -15,8 +15,8 @@
   <Teleport :to="renameDocument?.body || 'body'">
     <div
       v-if="renaming"
+      v-backdrop-close="closeRename"
       class="tag-alias-overlay"
-      @click.self="closeRename"
       @keydown.esc.stop.prevent="closeRename"
     >
       <form
@@ -25,7 +25,7 @@
         aria-modal="true"
         aria-labelledby="tag-alias-title"
         @submit.prevent="saveAlias"
-        @keydown.esc.stop.prevent="closeRename"
+        @keydown.esc.stop="onRenameEsc"
         @keydown.stop
       >
         <h3 id="tag-alias-title">
@@ -64,6 +64,8 @@
 <script setup>
 import { computed, nextTick, ref } from 'vue'
 import DomSelect from './DomSelect.vue'
+import { vBackdropClose } from '../utils/backdropClose.js'
+import { unlessIme } from '../utils/imeKeys.js'
 import { tagPreferences, tagChannelLabel, TAG_REPRESENTATION_OPTIONS, tagRawUint32, interpretTagValue, formatTagValue } from '../utils/tagAnalysis.js'
 defineOptions({ inheritAttrs: false })
 const props = defineProps({ channel: { type: String, required: true }, value: { type: [String, Object], default: null }, trace: { type: Object, default: null } })
@@ -80,6 +82,7 @@ function closeRename() {
   renaming.value = false
   nextTick(() => renameTrigger?.focus())
 }
+const onRenameEsc = unlessIme(closeRename)
 function saveAlias() {
   emit('change', `alias:${draftAlias.value}`)
   closeRename()

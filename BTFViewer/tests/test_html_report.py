@@ -1,6 +1,9 @@
 """HTML report chrome: TOC expand/collapse used by Statistics and Trace Compare."""
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -36,6 +39,62 @@ class HtmlReportTocTests(unittest.TestCase):
                 "sec-core-pair-migration-summary", "chart-active",
         ):
             self.assertIn(marker, script)
+
+    def test_print_shows_what_waits_for_its_animation(self):
+        from btf_viewer_pkg.html_report import _BTF_HTML_REPORT_CSS
+
+        printed = _BTF_HTML_REPORT_CSS.split("@media print {")[-1].split("\n}\n")[0]
+        for rule in (
+                "animation: none !important",
+                ".report-card.motion-ready, .kpi.kpi-animate { opacity: 1 !important;",
+                ".metric-animate { opacity: 1 !important;",
+                ".auto-chart .auto-donut { opacity: 1;",
+                ".lb-value-red { opacity: 1 !important;",
+        ):
+            self.assertIn(rule, printed)
+
+    def test_search_hides_entries_of_the_contents_list(self):
+        from btf_viewer_pkg.html_report import HTML_REPORT_TOC_CSS
+
+        # ``display: flex`` of the entries beats the browser's rule for ``hidden``.
+        self.assertIn("li.hidden = !hit", HTML_REPORT_INTERACTIVE_SCRIPT)
+        self.assertIn(".report-toc li[hidden] { display: none; }", HTML_REPORT_TOC_CSS)
+
+    @unittest.skipUnless(shutil.which("node"), "node not installed")
+    def test_table_columns_sort_by_the_value_of_the_cell(self):
+        script = HTML_REPORT_INTERACTIVE_SCRIPT
+        parse_val = "function parseVal(s) {" + script.split(
+            "function parseVal(s) {")[1].split("function compactVal")[0]
+        columns = [
+            ["0.5%", "12.6%", "1,024%"],
+            ["0/s", "0.40/s", "112.08/s", "1007.15/s · 1.462/tick", "1013.16/s"],
+            ["−1560", "−683", "-11", "−8", "0", "+3"],
+            ["−1.008 ms", "−264 µs", "0 ns", "+900 ns", "+101 µs", "+1.127 ms", "+2 s"],
+            ["−3.9 pp", "0.0 pp", "+2.0 pp", "+14.5 pp"],
+            ["−5.261 ms/s", "+4.856 s/s"],
+            ["−1.758 s / -69.7%", "+12 / +3.0%", "+179.407 ms"],
+            ["0/0", "2/2", "4/3", "12/12", "100/99"],
+        ]
+        texts = ["—", "-", "", "2→4", "15 wakeups within 1 ms", "3× response", "Task 1"]
+        out = subprocess.run(
+            ["node", "-e", parse_val + (
+                "const [columns, texts] = JSON.parse(process.argv[1]);"
+                "console.log(JSON.stringify([columns.map(c => c.map(parseVal)), texts.map(parseVal)]))"),
+             json.dumps([columns, texts])],
+            stdout=subprocess.PIPE, check=True).stdout
+        values, no_values = json.loads(out.decode("utf-8"))
+        for column, numbers in zip(columns, values):
+            self.assertNotIn(None, numbers, column)  # NaN
+            self.assertEqual(numbers, sorted(numbers), column)
+            self.assertEqual(len(set(numbers)), len(numbers), column)
+        self.assertEqual(no_values, [None] * len(texts))
+
+    def test_csv_file_name_comes_from_the_heading_only(self):
+        # The summary also holds the "Copy link" button.
+        self.assertIn("card.querySelector('summary h2')", HTML_REPORT_INTERACTIVE_SCRIPT)
+        html = html_apply_collapsible_toc(
+            '<!--TOC-->\n<section class="report-card"><h2>Response Time</h2><p>x</p></section>')
+        self.assertIn("<summary><h2>Response Time</h2></summary>", html)
 
     def test_statistics_html_toc_has_expand_collapse_all(self):
         body = (

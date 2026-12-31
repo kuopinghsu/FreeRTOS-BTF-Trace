@@ -225,7 +225,7 @@ class InspectorViewportParityTests(unittest.TestCase):
         self.assertIn("flex-wrap: nowrap", CI_VUE)
         self.assertIn("evidenceLinesText", CI_VUE)
         self.assertIn("${l.key}:  ${l.value}", CI_VUE)
-        self.assertIn("_FlowLayout(btn_row", STATS_PY)
+        self.assertIn("_StretchFlowLayout(btn_row", STATS_PY)
         self.assertIn('setObjectName("ciActionsRow")', STATS_PY)
         self.assertIn("ci-actions-row", CI_VUE)
         self.assertIn("ci-card-actions", CI_VUE)

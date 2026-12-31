@@ -6,11 +6,17 @@ from __future__ import annotations
 
 import math
 import re
+from bisect import bisect_right
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .ai_planner import tasks_in_finding_text
+
 _TASK_RE = re.compile(r"([A-Za-z_][\w.-]*\s*\[[^\]]+\])")
+# An entry of a list of tasks: "Low[63] (n=117, Max 6.969 ms)".
+_TASK_ENTRY_RE = re.compile(r"([^\s,;:()\[\]]+\s*\[[^\]]+\])\s*\([^()]*\)")
 _JUMP_RE = re.compile(r"jump:([0-9]+(?:\.[0-9]+)?)")
-_NUM_RE = re.compile(r"([-+]?[0-9]*\.?[0-9]+)\s*(ms|us|µs|ns|%)?", re.I)
+_DURATION_RE = re.compile(r"(?<![\w.])([0-9]+(?:\.[0-9]+)?)\s*(ns|us|µs|μs|ms|s)\b", re.I)
+_UNIT_MS = {"ns": 1e-6, "us": 1e-3, "µs": 1e-3, "μs": 1e-3, "ms": 1.0, "s": 1e3}
 
 _EDGE_KINDS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("blocks", ("block", "wait", "held by")),
@@ -71,12 +77,12 @@ def _blob(finding: dict) -> str:
     return f"{finding.get('title') or ''} {finding.get('text') or ''}"
 
 
-def _task_of(finding: dict) -> str:
+def _causal_task_of(finding: dict) -> str:
     t = str(finding.get("task") or "").strip()
     if t:
         return t
-    m = _TASK_RE.search(_blob(finding))
-    return m.group(1).replace(" ", "") if m else ""
+    names = tasks_in_finding_text(_blob(finding))
+    return names[0] if names else ""
 
 
 def _time_of(finding: dict) -> Optional[float]:
@@ -120,27 +126,38 @@ def _bucket_of(text: str) -> str:
     return "other"
 
 
-def _magnitude(finding: dict) -> float:
+def _magnitude(finding: dict, task: str = "") -> Optional[float]:
+    """Size of a finding: its own number, else the longest time in its text, in ms.
+
+    Task ids, counts and shares are no times: None when there is nothing else.
+    With a *task*, the entries of other tasks in a list do not count.
+    """
     for key in ("delta_ms", "ms", "duration", "value", "pct"):
         try:
             return abs(float(finding[key]))
         except (KeyError, TypeError, ValueError):
             continue
-    m = _NUM_RE.search(_blob(finding))
-    if not m:
-        return 1.0
-    try:
-        n = abs(float(m.group(1)))
-    except ValueError:
-        return 1.0
-    unit = (m.group(2) or "").lower()
-    if unit == "ms":
-        return n
-    if unit in ("us", "µs"):
-        return n / 1000.0
-    if unit == "ns":
-        return n / 1e6
-    return n
+    text = _blob(finding)
+    want = task.lower()
+    if want:
+        def own_entry(m: Any) -> str:
+            name = re.sub(r"\s+\[", "[", m.group(1)).lower()
+            return m.group(0) if want in name or name in want else " "
+        text = _TASK_ENTRY_RE.sub(own_entry, text)
+    text = _TASK_RE.sub(" ", text)
+    times = [
+        float(m.group(1)) * _UNIT_MS[m.group(2).lower()]
+        for m in _DURATION_RE.finditer(text)
+    ]
+    return max(times) if times else None
+
+
+def _finding_weights(items: Sequence[dict], task: str = "") -> List[float]:
+    """Weights to compare findings by: their times, or 1 each if none has a time."""
+    mags = [_magnitude(f, task) for f in items]
+    if all(m is None for m in mags):
+        return [1.0] * len(mags)
+    return [m or 0.0 for m in mags]
 
 
 def analyze_temporal_causality(
@@ -154,7 +171,7 @@ def analyze_temporal_causality(
     rows: List[dict] = []
     for f in items:
         t = _time_of(f)
-        name = _task_of(f)
+        name = _causal_task_of(f)
         if want and name and want not in name and name not in want:
             if want.lower() not in _blob(f).lower():
                 continue
@@ -235,6 +252,7 @@ def _add_dep_edge(
     kind: str,
     *,
     weight: float = 1.0,
+    count: int = 1,
     src_type: str = "",
     dst_type: str = "",
 ) -> None:
@@ -250,18 +268,39 @@ def _add_dep_edge(
     key = (src, dst, kind)
     rec = bag.get(key)
     if rec:
-        rec["count"] += 1
+        rec["count"] += count
         rec["weight"] += w
         return
     bag[key] = {
         "from": src,
         "to": dst,
         "kind": kind,
-        "count": 1,
+        "count": count,
         "weight": w,
         "from_type": _node_type(src, src_type),
         "to_type": _node_type(dst, dst_type),
     }
+
+
+def _inheritance_waiter(
+    held: Dict[str, List[Tuple[float, float, str]]],
+    start: Any,
+) -> str:
+    """The task that waited when a mutex holder's priority rose at *start*.
+
+    *held* has the holder's ``(start, stop, next owner)`` per mutex. The waiter
+    gets the mutex next; with several mutexes held it is not known which one.
+    """
+    try:
+        t = float(start)
+    except (TypeError, ValueError):
+        return ""
+    found = []
+    for holds in held.values():
+        i = bisect_right(holds, (t, math.inf, "")) - 1
+        if i >= 0 and t <= holds[i][1]:
+            found.append(holds[i][2])
+    return found[0] if len(found) == 1 else ""
 
 
 def collect_dependency_edges(
@@ -299,9 +338,15 @@ def collect_dependency_edges(
             "signal": bool(raw.get("signal")),
         }
         by_key.setdefault(key, []).append(rec)
+    mutexes: Dict[str, Dict[str, List[Tuple[float, float, str]]]] = {}
     for key, holds in by_key.items():
         holds.sort(key=lambda h: h["start"])
         kind = holds[0]["kind"] or "resource"
+        if kind == "mutex":
+            for i, h in enumerate(holds):
+                after = holds[i + 1]["holder"] if i + 1 < len(holds) else ""
+                mutexes.setdefault(h["holder"], {}).setdefault(key, []).append(
+                    (h["start"], h["start"] + h["duration"], after))
         for h in holds:
             if h["holder"]:
                 _add_dep_edge(
@@ -338,7 +383,11 @@ def collect_dependency_edges(
                       else raw.get("count") or 1)
         except (TypeError, ValueError):
             w = 1.0
-        _add_dep_edge(bag, pre, vic, "preempts", weight=w,
+        try:
+            n = max(1, int(raw.get("count") or 1))
+        except (TypeError, ValueError):
+            n = 1
+        _add_dep_edge(bag, pre, vic, "preempts", weight=w, count=n,
                       src_type="task", dst_type="task")
     for raw in migrations or []:
         if not isinstance(raw, dict):
@@ -350,20 +399,18 @@ def collect_dependency_edges(
     for raw in priority_episodes or []:
         if not isinstance(raw, dict):
             continue
-        inherited = bool(raw.get("inherited") or raw.get("inversion_suspect")
-                         or raw.get("inversionSuspect"))
-        if not inherited:
+        # medium_tasks are not the source: they are below the inherited priority.
+        if not raw.get("inherited"):
             continue
         task = str(raw.get("task") or raw.get("task_label") or "").strip()
-        mediums = raw.get("medium_tasks") or raw.get("mediumTasks") or []
-        donors = [str(m).strip() for m in mediums if str(m).strip()]
-        if not donors:
-            donors = ["priority"]
-        for donor in donors[:4]:
-            _add_dep_edge(
-                bag, task, donor, "inherits-priority-from",
-                weight=1.0, src_type="task",
-                dst_type="task" if "[" in donor else "resource")
+        start = raw.get("start") if raw.get("start") is not None else raw.get("start_ns")
+        donor = _inheritance_waiter(mutexes.get(task) or {}, start)
+        if not donor or donor == task:
+            donor = "priority"
+        _add_dep_edge(
+            bag, task, donor, "inherits-priority-from",
+            weight=1.0, src_type="task",
+            dst_type="resource" if donor == "priority" else "task")
     return sorted(
         bag.values(),
         key=lambda e: (-float(e.get("weight") or 0), e["from"], e["to"], e["kind"]),
@@ -458,13 +505,9 @@ def _cap_graph_edges(
 def _edges_from_findings(findings: Optional[Sequence[dict]]) -> List[dict]:
     bag: Dict[Tuple[str, str, str], dict] = {}
     for f in _items(findings):
-        src = _task_of(f) or str(f.get("title") or f.get("id") or "finding")
+        src = _causal_task_of(f) or str(f.get("title") or f.get("id") or "finding")
         kind = _kind_of(_blob(f))
-        others = [
-            m.group(1).replace(" ", "")
-            for m in _TASK_RE.finditer(_blob(f))
-        ]
-        dsts = [o for o in others if o != src][:3]
+        dsts = [o for o in tasks_in_finding_text(_blob(f)) if o != src][:3]
         if not dsts:
             blob = _blob(f)
             for token in ("Mutex", "Sem", "Queue", "ISR"):
@@ -552,15 +595,17 @@ def decompose_response_time(
     want = str(task or "").strip()
     buckets: Dict[str, float] = {k: 0.0 for k, _ in _BUCKETS}
     buckets["other"] = 0.0
-    used = 0
+    scoped = []
     for f in items:
-        name = _task_of(f)
+        name = _causal_task_of(f)
         if want and name and want not in name and name not in want:
             if want.lower() not in _blob(f).lower():
                 continue
-        mag = _magnitude(f)
+        scoped.append(f)
+    weights = _finding_weights(scoped, want)
+    for f, mag in zip(scoped, weights):
         buckets[_bucket_of(_blob(f))] += mag
-        used += 1
+    used = sum(1 for mag in weights if mag > 0)
     total = sum(buckets.values()) or 1.0
     parts = [
         {"bucket": k, "ms": round(v, 4), "pct": round(100.0 * v / total, 1)}
@@ -597,7 +642,8 @@ def rank_root_causes(
     if hyps:
         for i, h in enumerate(hyps):
             text = str(h.get("hypothesis") or h.get("description") or "")
-            score = 0.4 + 0.15 * min(_magnitude({"title": text}), 4)
+            mag = _magnitude({"title": text})
+            score = 0.4 + 0.15 * min(1.0 if mag is None else mag, 4)
             status = str(h.get("status") or "").lower()
             if status == "supported":
                 score += 0.25
@@ -613,9 +659,9 @@ def rank_root_causes(
             })
     else:
         by_bucket: Dict[str, float] = {}
-        for f in items:
+        for f, mag in zip(items, _finding_weights(items)):
             b = _bucket_of(_blob(f))
-            by_bucket[b] = by_bucket.get(b, 0) + _magnitude(f)
+            by_bucket[b] = by_bucket.get(b, 0) + mag
         total = sum(by_bucket.values()) or 1.0
         for b, v in sorted(by_bucket.items(), key=lambda kv: -kv[1]):
             ranked.append({
@@ -624,6 +670,8 @@ def rank_root_causes(
                 "score": round(v / total, 3),
                 "source": "finding",
             })
+            if not v:
+                ranked[-1]["note"] = "Its findings give no time; not ruled out."
     ranked.sort(key=lambda r: -float(r["score"]))
     leader = ranked[0]["cause"] if ranked else ""
     return {
@@ -654,7 +702,10 @@ def verify_claim(
         if isinstance(e, (int, float)):
             ev.append(float(e))
         else:
-            ev.extend(_jumps(str(e)))
+            jumps = _jumps(str(e))
+            if jumps:
+                ev.extend(jumps)
+                continue
             try:
                 ev.append(float(str(e).replace("jump:", "")))
             except ValueError:
@@ -667,15 +718,24 @@ def verify_claim(
 
     if subj:
         _add("subject", subj.lower() in blob or any(
-            subj in _task_of(f) for f in items), f"subject {subj!r}")
+            subj in _causal_task_of(f) for f in items), f"subject {subj!r}")
     if obj:
         _add("object", obj.lower() in blob, f"object {obj!r}")
     if text:
         keys = [w for w in re.findall(r"[a-z]{4,}", text.lower()) if w not in (
             "this", "that", "with", "from", "task")]
         hit = sum(1 for k in keys if k in blob)
-        _add("evidence_lookup", hit >= max(1, len(keys) // 3),
-             f"{hit}/{len(keys) or 1} claim tokens in findings")
+        found = hit >= max(1, len(keys) // 3)
+        _add("evidence_lookup", found,
+             f"{hit}/{len(keys)} claim tokens in findings" if keys
+             else "No English words in the claim to look up in the findings")
+        if not found:
+            # A claim in another language still names its tasks.
+            names = {m.group(1).replace(" ", "").lower() for m in _TASK_RE.finditer(text)}
+            if names:
+                known = sum(1 for n in names if n in blob)
+                _add("tasks", known == len(names),
+                     f"{known}/{len(names)} claim tasks in findings")
     in_window = True
     if cursor_lo is not None and cursor_hi is not None and ev:
         lo, hi = min(cursor_lo, cursor_hi), max(cursor_lo, cursor_hi)
@@ -687,10 +747,10 @@ def verify_claim(
     if "mutex" in text.lower() and "migrat" in blob and "mutex" not in blob:
         contradicted = True
         _add("contradiction", False, "Findings emphasise migration, not mutex")
-    oks = [c["ok"] for c in checks] or [False]
-    if contradicted or not any(oks):
+    # What the findings do not mention is not refuted, only unverified.
+    if contradicted:
         verdict = "rejected"
-    elif all(oks):
+    elif checks and all(c["ok"] for c in checks):
         verdict = "confirmed"
     else:
         verdict = "inconclusive"
@@ -826,7 +886,7 @@ def cluster_incidents(
         clusters.append(current)
     out = []
     for i, group in enumerate(clusters):
-        tasks = sorted({_task_of(f) for f in group if _task_of(f)})
+        tasks = sorted({_causal_task_of(f) for f in group if _causal_task_of(f)})
         out.append({
             "id": f"I{i + 1}",
             "size": len(group),
@@ -889,7 +949,9 @@ def analyze_distribution(
         src = src or "values"
     else:
         for f in _items(findings):
-            nums.append(_magnitude(f))
+            mag = _magnitude(f)
+            if mag is not None:
+                nums.append(mag)
         if nums:
             src = "findings"
     nums.sort()
@@ -897,19 +959,12 @@ def analyze_distribution(
     if not n:
         return {"ok": False, "message": "No numeric samples"}
 
-    def _pct(p: float) -> float:
-        if n == 1:
-            return nums[0]
-        idx = min(n - 1, max(0, int(round((p / 100.0) * (n - 1)))))
-        return nums[idx]
-
     mean = sum(nums) / n
-    p50, p90, p95 = _pct(50), _pct(90), _pct(95)
-    p99, p999 = _pct(99), _pct(99.9)
+    p50, p90, p95 = (_percentile(nums, p) for p in (0.50, 0.90, 0.95))
+    p99, p999 = _percentile(nums, 0.99), _percentile(nums, 0.999)
     tail = (p99 / p50) if p50 else 0.0
-    stddev = 0.0
-    if n >= 2:
-        stddev = math.sqrt(sum((x - mean) ** 2 for x in nums) / (n - 1))
+    # Of the population, like the σ of the Statistics tables.
+    stddev = math.sqrt(sum((x - mean) ** 2 for x in nums) / n)
     cv = (stddev / mean) if mean else 0.0
     outliers = 0
     if stddev > 0:
@@ -917,7 +972,7 @@ def analyze_distribution(
         outliers = sum(1 for x in nums if x > limit)
     outlier_rate = 100.0 * outliers / n
     if src == "findings":
-        disclaimer = "Magnitudes from finding text, not BTF samples."
+        disclaimer = "Magnitudes (ms) from finding text, not BTF samples."
     elif src == "btf":
         kind = str(metric or "sample")
         disclaimer = (
@@ -955,11 +1010,9 @@ def analyze_distribution(
 
 
 def _percentile(nums: Sequence[float], p: float) -> float:
+    """Nearest rank in sorted *nums* (p = 0 … 1), as in the Statistics tables."""
     n = len(nums)
-    if n == 1:
-        return float(nums[0])
-    idx = min(n - 1, max(0, int(round((p / 100.0) * (n - 1)))))
-    return float(nums[idx])
+    return float(nums[min(n - 1, max(0, math.ceil(n * p) - 1))])
 
 
 def _in_window(t: float, lo: Optional[float], hi: Optional[float]) -> bool:
@@ -972,6 +1025,14 @@ def _in_window(t: float, lo: Optional[float], hi: Optional[float]) -> bool:
 
 def collect_periodicity_times(
     times: Optional[Sequence[Any]] = None,
+    **kwargs: Any,
+) -> List[float]:
+    """The timestamps that ``analyze_periodicity`` measures."""
+    return _periodicity_source(times, **kwargs)[1]
+
+
+def _periodicity_source(
+    times: Optional[Sequence[Any]] = None,
     *,
     findings: Optional[Sequence[dict]] = None,
     source: str = "",
@@ -980,8 +1041,9 @@ def collect_periodicity_times(
     release_times: Optional[Sequence[Any]] = None,
     lo: Optional[float] = None,
     hi: Optional[float] = None,
-) -> List[float]:
-    """Pick timestamps for periodicity: explicit times, tick/STI, ISR/timer, releases, findings."""
+) -> Tuple[str, List[float]]:
+    """Source used and its timestamps: explicit times, releases of the task asked
+    about, tick/STI, ISR/timer, findings."""
 
     def _floats(rows: Optional[Sequence[Any]]) -> List[float]:
         out: List[float] = []
@@ -997,11 +1059,14 @@ def collect_periodicity_times(
     src = str(source or "auto").strip().lower() or "auto"
     explicit = _floats(times)
     if explicit:
-        return sorted(set(explicit))
+        return "times", sorted(set(explicit))
+    if src == "release" or (src == "auto" and release_times):
+        return "release", sorted(set(_floats(release_times)))
     ticks = _floats(tick_times)
-    if src in ("tick", "sti") or (src == "auto" and ticks):
-        if ticks or src in ("tick", "sti"):
-            return sorted(set(ticks))
+    if src in ("tick", "sti"):
+        return src, sorted(set(ticks))
+    if src == "auto" and ticks:
+        return "tick", sorted(set(ticks))
 
     def _sti_match(*needles: str) -> List[float]:
         out: List[float] = []
@@ -1021,27 +1086,22 @@ def collect_periodicity_times(
         return out
 
     if src == "isr":
-        return sorted(set(_sti_match("isr", "interrupt")))
+        return src, sorted(set(_sti_match("isr", "interrupt")))
     if src == "timer":
-        return sorted(set(_sti_match("timer")))
-    if src == "release":
-        return sorted(set(_floats(release_times)))
+        return src, sorted(set(_sti_match("timer")))
     if src == "auto":
         isr = _sti_match("isr", "interrupt")
         if isr:
-            return sorted(set(isr))
+            return "isr", sorted(set(isr))
         timer = _sti_match("timer")
         if timer:
-            return sorted(set(timer))
-        releases = _floats(release_times)
-        if releases:
-            return sorted(set(releases))
+            return "timer", sorted(set(timer))
     found = []
     for f in _items(findings):
         t = _time_of(f)
         if t is not None and _in_window(t, lo, hi):
             found.append(t)
-    return sorted(set(found))
+    return "findings", sorted(set(found))
 
 
 def _classify_periodicity(
@@ -1088,23 +1148,37 @@ def analyze_periodicity(
     release_times: Optional[Sequence[Any]] = None,
     lo: Optional[float] = None,
     hi: Optional[float] = None,
+    task: str = "",
 ) -> Dict[str, Any]:
-    ts = collect_periodicity_times(
+    used, ts = _periodicity_source(
         times, findings=findings, source=source, tick_times=tick_times,
         sti_events=sti_events, release_times=release_times, lo=lo, hi=hi,
     )
+    want = str(task or "").strip()
+    auto = str(source or "auto").strip().lower() == "auto"
+    if want and auto and used not in ("times", "release"):
+        # The tick's period would be taken for the task's.
+        return {
+            "ok": False,
+            "message": f"No releases of {want} in the trace; use source tick for the tick",
+            "n": 0,
+            "source": "release",
+            "task": want,
+        }
+    subject = want if used == "release" else ""
     if len(ts) < 3:
         return {
             "ok": False,
             "message": "Need ≥3 timestamps for periodicity",
             "n": len(ts),
-            "source": str(source or "auto"),
+            "source": used,
+            "task": subject,
         }
     gaps = [ts[i] - ts[i - 1] for i in range(1, len(ts))]
     gaps_sorted = sorted(gaps)
     mean = sum(gaps) / len(gaps)
-    p50 = _percentile(gaps_sorted, 50)
-    p99 = _percentile(gaps_sorted, 99)
+    p50 = _percentile(gaps_sorted, 0.50)
+    p99 = _percentile(gaps_sorted, 0.99)
     max_gap = gaps_sorted[-1]
     min_gap = gaps_sorted[0]
     try:
@@ -1133,7 +1207,8 @@ def analyze_periodicity(
             f"peak-to-peak={_msg_num(p2p)}  ({kind})"
         ),
         "n": len(ts),
-        "source": str(source or "auto"),
+        "source": used,
+        "task": subject,
         "expected": round(exp, 6),
         "period": round(mean, 6),
         "p50": round(p50, 6),

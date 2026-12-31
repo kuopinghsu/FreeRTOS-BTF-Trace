@@ -92,6 +92,16 @@ class MainViewModel(ViewModelBase):
         self.tabs_changed.emit()
         self.changed.emit()
 
+    def move_tab(self, src: int, dst: int) -> None:
+        if not (0 <= src < len(self._tabs) and 0 <= dst < len(self._tabs)):
+            return
+        active = self.active_tab
+        self._tabs.insert(dst, self._tabs.pop(src))
+        if active is not None:
+            self._active_index = self._tabs.index(active)
+        self.tabs_changed.emit()
+        self.changed.emit()
+
     def set_active_index(self, index: int) -> None:
         if index == self._active_index:
             return

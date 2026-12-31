@@ -244,7 +244,8 @@ impl BtfApp {
         };
         let Some(path) = path.or_else(|| ask_open("Import Session", dir, JSON)) else { return };
         let read = || -> Result<Value, String> {
-            let v: Value = serde_json::from_slice(&std::fs::read(&path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            let v = btf_core::ai::pyjson::loads(&text).map_err(|e| e.to_string())?;
             if !v.is_object() {
                 return Err("Invalid session file".into());
             }
@@ -823,6 +824,10 @@ impl BtfApp {
             }
         }
         if portable {
+            // The plot of the tab before is open again with that tab.
+            if let Some(uid) = self.doc().map(|d| d.trace.uid()) {
+                self.plot.leave_other(uid);
+            }
             self.plot.close();
         }
         let plot = v.get("openPlot").filter(|p| p.is_object());

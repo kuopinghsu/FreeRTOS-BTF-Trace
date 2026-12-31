@@ -64,6 +64,9 @@ class StiEvent:
     target: str         # STI target name (e.g. "mutex_event")
     event: str          # event name (e.g. "trigger")
     note: str           # detail (e.g. "take_mutex")
+    # For a mutex, sem or queue event right after a task switch, in the same
+    # tick: the task switched in, as only the order in the file tells.
+    runner: str = field(default="", compare=False, repr=False)
 
 @dataclass(**_DC_SLOTS)
 class IntervalInstance:
@@ -226,9 +229,16 @@ def _sniff_compression(filepath: str) -> str:
     return ""
 
 
+def _is_zip_companion(name: str) -> bool:
+    """True for the metadata files macOS adds to a zip (``__MACOSX/._run.btf``)."""
+    parts = name.replace("\\", "/").split("/")
+    return "__MACOSX" in parts or parts[-1].startswith("._")
+
+
 def _zip_file_entries(names: List[str]) -> List[str]:
-    """Non-directory entry names from a zip namelist."""
-    return [n for n in names if n and not n.endswith("/") and not n.endswith("\\")]
+    """Non-directory entry names from a zip namelist, without macOS metadata."""
+    return [n for n in names if n and not n.endswith("/") and not n.endswith("\\")
+            and not _is_zip_companion(n)]
 
 
 def _list_zip_btf_members(names: List[str]) -> List[str]:
@@ -285,7 +295,10 @@ def _expand_open_paths(filepath: str) -> List[str]:
     members = _list_zip_btf_members(names)
     if not members:
         raise ValueError(_zip_no_btf_message(names))
-    if len(members) == 1:
+    # A trace next to a macOS companion keeps its member path: older versions
+    # took the companion for a second trace and saved the marks under that path.
+    if len(members) == 1 and not any(
+            _is_zip_companion(n) and n.lower().endswith(".btf") for n in names):
         return [path]
     return [f"{path}{_ZIP_MEMBER_SEP}{m}" for m in members]
 
@@ -343,6 +356,7 @@ def _open_btf_text(filepath: str, *, max_expanded=None, cancel_check=None):
 
 
 _META_KEY_RE = re.compile(r"^[\w.-]+$")
+_SLICED_RANGE_RE = re.compile(r"^(-?\d{1,19})-(-?\d{1,19})$")  # of "#sliced lo-hi"
 _CREATE_PRI_RE = re.compile(
     r"^create\s+pri:((?:0[xX][0-9a-fA-F]+|\d+))\s*$", re.IGNORECASE)
 _PRIORITY_STI_RE = re.compile(
@@ -1375,7 +1389,7 @@ def _matching_tag_channels(trace, query, mode="contains"):
 
 def _tag_color(channel: str) -> str:
     m = _STI_EXPANDABLE_RE.match(channel or "")
-    idx = _safe_int(m.group(1)) % len(_TAG_COLORS) if m and m.group(1) is not None else 0
+    idx = _btf_int(m.group(1)) % len(_TAG_COLORS) if m and m.group(1) is not None else 0
     return _TAG_COLORS[idx]
 
 def _format_tag_value(value: float) -> str:
@@ -1621,6 +1635,20 @@ def _unscheduled_task_reprs(trace: "BtfTrace") -> List[str]:
             out.setdefault(mk, label)
     return list(out.values())
 
+def trace_task_names(*traces: Any) -> List[str]:
+    """Display names of all tasks in *traces*, also of those that never ran."""
+    names: Dict[str, None] = {}
+    for trace in traces:
+        # Kept in the trace: the AI page asks often, and this reads all events.
+        found = getattr(trace, "_task_names_cache", None)
+        if found is None:
+            raws = [*(getattr(trace, "task_repr", None) or {}).values(),
+                    *_unscheduled_task_reprs(trace)]
+            found = [n for n in (_task_display_name(str(raw)) for raw in raws) if n]
+            trace._task_names_cache = found
+        names.update(dict.fromkeys(found))
+    return list(names)
+
 def _task_lifecycle_rows(
     trace: "BtfTrace",
     lo: Optional[int] = None,
@@ -1741,7 +1769,7 @@ def _core_pair_rows(
             pairs[key] = {"count": 0, "bounces": 0, "gap_sum": 0}
         d = pairs[key]
         d["count"] += 1
-        if m.ns in trace.lock_bounce_migration_ns:
+        if (m.merge_key, m.ns) in trace.lock_bounce_migration_ns:
             d["bounces"] += 1
         d["gap_sum"] += m.gap_ns
     rows = []
@@ -1891,7 +1919,7 @@ def _cores_allowed_by_mask(mask: int, core_names: List[str]) -> set:
     for core in core_names:
         # Bound idx to avoid an astronomically large left-shift if a crafted
         # trace names a core with a huge numeric suffix.
-        idx = _safe_int(core.split("_")[-1], default=-1)
+        idx = _btf_int(core.split("_")[-1], default=-1)
         if 0 <= idx < 4096 and (mask & (1 << idx)):
             allowed.add(core)
     return allowed
@@ -2267,7 +2295,6 @@ def _build_priority_data(
             prev = effective
             effective = new_pri
             is_inherit = kind == "priority_inherit"
-            is_disinherit = kind == "priority_disinherit"
             if effective > base_pri and prev <= base_pri:
                 open_ep = (t_ns, effective, is_inherit)
             elif open_ep is not None:
@@ -2277,7 +2304,9 @@ def _build_priority_data(
                 if is_inherit:
                     inherited = True
                 open_ep = (start, peak, inherited)
-                if effective <= base_pri or is_disinherit:
+                # A disinherit can stop halfway, at the priority of a task
+                # that still waits.
+                if effective <= base_pri:
                     _close(t_ns)
         if open_ep is not None:
             _close(time_max, truncated=True)
@@ -2647,8 +2676,11 @@ def _build_sync_object_data(
 
     for ev, (action, ptr) in events:
         key = _sync_object_key(ev.target, ptr)
-        task_mk = _task_mk_at(ev.core, ev.time)
-        raw = task_repr.get(task_mk, task_mk) if task_mk else "?"
+        if ev.runner:
+            task_mk = (mk_cache or {}).get(ev.runner) or _task_merge_key(ev.runner)
+        else:
+            task_mk = _task_mk_at(ev.core, ev.time)
+        raw = task_repr.get(task_mk, ev.runner or task_mk) if task_mk else "?"
         task_label = _task_display_name(raw) if task_mk else "?"
 
         if action == "create":
@@ -3078,6 +3110,19 @@ def _plot_point_endpoints(payload) -> Optional[Tuple[int, int]]:
     return None
 
 
+def _plot_point_segment(trace: "BtfTrace", payload) -> Optional["TaskSegment"]:
+    """The slice to highlight for a response or a mutex wait, which is none
+    itself: the one that completes the response, or the one in which the waiter
+    goes on (as Off-CPU Gap takes the slice after the gap)."""
+    if not isinstance(payload, dict) or payload.get("stop") is None:
+        return None
+    waiter = payload.get("waiter_mk")
+    stop = int(payload["stop"])
+    segs = trace.seg_map_by_merge_key.get(str(waiter or payload.get("mk") or ""), ())
+    return min((s for s in segs if (s.end > stop if waiter else s.end >= stop)),
+               key=lambda s: s.start, default=None)
+
+
 def _plot_point_endpoint_notes(note: str) -> Tuple[str, str]:
     return f"{note} — start", f"{note} — end"
 
@@ -3135,9 +3180,24 @@ def _format_plot_point_note(
             return (f"{payload.from_core}→{payload.to_core}: {fmt(y_ns)} since "
                     f"previous pair migration at {fmt(x_ns)}")
         if kind == "pair_gap":
-            bounce = " · bounce" if payload.ns in trace.lock_bounce_migration_ns else ""
+            bounce = (" · bounce" if (payload.merge_key, payload.ns)
+                      in trace.lock_bounce_migration_ns else "")
             return (f"{payload.from_core}→{payload.to_core}: {fmt(y_ns)} blocked "
                     f"after migration at {fmt(x_ns)}{bounce}")
+    if kind in ("response", "ready_gap", "activation", "mutex_wait"):
+        name = _task_display_name(trace.task_repr.get(mk, mk)) if mk else "?"
+        if kind == "response":
+            return f"{name}: {fmt(y_ns)} ready→complete at {fmt(x_ns)}"
+        if kind == "ready_gap":
+            return f"{name}: ready gap {fmt(y_ns)} at {fmt(x_ns)}"
+        if kind == "activation":
+            return f"{name}: activation error {fmt(y_ns)} at {fmt(x_ns)}"
+        obj = (payload.get("object") if isinstance(payload, dict) else None) or "?"
+        return f"{name} ← {obj}: wait {fmt(y_ns)} at {fmt(x_ns)}"
+    if kind == "sync_hold":
+        return f"{mk or '?'}: hold {fmt(y_ns)} at {fmt(x_ns)}"
+    if kind == "idle":
+        return f"{mk or 'core'}: idle {fmt(y_ns)} at {fmt(x_ns)}"
     if kind == "tick":
         return f"Tick interval {fmt(y_ns)} at {fmt(x_ns)}"
     if kind == "switch_overhead":
@@ -3383,7 +3443,8 @@ class BtfTrace:
     sync_objects: Dict[str, dict]                                           = field(default_factory=dict)
     sync_issues: List[dict]                                                 = field(default_factory=list)
     has_sync_object_instrumentation: bool                                   = False
-    # Timestamps (ns) of migrations that occurred while a mutex was held across cores.
+    # (merge_key, ns) of migrations of a mutex holder while it held the mutex across
+    # cores. The time alone would also match other tasks migrating at that tick.
     lock_bounce_migration_ns: frozenset                                     = field(default_factory=frozenset)
     # Core affinity masks parsed from affinity_set STI events (merge_key → bitmask).
     task_affinity_mask: Dict[str, int]                                      = field(default_factory=dict)
@@ -3398,8 +3459,6 @@ _TASK_SUFFIX_BRACKET_RE = re.compile(
     r"^(.+?)\[((?:0[xX][0-9a-fA-F]+|\d+))\]$")
 _TASK_SUFFIX_PAREN_RE = re.compile(
     r"^(.+?)\(((?:0[xX][0-9a-fA-F]+|\d+))\)$")
-# Back-compat alias
-_TASK_RE = _TASK_BRACKET_RE
 # Matches: idle, idle0, idle 0, idle(0x...), idle 0(0x...), idle0(0x...)
 _IDLE_RE = re.compile(
     r"^idle(?:\s*(\d+))?\s*(?:\((?:0[xX][0-9a-fA-F]+|\d+)\))?$",
@@ -3412,7 +3471,7 @@ _BTF_HEX_INT_RE = re.compile(r"^[-+]?0[xX][0-9a-fA-F]+$")
 _BTF_DEC_INT_RE = re.compile(r"^[-+]?\d+$")
 
 
-def _safe_int(s: str, base: int = 10, default: int = 0) -> int:
+def _btf_int(s: str, base: int = 10, default: int = 0) -> int:
     """Parse an int token defensively.
 
     Returns `default` for invalid input or an absurdly long digit string from an
@@ -3598,6 +3657,12 @@ def _seg_overlap_ns(seg: TaskSegment, lo: int, hi: int) -> int:
         return 0
     return min(seg.end, hi) - max(seg.start, lo)
 
+def _segs_cpu_ns(segs: list, lo: Optional[int] = None, hi: Optional[int] = None) -> int:
+    """On-CPU time of *segs*. A slice cut by the range counts with the part inside."""
+    if lo is not None and hi is not None:
+        return sum(_seg_overlap_ns(s, lo, hi) for s in segs)
+    return sum(s.end - s.start for s in segs if s.end > s.start)
+
 def _seg_fully_in_range(seg: TaskSegment, lo: int, hi: int) -> bool:
     """True when the segment starts and ends inside [lo, hi] (inclusive)."""
     return seg.start >= lo and seg.end <= hi
@@ -3732,23 +3797,19 @@ def _dispatch_latency_by_mk(
         if not segs:
             continue
         events.sort()
+        segs = sorted(segs, key=lambda s: s.start)
+        starts = [s.start for s in segs]
         used: set = set()
         for ready_ns, _ord, source in events:
             if lo is not None and hi is not None and not (lo <= ready_ns <= hi):
                 continue
-            best = None
-            for s in segs:
-                if s.start < ready_ns:
-                    continue
-                if lo is not None and hi is not None and not (lo <= s.start <= hi):
-                    continue
-                if best is None or s.start < best.start:
-                    best = s
-            if best is None:
+            idx = bisect_left(starts, ready_ns)
+            if idx >= len(segs):
+                continue
+            best = segs[idx]
+            if lo is not None and hi is not None and best.start > hi:
                 continue
             lat = best.start - ready_ns
-            if lat < 0:
-                continue
             e = _ensure(mk)
             key = (best.start, best.core)
             if key in used:
@@ -4328,19 +4389,27 @@ def _concurrency_level_plot_points(
     events.sort(key=lambda e: (e[0], e[1]))
 
     points: List[tuple] = []
+
+    def _add(a: int, b: int) -> None:
+        # One task directly after another leaves the level as it was: go on
+        # with the last stretch.
+        if points and points[-1][0] + points[-1][1] == a:
+            a = points.pop()[0]
+        points.append((a, b - a, None))
+
     active = 0
     prev_t = t0
     for t, delta in events:
         if t > prev_t:
             level = max(0, min(n_cores, active))
             if level == target:
-                points.append((prev_t, t - prev_t, None))
+                _add(prev_t, t)
             prev_t = t
         active += delta
     if t1 > prev_t:
         level = max(0, min(n_cores, active))
         if level == target:
-            points.append((prev_t, t1 - prev_t, None))
+            _add(prev_t, t1)
     return points
 
 
@@ -4766,7 +4835,7 @@ def _pair_gap_plot_points(
     for m in _pair_migrations(trace, from_core, to_core, lo, hi):
         if m.gap_ns <= 0:
             continue
-        if m.ns in bounce_ns:
+        if (m.merge_key, m.ns) in bounce_ns:
             pts.append((m.ns, m.gap_ns, m, _PAIR_BOUNCE_POINT_COLOR))
         else:
             pts.append((m.ns, m.gap_ns, m))
@@ -4787,7 +4856,7 @@ def _pair_rate_plot_points(
         gap = cur.ns - migs[i - 1].ns
         if gap <= 0:
             continue
-        if cur.ns in bounce_ns:
+        if (cur.merge_key, cur.ns) in bounce_ns:
             pts.append((cur.ns, gap, cur, _PAIR_BOUNCE_POINT_COLOR))
         else:
             pts.append((cur.ns, gap, cur))
@@ -4812,7 +4881,10 @@ def _tick_expected_period(trace: "BtfTrace") -> Tuple[float, str]:
     for key, value in meta.items():
         if str(key).lower() not in _TICK_RATE_META_KEYS:
             continue
-        hz = _try_parse_btf_int(str(value).strip().lower().removesuffix("hz").strip())
+        text = str(value).strip().lower()
+        if text.endswith("hz"):  # (str.removesuffix came with Python 3.9)
+            text = text[:-2]
+        hz = _try_parse_btf_int(text.strip())
         if hz and hz > 0:
             return per_s / hz, "metadata"
     return per_s / _TICK_HEALTH_DEFAULT_HZ, "default"
@@ -4846,12 +4918,24 @@ def _collect_preemption_events(
     lo: Optional[int] = None,
     hi: Optional[int] = None,
 ) -> List[Tuple[str, str, int, int, "TaskSegment"]]:
-    """Raw preemption events: (victim_mk, preemptor_disp, time_ns, duration_ns, preemptor_seg)."""
+    """All of ``_iter_preemption_events`` as a list."""
+    return list(_iter_preemption_events(trace, lo, hi))
+
+
+def _iter_preemption_events(
+    trace: "BtfTrace",
+    lo: Optional[int] = None,
+    hi: Optional[int] = None,
+) -> Iterator[Tuple[str, str, int, int, "TaskSegment"]]:
+    """Raw preemption events: (victim_mk, preemptor_disp, time_ns, duration_ns, preemptor_seg).
+
+    One at a time: nearly every slice lies in a gap of every other task, so a
+    long trace with many tasks has millions of them.
+    """
     core_segs: Dict[str, List["TaskSegment"]] = trace.core_segs
     core_starts: Dict[str, List[int]] = {
         c: [s.start for s in segs] for c, segs in core_segs.items()
     }
-    events: List[Tuple[str, str, int, int, "TaskSegment"]] = []
 
     for mk, segs in trace.seg_map_by_merge_key.items():
         if len(segs) < 2:
@@ -4897,10 +4981,7 @@ def _collect_preemption_events(
                 overlap = ov_hi - ov_lo
                 if overlap <= 0:
                     continue
-                pre_disp = _task_display_name(pre_raw)
-                events.append((mk, pre_disp, ov_lo, overlap, cs))
-
-    return events
+                yield mk, _task_display_name(pre_raw), ov_lo, overlap, cs
 
 # STI take/give/suspend within this many native time units of a slice end is
 # treated as the cause of the following off-CPU gap (review items A1 / A4).
@@ -5264,7 +5345,14 @@ def _idle_analysis_rows(
     if cores and all(idle_by_core.get(c) for c in cores):
         evts: List[Tuple[int, int]] = []
         for c in cores:
+            # One idle task directly after another keeps the core idle.
+            joined: List[Tuple[int, int]] = []
             for a, b in idle_by_core[c]:
+                if joined and a <= joined[-1][1]:
+                    joined[-1] = (joined[-1][0], max(joined[-1][1], b))
+                else:
+                    joined.append((a, b))
+            for a, b in joined:
                 evts.append((a, 1))
                 evts.append((b, -1))
         evts.sort()
@@ -5411,18 +5499,20 @@ def _sync_level_rows(
     """Running fill level of every queue / semaphore over the scope (A8).
 
     ``+1`` on give/send, ``-1`` on take/recv, floored at 0; ``create`` resets to
-    0.  Row: ``(key, kind, ptr, label, max_level, time_at_max_ns, end_level,
+    0.  A scope starts with the level its earlier events left.
+    Row: ``(key, kind, ptr, label, max_level, time_at_max_ns, end_level,
     starved, peak_start_ns, first_starve_ns)`` where ``starved`` counts
     take/recv issued while the level was 0, ``peak_start_ns`` is the first
     time the level reached ``max_level`` (or ``None``), and ``first_starve_ns``
     is the first starved take/recv (or ``None``). Highest peak first; empty
     without queue/semaphore instrumentation.
     """
+    scoped = lo is not None and hi is not None
     seq: Dict[str, List[Tuple[int, int]]] = {}
     meta: Dict[str, Tuple[str, str]] = {}
     for tgt in ("queue", "sem"):
         for ev in trace.sti_events_by_target.get(tgt, ()):
-            if lo is not None and hi is not None and not (lo <= ev.time <= hi):
+            if scoped and ev.time > hi:
                 continue
             parsed = _parse_sync_object_note(ev.note)
             if not parsed:
@@ -5438,8 +5528,19 @@ def _sync_level_rows(
     eff_hi = hi if hi is not None else trace.time_max
     rows: List[tuple] = []
     for key, evts in seq.items():
-        evts.sort()
-        lvl = max_level = starved = 0
+        # By time only: on one tick the file order says whether the give or the
+        # take came first.
+        evts.sort(key=lambda e: e[0])
+        start_level = 0
+        if scoped:
+            n_before = bisect_left([t for t, _d in evts], lo)
+            for _t, d in evts[:n_before]:
+                start_level = max(0, start_level + d) if d else 0
+            evts = evts[n_before:]
+            if not evts:
+                continue
+        lvl = max_level = start_level
+        starved = 0
         first_starve: Optional[int] = None
         for t, d in evts:
             if d == 0:
@@ -5451,8 +5552,11 @@ def _sync_level_rows(
             else:
                 lvl = max(0, lvl + d)
                 max_level = max(max_level, lvl)
-        lvl, time_at_max, last_t = 0, 0, evts[0][0]
+        lvl, time_at_max = start_level, 0
+        last_t = lo if scoped else evts[0][0]
         peak_start: Optional[int] = None
+        if max_level > 0 and start_level == max_level:
+            peak_start = int(last_t)
         for t, d in evts:
             if t > last_t and lvl == max_level and max_level > 0:
                 time_at_max += t - last_t
@@ -5486,19 +5590,20 @@ def _preemption_chain_rows(
     sorted by total preemption time descending.
     """
     scale = trace.time_scale
-    data: Dict[str, Dict[str, List[int]]] = {}
-    for mk, pre_disp, _t, duration, _seg in _collect_preemption_events(trace, lo, hi):
-        data.setdefault(mk, {}).setdefault(pre_disp, []).append(duration)
+    data: Dict[str, Dict[str, List[int]]] = {}    # → [count, total, longest]
+    for mk, pre_disp, _t, duration, _seg in _iter_preemption_events(trace, lo, hi):
+        rec = data.setdefault(mk, {}).setdefault(pre_disp, [0, 0, 0])
+        rec[0] += 1
+        rec[1] += duration
+        rec[2] = max(rec[2], duration)
 
     rows_raw = []
     for mk, preemptors in data.items():
         raw = trace.task_repr.get(mk, mk)
         victim_disp = _task_display_name(raw)
-        for pre_disp, durations in preemptors.items():
-            total = sum(durations)
-            avg = int(round(total / len(durations)))
-            mx = max(durations)
-            rows_raw.append((mk, victim_disp, pre_disp, len(durations), total, avg, mx))
+        for pre_disp, (count, total, mx) in preemptors.items():
+            avg = int(round(total / count))
+            rows_raw.append((mk, victim_disp, pre_disp, count, total, avg, mx))
 
     # Sort by the exact raw total (not a formatted/rounded label) so rows whose
     # labels happen to display the same text still order by true magnitude.
@@ -5525,7 +5630,7 @@ def _preemption_chain_plot_points(
     """Scatter points for one victim/preemptor pair: (time_ns, duration_ns, preemptor_seg)."""
     return [
         (t, d, seg)
-        for mk, pre_disp, t, d, seg in _collect_preemption_events(trace, lo, hi)
+        for mk, pre_disp, t, d, seg in _iter_preemption_events(trace, lo, hi)
         if mk == victim_mk and pre_disp == preemptor_disp
     ]
 
@@ -5613,8 +5718,8 @@ def _tick_health_report(trace: "BtfTrace",
 def _build_lock_bounce_migration_set(
     migrations_by_mk: Dict[str, list], sync_objects: Dict[str, dict]
 ) -> frozenset:
-    """Return frozenset of migration timestamps (ns) that occurred while a mutex
-    was held across two different cores (cache-line bounce migrations)."""
+    """Return frozenset of ``(merge_key, ns)`` of the holder's migrations while a
+    mutex was held across two different cores (cache-line bounce migrations)."""
     bounce_ns: set = set()
     for obj in sync_objects.values():
         if obj["kind"] != "mutex":
@@ -5629,7 +5734,7 @@ def _build_lock_bounce_migration_set(
             t0, t1 = hold["start_ns"], hold["stop_ns"]
             for mig in migrations_by_mk.get(holder_mk, []):
                 if t0 <= mig.ns <= t1:
-                    bounce_ns.add(mig.ns)
+                    bounce_ns.add((holder_mk, mig.ns))
     return frozenset(bounce_ns)
 
 
@@ -5653,7 +5758,7 @@ def _migration_heatmap_data(trace: "BtfTrace",
     bin_w = span / time_bins
     grid = [[0] * time_bins for _ in pairs]
     for m in _migrations_in_range(trace, lo, hi):
-        if bounce_only and m.ns not in trace.lock_bounce_migration_ns:
+        if bounce_only and (m.merge_key, m.ns) not in trace.lock_bounce_migration_ns:
             continue
         pi = pair_idx.get((m.from_core, m.to_core))
         if pi is None:
@@ -5677,7 +5782,7 @@ def _migration_heatmap_matrix(trace: "BtfTrace",
     core_idx = {c: i for i, c in enumerate(cores)}
     grid = [[0] * n for _ in range(n)]
     for m in _migrations_in_range(trace, lo, hi):
-        if bounce_only and m.ns not in trace.lock_bounce_migration_ns:
+        if bounce_only and (m.merge_key, m.ns) not in trace.lock_bounce_migration_ns:
             continue
         fi = core_idx.get(m.from_core)
         ti = core_idx.get(m.to_core)
@@ -6076,10 +6181,16 @@ def _corridor_restricted_to_tasks(c: dict, tasks: list) -> dict:
     bounce_bins = [0] * n
     count = 0
     bounces = 0
+    ping = 0
+    short_dwells = 0
+    dwells: list = []
     has_task_bounce = False
     for t in tasks:
         count += int(t.get("count") or 0)
         bounces += int(t.get("bounces") or 0)
+        ping += int(t.get("ping_pong") or 0)
+        short_dwells += int(t.get("short_dwells") or 0)
+        dwells.extend(t.get("dwells") or [])
         tb = t.get("bins") or []
         bb = t.get("bounce_bins") or []
         if bb:
@@ -6103,11 +6214,19 @@ def _corridor_restricted_to_tasks(c: dict, tasks: list) -> dict:
         new_tasks.append(nt)
     peak_bin = max(range(n), key=lambda b: bins[b]) if n else 0
     old_count = int(c.get("count") or 0)
+    bounce_pct = (100.0 * bounces / count) if count else 0.0
+    dwells.sort()
     out = dict(c)
     out.update({
         "count": count,
         "bounces": bounces,
-        "bounce_pct": (100.0 * bounces / count) if count else 0.0,
+        "bounce_pct": bounce_pct,
+        "handoff_count": bounces,
+        "handoff_pct": bounce_pct,
+        "ping_pong": ping,
+        "ping_pong_pct": (100.0 * ping / count) if count else 0.0,
+        "median_dwell_ns": dwells[len(dwells) // 2] if dwells else 0,
+        "short_dwell_share": (100.0 * short_dwells / len(dwells)) if dwells else 0.0,
         "rate_per_s": ((c.get("rate_per_s") or 0.0) * count / old_count)
         if old_count else 0.0,
         "bins": bins,
@@ -6330,12 +6449,23 @@ def _attach_corridor_path_metrics(by_key: dict, migrations: list, time_scale: st
         by_mk.setdefault(mk, []).append(m)
     ping: Dict[Tuple[str, str], int] = {}
     dwells: Dict[Tuple[str, str], list] = {}
-    for lst in by_mk.values():
+
+    def task_row(key, mk):
+        # Also kept per task, for the Inspector's task filter.
+        return ((by_key.get(key) or {}).get("tasks") or {}).get(mk)
+
+    for mk, lst in by_mk.items():
         ordered = sorted(lst, key=lambda x: x.ns)
         for i, m in enumerate(ordered):
             key = (m.from_core, m.to_core)
             if i + 1 < len(ordered):
-                dwells.setdefault(key, []).append(max(0, ordered[i + 1].ns - m.ns))
+                dwell = max(0, ordered[i + 1].ns - m.ns)
+                dwells.setdefault(key, []).append(dwell)
+                t = task_row(key, mk)
+                if t is not None:
+                    t["dwells"].append(dwell)
+                    if dwell < short_th:
+                        t["short_dwells"] += 1
         for i in range(1, len(ordered)):
             a, b = ordered[i - 1], ordered[i]
             if b.ns - a.ns > window:
@@ -6343,6 +6473,9 @@ def _attach_corridor_path_metrics(by_key: dict, migrations: list, time_scale: st
             if a.to_core == b.from_core and a.from_core == b.to_core:
                 key = (a.from_core, a.to_core)
                 ping[key] = ping.get(key, 0) + 1
+                t = task_row(key, mk)
+                if t is not None:
+                    t["ping_pong"] += 1
     for key, row in by_key.items():
         p = ping.get(key, 0)
         samples = dwells.get(key) or []
@@ -6672,7 +6805,7 @@ def _build_corridor_inspector_model(
     full_grid = [[0] * n_cores_m for _ in range(n_cores_m)]
     scoped_migs = []
     for m in _migrations_in_range(trace, lo, hi):
-        if bounce_only and m.ns not in bounce_ns:
+        if bounce_only and (m.merge_key, m.ns) not in bounce_ns:
             continue
         if m.from_core == m.to_core:
             continue
@@ -6697,7 +6830,7 @@ def _build_corridor_inspector_model(
             }
             by_key[key] = row
         row["count"] += 1
-        is_bounce = m.ns in bounce_ns
+        is_bounce = (m.merge_key, m.ns) in bounce_ns
         if is_bounce:
             row["bounces"] += 1
         row["gap_sum"] += m.gap_ns
@@ -6713,6 +6846,7 @@ def _build_corridor_inspector_model(
                     "mk": mk, "count": 0, "bounces": 0,
                     "bins": [0] * time_bins,
                     "bounce_bins": [0] * time_bins,
+                    "ping_pong": 0, "dwells": [], "short_dwells": 0,
                 }
                 row["tasks"][mk] = t
             t["count"] += 1
@@ -6745,6 +6879,9 @@ def _build_corridor_inspector_model(
                 "share_pct": (100.0 * t["count"] / row["count"]) if row["count"] else 0.0,
                 "bins": t["bins"],
                 "bounce_bins": t["bounce_bins"],
+                "ping_pong": t["ping_pong"],
+                "dwells": t["dwells"],
+                "short_dwells": t["short_dwells"],
             })
         peak_bin = max(range(time_bins), key=lambda b: row["bins"][b]) if time_bins else 0
         peak_val = row["bins"][peak_bin] if time_bins else 0
@@ -7189,7 +7326,7 @@ def _task_metric_compare_by_name(
             continue
         entry = dict(summary)
         if include_cpu:
-            entry["cpu"] = 100.0 * sum(sample_fn(segs, lo, hi)) / span_ns
+            entry["cpu"] = 100.0 * _segs_cpu_ns(segs, lo, hi) / span_ns
         out[_task_display_name(raw)] = entry
     return out
 
@@ -7222,10 +7359,11 @@ def _ks_statistic(a: "List[int]", b: "List[int]") -> float:
     ia = ib = 0
     d = 0.0
     while ia < na and ib < nb:
-        va, vb = sa[ia], sb[ib]
-        if va <= vb:
+        # The curves are only defined after every sample equal to x.
+        x = min(sa[ia], sb[ib])
+        while ia < na and sa[ia] == x:
             ia += 1
-        if vb <= va:
+        while ib < nb and sb[ib] == x:
             ib += 1
         d = max(d, abs(ia / na - ib / nb))
     return d
@@ -7252,8 +7390,9 @@ def _trace_summary_snapshot(trace: "BtfTrace",
     gap_avg = int(round(sum(gaps) / len(gaps))) if gaps else 0
     gap_max = max(gaps) if gaps else 0
     if lo is not None and hi is not None:
-        migrations = len(_migrations_in_range(trace, lo, hi))
-        mig_tasks = len(_migration_rows(trace, lo, hi))
+        migs = _migrations_in_range(trace, lo, hi)
+        migrations = len(migs)
+        mig_tasks = len({m.merge_key for m in migs}.intersection(trace.tasks))
         segments = sum(
             1 for s in trace.segments if s.end > lo and s.start < hi)
     else:
@@ -7438,7 +7577,7 @@ def _preemption_totals_by_victim(
 ) -> Dict[str, dict]:
     """Aggregate preemption events by victim task display name."""
     totals: Dict[str, dict] = {}
-    for mk, _pre_disp, _t, duration, _seg in _collect_preemption_events(trace, lo, hi):
+    for mk, _pre_disp, _t, duration, _seg in _iter_preemption_events(trace, lo, hi):
         raw = trace.task_repr.get(mk, mk)
         victim = _task_display_name(raw)
         cur = totals.setdefault(victim, {"count": 0, "total_ns": 0})
@@ -7474,7 +7613,7 @@ def _sync_compare_summary(
             out["sem"] += 1
     bounce_ns = trace.lock_bounce_migration_ns
     if lo is not None and hi is not None:
-        out["lock_bounce_migrations"] = sum(1 for ns in bounce_ns if lo <= ns <= hi)
+        out["lock_bounce_migrations"] = sum(1 for _mk, ns in bounce_ns if lo <= ns <= hi)
     else:
         out["lock_bounce_migrations"] = len(bounce_ns)
     return out
@@ -8006,6 +8145,7 @@ def _build_trace_compare_rows(
                                     for mk in trace_b.tasks}),
             "span_a_ns": a["span_ns"],
             "span_b_ns": b["span_ns"],
+            "time_scale": scale,
         },
     }
 
@@ -8033,14 +8173,26 @@ class _SafeCsvWriter:
     """csv.writer wrapper that sanitizes every cell against formula injection (CWE-1236).
 
     ``cell_transform`` (optional) is applied to every cell before sanitising —
-    used by ``report --anonymize`` to alias task names.
+    used by ``report --anonymize`` to alias task names. The titles above a table
+    (the one-cell rows after an empty one, and the first longer row) are written
+    as they are: a task may be called "Task", like a column.
     """
     def __init__(self, fh, *, cell_transform=None, **kwargs):
         self._writer = csv.writer(fh, **kwargs)
         self._xf = cell_transform or (lambda v: v)
+        self._in_titles = True
 
     def writerow(self, row):
-        self._writer.writerow(_csv_sanitize_cell(self._xf(c)) for c in row)
+        row = list(row)
+        if self._in_titles or not row:
+            self._in_titles = len(row) < 2
+            self.write_fixed_row(row)
+        else:
+            self._writer.writerow(_csv_sanitize_cell(self._xf(c)) for c in row)
+
+    def write_fixed_row(self, row):
+        """Write a row that holds no trace data, without ``cell_transform``."""
+        self._writer.writerow(_csv_sanitize_cell(c) for c in row)
 
     def writerows(self, rows):
         for row in rows:
@@ -8081,7 +8233,10 @@ def _table_widget_rows(table: "QTableWidget") -> List[List[str]]:
     return rows
 
 def _build_compare_csv(name_a: str, name_b: str, scope_enabled: bool,
-                       tables: Dict[str, List[List]]) -> str:
+                       tables: Dict[str, List[List]],
+                       list_limit: Optional[int] = None) -> str:
+    """Trace Compare as CSV. *list_limit* cuts the long tables; the Overview still
+    counts all rows of *tables*."""
     lines: List[str] = []
     notable_fn = globals().get("compare_notable_changes")
     formula = globals().get("COMPARE_DELTA_FORMULA")
@@ -8165,16 +8320,20 @@ def _build_compare_csv(name_a: str, name_b: str, scope_enabled: bool,
             )
     lines.append("")
 
-    def _section(title: str, header: str, rows: List[List], ncols: int) -> None:
+    def _section(title: str, header: str, rows: List[List], ncols: int,
+                 limit: Optional[int] = None) -> None:
+        rows = rows or []
         lines.append(title)
         lines.append(header)
-        for row in rows or []:
+        for row in rows[:limit]:
             if len(row) >= ncols:
                 lines.append(",".join(_compare_csv_cell(c) for c in row[:ncols]))
+        if limit is not None and len(rows) > limit:
+            lines.append(f"… {len(rows) - limit} more row(s) not listed")
         lines.append("")
 
     _section("Summary", "Metric,Baseline A,Candidate B,Δ", tables.get("summary", []), 4)
-    _section("Top Tasks", "Task,CPU A (%),CPU B (%),Δ (pp)", tables.get("top", []), 4)
+    _section("Top Tasks", "Task,CPU A (%),CPU B (%),Δ (pp)", tables.get("top", []), 4, list_limit)
     _section("Core Utilization", "Core,Util A (%),Util B (%),Δ (pp)", tables.get("core_util", []), 4)
     _section(
         "Core Migrations",
@@ -8184,35 +8343,35 @@ def _build_compare_csv(name_a: str, name_b: str, scope_enabled: bool,
     _section(
         "Execution Time",
         "Task,Runs A,Runs B,Avg A,Avg B,Max A,Max B,Δ max,Shape Δ",
-        tables.get("execution", []), 9)
+        tables.get("execution", []), 9, list_limit)
     _section(
         "Off-CPU Gap",
         "Task,Gaps A,Gaps B,Avg A,Avg B,Max A,Max B,Δ avg,Shape Δ",
-        tables.get("blocking", []), 9)
+        tables.get("blocking", []), 9, list_limit)
     _section(
         "Inter-Arrival Time",
         "Task,Runs A,Runs B,Avg A,Avg B,Max A,Max B,Δ avg,Shape Δ",
-        tables.get("inter_arrival", []), 9)
+        tables.get("inter_arrival", []), 9, list_limit)
     _section(
         "Preemption Chains",
         "Victim,Count A,Count B,Δ,Total A,Total B",
-        tables.get("preemption", []), 6)
+        tables.get("preemption", []), 6, list_limit)
     _section("Sync Objects", "Metric,Baseline A,Candidate B,Δ", tables.get("sync", []), 4)
     _section(
         "Response P99",
         "Task,P99 A,P99 B,Δ",
-        tables.get("response", []), 4)
+        tables.get("response", []), 4, list_limit)
     _section(
         "Mutex Blocking",
         "Task,Total A,Total B,Δ",
-        tables.get("mutex_block", []), 4)
+        tables.get("mutex_block", []), 4, list_limit)
     shared_rows = [
         _shared_pattern_table_row(r) for r in (tables.get("shared_patterns") or [])
     ]
     _section(
         "Shared Patterns",
         "Task,Kind,Count A,Count B,Description",
-        shared_rows, 5)
+        shared_rows, 5, list_limit)
     _section(
         "Trends",
         "Trace,Tasks,Migrations,Load balance,Tick health,Span",
@@ -8601,10 +8760,12 @@ def _build_compare_html(name_a: str, name_b: str, scope_enabled: bool,
             f"</section>"
         )
 
+    evidence_unit = (tables.get('shape') or {}).get('time_scale') or 'in the time unit of the trace'
+
     def _evidence_cards(page, keys=None):
         return ''.join(_card(title, headers,
             [[format_evidence_cell(key, v, i) for i, v in enumerate(row)] for row in tables.get('evidence', {}).get(key, [])],
-            'No differences to show', note='Timing values are ns. Relative and timing Δ = B − A; migration count Δ = A − B. Direction is quantitative, not a verdict.')
+            'No differences to show', note=f'Timing values are {evidence_unit}. Relative and timing Δ = B − A; migration count Δ = A − B. Direction is quantitative, not a verdict.')
             for key, title, placement, headers in (sorted(COMPARE_EVIDENCE, key=lambda spec: keys.index(spec[0]) if spec[0] in keys else len(keys)) if keys else COMPARE_EVIDENCE) if placement == page and (keys is None or key in keys))
 
     notable_fn = globals().get("compare_notable_changes")
@@ -8723,8 +8884,14 @@ def _build_compare_html(name_a: str, name_b: str, scope_enabled: bool,
          "Tasks with the most mutex-attributed blocking time.",
          {"a_idx": 1, "b_idx": 2, "limit": 10}),
     )
+    charts = tables.get('evidence', {}).get('_charts', {})
+    # The values of these are times, in the unit of both traces; the others are percent.
+    chart_unit = (tables.get('shape') or {}).get('time_scale') or ''
     paired_leads = {
-        key: paired_fn(tables.get('evidence', {}).get('_charts', {}).get(key, tables.get(key) or []), title=title, subtitle=sub, **opts)
+        key: paired_fn(
+            charts.get(key, tables.get(key) or []), title=title, subtitle=sub,
+            time_scale=chart_unit if key in charts and key not in ('core_util', 'top') else '',
+            **opts)
         for key, title, sub, opts in _PAIRED_SPECS
     }
     util_lead = paired_leads.get("core_util") or ""
@@ -9095,6 +9262,10 @@ def _parse_btf(filepath: str,
     # raw_name -> first task_create timestamp
     _task_create_raw: Dict[str, int] = {}
     _task_create_pri_raw: Dict[str, int] = {}
+    # The range of a saved slice. A slice of a slice can name both: the inner one.
+    _slice_lo, _slice_hi = -_MAX_TIME, _MAX_TIME
+    # tick -> (T events of the tick before it in the file, sync event)
+    _sync_in_tick: Dict[int, List[Tuple[int, StiEvent]]] = {}
 
     # ------------------------------------------------------------------
     # Phase 1 : file reading
@@ -9133,6 +9304,11 @@ def _parse_btf(filepath: str,
                             time_scale = _normalize_time_scale(value)
                         else:
                             meta[key] = value
+                            if key == "sliced":
+                                _rng = _SLICED_RANGE_RE.match(value)
+                                if _rng:
+                                    _slice_lo = max(_slice_lo, int(_rng.group(1)))
+                                    _slice_hi = min(_slice_hi, int(_rng.group(2)))
                 continue
 
             parts = line.split(",")
@@ -9205,6 +9381,19 @@ def _parse_btf(filepath: str,
                         event=parts[6].strip(),
                         note=parts[7].strip() if len(parts) > 7 else "",
                     ))
+                    if _sti_target in _SYNC_OBJECT_TARGETS:
+                        group = t_events_by_time.get(t)
+                        if group is not None:
+                            _sync_in_tick.setdefault(t, []).append((
+                                len(group) if isinstance(group, list) else 1,
+                                sti_events[-1]))
+
+    # Nothing need run or happen at the edges of a slice; what runs at its end
+    # runs up to there.
+    _is_slice = -_MAX_TIME < _slice_lo < _slice_hi < _MAX_TIME
+    if _is_slice:
+        time_min = _slice_lo if first_event else min(time_min, _slice_lo)
+        time_max = _slice_hi if first_event else max(time_max, _slice_hi)
 
     open_seg: Dict[str, Tuple[int, str]] = {}
     last_core: Dict[str, str] = {}
@@ -9212,6 +9401,9 @@ def _parse_btf(filepath: str,
     # Stable-sort by time so tick_sti_times/tick_sti_counts stay paired
     # (matches the plain `sorted(tick_sti_times)` this replaces).
     _tick_sti_notes_sorted = sorted(tick_sti_notes, key=lambda p: p[0])
+    # Logs joined core by core are not in time order; the lookups by view need
+    # it.  Stable: the events of one tick stay as in the file.
+    sti_events.sort(key=_attrgetter("time"))
 
     if progress_callback:
         progress_callback(25, "Reconstructing segments…")
@@ -9228,7 +9420,9 @@ def _parse_btf(filepath: str,
     #             newly resumed task on the correct core.
     #   Pass B  - preempt events that have NO matching resume at the same
     #             tick: these are naked pre-emptions (e.g. task termination
-    #             or OS reclaim) so we just close the segment.
+    #             or OS reclaim) so we just close the segment.  A preempt
+    #             that belongs to the run before the task's resume in this
+    #             tick must not close the run that the resume opened.
     # ------------------------------------------------------------------
     def _close_seg(task: str, end_time: int) -> None:
         if task in open_seg:
@@ -9260,18 +9454,22 @@ def _parse_btf(filepath: str,
             events = single_event
         # (source, event, target)
 
-        core_preempts = resumed_srcs = None
+        core_preempts = resumed_srcs = last_resume = None
         if len(events) > 1:
             core_preempts = {}
             resumed_srcs = set()
-            for src, ev, tgt in events:
+            last_resume = {}  # task -> (position, source)
+            for pos, (src, ev, tgt) in enumerate(events):
                 if ev == "preempt":
                     src_core = src if _is_core_entity(src) else _core_from_task_entity(src)
                     if src_core is not None:
                         core_preempts[tgt] = src_core
                 elif ev == "resume":
                     resumed_srcs.add(src)
+                    last_resume[tgt] = (pos, src)
 
+        sync_here = _sync_in_tick.get(ts)
+        switched_in: List[Tuple[str, str]] = []  # (task, core) of each resume
         for src, ev, tgt in events:
             if ev != "resume":
                 continue
@@ -9289,9 +9487,28 @@ def _parse_btf(filepath: str,
 
             _close_seg(src, ts)
             _open_seg(tgt, ts, core)
+            if sync_here:
+                switched_in.append((tgt, core))
 
-        for src, ev, tgt in events:
+        for before, sti in sync_here or ():
+            resumes = sum(1 for e in events[:before] if e[1] == "resume")
+            for tgt, core in reversed(switched_in[:resumes]):
+                if core == sti.core:
+                    if (tgt and not _is_core_entity(tgt)
+                            and _parse_task_name(tgt)[2] != "TICK"):
+                        sti.runner = tgt
+                    break
+
+        for pos, (src, ev, tgt) in enumerate(events):
             if ev == "preempt":
+                if last_resume and tgt in last_resume:
+                    resume_pos, resume_src = last_resume[tgt]
+                    # Resumed later in the file, or on another core: files put
+                    # together per core may have the lines of a tick reversed.
+                    if resume_pos > pos or (
+                            src != resume_src and _is_core_entity(src)
+                            and _is_core_entity(resume_src)):
+                        continue
                 if not resumed_srcs or tgt not in resumed_srcs:
                     _close_seg(tgt, ts)
                     if _is_core_entity(src):
@@ -9433,6 +9650,9 @@ def _parse_btf(filepath: str,
     # segments per row at fit-to-view zoom.
     # ------------------------------------------------------------------
     _drawn = _drawable_time_range(segments, sti_events, tick_sti_times)
+    if _is_slice:
+        _drawn = (min(_drawn[0], _slice_lo), max(_drawn[1], _slice_hi)
+                  ) if _drawn else (_slice_lo, _slice_hi)
     if _drawn is not None:
         time_min, time_max = _drawn
     _time_span = max(time_max - time_min, 1)
@@ -9446,6 +9666,9 @@ def _parse_btf(filepath: str,
 
     def _make_lod_summary(segs_sorted: list, bins: int, bin_span: float) -> list:
         """Down-sample *segs_sorted* to at most *bins* entries.
+
+        Of the slices that start in one bin the one that ends last is kept,
+        as in ``_lod_reduce``: a short slice must not hide a long one.
 
         Returns a ``(summary, starts)`` tuple so callers avoid a second
         iteration to extract the start-time list.
@@ -9463,6 +9686,9 @@ def _parse_btf(filepath: str,
                 result.append(s)
                 starts.append(s.start)
                 prev_bin = b
+            elif s.end > result[-1].end:
+                result[-1] = s
+                starts[-1] = s.start
         return result, starts
 
     # Task-view: start-time arrays + LOD summaries keyed by merge-key

@@ -20,6 +20,9 @@ let activeEl = null
 let showTimer = null
 /** @type {ReturnType<typeof setTimeout> | null} */
 let hideTimer = null
+/** Watches the `title` of *activeEl* while it is stashed. @type {MutationObserver | null} */
+let titleObserver = null
+let titleChanged = false
 let installed = false
 
 function clearTimers() {
@@ -153,13 +156,24 @@ function stashTitle(el) {
   if (t == null || !String(t).trim()) return
   if (!el.getAttribute(STASH)) el.setAttribute(STASH, t)
   el.removeAttribute('title')
+  // Started after our own removal, so it only sees what the app does.
+  titleObserver?.disconnect()
+  titleChanged = false
+  titleObserver = new MutationObserver(() => { titleChanged = true })
+  titleObserver.observe(el, { attributes: true, attributeFilter: ['title'] })
 }
 
 function restoreTitle(el) {
   if (!el || typeof el.getAttribute !== 'function') return
   const t = el.getAttribute(STASH)
   if (t == null) return
-  if (!el.getAttribute('title')) el.setAttribute('title', t)
+  const changed = titleChanged || !!titleObserver?.takeRecords().length
+  titleObserver?.disconnect()
+  titleObserver = null
+  titleChanged = false
+  // A title that the app cleared or replaced in the meantime is out of date:
+  // Vue would not patch it again.
+  if (!changed) el.setAttribute('title', t)
   el.removeAttribute(STASH)
 }
 
@@ -208,7 +222,9 @@ function scheduleShow(el) {
 }
 
 function scheduleHide() {
-  if (hideTimer != null) clearTimeout(hideTimer)
+  // Cancels a tip that is still waiting too: shown during the grace time, it
+  // would cancel the hide and stay.
+  clearTimers()
   hideTimer = setTimeout(() => {
     hideTimer = null
     hideTipNow()

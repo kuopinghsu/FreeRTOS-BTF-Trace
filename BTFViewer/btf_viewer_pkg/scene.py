@@ -85,6 +85,7 @@ class TimelineScene(QGraphicsScene):
         # attached QGraphicsView, or falls back to the full trace time range.
         self._vp_ns_lo: int = 0
         self._vp_ns_hi: int = 0
+        self._vp_timescale: float = 0.0   # timescale_per_px of that window
         # Scene time-axis origin (ns).  Timeline coords are relative to this value
         # so QGraphicsScene width stays within Qt's scroll-bar range (~2e9 px).
         self._scene_origin_ns: int = 0
@@ -737,16 +738,7 @@ class TimelineScene(QGraphicsScene):
                 return RULER_WIDTH + idx * col_w + col_w / 2
 
         # --- Core view mode -------------------------------------------
-        core_names = trace.core_names
-        core_tasks = trace.core_task_order
-        if self._task_filter_q:
-            _fcn, _fct = [], {}
-            for _c in core_names:
-                _ts = [t for t in core_tasks[_c] if self._task_raw_name_matches_filter(t)]
-                if _ts:
-                    _fcn.append(_c)
-                    _fct[_c] = _ts
-            core_names, core_tasks = _fcn, _fct
+        core_names, core_tasks = self._filtered_core_view_tasks()
 
         if self._horizontal:
             row_stride = self._row_height + self._row_gap
@@ -818,16 +810,7 @@ class TimelineScene(QGraphicsScene):
             left = RULER_WIDTH + idx * col_w
             return (left, left + col_w)
 
-        core_names = trace.core_names
-        core_tasks = trace.core_task_order
-        if self._task_filter_q:
-            _fcn, _fct = [], {}
-            for _c in core_names:
-                _ts = [t for t in core_tasks[_c] if self._task_raw_name_matches_filter(t)]
-                if _ts:
-                    _fcn.append(_c)
-                    _fct[_c] = _ts
-            core_names, core_tasks = _fcn, _fct
+        core_names, core_tasks = self._filtered_core_view_tasks()
 
         if self._horizontal:
             row_stride = self._row_height + self._row_gap
@@ -1012,11 +995,22 @@ class TimelineScene(QGraphicsScene):
             return
         avail = max(viewport_px - self._label_width, 100)
         self._timescale_per_px = max(span / avail, self._timescale_per_px_default)
-        # Supply an explicit ns range so _update_viewport_bounds() inside
-        # rebuild() clips to the target region rather than deriving a wrong
-        # range from the not-yet-scrolled viewport position.
-        self._ns_range_hint = (min(ns_a, ns_b), max(ns_a, ns_b))
+        self.request_time_window(min(ns_a, ns_b), max(ns_a, ns_b))
         self.rebuild()
+
+    def request_time_window(self, ns_lo: int, ns_hi: int) -> None:
+        """Have the next rebuild load this range, wherever the view is now.
+
+        The view has not been scrolled there yet; it follows with
+        ``TimelineView.center_time_on()``.
+        """
+        self._ns_range_hint = (ns_lo, ns_hi)
+        view = self.views()[0] if self.views() else None
+        if self._trace is not None and getattr(view, "_virtual_time_scroll_active", False):
+            # Without an origin of its own, rebuild() would put the window that
+            # is loaded in place of the hint.  The same margin is loaded there.
+            margin = max(1, int((ns_hi - ns_lo) * 1.5))
+            self._virt_jump_origin_ns = max(self._trace.time_min, ns_lo - margin)
 
     def _apply_hover_overlay(self, task_name: str) -> None:
         """Add translucent highlight rects for *task_name* without rebuilding the scene."""
@@ -1476,7 +1470,9 @@ class TimelineScene(QGraphicsScene):
                     while (hit := next(
                             (b for b in badges if abs(shape["badge"] - b[2]) < gap
                              and x < b[1] + 2 and b[0] < x + shape["width"] + 2), None)):
-                        shape["badge"] = hit[2] + gap
+                        # A little more: rounded, the sum can be under the gap
+                        # and find the same badge for ever.
+                        shape["badge"] = hit[2] + gap + 0.5
                     badges.append((x, x + shape["width"], shape["badge"]))
                 # Above the segments, below the ruler (z=10) and labels (z=35).
                 self._add_measure_items(
@@ -1737,8 +1733,26 @@ class TimelineScene(QGraphicsScene):
     # Build / rebuild
     # ------------------------------------------------------------------
 
-    def _update_viewport_bounds(self) -> None:
+    def _loaded_window_reusable(self, view) -> bool:
+        """True when the window of the last rebuild still serves the sliding view.
+
+        Same scale, and room left on both sides of the visible part (or the
+        trace ends there).
+        """
+        if self._vp_timescale != self._timescale_per_px:
+            return False
+        page_ns = view._timeline_viewport_px() * self._timescale_per_px
+        ns_lo = view._ns_lo_from_virt_px(view._virt_time_scroll_px)
+        pad_ns = page_ns * 0.25
+        return (self._vp_ns_lo <= max(self._trace.time_min, ns_lo - pad_ns)
+                and self._vp_ns_hi >= min(self._trace.time_max, ns_lo + page_ns + pad_ns))
+
+    def _update_viewport_bounds(self, keep_window: bool = False) -> None:
         """Compute the visible time range and store it in _vp_ns_lo / _vp_ns_hi.
+
+        With *keep_window* the pending range hint is the window that is loaded
+        already: it is taken as it is. With the margin added again, the window
+        would grow four times at every rebuild.
 
         Called at the start of every rebuild() so the four builder methods can
         clip segment lists to roughly the visible ns range using bisect, reducing
@@ -1813,9 +1827,10 @@ class TimelineScene(QGraphicsScene):
         # 150 % margin on each side so the user can scroll ~1.5 viewport
         # widths before hitting blank content.  bisect keeps the cost
         # proportional to the number of visible segments, not the total.
-        margin = max(1, int((ns_hi - ns_lo) * 1.5))
+        margin = 0 if keep_window else max(1, int((ns_hi - ns_lo) * 1.5))
         self._vp_ns_lo = max(t_min, ns_lo - margin)
         self._vp_ns_hi = min(t_max, ns_hi + margin)
+        self._vp_timescale = self._timescale_per_px
 
         # Orthogonal axis bounds for row/column culling during rebuild.
         # Guard: if the viewport rect has no size yet (widget not shown),
@@ -1915,6 +1930,7 @@ class TimelineScene(QGraphicsScene):
                        if view is not None else False)
         virt_window_shift = (getattr(view, '_virt_scroll_rebuild', False)
                              if view is not None else False)
+        keep_window = False
         # Orthogonal rebuild: clip/load the time window from canonical virt
         # (not the live viewport, which scene.clear() will corrupt) and
         # remember the native bar value to restore after the scene is rebuilt.
@@ -1926,6 +1942,7 @@ class TimelineScene(QGraphicsScene):
             # (native bar max drops below the preserved scroll → time jump).
             if self._vp_ns_lo < self._vp_ns_hi:
                 self._ns_range_hint = (self._vp_ns_lo, self._vp_ns_hi)
+                keep_window = self._loaded_window_reusable(view)
             else:
                 ns_lo_v = view._ns_lo_from_virt_px(view._virt_time_scroll_px)
                 page_ns = view._timeline_viewport_px() * self._timescale_per_px
@@ -1936,7 +1953,7 @@ class TimelineScene(QGraphicsScene):
                 )
             view._preserve_virt_scroll = True
             view._preserved_virt_scroll_px = view._virt_time_scroll_px
-        self._update_viewport_bounds()
+        self._update_viewport_bounds(keep_window)
         if self._virt_jump_origin_ns is not None:
             self._scene_origin_ns = self._virt_jump_origin_ns
             self._virt_jump_origin_ns = None
@@ -2602,7 +2619,8 @@ class TimelineScene(QGraphicsScene):
                 label_fm=fm_inline,
                 label_text=disp,
                 trace=trace,
-                xs=xs, time_min=vp.time_min, timescale_per_px=self._timescale_per_px)
+                xs=xs, time_min=vp.time_min, timescale_per_px=self._timescale_per_px,
+                time_decimals=self._time_decimals, row_gap=self._row_gap)
             batch.setZValue(1)
             self.addItem(batch)
 
@@ -2661,7 +2679,8 @@ class TimelineScene(QGraphicsScene):
                     _sti_evs_h, trace.time_scale,
                     time_min=_time_min, px_per_ns=_px_per_ns, x_offset=lw,
                     representation=_tag_chart_preferences(trace, channel),
-                    line_style=self._sti_line_style)
+                    line_style=self._sti_line_style,
+                    time_decimals=self._time_decimals)
                 _wf.setZValue(2)
                 self.addItem(_wf)
             else:
@@ -2675,7 +2694,7 @@ class TimelineScene(QGraphicsScene):
                 _sti_item = _BatchStiItem(
                     QRectF(lw, y_top, timeline_w, row_h),
                     _sti_markers, trace.time_scale, horizontal=True, axis=y_ctr,
-                    time_min=vp.time_min)
+                    time_min=vp.time_min, time_decimals=self._time_decimals)
                 _sti_item.setZValue(2)
                 self.addItem(_sti_item)
             _sti_y += row_h + self._row_gap
@@ -2954,7 +2973,7 @@ class TimelineScene(QGraphicsScene):
                 _wf_col = _BatchStiWaveformColumnItem(
                     QRectF(x_left, label_row_h, cw_sti, timeline_h),
                     _sti_evs_clipped_v, _sti_evs_v,
-                    trace.time_scale, trace.time_min, _px_per_ns, label_row_h,
+                    trace.time_scale, _time_min, _px_per_ns, label_row_h,
                     representation=_tag_chart_preferences(trace, channel),
                     line_style=self._sti_line_style)
                 _wf_col.setZValue(2)
@@ -2969,7 +2988,7 @@ class TimelineScene(QGraphicsScene):
                 _sti_item_v = _BatchStiItem(
                     QRectF(x_left, label_row_h, cw_sti, timeline_h),
                     _sti_markers_v, trace.time_scale, horizontal=False, axis=x_ctr,
-                    time_min=vp.time_min)
+                    time_min=vp.time_min, time_decimals=self._time_decimals)
                 _sti_item_v.setZValue(2)
                 self.addItem(_sti_item_v)
 
@@ -3269,7 +3288,7 @@ class TimelineScene(QGraphicsScene):
                     label_font=font_sm, label_fm=fm_sm, label_text=disp,
                     trace=trace,
                     xs=xs, time_min=vp.time_min, timescale_per_px=self._timescale_per_px,
-                    time_decimals=self._time_decimals)
+                    time_decimals=self._time_decimals, row_gap=self._row_gap)
                 batch.setZValue(1)
                 self.addItem(batch)
 
@@ -3320,7 +3339,8 @@ class TimelineScene(QGraphicsScene):
                     _sti_evs_ch, trace.time_scale,
                     time_min=_time_min, px_per_ns=_px_per_ns, x_offset=lw,
                     representation=_tag_chart_preferences(trace, channel),
-                    line_style=self._sti_line_style)
+                    line_style=self._sti_line_style,
+                    time_decimals=self._time_decimals)
                 _wf.setZValue(2)
                 self.addItem(_wf)
             else:
@@ -3333,7 +3353,7 @@ class TimelineScene(QGraphicsScene):
                 _sti_item_ch = _BatchStiItem(
                     QRectF(lw, y_top, timeline_w, row_h),
                     _sti_markers_ch, trace.time_scale, horizontal=True, axis=y_ctr,
-                    time_min=vp.time_min)
+                    time_min=vp.time_min, time_decimals=self._time_decimals)
                 _sti_item_ch.setZValue(2)
                 self.addItem(_sti_item_ch)
             _sti_y += row_h + self._row_gap
@@ -3634,7 +3654,7 @@ class TimelineScene(QGraphicsScene):
                 _wf_col_vc = _BatchStiWaveformColumnItem(
                     QRectF(x_left, label_row_h, cw_sti_vc, timeline_h),
                     _sti_evs_clipped_vc, _sti_evs_vc,
-                    trace.time_scale, trace.time_min, _px_per_ns, label_row_h,
+                    trace.time_scale, _time_min, _px_per_ns, label_row_h,
                     representation=_tag_chart_preferences(trace, channel),
                     line_style=self._sti_line_style)
                 _wf_col_vc.setZValue(2)
@@ -3649,7 +3669,7 @@ class TimelineScene(QGraphicsScene):
                 _sti_itm_vc = _BatchStiItem(
                     QRectF(x_left, label_row_h, cw_sti_vc, timeline_h),
                     _sti_mrk_vc, trace.time_scale, horizontal=False, axis=x_ctr_vc,
-                    time_min=vp.time_min)
+                    time_min=vp.time_min, time_decimals=self._time_decimals)
                 _sti_itm_vc.setZValue(2)
                 self.addItem(_sti_itm_vc)
 

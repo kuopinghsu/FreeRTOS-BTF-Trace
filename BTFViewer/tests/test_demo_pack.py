@@ -4,6 +4,7 @@ from __future__ import annotations
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 BTF_ROOT = Path(__file__).resolve().parents[1]
@@ -21,6 +22,7 @@ from demo_pack import (  # noqa: E402
     pack_demo_btfw,
     resolve_voice_selection,
     rewrite_xml_audio_ext,
+    voice_label,
 )
 
 DEMO_DIR = BTF_ROOT / "demos" / "demo_8cores"
@@ -58,6 +60,20 @@ class DemoPackTests(unittest.TestCase):
         self.assertIn('id="en"', out)
         self.assertIn('id="zh-tw"', out)
         self.assertNotIn('id="ja"', out)
+
+    def test_filter_xml_keeps_the_labels_of_the_script(self) -> None:
+        src = (
+            '<demo><meta>\n<languages default="en">\n'
+            '<language id="en" label="English (UK)"/>\n'
+            "<language label='Português \\1 \"BR\" > x' id='pt'/>\n"
+            '<language id="ja"/>\n'
+            '</languages>\n</meta></demo>'
+        )
+        out = ET.fromstring(filter_xml_languages(src, ["en", "pt", "ja"]))
+        labels = {e.get("id"): e.get("label") for e in out.iter("language")}
+        self.assertEqual(labels["en"], "English (UK)")
+        self.assertEqual(labels["pt"], 'Português \\1 "BR" > x')
+        self.assertEqual(labels["ja"], voice_label("ja"))
 
     def test_rewrite_xml_audio_ext(self) -> None:
         src = '<audio file="${XML_DIR}/voice/01_title.mp3"/>'

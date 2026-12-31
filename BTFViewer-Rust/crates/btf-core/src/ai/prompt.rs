@@ -220,6 +220,8 @@ pub struct AiContext {
     pub selection: Option<String>,
     pub selected_finding: String,
     pub workflow_stage: String,
+    /// Display names of all tasks (Compare: of both traces), to redact them.
+    pub tasks: Vec<String>,
 }
 
 /// `build_ai_runtime_metadata`.
@@ -659,15 +661,15 @@ pub fn compact_chat_history(messages: &[Value], mode: &str, investigation_summar
             rest.push(m.clone());
         }
     }
+    // Messages of the viewer itself are no turn. A question may end with the
+    // language reminder, so only the start of the message counts.
+    let own = ["language_reminder_marker", "tool_round_limit", "empty_reply_nudge"].map(prompt_text);
     let user_idxs: Vec<usize> = rest
         .iter()
         .enumerate()
         .filter(|(_, m)| {
-            if get_str(m, "role") != "user" {
-                return false;
-            }
-            let c = lower(&get_str(m, "content"));
-            !c.contains("tool-call limit") && !c.contains("reply language (mandatory)")
+            let content = get_str(m, "content");
+            get_str(m, "role") == "user" && !own.iter().any(|o| strip(&content).starts_with(o))
         })
         .map(|(i, _)| i)
         .collect();
@@ -876,11 +878,11 @@ pub fn trace_compare_context(
         rb.map(|r| r.0),
         rb.map(|r| r.1),
         deadlines,
-        // `_build_trace_compare_rows`' default dialog caps.
-        Some(15),
-        Some(10),
+        // All rows, so that the Overview counts what the dialog counts.
+        None,
+        None,
     );
-    let mut csv = crate::compare::build_compare_csv(name_a, name_b, true, &tables);
+    let mut csv = crate::compare::build_compare_csv(name_a, name_b, true, &tables, Some(15));
     if csv.chars().count() > 60000 {
         csv = csv.chars().take(60000).collect::<String>() + "\n… (truncated for AI context)";
     }
@@ -895,6 +897,37 @@ pub fn trace_compare_context(
             "{focus}Trace Compare tables (CSV) for {name_a} vs {name_b}.\nCursor scope per tab: yes (when 2+ cursors placed).\n\n{csv}"
         ),
         scope: format!("Trace Compare: {name_a} vs {name_b}"),
+        tasks: [a, b].into_iter().flat_map(super::task_alias::trace_task_names).collect(),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_is_shortened_in_every_reply_language() {
+        for lang in ["English", "Deutsch", "Traditional Chinese (繁體中文)"] {
+            let mut chat = vec![];
+            for i in 0..10 {
+                let q = format!("question {i}: why the tool-call limit?");
+                let text = user_message(&q, "", None, "", None, "", &[], "", "balanced", lang);
+                chat.push(json!({"role": "user", "content": text}));
+                chat.push(json!({"role": "assistant", "content": format!("answer {i}")}));
+            }
+            // Messages of the viewer itself are no questions.
+            for text in ["", prompt_text("tool_round_limit"), prompt_text("empty_reply_nudge")] {
+                let text = with_language_reminder(text, lang);
+                if !text.is_empty() {
+                    chat.push(json!({"role": "user", "content": text}));
+                }
+            }
+            for (mode, turns) in [("compact", 2), ("balanced", 6)] {
+                let sent = Value::Array(compact_chat_history(&chat, mode, "")).to_string();
+                let kept: Vec<usize> = (0..10).filter(|i| sent.contains(&format!("question {i}:"))).collect();
+                assert_eq!(kept, (10 - turns..10).collect::<Vec<_>>(), "{lang} {mode}");
+            }
+        }
     }
 }

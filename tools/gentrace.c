@@ -28,8 +28,7 @@
 
 #include "btf_trace.h"
 
-#define VCD_SIG_RANGE (int)('~' - '!' + 1)
-#define MAX_SIG_RANGE ((VCD_SIG_RANGE)*(VCD_SIG_RANGE+1))
+#define VCD_SIG_RANGE (uint32_t)('~' - '!' + 1)
 
 // Packed event-word bit-field layout (32 bits): [31:24] core ID, [23:0] btf_event_t value.
 #define EVENT_MASK      0x00ffffffu
@@ -39,25 +38,20 @@
 
 static int timescale = 1;
 
+/* A different identifier for every number: one character for the first 94,
+ * two for the next 94 * 94, and so on. */
 static char *get_vcdsig(
-    int sig
+    uint32_t sig
 ) {
-    int  a, b;
-    static char str[4];
+    static char str[8];
+    int len = 0;
 
-    if (sig < 0 || sig >= MAX_SIG_RANGE) {
-        str[0] = '?';
-        str[1] = 0;
-        return str;
+    str[len++] = (char)('!' + sig % VCD_SIG_RANGE);
+    while ((sig /= VCD_SIG_RANGE) != 0) {
+        sig--;
+        str[len++] = (char)('!' + sig % VCD_SIG_RANGE);
     }
-
-    a = sig / VCD_SIG_RANGE;
-    b = sig % VCD_SIG_RANGE;
-
-    if (a == 0) str[1] = 0;
-    else        str[1] = '!' + a - 1;
-    str[0] = '!' + b;
-    str[2] = 0;
+    str[len] = 0;
 
     return str;
 }
@@ -94,24 +88,72 @@ static void reset_cyc_to_time(void) {
     cyc_to_time_acc = 0;
 }
 
-static char *get_taskname(
+/* Layout of the loaded file. The table sizes come from its header: the firmware
+ * may be built with other configMAX_TRACE_* values than this tool, so the
+ * arrays of TRACE_DATA don't fit it. */
+static uint64_t trace_file_size;
+static uint64_t trace_event_offset;
+static uint32_t trace_events_in_file;
+
+static int read_layout(const TRACE_HEADER *h, long file_size)
+{
+    uint64_t present = 0;
+
+    if (h->max_events == 0 || h->event_count > h->max_events ||
+        h->current_index >= h->max_events ||
+        h->max_taskname_len == 0 || h->max_taskname_len % 4 != 0) {
+        printf("The sizes in the header of trace data are not correct.\n");
+        return 0;
+    }
+
+    trace_file_size = (uint64_t)file_size;
+    trace_event_offset = sizeof(TRACE_HEADER) + (uint64_t)h->max_tasks * h->max_taskname_len;
+    if (trace_file_size > trace_event_offset) {
+        present = (trace_file_size - trace_event_offset) / sizeof(EVENT);
+    }
+    if (present < h->max_events) {
+        printf("Warning: the file is cut short, events may be missing.\n");
+        trace_events_in_file = (uint32_t)present;
+    } else {
+        trace_events_in_file = h->max_events;
+    }
+    return 1;
+}
+
+/* Name of a task, or an empty string for an ID that has no slot in the table. */
+static const char *get_taskname(
     TRACE *trace_data,
     int index
 ) {
-    char *ptr = (char*)&trace_data->d.task_lists;
-    int n = trace_data->h.max_taskname_len * index;
+    static char name[128];
+    uint32_t task_id = (uint32_t)index;
+    size_t len = trace_data->h.max_taskname_len;
+    uint64_t offset = sizeof(TRACE_HEADER) + (uint64_t)task_id * len;
 
-    return (char*)&ptr[n];
+    name[0] = '\0';
+    if (task_id < trace_data->h.max_tasks && offset + len <= trace_file_size) {
+        if (len > sizeof(name) - 1) {
+            len = sizeof(name) - 1;
+        }
+        memcpy(name, (const char *)trace_data + offset, len);
+        name[len] = '\0';
+    }
+    return name;
 }
 
+/* NULL when the file ends before this event. */
 static EVENT *get_event(
     TRACE *trace_data,
-    int index
+    uint32_t index
 ) {
-    return &trace_data->d.event_lists[index];
+    if (index >= trace_events_in_file) {
+        return NULL;
+    }
+    return (EVENT *)((char *)trace_data + trace_event_offset) + index;
 }
 
-/* VCD $var identifiers must not contain whitespace. */
+/* VCD $var identifiers must not contain whitespace, and a comma or a control
+ * character would break the BTF row. */
 static void vcd_sanitize_token(char *dst, size_t dst_size, const char *src)
 {
     size_t i = 0;
@@ -123,7 +165,7 @@ static void vcd_sanitize_token(char *dst, size_t dst_size, const char *src)
     while (src[i] != '\0' && i + 1 < dst_size) {
         char c = src[i];
 
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+        if ((unsigned char)c <= ' ' || c == 0x7f || c == ',') {
             c = '_';
         }
         dst[i] = c;
@@ -221,17 +263,21 @@ static int trace_event_ring_overflow(const TRACE_HEADER *h)
 static int trace_event_task_table_overflow(const TRACE *trace_data)
 {
     uint32_t i;
-    int current_index;
+    uint32_t current_index;
     EVENT *event;
 
     if (trace_data->h.event_count != trace_data->h.max_events) {
         current_index = 0;
     } else {
-        current_index = (int)trace_data->h.current_index;
+        current_index = trace_data->h.current_index;
     }
 
     for (i = 0; i < trace_data->h.event_count; i++) {
         event = get_event((TRACE *)trace_data, current_index);
+        current_index = (current_index + 1) % trace_data->h.max_events;
+        if (event == NULL) {
+            continue;
+        }
         switch (event->types & EVENT_MASK) {
             case TRACE_EVENT_TASK_SWITCHED_IN:
             case TRACE_EVENT_TASK_SWITCHED_OUT:
@@ -255,17 +301,16 @@ static int trace_event_task_table_overflow(const TRACE *trace_data)
             default:
                 break;
         }
-        current_index = (current_index + 1) % (int)trace_data->h.max_events;
     }
     return 0;
 }
 
-static void write_btf_quality_meta(FILE *fout, const TRACE *trace_data, long file_size)
+static void write_btf_quality_meta(FILE *fout, const TRACE *trace_data)
 {
     btf_quality_flags_t quality = {
         .ring_overflow = trace_event_ring_overflow(&trace_data->h),
         .task_table_overflow = trace_event_task_table_overflow(trace_data),
-        .truncated = file_size > 0 && file_size < (long)sizeof(TRACE),
+        .truncated = trace_events_in_file < trace_data->h.max_events,
     };
     btf_write_quality_meta(fout, &quality);
 }
@@ -277,8 +322,9 @@ int genbtf(
     TRACE *trace_data = NULL;
     FILE *fin = NULL, *fout = NULL;
     uint32_t i;
+    uint32_t converted = 0;
     int *current_task;
-    int current_index;
+    uint32_t current_index;
     uint64_t current_time;
     size_t result;
     long size;
@@ -338,6 +384,10 @@ int genbtf(
         goto cleanup;
     }
 
+    if (!read_layout(&trace_data->h, size)) {
+        goto cleanup;
+    }
+
     reset_cyc_to_time();
 
     if ((current_task = malloc(sizeof(int)*trace_data->h.num_cores)) == NULL) {
@@ -362,7 +412,7 @@ int genbtf(
     else
         fprintf(fout,"#timeScale ns\n");
 
-    write_btf_quality_meta(fout, trace_data, size);
+    write_btf_quality_meta(fout, trace_data);
 
     if (trace_data->h.event_count != trace_data->h.max_events) {
         current_index = 0;
@@ -371,8 +421,11 @@ int genbtf(
     }
 
     event = get_event(trace_data, current_index);
+    if (event == NULL) {
+        event = get_event(trace_data, 0);
+    }
 
-    current_time = cyc_to_time(event->timestamp, trace_data->h.core_clock);
+    current_time = event ? cyc_to_time(event->timestamp, trace_data->h.core_clock) : 0;
 
     for(i = 0; i < trace_data->h.num_cores; i++) {
         fprintf(fout, "%" PRIu64 ",Core_%d,0,C,Core_%d,0,set_frequency,%d\n",
@@ -383,6 +436,11 @@ int genbtf(
 
     for(i = 0; i < trace_data->h.event_count; i++) {
         event = get_event(trace_data, current_index);
+        current_index = (current_index + 1) % trace_data->h.max_events;
+        if (event == NULL) {
+            continue;
+        }
+        converted++;
         uint32_t coreid = ((uint32_t)(event->types & COREID_MASK)) >> COREID_SHIFT;
 
         current_time = cyc_to_time(event->timestamp, trace_data->h.core_clock);
@@ -406,7 +464,9 @@ int genbtf(
                         display_taskname(trace_data, (int)event->param1), (int)event->param1,
                         "preempt",
                         "");
-                current_task[coreid] = (int)event->param1;
+                if (coreid < trace_data->h.num_cores) {
+                    current_task[coreid] = (int)event->param1;
+                }
                 break;
             case TRACE_EVENT_TASK_CREATE:
                 fprintf(fout, "%" PRIu64 ",Core_%d,0,T,%s[%d],0,%s,%s pri:%d\n",
@@ -729,10 +789,9 @@ int genbtf(
         exit(1);
                 break;
         }
-        current_index = ((current_index + 1) % trace_data->h.max_events);
     }
 
-    printf("BTF %d events converted\n", trace_data->h.event_count);
+    printf("BTF %" PRIu32 " events converted\n", converted);
 
     ret = 0;
 
@@ -750,10 +809,13 @@ int genvcd(
     TRACE *trace_data = NULL;
     FILE *fin = NULL, *fout = NULL;
     uint32_t i;
-    int current_index;
+    uint32_t converted = 0;
+    uint32_t current_index;
     size_t result;
     long size;
     int tick_id;
+    int tick_high = 0;
+    uint64_t tick_end = 0;
     int ret = 1;
     char vcd_name[160];
 
@@ -808,6 +870,10 @@ int genvcd(
         goto cleanup;
     }
 
+    if (!read_layout(&trace_data->h, size)) {
+        goto cleanup;
+    }
+
     reset_cyc_to_time();
 
     // headers
@@ -816,9 +882,9 @@ int genvcd(
     fprintf(fout,"$end\n");
 
     if (timescale)
-        fprintf(fout,"$timeScale 1us $end\n");
+        fprintf(fout,"$timescale 1us $end\n");
     else
-        fprintf(fout,"$timeScale 1ns $end\n");
+        fprintf(fout,"$timescale 1ns $end\n");
 
     fprintf(fout,"$scope module task $end\n");
 
@@ -848,7 +914,18 @@ int genvcd(
 
     for(i = 0; i < trace_data->h.event_count; i++) {
         EVENT *event = get_event(trace_data, current_index);
-    uint64_t current_time = cyc_to_time(event->timestamp, trace_data->h.core_clock);
+        current_index = (current_index + 1) % trace_data->h.max_events;
+        if (event == NULL) {
+            continue;
+        }
+        converted++;
+        uint64_t current_time = cyc_to_time(event->timestamp, trace_data->h.core_clock);
+
+        /* Events at the time of the tick come first: times must not go back. */
+        if (tick_high && current_time >= tick_end) {
+            fprintf(fout, "#%" PRIu64 "\n0%s\n", tick_end, get_vcdsig(tick_id));
+            tick_high = 0;
+        }
 
         fprintf(fout, "#%" PRIu64 "\n", current_time);
 
@@ -884,29 +961,23 @@ int genvcd(
                 fprintf(fout, "0%s\n", get_vcdsig((int)event->param1));
                 break;
             case TRACE_EVENT_TASK_RESUME:
-                if (!vcd_task_has_name(trace_data, event->param1)) {
-                    break;
-                }
-                fprintf(fout, "1%s\n", get_vcdsig((int)event->param1));
-                break;
             case TRACE_EVENT_TASK_RESUME_FROM_ISR:
-                if (!vcd_task_has_name(trace_data, event->param1)) {
-                    break;
-                }
-                fprintf(fout, "1%s\n", get_vcdsig((int)event->param1));
+                /* Only ready now; TASK_SWITCHED_IN follows when it runs. */
                 break;
             case TRACE_EVENT_TASK_INCREMENT_TICK:
                 fprintf(fout, "1%s\n", get_vcdsig(tick_id));
-                fprintf(fout, "#%" PRIu64 "\n", current_time+1);
-                fprintf(fout, "0%s\n", get_vcdsig(tick_id));
+                tick_high = 1;
+                tick_end = current_time + 1;
                 break;
             default:
                 break;
         }
-        current_index = ((current_index + 1) % trace_data->h.max_events);
+    }
+    if (tick_high) {
+        fprintf(fout, "#%" PRIu64 "\n0%s\n", tick_end, get_vcdsig(tick_id));
     }
 
-    printf("VCD %d events converted\n", trace_data->h.event_count);
+    printf("VCD %" PRIu32 " events converted\n", converted);
 
     ret = 0;
 

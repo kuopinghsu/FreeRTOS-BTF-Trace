@@ -7,12 +7,13 @@ import { taskDisplayName, taskMergeKey, taskReprGet } from './colors.js'
 import { csvGuard } from './csvGuard.js'
 import { resolveStatsSectionId, statsSectionTitle } from './statsPins.js'
 import { migrationsInRange } from './migrationAnalysis.js'
-import { collectPreemptionEvents } from './statsAnalysis.js'
+import { iterPreemptionEvents } from './statsAnalysis.js'
 import { activationLatencyRows, readyGapRows } from './timingLatency.js'
 import { switchReasonRows } from './schedulingLoad.js'
 import { formatInterruptLatencyRejected, interruptLatencyRejectedCount, interruptLatencyRows, interruptLatencySummary } from './irqLatency.js'
 import { harvestUxEvents } from './uxExplore.js'
 import { computeFindHits } from './findAnalysis.js'
+import { NS_PER_UNIT, traceUnitsToNs } from './timeFormat.js'
 import {
   btfHtmlReportDocument,
   HTML_REPORT_TOC_CSS,
@@ -49,8 +50,10 @@ import {
 } from './aiInvestigation.js'
 import {
   AI_TOOL_MODEL_HIDDEN,
+  enrichHypotheses,
   explainFindingPayload,
   filterToolsForContextMode,
+  hasHypothesis,
   interpretInvestigationQuery,
   setHypothesisStatus,
   validateExperiment,
@@ -465,7 +468,8 @@ export function btfHighlightHref(name) {
 }
 
 export function parseBtfHighlightHref(href, dataHighlight) {
-  if (dataHighlight) return decodeURIComponent(String(dataHighlight))
+  // Unlike the href, the attribute holds the plain name.
+  if (dataHighlight) return String(dataHighlight)
   const m = BTF_HIGHLIGHT_HREF_RE.exec(String(href || '').trim())
   if (!m) return ''
   try {
@@ -940,11 +944,11 @@ export function aiViewerTools() {
           properties: {
             tab_a: {
               type: 'string',
-              description: 'Candidate tab (index or name).',
+              description: 'Baseline A tab (index or name).',
             },
             tab_b: {
               type: 'string',
-              description: 'Baseline tab (index or name).',
+              description: 'Candidate B tab (index or name).',
             },
           },
         },
@@ -1032,11 +1036,11 @@ export function aiViewerTools() {
           properties: {
             tab_a: {
               type: 'string',
-              description: 'Candidate tab (index or name).',
+              description: 'Baseline A tab (index or name).',
             },
             tab_b: {
               type: 'string',
-              description: 'Baseline tab (index or name).',
+              description: 'Candidate B tab (index or name).',
             },
           },
         },
@@ -3288,13 +3292,19 @@ export function resolveTaskKey(taskNameOrId, candidates) {
       byAlias.set(key, list)
     }
   }
-  const uniq = arr => [...new Set(arr)]
+  // A trace lists a task under several spellings (merge key, display name).
+  const onlyTask = hits => (new Set(hits.map(taskMergeKey)).size === 1
+    ? hits.find(h => !h.startsWith('\x00')) ?? hits[0]
+    : null)
   for (const want of queries) {
     if (names.includes(want)) return want
     if (lower.has(want.toLowerCase())) return lower.get(want.toLowerCase())
     const hits = byAlias.get(want.toLowerCase()) || []
-    if (hits.length === 1) return hits[0]
+    const only = onlyTask(hits)
+    if (only) return only
     if (hits.length && /^\d+$/.test(want)) return hits[0]
+    // An id or a core, not a part of some task's name.
+    if (CORE_NUM_RE.test(want) || CORE_SHORT_RE.test(want)) continue
     const wantL = want.toLowerCase()
     const prefix = []
     const contains = []
@@ -3302,10 +3312,8 @@ export function resolveTaskKey(taskNameOrId, candidates) {
       if (alias.startsWith(wantL)) prefix.push(...origs)
       if (alias.includes(wantL)) contains.push(...origs)
     }
-    const prefixU = uniq(prefix)
-    if (prefixU.length === 1) return prefixU[0]
-    const containsU = uniq(contains)
-    if (containsU.length === 1) return containsU[0]
+    const part = onlyTask(prefix) ?? onlyTask(contains)
+    if (part) return part
   }
   return null
 }
@@ -3556,7 +3564,11 @@ function fmtReportTime(t) {
 
 function evidenceInScope(ev, lo, hi) {
   if (lo == null || hi == null) return true
-  if (ev.start != null && ev.stop != null) return overlapsRange(ev.start, ev.stop, lo, hi)
+  if (ev.start != null && ev.stop != null) {
+    // A point: the cursors themselves are in scope.
+    if (Number(ev.start) === Number(ev.stop)) return inTimeRange(ev.start, lo, hi)
+    return overlapsRange(ev.start, ev.stop, lo, hi)
+  }
   if (ev.time != null) return inTimeRange(ev.time, lo, hi)
   return true
 }
@@ -3932,17 +3944,23 @@ export function distributionTraceContext(trace, task = '', metric = '', lo = nul
   }
   if (kind === 'tick') {
     const times = [...(trace?.tickStiTimes || trace?.tick_sti_times || [])]
+    const counts = trace?.tickStiCounts || trace?.tick_sti_counts || []
     let prev = null
-    for (const raw of times) {
-      const t = Number(raw)
+    let prevCount = null
+    for (let i = 0; i < times.length; i++) {
+      const t = Number(times[i])
       if (!Number.isFinite(t)) continue
       if (lo != null && t < lo) continue
       if (hi != null && t > hi) continue
-      if (prev != null && t > prev) {
+      const count = counts[i] ?? null
+      // The same count again is a caught-up tick, not an interval.
+      const replay = count != null && count === prevCount
+      if (prev != null && t > prev && !replay) {
         values.push(t - prev)
         if (values.length >= DIST_MAX_SAMPLES) break
       }
       prev = t
+      prevCount = count
     }
     return {
       values,
@@ -4004,8 +4022,14 @@ export function distributionTraceContext(trace, task = '', metric = '', lo = nul
     metric: kind,
     source: 'btf',
     truncated: values.length >= DIST_MAX_SAMPLES,
-    task: String(resolved),
+    task: taskLabelInTrace(trace, resolved),
   }
+}
+
+/** The name that the app shows for a task found by `resolveTaskKey`. */
+function taskLabelInTrace(trace, key) {
+  const mk = taskMergeKey(String(key))
+  return taskDisplayName(String(taskReprGet(trace, mk) || mk))
 }
 
 export function periodicityTraceContext(trace, task = '') {
@@ -4025,9 +4049,11 @@ export function periodicityTraceContext(trace, task = '') {
   }).filter(Boolean)
   const releases = []
   const want = String(task || '').trim()
+  let label = want
   if (want && trace) {
     const resolved = resolveTaskKey(want, taskCandidatesFromTrace(trace))
     if (resolved) {
+      label = taskLabelInTrace(trace, resolved)
       const mk = taskMergeKey(resolved)
       for (const s of [...segsForMk(trace, mk), ...segsForMk(trace, resolved)]) {
         const t = Number(s?.start)
@@ -4035,7 +4061,7 @@ export function periodicityTraceContext(trace, task = '') {
       }
     }
   }
-  return { tickTimes: tick, stiEvents: sti, releaseTimes: releases }
+  return { tickTimes: tick, stiEvents: sti, releaseTimes: releases, task: label }
 }
 
 function mediumLabels(ep) {
@@ -4047,17 +4073,29 @@ function mediumLabels(ep) {
   }).filter(Boolean)
 }
 
-function lookupAliases(task) {
-  const out = []
-  for (const alias of taskMatchAliases(String(task || ''))) {
-    if (alias && !out.includes(alias)) out.push(alias)
-    const low = alias.toLowerCase()
-    if (low && !out.includes(low)) out.push(low)
+/** Matches text that mentions a task by label, name or `tid:<id>`. The bare id
+ * is no mention: it is also a part of pointers and other numbers. */
+function taskMentionRe(...labels) {
+  const parts = new Set()
+  for (const label of labels) {
+    for (const alias of taskMatchAliases(label)) {
+      if (/^\d+$/.test(alias)) {
+        parts.add(`\\btid:(?:0*${alias}|0x0*${Number(alias).toString(16)})(?![0-9a-z])`)
+      } else if (!alias.startsWith('\x00') && !/^\[\d+\]$/.test(alias)) {
+        // CS is not a mention of CS[4] in "CS[14]".
+        const name = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        parts.add(`(?<![A-Za-z0-9_])${name}(?![A-Za-z0-9_]|\\[\\d+\\])`)
+      }
+    }
   }
-  return out
+  return new RegExp([...parts].join('|') || '(?!)', 'i')
 }
 
-export function searchTimelineHits(trace, query, mode = 'contains', annotations = [], representations = trace?.tagRepresentations) {
+/** `lo` / `hi` keep only the hits in that range (the tool itself searches the
+ * whole trace, like the Find panel). `maxHits` Infinity returns all of them. */
+export function searchTimelineHits(trace, query, mode = 'contains', annotations = [], representations = trace?.tagRepresentations, {
+  lo = null, hi = null, maxHits = MAX_SEARCH_HITS,
+} = {}) {
   const q = String(query || '').trim()
   if (!q) return { ok: false, message: 'query must be a non-empty string' }
   if (!trace) return { ok: false, message: 'No trace loaded' }
@@ -4065,7 +4103,7 @@ export function searchTimelineHits(trace, query, mode = 'contains', annotations 
   if (findMode === 'tags' || findMode === 'tag' || findMode === 'sti') findMode = 'sti'
   const { hits, error } = computeFindHits(trace, q, findMode, annotations || [], representations)
   if (error) return { ok: false, message: error }
-  const times = [...(hits || [])]
+  const times = (hits || []).filter(t => inTimeRange(t, lo, hi))
   // Value stats (not just timestamps) so a query like "memory usage peak" can
   // be answered from a matched tag channel's own alias — trace-wide, same as
   // the rest of this Find-style search (no cursor-range scoping).
@@ -4089,10 +4127,10 @@ export function searchTimelineHits(trace, query, mode = 'contains', annotations 
     message: `${times.length} match(es) for ${JSON.stringify(q)} (${findMode})`,
     data: {
       tag_channels: tagChannels,
-      times: times.slice(0, MAX_SEARCH_HITS),
+      times: times.slice(0, maxHits),
       count: times.length,
       mode: findMode,
-      truncated: times.length > MAX_SEARCH_HITS,
+      truncated: times.length > maxHits,
     },
   }
 }
@@ -4131,8 +4169,10 @@ function irqLatencySummaryPayload(summary) {
   }
 }
 
+/** The lists are cut to `maxRows` for the model; Infinity is for callers that
+ * calculate with them. */
 export function queryRawMetric(trace, task, metric, {
-  lo = null, hi = null, findingsText = '',
+  lo = null, hi = null, findingsText = '', maxRows = MAX_RAW_METRIC_ROWS,
 } = {}) {
   if (!trace) return { ok: false, message: 'No trace loaded' }
   const metricId = normalizeRawMetric(metric)
@@ -4176,6 +4216,22 @@ export function queryRawMetric(trace, task, metric, {
       data,
     }
   }
+  if (metricId === AI_RAW_METRIC_FINDINGS && String(task || '').trim() === '*') {
+    // Suggested for a finding that names no task.
+    const lines = String(findingsText || '').split('\n').filter(line => line.trim())
+    return {
+      ok: true,
+      message: `${lines.length} finding line(s)`,
+      data: {
+        task: '*',
+        metric: metricId,
+        scope: lo != null && hi != null ? { lo, hi } : null,
+        rows: lines.slice(0, MAX_RAW_METRIC_ROWS),
+        count: lines.length,
+        truncated: lines.length > MAX_RAW_METRIC_ROWS,
+      },
+    }
+  }
   const resolved = resolveTaskKey(String(task || '').trim(), taskCandidatesFromTrace(trace))
   if (!resolved) return { ok: false, message: `Unknown task ${JSON.stringify(task)}` }
   const mk = taskMergeKey(resolved)
@@ -4188,11 +4244,8 @@ export function queryRawMetric(trace, task, metric, {
   const data = { task: label, task_key: mk, metric: metricId, scope }
 
   if (metricId === AI_RAW_METRIC_FINDINGS) {
-    const aliases = [...lookupAliases(task), ...lookupAliases(label), label, String(resolved)].filter(Boolean)
-    const hits = String(findingsText || '').split('\n').filter((line) => {
-      const low = line.toLowerCase()
-      return aliases.some(a => low.includes(String(a).toLowerCase()))
-    })
+    const mention = taskMentionRe(label, resolved, taskDisplayName(label))
+    const hits = String(findingsText || '').split('\n').filter(line => mention.test(line))
     data.rows = hits.slice(0, MAX_RAW_METRIC_ROWS)
     data.count = hits.length
     data.truncated = hits.length > MAX_RAW_METRIC_ROWS
@@ -4223,9 +4276,9 @@ export function queryRawMetric(trace, task, metric, {
         pattern: ep.pattern || '',
       })
     }
-    data.episodes = rows.slice(0, MAX_RAW_METRIC_ROWS)
+    data.episodes = rows.slice(0, maxRows)
     data.count = rows.length
-    data.truncated = rows.length > MAX_RAW_METRIC_ROWS
+    data.truncated = rows.length > maxRows
     return { ok: true, message: `${rows.length} priority inheritance episode(s) for ${label}`, data }
   }
 
@@ -4255,8 +4308,8 @@ export function queryRawMetric(trace, task, metric, {
     data.max = maxDur
     data.max_at = maxAt
     data.mean = samples.length ? total / samples.length : 0
-    data.slices = samples.slice(0, MAX_RAW_METRIC_ROWS)
-    data.truncated = samples.length > MAX_RAW_METRIC_ROWS
+    data.slices = samples.slice(0, maxRows)
+    data.truncated = samples.length > maxRows
     return { ok: true, message: `${samples.length} execution slice(s) for ${label}`, data }
   }
 
@@ -4277,9 +4330,9 @@ export function queryRawMetric(trace, task, metric, {
         to: m.toCore || m.to_core || '',
       })
     }
-    data.events = rows.slice(0, MAX_RAW_METRIC_ROWS)
+    data.events = rows.slice(0, maxRows)
     data.count = rows.length
-    data.truncated = rows.length > MAX_RAW_METRIC_ROWS
+    data.truncated = rows.length > maxRows
     return { ok: true, message: `${rows.length} migration(s) for ${label}`, data }
   }
 
@@ -4291,13 +4344,13 @@ export function queryRawMetric(trace, task, metric, {
       const nxt = segs[i]
       const gap = Number(nxt.start) - Number(prev.end)
       if (gap <= 0 || !inTimeRange(nxt.start, lo, hi)) continue
-      gaps.push({ time: nxt.start, gap })
+      gaps.push({ time: nxt.start, start: prev.end, gap })
     }
     data.count = gaps.length
     data.max = gaps.reduce((m, g) => Math.max(m, g.gap), 0)
     data.total = gaps.reduce((s, g) => s + g.gap, 0)
-    data.gaps = gaps.slice(0, MAX_RAW_METRIC_ROWS)
-    data.truncated = gaps.length > MAX_RAW_METRIC_ROWS
+    data.gaps = gaps.slice(0, maxRows)
+    data.truncated = gaps.length > maxRows
     return { ok: true, message: `${gaps.length} off-CPU gap(s) for ${label}`, data }
   }
 
@@ -4365,12 +4418,11 @@ export function queryRawMetric(trace, task, metric, {
     return { ok: true, message: `${row.total} off-CPU switch(es) for ${label}`, data }
   }
 
-  const aliases = [...lookupAliases(task), ...lookupAliases(label)].map(a => String(a).toLowerCase())
+  const mention = taskMentionRe(label, resolved, taskDisplayName(label))
   const rows = []
   for (const ev of trace.stiEvents || []) {
     if (!inTimeRange(ev.time, lo, hi)) continue
-    const blob = `${ev.note || ''} ${ev.target || ''} ${ev.event || ''}`.toLowerCase()
-    if (!aliases.some(a => blob.includes(a))) continue
+    if (!mention.test(`${ev.note || ''} ${ev.target || ''} ${ev.event || ''}`)) continue
     rows.push({
       time: ev.time,
       core: ev.core || '',
@@ -4379,9 +4431,9 @@ export function queryRawMetric(trace, task, metric, {
       note: ev.note || '',
     })
   }
-  data.events = rows.slice(0, MAX_RAW_METRIC_ROWS)
+  data.events = rows.slice(0, maxRows)
   data.count = rows.length
-  data.truncated = rows.length > MAX_RAW_METRIC_ROWS
+  data.truncated = rows.length > maxRows
   return { ok: true, message: `${rows.length} sync STI event(s) for ${label}`, data }
 }
 
@@ -4389,8 +4441,9 @@ export function maxToolRounds(templateId = '') {
   return maxToolRoundsForTemplate(templateId, 4)
 }
 
-export function investigateFinding(findings, findingId = '', { depth = 2 } = {}) {
-  const ctx = buildInvestigateContext(findings, findingId, { depth })
+/** `current`: the running investigation, whose hypothesis statuses stay. */
+export function investigateFinding(findings, findingId = '', { depth = 2, current = null } = {}) {
+  const ctx = buildInvestigateContext(findings, findingId, { depth, current })
   const ok = !!ctx.ok
   const message = String(ctx.message || (ok ? 'ok' : 'failed'))
   const data = { ...ctx }
@@ -4399,8 +4452,9 @@ export function investigateFinding(findings, findingId = '', { depth = 2 } = {})
   return { ok, message, data }
 }
 
-export function explainFindingTool(findings, findingId = '', { level = 'technical' } = {}) {
-  const ctx = buildInvestigateContext(findings, findingId, { depth: 2 })
+export function explainFindingTool(findings, findingId = '', { level = 'technical', current = null } = {}) {
+  // Depth 5: all hypotheses, or the statuses of the last ones would be lost.
+  const ctx = buildInvestigateContext(findings, findingId, { depth: 5, current })
   const payload = explainFindingPayload(ctx.finding || null, {
     level,
     hypotheses: ctx.hypotheses || [],
@@ -4435,15 +4489,38 @@ export function validateExperimentTool(expected = {}, actual = {}) {
   return { ok, message, data }
 }
 
+/** Set the status of one hypothesis. `current` are the hypotheses of the running
+ * investigation: the others keep the status that an earlier call or the user
+ * gave them. */
 export function manageHypothesesTool(findings, hypothesisId, status, {
-  reason = '', findingId = '',
+  reason = '', findingId = '', current = [],
 } = {}) {
   const ctx = buildInvestigateContext(findings, findingId, { depth: 2 })
-  const updated = setHypothesisStatus(ctx.hypotheses || [], hypothesisId, status, { reason })
+  let finding = ctx.finding
+  let hyps = ctx.hypotheses || []
+  let known = (current || []).filter(h => h && typeof h === 'object')
+  if (known.some(h => !h.id || !h.status)) known = enrichHypotheses(known)
+  if (known.length) {
+    const names = new Map(hyps.map(h => [String(h.id), h.hypothesis]))
+    const shared = known.filter(h => names.has(String(h.id)))
+    if (shared.length && shared.every(h => names.get(String(h.id)) === h.hypothesis)) {
+      const ids = new Set(known.map(h => String(h.id)))
+      hyps = [...known, ...hyps.filter(h => !ids.has(String(h.id)))]
+    } else if (!String(findingId || '').trim()) {
+      // The investigation is about another finding than the first one.
+      hyps = known
+      finding = null
+    }
+  }
+  if (!hasHypothesis(hyps, hypothesisId)) {
+    const ids = hyps.map(h => h.id).join(', ') || 'none'
+    return { ok: false, message: `Unknown hypothesis ${hypothesisId} (known: ${ids})` }
+  }
+  const updated = setHypothesisStatus(hyps, hypothesisId, status, { reason })
   return {
     ok: true,
     message: `Updated hypothesis ${hypothesisId} → ${status}`,
-    data: { hypotheses: updated, finding: ctx.finding },
+    data: { hypotheses: updated, finding },
   }
 }
 
@@ -4551,7 +4628,7 @@ export function dependencyTraceContext(trace, lo = null, hi = null) {
   }
   // Every pair: the graph keeps the largest once it knows the task asked about.
   const pairs = new Map()
-  for (const ev of collectPreemptionEvents(trace, lo, hi)) {
+  for (const ev of iterPreemptionEvents(trace, lo, hi)) {
     const victim = taskDisplayName(taskReprGet(trace, ev.mk) || ev.mk)
     const id = `${ev.preemptor}\n${victim}`
     const pair = pairs.get(id) || { preemptor: ev.preemptor, victim, count: 0, weight: 0 }
@@ -4581,6 +4658,7 @@ export function dependencyTraceContext(trace, lo = null, hi = null) {
       taskReprGet(trace, mk) || ep.task_label || ep.taskLabel || ep.task || mk)
     episodes.push({
       task: label,
+      start,
       inherited: Boolean(ep.inherited),
       inversion_suspect: Boolean(ep.inversion_suspect ?? ep.inversionSuspect),
       medium_tasks: mediumLabels(ep),
@@ -4636,8 +4714,15 @@ export function investigationMemoryTool(action = 'recall', {
   return plannerPayload(investigationMemory(action, { record, findings, limit }))
 }
 
-export function clusterIncidentsTool(findings = [], { windowNs = 1e6 } = {}) {
-  return plannerPayload(clusterIncidents(findings, { windowNs }))
+/** A window given in ns in the unit of the trace, which evidence times have. */
+function windowInTraceUnits(ns, timeScale) {
+  return ns == null ? null : Number(ns) / (NS_PER_UNIT[timeScale] ?? 1)
+}
+
+export function clusterIncidentsTool(findings = [], { windowNs = 1e6, timeScale = 'ns' } = {}) {
+  const ns = Number(windowNs) || 1e6
+  const payload = clusterIncidents(findings, { windowNs: windowInTraceUnits(ns, timeScale) })
+  return plannerPayload({ ...payload, window_ns: ns })
 }
 
 export function closeInvestigationTool(conclusion = '', {
@@ -4656,10 +4741,10 @@ export function analyzeDistributionTool(values = [], {
 
 export function analyzePeriodicityTool(times = [], {
   findings = [], expected = null, source = '', durations = [],
-  tickTimes = [], stiEvents = [], releaseTimes = [], lo = null, hi = null,
+  tickTimes = [], stiEvents = [], releaseTimes = [], lo = null, hi = null, task = '',
 } = {}) {
   return plannerPayload(analyzePeriodicity(times, {
-    findings, expected, source, durations, tickTimes, stiEvents, releaseTimes, lo, hi,
+    findings, expected, source, durations, tickTimes, stiEvents, releaseTimes, lo, hi, task,
   }))
 }
 
@@ -4775,6 +4860,9 @@ export function correlateTaskEvents(trace, task, {
   const taskName = String(task || '').trim()
   if (!taskName) return { ok: false, message: 'task is required' }
   const events = []
+  let total = 0 // with those that the queries cut off
+  // Around a time the first rows of the trace are not the ones to look at.
+  const whole = aroundTime != null
   for (const metric of [
     AI_RAW_METRIC_BLOCKING,
     AI_RAW_METRIC_EXECUTION,
@@ -4783,34 +4871,49 @@ export function correlateTaskEvents(trace, task, {
     AI_RAW_METRIC_PRIORITY,
   ]) {
     const payload = queryRawMetric(trace, taskName, metric, {
-      lo, hi, findingsText,
+      lo, hi, findingsText, maxRows: whole ? Infinity : MAX_RAW_METRIC_ROWS,
     })
-    if (payload.ok) events.push(...eventsFromMetricPayload(payload, metric, taskName))
+    if (!payload.ok) continue
+    const found = eventsFromMetricPayload(payload, metric, taskName)
+    if (metric === AI_RAW_METRIC_BLOCKING && lo != null) {
+      // The gap may begin before the first cursor; its place in the list may not.
+      for (const ev of found) ev.time = Math.max(ev.time, lo)
+    }
+    // Not push(...found): that may be more than the call stack holds.
+    for (const ev of found) events.push(ev)
+    total += payload.data.truncated ? payload.data.count : found.length
   }
-  const search = searchTimelineHits(trace, taskName, 'contains', annotations)
+  const search = searchTimelineHits(trace, taskName, 'contains', annotations, undefined, {
+    lo, hi, maxHits: whole ? Infinity : MAX_SEARCH_HITS,
+  })
   if (search.ok) {
     for (const t of search.data?.times || []) {
       const n = Number(t)
       if (!Number.isFinite(n)) continue
       events.push({ time: n, kind: 'search', detail: taskName, task: taskName })
     }
+    total += search.data.count
   }
   const ctx = buildCorrelationTimeline(events, {
     task: taskName,
     aroundTime,
     window: Number(window) || 0,
+    total: whole ? 0 : total,
   })
   const ok = !!ctx.ok
   const message = String(ctx.message || (ok ? 'ok' : 'failed'))
   const data = { ...ctx }
   delete data.ok
   delete data.message
+  if (lo != null && hi != null) data.scope = { lo, hi }
   return { ok, message, data }
 }
 
 export function findCriticalPathTask(trace, task, {
   timestamp = null,
   window = 2000,
+  lo = null,
+  hi = null,
   annotations = [],
 } = {}) {
   if (!trace) return { ok: false, message: 'No trace loaded' }
@@ -4819,6 +4922,8 @@ export function findCriticalPathTask(trace, task, {
   const corr = correlateTaskEvents(trace, taskName, {
     aroundTime: timestamp,
     window: Number(window) || 2000,
+    lo,
+    hi,
     annotations,
   })
   if (!corr.ok) return corr
@@ -4833,6 +4938,7 @@ export function findCriticalPathTask(trace, task, {
   delete out.ok
   delete out.message
   out.correlation = data.correlation
+  if (data.scope) out.scope = data.scope
   return { ok, message, data: out }
 }
 
@@ -4888,15 +4994,103 @@ export function budgetTaskRowsFromFindings(findings) {
   return rows
 }
 
-export function checkBudgetFinding(tasks = null, budgets = null, { findings = null } = {}) {
-  let rows = Array.isArray(tasks) ? [...tasks] : []
+const BUDGET_ROW_METRICS = [
+  'wcet_us', 'response_us', 'deadline_us', 'exec_max_us', 'blocking_max_us',
+]
+
+/**
+ * Longest slice and wait of the tasks in `budgets` and of bare `rows`.
+ * Returns the rows, `budgets` also under the names of the rows, and what no
+ * measurement was found for.
+ */
+function measuredBudgetRows(trace, rows, budgets, { lo = null, hi = null } = {}) {
+  const candidates = taskCandidatesFromTrace(trace)
+  const labelOf = (key) => {
+    const mk = taskMergeKey(key)
+    return taskDisplayName(String(mapGet(trace.taskRepr, mk) || mk))
+  }
+  const isGiven = r => BUDGET_ROW_METRICS.some(k => r[k] != null)
+  const allBudgets = { ...budgets }
+  const out = rows.filter(isGiven)
+  const have = new Set(out.map(r => String(r.task || '').trim()))
+  const names = []
+  const missing = []
+  for (const [key, bud] of Object.entries(budgets)) {
+    const bare = key.trim()
+    const hit = resolveTaskKey(key, candidates)
+    // A bare name is the budget of all tasks that have it.
+    const labels = hit ? [labelOf(hit)] : [...new Set(candidates.map(labelOf))]
+      .filter(label => label.split('[', 1)[0] === bare).sort()
+    if (!labels.length && !have.has(bare)) missing.push(`${key} (no such task)`)
+    for (const label of labels) {
+      if (!(label in allBudgets)) allBudgets[label] = bud
+      names.push(label)
+    }
+  }
+  for (const row of rows) {
+    if (isGiven(row)) continue
+    const hit = resolveTaskKey(String(row.task || ''), candidates)
+    if (hit) names.push(labelOf(hit))
+  }
+  const toUs = v => traceUnitsToNs(v, trace.timeScale) / 1000
+  for (const label of names) {
+    if (have.has(label)) continue
+    have.add(label)
+    const row = { task: label }
+    let bud = allBudgets[label] || allBudgets[label.split('[', 1)[0]]
+    if (!bud || typeof bud !== 'object') bud = {}
+    const exec = queryRawMetric(trace, label, AI_RAW_METRIC_EXECUTION, { lo, hi }).data
+    if (exec?.count) {
+      row.wcet_us = toUs(exec.max)
+      if ('exec_max_us' in bud || 'exec_us' in bud) row.exec_max_us = row.wcet_us
+      const block = queryRawMetric(trace, label, AI_RAW_METRIC_BLOCKING, { lo, hi }).data
+      row.blocking_max_us = toUs(block?.max || 0)
+    }
+    // Response and deadline are not guessed: a wait may just be the period.
+    for (const k of Object.keys(bud)) {
+      if (!(k in row) && !(`${k.slice(0, -3)}_max_us` in row)) missing.push(`${label} ${k}`)
+    }
+    out.push(row)
+  }
+  return { rows: out, budgets: allBudgets, missing }
+}
+
+/** Whether checkTaskBudgets finds a limit in the budget of a task. */
+function hasBudgetLimit(budget) {
+  if (!budget || typeof budget !== 'object' || Array.isArray(budget)) return false
+  return BUDGET_ROW_METRICS.some((key) => {
+    const limit = Number(key in budget ? budget[key] : budget[key.replace('_max', '')])
+    return Number.isFinite(limit) && limit > 0
+  })
+}
+
+/** Check budgets; `trace` gives the measured values the rows lack. */
+export function checkBudgetFinding(tasks = null, budgets = null, {
+  findings = null, trace = null, lo = null, hi = null,
+} = {}) {
+  let rows = (Array.isArray(tasks) ? tasks : []).filter(r => r && typeof r === 'object')
   if (!rows.length) rows = budgetTaskRowsFromFindings(findings || [])
-  const ctx = checkTaskBudgets(rows, budgets)
+  let limits = budgets && typeof budgets === 'object' ? budgets : {}
+  let missing = []
+  const given = Object.entries(limits)
+  const noLimit = given.filter(([, bud]) => !hasBudgetLimit(bud)).map(([key]) => key)
+  if (trace) ({ rows, budgets: limits, missing } = measuredBudgetRows(trace, rows, limits, { lo, hi }))
+  const ctx = checkTaskBudgets(rows, limits)
   const ok = !!ctx.ok
-  const message = String(ctx.message || (ok ? 'ok' : 'failed'))
+  let message = String(ctx.message || (ok ? 'ok' : 'failed'))
   const data = { ...ctx }
   delete data.ok
   delete data.message
+  if (missing.length) {
+    data.not_measured = missing
+    message += `; not measured: ${missing.join(', ')}`
+  }
+  if (noLimit.length) {
+    data.budgets_applied = noLimit.length < given.length
+    data.budgets_without_limit = noLimit
+    message += `; not checked, no limit given: ${noLimit.join(', ')}`
+      + ` (a budget is an object with ${BUDGET_ROW_METRICS.join(', ')})`
+  }
   return { ok, message, data }
 }
 
@@ -4943,6 +5137,7 @@ export function investigationReplayFinding(findings, findingId = '', {
   return { ok, message, data }
 }
 
+/** What the simulator needs. The gaps are in ns, the rest in the unit of the trace. */
 export function gatherSimulationInputs(trace, task, {
   lo = null, hi = null, findingsText = '',
 } = {}) {
@@ -4951,15 +5146,19 @@ export function gatherSimulationInputs(trace, task, {
   let blockingGaps = []
   let label = String(task || '').trim()
   if (label && trace) {
-    const exec = queryRawMetric(trace, label, 'execution', { lo, hi, findingsText })
+    const opts = { lo, hi, findingsText, maxRows: Infinity }
+    const exec = queryRawMetric(trace, label, 'execution', opts)
     if (exec.ok && exec.data) {
       slices = [...(exec.data.slices || [])]
       label = String(exec.data.task || label)
     }
-    const mig = queryRawMetric(trace, label, 'migrations', { lo, hi, findingsText })
+    const mig = queryRawMetric(trace, label, 'migrations', opts)
     if (mig.ok && mig.data) migrations = [...(mig.data.events || [])]
-    const blk = queryRawMetric(trace, label, 'blocking', { lo, hi, findingsText })
-    if (blk.ok && blk.data) blockingGaps = [...(blk.data.gaps || [])]
+    const blk = queryRawMetric(trace, label, 'blocking', opts)
+    if (blk.ok && blk.data) {
+      blockingGaps = (blk.data.gaps || [])
+        .map(g => ({ ...g, gap: traceUnitsToNs(g.gap, trace.timeScale) }))
+    }
   }
   let coreUtils = []
   if (trace) {
@@ -5027,7 +5226,12 @@ export function baselineScoreFinding(snapshot, { profile = null, task = '' } = {
   if (taskS) {
     const tasks = (snapshot && typeof snapshot === 'object' && snapshot.tasks
       && typeof snapshot.tasks === 'object') ? snapshot.tasks : {}
-    scoped = { tasks: Object.fromEntries(Object.entries(tasks).filter(([k]) => k === taskS)) }
+    // The model may give an id, a bare name or "[core/id]name".
+    const names = Object.keys(tasks)
+    const key = names.includes(taskS)
+      ? taskS
+      : resolveTaskKey(taskS, names) || resolveTaskKey(taskDisplayName(taskS), names)
+    scoped = { tasks: Object.fromEntries(Object.entries(tasks).filter(([k]) => k === key)) }
   }
   const ctx = scoreAgainstBaseline(profile, scoped)
   const ok = !!ctx.ok
@@ -5057,21 +5261,13 @@ function mediumLabelsFromEpisode(ep) {
   }).filter(Boolean)
 }
 
-function gatherPriorityEpisodes(trace, { task = '', lo = null, hi = null } = {}) {
+function gatherPriorityEpisodes(trace, { lo = null, hi = null } = {}) {
   const out = []
   if (!trace) return out
-  const taskS = String(task || '').trim()
-  let mkFilter = null
-  if (taskS) {
-    const resolved = resolveTaskKey(taskS, taskCandidatesFromTrace(trace))
-    if (!resolved) return out
-    mkFilter = taskMergeKey(resolved)
-  }
   const allEps = trace.priorityEpisodes || []
   const reprMap = trace.taskRepr
   for (const ep of allEps) {
     const mk = ep?.mk
-    if (mkFilter != null && mk !== mkFilter) continue
     const start = ep.startNs ?? ep.start_ns
     const stop = ep.stopNs ?? ep.stop_ns
     if (!overlapsRange(start, stop, lo, hi)) continue
@@ -5099,8 +5295,22 @@ export function detectPriorityInversionHost(trace, findings = null, {
   task = '', window = null, lo = null, hi = null,
 } = {}) {
   if (!trace) return { ok: false, message: 'No trace loaded' }
-  const episodes = gatherPriorityEpisodes(trace, { task, lo, hi })
-  const ctx = detectPriorityInversion(episodes, findings, { task, window })
+  // The medium tasks of an episode are display names; name the other tasks so too.
+  let episodes = gatherPriorityEpisodes(trace, { lo, hi })
+    .map(e => ({ ...e, task: taskDisplayName(e.task) }))
+  let taskS = String(task || '').trim()
+  if (taskS) {
+    const resolved = resolveTaskKey(taskS, taskCandidatesFromTrace(trace))
+    if (resolved) {
+      const mk = taskMergeKey(resolved)
+      taskS = taskDisplayName(String(mapGet(trace.taskRepr, mk) || mk))
+    } else {
+      episodes = []
+    }
+  }
+  const ctx = detectPriorityInversion(episodes, findings, {
+    task: taskS, window: windowInTraceUnits(window, trace.timeScale),
+  })
   const ok = !!ctx.ok
   const message = String(ctx.message || (ok ? 'ok' : 'failed'))
   const data = { ...ctx }
@@ -5110,9 +5320,11 @@ export function detectPriorityInversionHost(trace, findings = null, {
 }
 
 export function findRelatedFindingsFinding(findings, {
-  findingId = '', task = '', metric = '', window = null, limit = 10,
+  findingId = '', task = '', metric = '', window = null, limit = 10, timeScale = 'ns',
 } = {}) {
-  const ctx = findRelatedFindings(findings, { findingId, task, metric, window, limit })
+  const ctx = findRelatedFindings(findings, {
+    findingId, task, metric, window: windowInTraceUnits(window, timeScale), limit,
+  })
   const ok = !!ctx.ok
   const message = String(ctx.message || (ok ? 'ok' : 'failed'))
   const data = { ...ctx }

@@ -6,6 +6,7 @@ import { segFullyInRange } from './statsRange.js'
 import { bisectLeft, bisectRight } from './bisect.js'
 import { parseTaskName, taskMergeKey, taskDisplayName, isIdleTaskName, taskReprGet } from './colors.js'
 import { formatTime } from './timeFormat.js'
+import { roundHalfEven } from './numericFormat.js'
 
 /** @returns {{ prev: object|null, next: object|null, index: number, total: number }} */
 export function segCoreNeighbors(trace, seg) {
@@ -383,6 +384,18 @@ export function extremeSegmentNote(trace, mk, kind, seg, findMax) {
   return `${name} at ${fmt(seg.start)}`
 }
 
+/** Annotation note of a p50/p95/p99 cell: the value of the cell, not of the slice it jumps to. */
+export function percentileSegmentNote(trace, mk, kind, seg, p) {
+  if (!seg || !trace) return ''
+  const name = taskDisplayName(taskReprGet(trace, mk) || mk)
+  const fmt = v => formatTime(v, trace.timeScale)
+  const value = kind === 'exec'
+    ? seg.end - seg.start
+    : _gapBeforeSegment(trace.segByMergeKey?.get(mk) || [], seg, kind)
+  const label = { exec: 'execution', block: 'blocking', inter: 'inter-arrival' }[kind] || kind
+  return `${name} p${Math.round(p * 100)} ${label}: ${value != null ? fmt(value) : '?'} at ${fmt(seg.start)}`
+}
+
 /** Build multi-line tooltip text for a segment hover. */
 export function segmentTooltipLines(trace, seg, formatTimeFn, taskDisplayNameFn, decimals = 3) {
   if (!seg) return []
@@ -423,17 +436,26 @@ export function segmentTooltipLines(trace, seg, formatTimeFn, taskDisplayNameFn,
 /** Max victim/preemptor pairs shown in the statistics table (full data may be larger). */
 export const PREEMPTION_CHAIN_MAX_ROWS = 2000
 
-/** @returns {PreemptionEvent[]} */
+/** All of `iterPreemptionEvents` as an array.
+ *  @returns {PreemptionEvent[]} */
 export function collectPreemptionEvents(trace, lo, hi) {
+  return [...iterPreemptionEvents(trace, lo, hi)]
+}
+
+/**
+ * Preemption events one at a time: nearly every slice lies in a gap of every
+ * other task, so a long trace with many tasks has millions of them.
+ * @returns {Generator<PreemptionEvent>}
+ */
+export function* iterPreemptionEvents(trace, lo, hi) {
   const coreSegs = trace?.coreSegs
-  if (!coreSegs || !trace?.segByMergeKey) return []
+  if (!coreSegs || !trace?.segByMergeKey) return
 
   const coreStarts = new Map()
   for (const [core, segs] of coreSegs) {
     coreStarts.set(core, segs.map(s => s.start))
   }
 
-  const events = []
   for (const [mk, segs] of trace.segByMergeKey) {
     if (!segs || segs.length < 2) continue
     const repr = taskReprGet(trace, mk) || mk
@@ -470,17 +492,16 @@ export function collectPreemptionEvents(trace, lo, hi) {
         const ovHi = Math.min(cs.end, gapEnd)
         const overlap = ovHi - ovLo
         if (overlap <= 0) continue
-        events.push({
+        yield {
           mk,
           preemptor: taskDisplayName(preRepr),
           timeNs: ovLo,
           durationNs: overlap,
           payload: cs,
-        })
+        }
       }
     }
   }
-  return events
 }
 
 /**
@@ -497,22 +518,22 @@ export function preemptionChainRows(trace, lo, hi) {
   const scale = trace?.timeScale || 'ns'
   const data = new Map()
 
-  for (const ev of collectPreemptionEvents(trace, lo, hi)) {
+  for (const ev of iterPreemptionEvents(trace, lo, hi)) {
     if (!data.has(ev.mk)) data.set(ev.mk, new Map())
     const victimMap = data.get(ev.mk)
-    if (!victimMap.has(ev.preemptor)) victimMap.set(ev.preemptor, [])
-    victimMap.get(ev.preemptor).push(ev.durationNs)
+    if (!victimMap.has(ev.preemptor)) victimMap.set(ev.preemptor, { count: 0, total: 0, max: 0 })
+    const rec = victimMap.get(ev.preemptor)
+    rec.count += 1
+    rec.total += ev.durationNs
+    rec.max = Math.max(rec.max, ev.durationNs)
   }
 
   const rows = []
   for (const [mk, preemptors] of data) {
     const repr = taskReprGet(trace, mk) || mk
     const victimDisp = taskDisplayName(repr)
-    for (const [preDisp, samples] of preemptors) {
-      const total = samples.reduce((a, b) => a + b, 0)
-      const count = samples.length
-      const avg = Math.round(total / count)
-      const max = maxNs(samples)
+    for (const [preDisp, { count, total, max }] of preemptors) {
+      const avg = roundHalfEven(total / count)
       rows.push({
         mk,
         victim: victimDisp,
@@ -536,13 +557,12 @@ export function preemptionChainRows(trace, lo, hi) {
 
 /** Plot points for one victim/preemptor pair. */
 export function preemptionChainPlotPoints(trace, victimMk, preemptorDisp, lo, hi) {
-  return collectPreemptionEvents(trace, lo, hi)
-    .filter(ev => ev.mk === victimMk && ev.preemptor === preemptorDisp)
-    .map(ev => ({
-      xNs: ev.timeNs,
-      yValue: ev.durationNs,
-      payload: ev.payload,
-    }))
+  const points = []
+  for (const ev of iterPreemptionEvents(trace, lo, hi)) {
+    if (ev.mk !== victimMk || ev.preemptor !== preemptorDisp) continue
+    points.push({ xNs: ev.timeNs, yValue: ev.durationNs, payload: ev.payload })
+  }
+  return points
 }
 
 // ---------------------------------------------------------------------------

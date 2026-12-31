@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+import zlib
 from pathlib import Path
 
 BTF_ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +20,7 @@ from btf_viewer_pkg._bootstrap import install  # noqa: E402
 
 install()
 
+from btf_viewer_pkg.workspace import read_manifest  # noqa: E402
 from btf_viewer_pkg.zip_container import (  # noqa: E402
     CONTAINER_MAX_ENTRIES,
     CONTAINER_MAX_UNCOMPRESSED_BYTES,
@@ -73,6 +75,39 @@ class ReadZipContainerTests(unittest.TestCase):
         p = _zip(self.tmp / "b.zip", [("m.txt", b"hi")])
         out = read_zip_container(Path(p).read_bytes())
         self.assertEqual(out["members"]["m.txt"], b"hi")
+
+    def test_damaged_data_is_a_value_error(self):
+        """zipfile raises zlib.error, not BadZipFile, when it can't unpack."""
+        p = Path(_zip(self.tmp / "d.zip", [("manifest.json", b"abcdefgh" * 40)]))
+        raw = bytearray(p.read_bytes())
+        start = 30 + len("manifest.json")
+        raw[start:start + 4] = b"\xff" * 4
+        p.write_bytes(raw)
+        with zipfile.ZipFile(p) as zf, self.assertRaises(zlib.error):
+            zf.testzip()
+        with self.assertRaisesRegex(ValueError, "corrupt"):
+            read_zip_container(str(p))
+        with self.assertRaisesRegex(ValueError, "corrupt"):
+            read_manifest(str(p))
+
+    def test_damaged_directory_is_a_value_error(self):
+        """zipfile raises LZMAError, IndexError or struct.error for these."""
+        p = Path(_zip(self.tmp / "e.zip", [("a.bin", os.urandom(5000)),
+                                           ("manifest.json", b"abcdefgh" * 40)]))
+        good = p.read_bytes()
+        entry = good.rfind(b"PK\x01\x02")
+        for what, at, value in (
+                ("compression method", entry + 10, b"\x0e"),
+                ("name", entry + 46, b"\0"),
+                ("offset", entry + 42, (len(good) - 10).to_bytes(4, "little"))):
+            with self.subTest(what=what):
+                raw = bytearray(good)
+                raw[at:at + len(value)] = value
+                p.write_bytes(raw)
+                with self.assertRaises(ValueError):
+                    read_zip_container(str(p))
+                with self.assertRaises(ValueError):
+                    read_manifest(str(p))
 
     def test_too_many_entries_rejected(self):
         p = _zip(self.tmp / "many.zip",

@@ -130,6 +130,25 @@ class StatsCategoryFilterTest(unittest.TestCase):
         for pill in sp._cat_pills.values():
             self.assertTrue(pill.isChecked())
 
+    def test_expand_all_keeps_a_hidden_category_out_of_sight(self) -> None:
+        sp = self._panel()
+        sp._collapse_all_sections()
+        sp._cat_pills["TIMING"].setChecked(False)
+        sp._expand_all_sections()
+        ids = [sid for sid in sp._section_header_rows
+               if STATS_SECTION_CATEGORY.get(sid) == "TIMING"]
+        self.assertIn("exec", ids)
+        # Twice: the second time the bodies are there already.
+        for _ in range(2):
+            for sid in ids:
+                self.assertTrue(sp._section_bodies[sid].isHidden(), sid)
+            sp._expand_all_sections()
+        self.assertFalse(sp._section_bodies["cores"].isHidden())
+
+        sp._cat_pills["TIMING"].setChecked(True)
+        for sid in ids:
+            self.assertFalse(sp._section_bodies[sid].isHidden(), sid)
+
     def test_filter_survives_a_rebuild(self) -> None:
         sp = self._panel()
         target = next(

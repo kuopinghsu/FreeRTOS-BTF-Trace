@@ -13,11 +13,14 @@ import java.util.Set;
 import java.util.WeakHashMap;
 
 import org.eclipse.core.resources.IFile;
+import org.eclipse.core.runtime.preferences.IEclipsePreferences;
+import org.eclipse.core.runtime.preferences.InstanceScope;
 import org.eclipse.jface.util.IPropertyChangeListener;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.SWTError;
 import org.eclipse.swt.browser.Browser;
 import org.eclipse.swt.browser.WindowEvent;
+import org.eclipse.swt.graphics.Color;
 import org.eclipse.swt.layout.FillLayout;
 import org.eclipse.swt.widgets.Composite;
 import org.eclipse.swt.widgets.Display;
@@ -45,6 +48,8 @@ import com.btfviewer.eclipse.views.BTFPanelView;
 /** Read-only Eclipse shell around the existing BTFViewer HTML application. */
 public final class BTFEditor extends EditorPart {
     public static final String EDITOR_ID = "com.btfviewer.eclipse.editor";
+    /** Where Eclipse keeps the choice in Preferences > General > Appearance > Theme. */
+    private static final String APPEARANCE_PREFERENCES = "org.eclipse.e4.ui.css.swt.theme";
     // Views are shared by all trace editors on the same workbench page.
     private static final Map<IWorkbenchPage, Map<String, Set<String>>> VISIBLE_PANELS_BY_PAGE =
             new WeakHashMap<>();
@@ -76,6 +81,7 @@ public final class BTFEditor extends EditorPart {
     private Display display;
     private final Runnable startupTimeout = this::reportStartupTimeout;
     private IPropertyChangeListener themeListener;
+    private IEclipsePreferences.IPreferenceChangeListener appearanceListener;
     private final Set<BTFPanelView> pendingPanels = new LinkedHashSet<>();
     private BTFPanelView openingView;
     private boolean traceLoaded;
@@ -130,8 +136,11 @@ public final class BTFEditor extends EditorPart {
                 throw new IOException("SWT Browser rejected the local viewer URL");
             }
             if (!viewerReady) display.timerExec(30_000, startupTimeout);
-            themeListener = event -> applyTheme();
+            themeListener = event -> scheduleTheme();
             PlatformUI.getWorkbench().getThemeManager().addPropertyChangeListener(themeListener);
+            appearanceListener = event -> scheduleTheme();
+            InstanceScope.INSTANCE.getNode(APPEARANCE_PREFERENCES)
+                    .addPreferenceChangeListener(appearanceListener);
             IWorkbenchWindow window = getSite().getWorkbenchWindow();
             if (TRACKED_WINDOWS.add(window)) window.addPerspectiveListener(PANEL_LAYOUT_LISTENER);
             window.addPerspectiveListener(perspectiveListener);
@@ -328,10 +337,23 @@ public final class BTFEditor extends EditorPart {
         }
     }
 
+    /** Apply the theme once Eclipse has finished coloring its widgets. */
+    private void scheduleTheme() {
+        Display target = display;
+        if (target != null && !target.isDisposed()) target.asyncExec(this::applyTheme);
+    }
+
+    /**
+     * Follow the background that Eclipse gives the editor area. The theme
+     * manager of the workbench knows only the "Colors and Fonts" theme, whose id
+     * does not change with the light or dark appearance.
+     */
     private void applyTheme() {
         if (!viewerReady || browser == null || browser.isDisposed()) return;
-        String id = PlatformUI.getWorkbench().getThemeManager().getCurrentTheme().getId();
-        call("setTheme", id != null && id.toLowerCase().contains("dark") ? "dark" : "light");
+        Color background = browser.getParent().getBackground();
+        int brightness = (299 * background.getRed() + 587 * background.getGreen()
+                + 114 * background.getBlue()) / 1000;
+        call("setTheme", brightness < 128 ? "dark" : "light");
     }
 
     private void call(String operation, String... arguments) {
@@ -380,6 +402,11 @@ public final class BTFEditor extends EditorPart {
         if (themeListener != null) {
             PlatformUI.getWorkbench().getThemeManager().removePropertyChangeListener(themeListener);
             themeListener = null;
+        }
+        if (appearanceListener != null) {
+            InstanceScope.INSTANCE.getNode(APPEARANCE_PREFERENCES)
+                    .removePreferenceChangeListener(appearanceListener);
+            appearanceListener = null;
         }
         // init() can throw before setSite(), and Eclipse still calls dispose()
         // on the half-built editor, so getSite() may legitimately be null here.

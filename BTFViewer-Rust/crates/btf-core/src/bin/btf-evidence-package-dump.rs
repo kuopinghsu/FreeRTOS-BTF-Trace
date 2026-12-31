@@ -131,6 +131,7 @@ fn package_from_kwargs(kw: &Value) -> Value {
         statistics: &statistics,
         event_context: &event_context,
         redact_names: kw.get("redact_names").and_then(Value::as_bool).unwrap_or(false),
+        task_names: &strs(&kw["task_names"]),
     })
 }
 

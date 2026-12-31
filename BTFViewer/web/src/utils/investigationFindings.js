@@ -29,11 +29,13 @@ export const FINDING_STATUSES = [
   FINDING_STATUS_BOOKMARKED, FINDING_STATUS_DISMISSED,
 ]
 
-const QUEUE_TO_STATUS = {
+// A function, as findingsTriage.js imports this module too: its constants may
+// not exist yet while this one loads.
+const queueToStatus = queue => ({
   [QUEUE_DONE]: FINDING_STATUS_REVIEWED,
   [QUEUE_CASE]: FINDING_STATUS_BOOKMARKED,
   [QUEUE_DISMISSED]: FINDING_STATUS_DISMISSED,
-}
+}[queue])
 
 const SEVERITY_WEIGHT = { error: 1.0, warning: 0.66, info: 0.33, ask: 0.15 }
 const EVIDENCE_QUALITY = { direct: 1.0, derived: 0.6, estimated: 0.3, configured: 0.6 }
@@ -199,7 +201,7 @@ function limitationsOf(raw) {
 
 function statusOf(raw, fid, triageState) {
   if (triageState != null && fid) {
-    return QUEUE_TO_STATUS[findingQueueStatus(fid, triageState)] || FINDING_STATUS_NEW
+    return queueToStatus(findingQueueStatus(fid, triageState)) || FINDING_STATUS_NEW
   }
   const st = String(raw.status || '').trim().toLowerCase()
   return FINDING_STATUSES.includes(st) ? st : FINDING_STATUS_NEW

@@ -226,6 +226,50 @@ impl NotebookDialog {
     pub fn set_investigation(&mut self, inv: &Value, history: Value) {
         self.inv = nb::load_investigation(inv);
         self.history = history;
+        self.forget_lost_evidence();
+    }
+
+    /// Evidence that is gone is not selected any more.
+    fn forget_lost_evidence(&mut self) {
+        let known: HashSet<String> = arr(&self.inv, "bookmarks").iter().map(|b| py_str(b.get("id"))).collect();
+        self.selected_ev.retain(|id| known.contains(id));
+        self.expanded_ev.retain(|id| known.contains(id));
+    }
+
+    /// `_save_texts`: saves what is being typed. A field that is gone in the
+    /// next frame never tells that it lost the focus.
+    fn save_texts(&mut self) {
+        let Some(key) = self.editing.take() else { return };
+        if let Some(text) = self.bufs.get(&key).cloned() {
+            self.save_text(&key, &text);
+        }
+    }
+
+    /// Saves the text of the field `key` if it was changed.
+    fn save_text(&mut self, key: &str, text: &str) {
+        if key == "conclusion" {
+            let text = text.trim();
+            if text != get_s(&self.inv, "conclusion") {
+                self.commit(nb::set_conclusion(&self.inv, text));
+            }
+            return;
+        }
+        let Some((kind, bid)) = key.split_once(':') else { return };
+        let Some(b) = arr(&self.inv, "bookmarks").iter().find(|b| py_str(b.get("id")) == bid) else { return };
+        if kind == "hyp_title" {
+            // An empty title is not taken.
+            if !text.trim().is_empty() && text.trim() != py_str(b.get("title")) {
+                self.commit(nb::update_bookmark(&self.inv, bid, &json!({"title": text})));
+            }
+        } else if text != py_str(b.get("note")) {
+            self.commit(nb::update_evidence_explanation(&self.inv, bid, text, ""));
+        }
+    }
+
+    /// Goes to another step; what is being typed is saved first.
+    fn show_step(&mut self, step: &'static str) {
+        self.save_texts();
+        self.step = step;
     }
 
     /// `set_last_ai_reply(step, text)`.
@@ -357,6 +401,7 @@ impl NotebookDialog {
     /// `_commit(new_inv)`.
     fn commit(&mut self, new_inv: Value) {
         self.inv = nb::load_investigation(&new_inv);
+        self.forget_lost_evidence();
         self.history = nb::push_notebook_state(Some(&self.history), &self.inv, 100);
         self.events.push(NbEvent::Changed(self.inv.clone()));
     }
@@ -419,6 +464,7 @@ impl NotebookDialog {
         let st = nb::notebook_history_state(Some(&self.history));
         if let Some(snap) = st.get("current").filter(|v| !v.is_null()) {
             self.inv = nb::load_investigation(snap);
+            self.forget_lost_evidence();
             self.events.push(NbEvent::Changed(self.inv.clone()));
         }
         self.bufs.clear();
@@ -541,6 +587,7 @@ impl NotebookDialog {
         }
         self.modals(ctx, input, base);
         if !open || esc {
+            self.save_texts();
             self.open = false;
         }
         std::mem::take(&mut self.events)
@@ -692,7 +739,7 @@ impl NotebookDialog {
             let ink = if active { tk.on_selected } else if done { tk.fg } else { tk.fg_dim };
             text_at(ui, tab.with_min_x(tab.left() + 35.0), label, lf, ink);
             if resp.clicked() && !active {
-                self.step = sid;
+                self.show_step(sid);
             }
             x = tab.right() + 6.0;
         }
@@ -783,6 +830,7 @@ impl NotebookDialog {
                 resp = resp.on_hover_text(*t);
             }
             if resp.clicked() {
+                self.save_texts();
                 match k {
                     0 => {
                         let h = nb::notebook_undo(Some(&self.history));
@@ -1013,11 +1061,7 @@ impl NotebookDialog {
             let note = py_str(item.get("note"));
             let (er, _) = ui.allocate_exact_size(Vec2::new(w, 3.0 * label_h(ui, base) + 18.0), Sense::hover());
             if let Some(v) = self.focus_edit_at(ui, tk, &format!("ev_note:{bid}"), &note, er, true, "Explanation (your words)", base) {
-                let cur = arr(&self.inv, "bookmarks").iter().find(|b| py_str(b.get("id")) == bid).map(|b| py_str(b.get("note")));
-                if cur.is_some_and(|c| c != v) {
-                    let n = nb::update_evidence_explanation(&self.inv, &bid, &v, "");
-                    self.commit(n);
-                }
+                self.save_text(&format!("ev_note:{bid}"), &v);
             }
             ui.add_space(6.0);
             // actions: [View source] [Open Statistics] Ask AI · Details ▾ · stretch · 🗑
@@ -1073,6 +1117,9 @@ impl NotebookDialog {
                 }
                 rows.push(("Source", src.clone()));
                 rows.push(("Added", author_label.to_string()));
+                let prov = card_data.get("ai_provenance");
+                let by = ["provider", "model"].map(|k| py_str(prov.and_then(|p| p.get(k))));
+                rows.push(("Proposed by", by.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")));
                 for (k, v) in rows {
                     if v.is_empty() {
                         continue;
@@ -1301,7 +1348,7 @@ impl NotebookDialog {
         };
         if let Some(id) = next_action_row(ui, tk, base, &action) {
             if id == "conclude" {
-                self.step = "conclusion";
+                self.show_step("conclusion");
             }
         }
     }
@@ -1324,15 +1371,13 @@ impl NotebookDialog {
             let pw = chip_w(ui, base, &status);
             let er = Rect::from_min_max(row.min, Pos2::new(row.right() - pw - 10.0, row.bottom()));
             if let Some(v) = self.focus_edit_at(ui, tk, &format!("hyp_title:{bid}"), &py_str(it.get("text")), er, false, "", base) {
-                let n = nb::update_bookmark(&self.inv, &bid, &json!({"title": v}));
-                self.commit(n);
+                self.save_text(&format!("hyp_title:{bid}"), &v);
             }
             chip_at(ui, Rect::from_min_max(Pos2::new(row.right() - pw, row.top()), row.max), &status, tk.fg_dim, base);
             ui.add_space(10.0);
             let (rr, _) = ui.allocate_exact_size(Vec2::new(w, 3.0 * label_h(ui, base) + 18.0), Sense::hover());
             if let Some(v) = self.focus_edit_at(ui, tk, &format!("hyp_reason:{bid}"), &py_str(it.get("note")), rr, true, "Reasoning", base) {
-                let n = nb::update_evidence_explanation(&self.inv, &bid, &v, "");
-                self.commit(n);
+                self.save_text(&format!("hyp_reason:{bid}"), &v);
             }
             let supp = self.links_to(&bid, &["supports"]);
             let contra = self.links_to(&bid, &["contradicts"]);
@@ -1393,11 +1438,7 @@ impl NotebookDialog {
             "What does the evidence support? Leave blank until it does.",
             base,
         ) {
-            let txt = v.trim().to_string();
-            if txt != get_s(&self.inv, "conclusion") {
-                let n = nb::set_conclusion(&self.inv, &txt);
-                self.commit(n);
-            }
+            self.save_text("conclusion", &v);
         }
         let ok = self.action_reason(input, "draft_conclusion").is_empty();
         match qbtn_row(ui, tk, base, &[("Draft conclusion", ok), ("Review conclusion", true)], 8.0) {
@@ -1445,11 +1486,15 @@ impl NotebookDialog {
                 qcaption(ui, tk, base, &format!("UNRESOLVED CHECKS ({})", open_checks.len()));
                 for it in &open_checks {
                     ui.add_space(8.0);
-                    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), pill_h(base)), Sense::hover());
+                    let w = ui.available_width();
                     let pw = chip_w(ui, base, "Not checked");
+                    let g = wrap_galley(ui, &py_str(it.get("text")), reg(base), tk.fg, w - pw - 8.0, 0.0);
+                    // The first line is level with the chip.
+                    let dy = ((pill_h(base) - label_h(ui, base)) / 2.0).round();
+                    let h = pill_h(base).max(g.size().y + 2.0 * dy).round();
+                    let (row, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
                     chip_at(ui, Rect::from_min_size(row.min, Vec2::new(pw, pill_h(base))), "Not checked", tk.fg_dim, base);
-                    let tr = Rect::from_min_max(Pos2::new(row.left() + pw + 8.0, row.top()), row.max);
-                    text_at(ui, tr, &py_str(it.get("text")), reg(base), tk.fg);
+                    paint_wrapped(ui, row.min + Vec2::new(pw + 8.0, dy), g, base, tk.fg);
                 }
             });
         }
@@ -1728,7 +1773,7 @@ impl NotebookDialog {
             }
             let ok = truthy(v.get("ok"));
             if !ok && summary.is_empty() && notes.is_empty() {
-                qlabel(ui, "Nothing in this suggestion applies to the current investigation.", reg(base), tk.fg, None);
+                qwrap(ui, "Nothing in this suggestion applies to the current investigation.", reg(base), tk.fg);
             }
             if ok {
                 let by = d.get("by_section").cloned().unwrap_or(json!({}));
@@ -1878,6 +1923,7 @@ impl NotebookDialog {
 
     /// `_start_new_investigation` (after the confirmation).
     fn start_new_investigation(&mut self) {
+        self.save_texts();
         self.clear_ai_proposal();
         let ti = self.inv.get("trace_identity").cloned();
         let ar = self.inv.get("analysis_range").cloned().filter(|v| !v.is_null());
@@ -1898,9 +1944,10 @@ impl NotebookDialog {
         };
         let res = std::fs::read_to_string(&path)
             .map_err(|e| e.to_string())
-            .and_then(|data| nb::try_load_investigation(&Value::String(data)).map_err(|e| format!("{e:?}")));
+            .and_then(|data| nb::parse_investigation_file(&data));
         match res {
             Ok(n) => {
+                self.save_texts();
                 self.clear_ai_proposal();
                 self.commit(n);
                 self.bufs.clear();

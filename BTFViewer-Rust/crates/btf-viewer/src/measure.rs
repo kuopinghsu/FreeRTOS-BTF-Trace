@@ -280,7 +280,9 @@ pub fn place(items: &[Item], v: &View) -> Vec<Option<Placed>> {
                 top = top.max(v.rows_from + 2.0); // not below the time column
             }
             while let Some(b) = badges.iter().find(|b| (at - b.left()).abs() < along + 2.0 && top < b.bottom() + 2.0 && b.top() < top + across + 2.0) {
-                at = b.left() + along + 2.0;
+                // A little more than the limit: rounded down to it, the same
+                // badge would be found forever.
+                at = b.left() + along + 2.5;
             }
         }
         let badge = Rect::from_min_size(egui::pos2(at, top), egui::vec2(along, across));
@@ -332,6 +334,26 @@ mod tests {
         for (i, a) in v.iter().enumerate() {
             assert!(v[..i].iter().all(|b| !b.badge.intersects(a.badge)), "{v:?}");
         }
+    }
+
+    /// Positions near a power of two, where the sum is rounded.
+    #[test]
+    fn badges_that_meet_do_not_hang() {
+        let (done, wait) = std::sync::mpsc::channel();
+        // In a thread, so that a loop without an end fails and does not hang.
+        std::thread::spawn(move || {
+            let view = View { vertical: true, lo: 0.0, hi: 2000.0, rows_from: 40.0 };
+            let apart = (0..3000).all(|i| {
+                // Its badge is 6 px behind it.
+                let lo = 1003.7 - 36.0 + i as f32 * 0.00677;
+                let it = || Item { lo, hi: lo + 30.0, badge: egui::vec2(60.0, 18.3), row: Some(60.0) };
+                let mut along: Vec<f32> = place(&[it(), it(), it()], &view).iter().map(|p| p.unwrap().badge.left()).collect();
+                along.sort_by(f32::total_cmp);
+                along.windows(2).all(|w| w[1] - w[0] > 20.3 - 0.001)
+            });
+            done.send(apart).unwrap();
+        });
+        assert_eq!(wait.recv_timeout(std::time::Duration::from_secs(60)), Ok(true));
     }
 
     #[test]

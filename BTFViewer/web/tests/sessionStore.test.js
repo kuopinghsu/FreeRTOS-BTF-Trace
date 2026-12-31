@@ -68,6 +68,19 @@ describe('isRestorableViewport', () => {
     }, trace), false)
   })
 
+  it('accepts a zoom window of a few time units', () => {
+    const long = { timeMin: 0, timeMax: 100_000_000_000 }
+    assert.equal(isRestorableViewport({ timeStart: 499_470, timeEnd: 500_029 }, trace), true)
+    assert.equal(isRestorableViewport({ timeStart: 500, timeEnd: 501 }, trace), true)
+    assert.equal(isRestorableViewport({ timeStart: 8_000_000, timeEnd: 16_000_000 }, long), true)
+  })
+
+  it('rejects a window beside the trace or without a span', () => {
+    assert.equal(isRestorableViewport({ timeStart: 1_000_000, timeEnd: 2_000_000 }, trace), false)
+    assert.equal(isRestorableViewport({ timeStart: 500, timeEnd: 500 }, trace), false)
+    assert.equal(isRestorableViewport({ timeStart: NaN, timeEnd: 500 }, trace), false)
+  })
+
   it('accepts overlapping zoom window', () => {
     assert.equal(isRestorableViewport({
       timeStart: 100_000,

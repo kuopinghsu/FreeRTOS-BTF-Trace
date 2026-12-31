@@ -261,6 +261,13 @@ pub(crate) fn quality_bar(band: &str) -> String {
     format!("{}{} {label}", "█".repeat(filled as usize), "░".repeat((width - filled) as usize))
 }
 
+/// Whether `supporting_checks` finds any: none back a conclusion if a verified
+/// claim failed one.
+pub(crate) fn has_supporting_checks(checks: &[Value]) -> bool {
+    let mut found = checks.iter().filter(|c| c.is_object()).peekable();
+    found.peek().is_some() && found.all(|c| lower(strip(&str_or(c, "status", ""))) != "not observed")
+}
+
 /// `compute_evidence_quality(score=, breakdown=, evidence=, alternatives=,
 /// checks=, evidence_chain=)` for an int score.
 pub fn compute_evidence_quality(
@@ -276,7 +283,7 @@ pub fn compute_evidence_quality(
     let has_direct = ev.iter().any(|e| has(e, "time"));
     let kinds = colon_kinds(&ev);
     let has_timeline = kinds.len() >= 2 || !strip(evidence_chain).is_empty();
-    let has_metric = checks.iter().any(|c| c.is_object());
+    let has_metric = has_supporting_checks(checks);
     let untested = untested_count(alternatives);
     let alt_mark = if !alts.is_empty() && untested == 0 {
         "yes"
@@ -314,7 +321,7 @@ pub fn compute_evidence_coverage(evidence: &[Value]) -> Value {
     let (mut observed, mut total, mut timeline) = (0usize, 0usize, 0usize);
     let mut pct: i64 = if ev.is_empty() { 0 } else { 100 };
     if !ev.is_empty() {
-        observed = ev.len().min(7);
+        observed = ev.len();
         total = ev.len().max(7);
         timeline = ev.iter().filter(|e| has(e, "time")).count();
         pct = py_round(100.0 * (observed as f64 / total.max(1) as f64).min(1.0));

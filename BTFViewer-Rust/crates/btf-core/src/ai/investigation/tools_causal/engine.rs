@@ -8,17 +8,17 @@
 //! arguments and the stored memory are JSON as the model or the settings
 //! file gave them.
 use crate::names::NumOrd;
-use super::pytext::{cmp_int, int_str, msg_num, percentile_index, repr_str, square, text, text_or, text_or2};
-use crate::ai::investigation::planner::{bucket_of, items, BUCKETS};
+use super::pytext::{cmp_int, int_str, msg_num, repr_str, square, text, text_or, text_or2};
+use crate::ai::investigation::planner::{bucket_of, items, tasks_in_finding_text, BUCKETS};
 use crate::ai::investigation::py::{float_str, int_of_float_str, py_float, py_float_str};
 use crate::ai::truthy;
 use crate::compare::pyfmt::{lower, strip, take_chars};
 use crate::model::StiEvent;
-use crate::stats::common::py_fsum;
+use crate::stats::common::{nearest_rank_index, py_fsum};
 use crate::stats::triage::round_to;
 use indexmap::IndexMap;
 use once_cell::sync::Lazy;
-use regex::Regex;
+use regex::{Captures, Regex};
 use serde_json::{json, Map, Value};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -29,11 +29,17 @@ pub(crate) type Dict = Map<String, Value>;
 /// `str` pattern.
 static TASK_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"([A-Za-z_][\p{L}\p{N}_.-]*[\s\x1c-\x1f]*\[[^\]]+\])").unwrap());
+/// `_TASK_ENTRY_RE`: an entry of a list of tasks: "Low[63] (n=117, Max 6.969 ms)".
+static TASK_ENTRY_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"([^\s\x1c-\x1f,;:()\[\]]+[\s\x1c-\x1f]*\[[^\]]+\])[\s\x1c-\x1f]*\([^()]*\)").unwrap()
+});
+static SPACE_BEFORE_ID_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[\s\x1c-\x1f]+\[").unwrap());
 /// `_JUMP_RE` (case-sensitive).
 static JUMP_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"jump:([0-9]+(?:\.[0-9]+)?)").unwrap());
-/// `_NUM_RE` (`re.I`).
-static NUM_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)([-+]?[0-9]*\.?[0-9]+)[\s\x1c-\x1f]*(ms|us|µs|ns|%)?").unwrap());
+/// `_DURATION_RE` (`re.I`); the character before the number is part of the match.
+static DURATION_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?:^|[^\p{L}\p{N}_.])([0-9]+(?:\.[0-9]+)?)[\s\x1c-\x1f]*(ns|us|µs|μs|ms|s)\b").unwrap()
+});
 /// `re.findall(r"[a-z]{4,}", …)`.
 static WORD_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[a-z]{4,}").unwrap());
 
@@ -74,15 +80,15 @@ fn blob_all(items: &[&Value]) -> String {
     lower(&items.iter().map(|f| blob(f)).collect::<Vec<_>>().join(" "))
 }
 
-/// `_task_of(finding)`: the `task` field, else the first `Name[id]` of the
-/// title and text.
+/// `_causal_task_of(finding)`: the `task` field, else the first `Name[id]` of
+/// the title and text.
 pub(crate) fn task_of(f: &Value) -> String {
     let t = text_or(f, "task", "");
     let t = strip(&t);
     if !t.is_empty() {
         return t.to_string();
     }
-    TASK_RE.captures(&blob(f)).map(|m| m[1].replace(' ', "")).unwrap_or_default()
+    tasks_in_finding_text(&blob(f)).into_iter().next().unwrap_or_default()
 }
 
 /// `_time_of(finding)`.
@@ -106,22 +112,46 @@ fn kind_of(s: &str) -> &'static str {
     EDGE_KINDS.iter().find(|(_, keys)| keys.iter().any(|k| b.contains(k))).map_or("correlates-with", |e| e.0)
 }
 
-/// `_magnitude(finding)`.
-pub(crate) fn magnitude(f: &Value) -> f64 {
+/// `_magnitude(finding, task)`: its own number, else the longest time in its
+/// text, in ms. Task ids, counts and shares are no times: `None` when there is
+/// nothing else. With a `task`, the entries of other tasks in a list do not
+/// count.
+pub(crate) fn magnitude(f: &Value, task: &str) -> Option<f64> {
     for key in ["delta_ms", "ms", "duration", "value", "pct"] {
         if let Some(x) = f.get(key).and_then(py_float) {
-            return x.abs();
+            return Some(x.abs());
         }
     }
-    let b = blob(f);
-    let Some(m) = NUM_RE.captures(&b) else { return 1.0 };
-    let Ok(n) = m[1].parse::<f64>() else { return 1.0 };
-    let n = n.abs();
-    match lower(m.get(2).map_or("", |u| u.as_str())).as_str() {
-        "us" | "µs" => n / 1000.0,
-        "ns" => n / 1e6,
-        _ => n,
+    let mut b = blob(f);
+    let want = lower(task);
+    if !want.is_empty() {
+        let own_entry = |m: &Captures| {
+            let name = lower(&SPACE_BEFORE_ID_RE.replace_all(&m[1], "["));
+            if name.contains(&want) || want.contains(&name) { m[0].to_string() } else { " ".to_string() }
+        };
+        b = TASK_ENTRY_RE.replace_all(&b, own_entry).into_owned();
     }
+    let b = TASK_RE.replace_all(&b, " ");
+    DURATION_RE
+        .captures_iter(&b)
+        .filter_map(|m| {
+            let unit = match lower(&m[2]).as_str() {
+                "ns" => 1e-6,
+                "us" | "µs" | "μs" => 1e-3,
+                "ms" => 1.0,
+                _ => 1e3,
+            };
+            m[1].parse::<f64>().ok().map(|n| n * unit)
+        })
+        .reduce(f64::max)
+}
+
+/// `_finding_weights(items, task)`: weights to compare findings by: their
+/// times, or 1 each if none has a time.
+fn finding_weights(items: &[&Value], task: &str) -> Vec<f64> {
+    let mags: Vec<Option<f64>> = items.iter().map(|f| magnitude(f, task)).collect();
+    let none = if mags.iter().all(Option::is_none) { 1.0 } else { 0.0 };
+    mags.into_iter().map(|m| m.unwrap_or(none)).collect()
 }
 
 /// The task filter of `analyze_temporal_causality` / `decompose_response_time`:
@@ -240,6 +270,7 @@ pub(crate) struct HoldRec {
 pub(crate) struct PreemptRec {
     pub preemptor: String,
     pub victim: String,
+    pub count: i64,
     pub weight: i64,
 }
 
@@ -250,13 +281,13 @@ pub(crate) struct MigrationRec {
     pub to_core: String,
 }
 
-/// One priority episode of `_gather_priority_episodes`.
+/// One priority episode of `_gather_priority_episodes` (what the graph needs
+/// of it).
 #[derive(Clone, Debug)]
 pub(crate) struct EpisodeRec {
     pub task: String,
     pub inherited: bool,
-    pub inversion_suspect: bool,
-    pub medium_tasks: Vec<String>,
+    pub start_ns: i64,
 }
 
 /// `dependency_trace_context(trace, lo, hi)`.
@@ -323,8 +354,23 @@ fn matches_focus(name: &str, want: &str) -> bool {
     !name.is_empty() && (name.contains(want) || want.contains(name) || lower(name).contains(&lower(want)))
 }
 
-/// `_add_dep_edge(bag, src, dst, kind, weight=, src_type=, dst_type=)`.
+/// `_add_dep_edge(bag, src, dst, kind, weight=, src_type=, dst_type=)`: the
+/// edge of one event.
 fn add_dep_edge(bag: &mut EdgeBag, src: &str, dst: &str, kind: &'static str, weight: f64, src_type: &str, dst_type: &str) {
+    add_dep_edges(bag, src, dst, kind, (1, weight), src_type, dst_type);
+}
+
+/// `_add_dep_edge(…, weight=, count=, …)`: the edge of `count` events with the
+/// summed `weight`.
+fn add_dep_edges(
+    bag: &mut EdgeBag,
+    src: &str,
+    dst: &str,
+    kind: &'static str,
+    (count, weight): (i64, f64),
+    src_type: &str,
+    dst_type: &str,
+) {
     let (src, dst) = (strip(src), strip(dst));
     if src.is_empty() || dst.is_empty() || src == dst {
         return;
@@ -336,7 +382,7 @@ fn add_dep_edge(bag: &mut EdgeBag, src: &str, dst: &str, kind: &'static str, wei
     }
     match bag.get_mut(&(src.to_string(), dst.to_string(), kind)) {
         Some(rec) => {
-            rec.count += 1;
+            rec.count += count;
             rec.weight += w;
         }
         None => {
@@ -346,13 +392,31 @@ fn add_dep_edge(bag: &mut EdgeBag, src: &str, dst: &str, kind: &'static str, wei
                     from: src.to_string(),
                     to: dst.to_string(),
                     kind,
-                    count: 1,
+                    count,
                     weight: w,
                     from_type: node_type(src, src_type),
                     to_type: node_type(dst, dst_type),
                 },
             );
         }
+    }
+}
+
+/// `(start, stop, next owner)` of one task's holds of one mutex, by start.
+type HeldSpans = Vec<(f64, f64, String)>;
+
+/// `_inheritance_waiter(held, start)`: the task that waited when a mutex
+/// holder's priority rose at `start`. `held` has the holder's holds per mutex.
+/// The waiter gets the mutex next; with several mutexes held it is not known
+/// which one.
+fn inheritance_waiter(held: &[HeldSpans], start: f64) -> &str {
+    let mut found = held.iter().filter_map(|holds| {
+        let i = holds.partition_point(|h| h.0 <= start).checked_sub(1)?;
+        (start <= holds[i].1).then_some(holds[i].2.as_str())
+    });
+    match (found.next(), found.next()) {
+        (Some(waiter), None) => waiter,
+        _ => "",
     }
 }
 
@@ -384,9 +448,20 @@ pub(crate) fn collect_dependency_edges(ctx: &DependencyContext) -> Vec<Edge> {
             signal: raw.signal,
         });
     }
+    let mut mutexes: HashMap<String, Vec<HeldSpans>> = HashMap::new();
     for (key, holds) in by_key.iter_mut() {
         holds.sort_by(|a, b| a.start.num_cmp(&b.start));
         let kind = if holds[0].kind.is_empty() { "resource".to_string() } else { holds[0].kind.clone() };
+        if kind == "mutex" {
+            let mut spans: HashMap<&str, HeldSpans> = HashMap::new();
+            for (i, h) in holds.iter().enumerate() {
+                let after = holds.get(i + 1).map(|n| n.holder.clone()).unwrap_or_default();
+                spans.entry(&h.holder).or_default().push((h.start, h.start + h.duration, after));
+            }
+            for (holder, spans) in spans {
+                mutexes.entry(holder.to_string()).or_default().push(spans);
+            }
+        }
         let signals = kind == "sem" || kind == "queue";
         for h in holds.iter() {
             if !h.holder.is_empty() {
@@ -411,23 +486,22 @@ pub(crate) fn collect_dependency_edges(ctx: &DependencyContext) -> Vec<Edge> {
         }
     }
     for p in &ctx.preemptions {
-        add_dep_edge(&mut bag, &p.preemptor, &p.victim, "preempts", p.weight as f64, "task", "task");
+        let size = (p.count.max(1), p.weight as f64);
+        add_dep_edges(&mut bag, &p.preemptor, &p.victim, "preempts", size, "task", "task");
     }
     for m in &ctx.migrations {
         add_dep_edge(&mut bag, &m.task, &m.to_core, "migrates-to", 1.0, "task", "core");
     }
     for ep in &ctx.priority_episodes {
-        if !(ep.inherited || ep.inversion_suspect) {
+        // The medium tasks are not the source: they are below the inherited priority.
+        if !ep.inherited {
             continue;
         }
-        let mut donors: Vec<&str> = ep.medium_tasks.iter().map(|m| strip(m)).filter(|m| !m.is_empty()).collect();
-        if donors.is_empty() {
-            donors.push("priority");
-        }
-        for donor in donors.into_iter().take(4) {
-            let dst_type = if donor.contains('[') { "task" } else { "resource" };
-            add_dep_edge(&mut bag, &ep.task, donor, "inherits-priority-from", 1.0, "task", dst_type);
-        }
+        let task = strip(&ep.task);
+        let waiter = inheritance_waiter(mutexes.get(task).map_or(&[], Vec::as_slice), ep.start_ns as f64);
+        let (donor, dst_type) =
+            if waiter.is_empty() || waiter == task { ("priority", "resource") } else { (waiter, "task") };
+        add_dep_edge(&mut bag, task, donor, "inherits-priority-from", 1.0, "task", dst_type);
     }
     let mut out: Vec<Edge> = bag.into_values().collect();
     out.sort_by(|a, b| {
@@ -450,8 +524,7 @@ fn edges_from_findings(findings: &[Value]) -> Vec<Edge> {
         };
         let b = blob(f);
         let kind = kind_of(&b);
-        let mut dsts: Vec<String> =
-            TASK_RE.captures_iter(&b).map(|m| m[1].replace(' ', "")).filter(|o| *o != src).take(3).collect();
+        let mut dsts: Vec<String> = tasks_in_finding_text(&b).into_iter().filter(|o| *o != src).take(3).collect();
         if dsts.is_empty() {
             let low = lower(&b);
             if let Some(token) = ["Mutex", "Sem", "Queue", "ISR"].into_iter().find(|t| low.contains(&lower(t))) {
@@ -631,19 +704,16 @@ pub(crate) fn decompose_response_time(findings: &[Value], task: &str) -> Dict {
     let want = strip(task);
     let mut buckets: Vec<(&str, f64)> = BUCKETS.iter().map(|b| (b.0, 0.0)).collect();
     buckets.push(("other", 0.0));
-    let mut used = 0i64;
-    for f in items(findings) {
-        let name = task_of(f);
-        if other_task(want, &name, f) {
-            continue;
-        }
-        let mag = magnitude(f);
+    let mut scoped = items(findings);
+    scoped.retain(|f| !other_task(want, &task_of(f), f));
+    let weights = finding_weights(&scoped, want);
+    for (f, mag) in scoped.iter().zip(&weights) {
         let b = bucket_of(&blob(f));
         if let Some(slot) = buckets.iter_mut().find(|s| s.0 == b) {
             slot.1 += mag;
         }
-        used += 1;
     }
+    let used = weights.iter().filter(|mag| **mag > 0.0).count();
     let mut total = py_fsum(buckets.iter().map(|b| b.1));
     if total == 0.0 {
         total = 1.0;
@@ -683,12 +753,12 @@ pub(crate) fn decompose_response_time(findings: &[Value], task: &str) -> Dict {
 pub(crate) fn rank_root_causes(findings: &[Value], hypotheses: &[Value]) -> Dict {
     let items = items(findings);
     let hyps: Vec<&Value> = hypotheses.iter().filter(|h| h.is_object()).collect();
-    // (id, cause, score, source)
-    let mut ranked: Vec<(String, String, f64, &str)> = Vec::new();
+    // (id, cause, score, source, no time known)
+    let mut ranked: Vec<(String, String, f64, &str, bool)> = Vec::new();
     if !hyps.is_empty() {
         for (i, h) in hyps.iter().enumerate() {
             let text = text_or2(h, "hypothesis", "description", "");
-            let mag = magnitude(&json!({"title": text}));
+            let mag = magnitude(&json!({"title": text}), "").unwrap_or(1.0);
             // `min(mag, 4)`: 4 only when it compares below.
             let mut score = 0.4 + 0.15 * if 4.0 < mag { 4.0 } else { mag };
             match lower(&text_or(h, "status", "")).as_str() {
@@ -704,13 +774,12 @@ pub(crate) fn rank_root_causes(findings: &[Value], hypotheses: &[Value]) -> Dict
             // `max(0.01, min(0.99, score))`.
             let capped = if score < 0.99 { score } else { 0.99 };
             let capped = if capped > 0.01 { capped } else { 0.01 };
-            ranked.push((id, cause, round_to(capped, 3), "hypothesis"));
+            ranked.push((id, cause, round_to(capped, 3), "hypothesis", false));
         }
     } else {
         let mut by_bucket: Vec<(&str, f64)> = Vec::new();
-        for f in &items {
+        for (f, mag) in items.iter().zip(finding_weights(&items, "")) {
             let b = bucket_of(&blob(f));
-            let mag = magnitude(f);
             match by_bucket.iter_mut().find(|s| s.0 == b) {
                 Some(slot) => slot.1 += mag,
                 None => by_bucket.push((b, 0.0 + mag)),
@@ -722,12 +791,20 @@ pub(crate) fn rank_root_causes(findings: &[Value], hypotheses: &[Value]) -> Dict
         }
         by_bucket.sort_by(|a, b| (-a.1).num_cmp(&-b.1));
         for (b, v) in by_bucket {
-            ranked.push((b.to_string(), b.replace('_', " "), round_to(v / total, 3), "finding"));
+            ranked.push((b.to_string(), b.replace('_', " "), round_to(v / total, 3), "finding", v == 0.0));
         }
     }
     ranked.sort_by(|a, b| (-a.2).num_cmp(&-b.2));
-    let rows: Vec<Value> =
-        ranked.iter().map(|r| json!({"id": r.0, "cause": r.1, "score": r.2, "source": r.3})).collect();
+    let rows: Vec<Value> = ranked
+        .iter()
+        .map(|r| {
+            let mut row = json!({"id": r.0, "cause": r.1, "score": r.2, "source": r.3});
+            if r.4 {
+                row["note"] = json!("Its findings give no time; not ruled out.");
+            }
+            row
+        })
+        .collect();
     let leader = ranked.first().map(|r| r.1.clone()).unwrap_or_default();
     let message = if leader.is_empty() { "No causes to rank".to_string() } else { format!("Leading cause: {leader}") };
     let first = rows.first().cloned().unwrap_or(Value::Null);
@@ -757,8 +834,10 @@ pub(crate) fn verify_claim(
             Value::Bool(b) => ev.push(if *b { 1.0 } else { 0.0 }),
             other => {
                 let s = text(other);
-                ev.extend(jumps(&s));
-                if let Some(x) = py_float_str(&s.replace("jump:", "")) {
+                let found = jumps(&s);
+                if !found.is_empty() {
+                    ev.extend(found);
+                } else if let Some(x) = py_float_str(&s.replace("jump:", "")) {
                     ev.push(x);
                 }
             }
@@ -781,11 +860,21 @@ pub(crate) fn verify_claim(
             .filter(|w| !matches!(*w, "this" | "that" | "with" | "from" | "task"))
             .collect();
         let hit = keys.iter().filter(|k| blob_low.contains(**k)).count();
-        checks.push((
-            "evidence_lookup",
-            hit >= (keys.len() / 3).max(1),
-            format!("{hit}/{} claim tokens in findings", keys.len().max(1)),
-        ));
+        let found = hit >= (keys.len() / 3).max(1);
+        let detail = if keys.is_empty() {
+            "No English words in the claim to look up in the findings".to_string()
+        } else {
+            format!("{hit}/{} claim tokens in findings", keys.len())
+        };
+        checks.push(("evidence_lookup", found, detail));
+        if !found {
+            // A claim in another language still names its tasks.
+            let names: HashSet<String> = TASK_RE.find_iter(claim).map(|m| lower(&m.as_str().replace(' ', ""))).collect();
+            if !names.is_empty() {
+                let known = names.iter().filter(|n| blob_low.contains(n.as_str())).count();
+                checks.push(("tasks", known == names.len(), format!("{known}/{} claim tasks in findings", names.len())));
+            }
+        }
     }
     if !ev.is_empty() {
         match cursors {
@@ -805,9 +894,9 @@ pub(crate) fn verify_claim(
         contradicted = true;
         checks.push(("contradiction", false, "Findings emphasise migration, not mutex".to_string()));
     }
-    let any = checks.iter().any(|c| c.1);
     let all = !checks.is_empty() && checks.iter().all(|c| c.1);
-    let verdict = if contradicted || !any {
+    // What the findings do not mention is not refuted, only unverified.
+    let verdict = if contradicted {
         "rejected"
     } else if all {
         "confirmed"
@@ -978,7 +1067,7 @@ pub(crate) fn analyze_distribution(
             src = "values".to_string();
         }
     } else {
-        nums = items(findings).into_iter().map(magnitude).collect();
+        nums = items(findings).into_iter().filter_map(|f| magnitude(f, "")).collect();
         if !nums.is_empty() {
             src = "findings".to_string();
         }
@@ -988,18 +1077,17 @@ pub(crate) fn analyze_distribution(
     if n == 0 {
         return Ok(dict(vec![("ok", json!(false)), ("message", json!("No numeric samples"))]));
     }
-    let pct = |p: f64| nums[percentile_index(n, p)];
+    // Nearest rank, as in the Statistics tables.
+    let pct = |p: f64| nums[nearest_rank_index(n, p)];
     let mean = py_fsum(nums.iter().copied()) / n as f64;
-    let (p50, p90, p95, p99, p999) = (pct(50.0), pct(90.0), pct(95.0), pct(99.0), pct(99.9));
+    let (p50, p90, p95, p99, p999) = (pct(0.50), pct(0.90), pct(0.95), pct(0.99), pct(0.999));
     let tail = if p50 != 0.0 { p99 / p50 } else { 0.0 };
-    let mut stddev = 0.0;
-    if n >= 2 {
-        let mut sq = Vec::with_capacity(n);
-        for x in &nums {
-            sq.push(square(x - mean)?);
-        }
-        stddev = (py_fsum(sq) / (n - 1) as f64).sqrt();
+    // Of the population, like the σ of the Statistics tables.
+    let mut sq = Vec::with_capacity(n);
+    for x in &nums {
+        sq.push(square(x - mean)?);
     }
+    let stddev = (py_fsum(sq) / n as f64).sqrt();
     let cv = if mean != 0.0 { stddev / mean } else { 0.0 };
     let mut outliers = 0usize;
     if stddev > 0.0 {
@@ -1008,7 +1096,7 @@ pub(crate) fn analyze_distribution(
     }
     let outlier_rate = 100.0 * outliers as f64 / n as f64;
     let disclaimer = match src.as_str() {
-        "findings" => "Magnitudes from finding text, not BTF samples.".to_string(),
+        "findings" => "Magnitudes (ms) from finding text, not BTF samples.".to_string(),
         "btf" => format!(
             "Percentiles from BTF {} samples in the current cursor (or full trace).",
             if metric.is_empty() { "sample" } else { metric }
@@ -1057,6 +1145,8 @@ pub(crate) struct PeriodicityInput<'a> {
     pub tick_times: &'a [i64],
     pub sti_events: &'a [StiEvent],
     pub release_times: &'a [i64],
+    /// The task asked about, by its name in the trace if it has one there.
+    pub task: &'a str,
     pub lo: Option<i64>,
     pub hi: Option<i64>,
 }
@@ -1102,37 +1192,40 @@ fn sorted_set(xs: Vec<f64>) -> Vec<f64> {
     out
 }
 
-/// `collect_periodicity_times(times, findings=, source=, tick_times=,
-/// sti_events=, release_times=, lo=, hi=)`.
-fn collect_periodicity_times(times: &[Value], findings: &[Value], source: &str, input: &PeriodicityInput) -> Vec<f64> {
-    let src = lower(strip(if source.is_empty() { "auto" } else { source }));
-    let src = if src.is_empty() { "auto" } else { src.as_str() };
+/// `_periodicity_source(times, findings=, source=, tick_times=, sti_events=,
+/// release_times=, lo=, hi=)`: the source used and its timestamps. `src` is
+/// in lower case, never empty.
+fn periodicity_source(times: &[Value], findings: &[Value], src: &str, input: &PeriodicityInput) -> (&'static str, Vec<f64>) {
     let explicit: Vec<f64> = times.iter().filter_map(py_float).filter(|&t| input.in_window(t)).collect();
     if !explicit.is_empty() {
-        return sorted_set(explicit);
+        return ("times", sorted_set(explicit));
+    }
+    let auto = src == "auto";
+    if src == "release" || (auto && !input.release_times.is_empty()) {
+        return ("release", sorted_set(input.ints(input.release_times)));
     }
     let ticks = input.ints(input.tick_times);
-    if matches!(src, "tick" | "sti") || (src == "auto" && !ticks.is_empty()) {
-        return sorted_set(ticks);
-    }
+    let isr = || input.sti_match(&["isr", "interrupt"]);
+    let timer = || input.sti_match(&["timer"]);
     match src {
-        "isr" => return sorted_set(input.sti_match(&["isr", "interrupt"])),
-        "timer" => return sorted_set(input.sti_match(&["timer"])),
-        "release" => return sorted_set(input.ints(input.release_times)),
+        "tick" => return ("tick", sorted_set(ticks)),
+        "sti" => return ("sti", sorted_set(ticks)),
+        "isr" => return ("isr", sorted_set(isr())),
+        "timer" => return ("timer", sorted_set(timer())),
         "auto" => {
-            for found in [
-                input.sti_match(&["isr", "interrupt"]),
-                input.sti_match(&["timer"]),
-                input.ints(input.release_times),
-            ] {
+            if !ticks.is_empty() {
+                return ("tick", sorted_set(ticks));
+            }
+            for (name, found) in [("isr", isr()), ("timer", timer())] {
                 if !found.is_empty() {
-                    return sorted_set(found);
+                    return (name, sorted_set(found));
                 }
             }
         }
         _ => {}
     }
-    sorted_set(items(findings).into_iter().filter_map(time_of).filter(|&t| input.in_window(t)).collect())
+    let found = items(findings).into_iter().filter_map(time_of).filter(|&t| input.in_window(t)).collect();
+    ("findings", sorted_set(found))
 }
 
 /// Python `max(a, b)` of two floats (`b` only when it compares above).
@@ -1191,14 +1284,28 @@ pub(crate) fn analyze_periodicity(
     durations: &[Value],
     input: &PeriodicityInput,
 ) -> Result<Dict, String> {
-    let source_out = if source.is_empty() { "auto" } else { source };
-    let ts = collect_periodicity_times(times, findings, source, input);
+    let src = lower(strip(source));
+    let src = if src.is_empty() { "auto" } else { src.as_str() };
+    let (used, ts) = periodicity_source(times, findings, src, input);
+    let want = strip(input.task);
+    if !want.is_empty() && src == "auto" && !matches!(used, "times" | "release") {
+        // The tick's period would be taken for the task's.
+        return Ok(dict(vec![
+            ("ok", json!(false)),
+            ("message", json!(format!("No releases of {want} in the trace; use source tick for the tick"))),
+            ("n", json!(0)),
+            ("source", json!("release")),
+            ("task", json!(want)),
+        ]));
+    }
+    let subject = if used == "release" { want } else { "" };
     if ts.len() < 3 {
         return Ok(dict(vec![
             ("ok", json!(false)),
             ("message", json!("Need ≥3 timestamps for periodicity")),
             ("n", json!(ts.len())),
-            ("source", json!(source_out)),
+            ("source", json!(used)),
+            ("task", json!(subject)),
         ]));
     }
     let gaps: Vec<f64> = ts.windows(2).map(|w| w[1] - w[0]).collect();
@@ -1206,8 +1313,8 @@ pub(crate) fn analyze_periodicity(
     sorted.sort_by(|a, b| a.num_cmp(b));
     let n = gaps.len();
     let mean = py_fsum(gaps.iter().copied()) / n as f64;
-    let p50 = sorted[percentile_index(n, 50.0)];
-    let p99 = sorted[percentile_index(n, 99.0)];
+    let p50 = sorted[nearest_rank_index(n, 0.50)];
+    let p99 = sorted[nearest_rank_index(n, 0.99)];
     let (min_gap, max_gap) = (sorted[0], sorted[n - 1]);
     let mut exp = expected.unwrap_or(p50);
     if exp == 0.0 {
@@ -1239,7 +1346,8 @@ pub(crate) fn analyze_periodicity(
         ("ok", json!(true)),
         ("message", json!(message)),
         ("n", json!(ts.len())),
-        ("source", json!(source_out)),
+        ("source", json!(used)),
+        ("task", json!(subject)),
         ("expected", json!(round_to(exp, 6))),
         ("period", json!(round_to(mean, 6))),
         ("p50", json!(round_to(p50, 6))),
@@ -1271,6 +1379,25 @@ mod tests {
         let _ = sorted_set(v.iter().filter_map(py_float).collect());
     }
 
+    /// The cases of tests/test_ai_causal.py.
+    #[test]
+    fn percentiles_and_sigma_are_those_of_the_statistics_tables() {
+        let of = |v: Vec<f64>| analyze_distribution(&v.iter().map(|x| json!(x)).collect::<Vec<_>>(), &[], "", "", "", false).unwrap();
+        for (values, want) in [
+            (vec![1.0, 2.0, 3.0, 10.0], [2.0, 10.0, 10.0, 3.535534]),
+            ((1..=12).map(f64::from).collect(), [6.0, 12.0, 12.0, 3.452053]),
+            ((1..=20).map(f64::from).collect(), [10.0, 19.0, 20.0, 5.766281]),
+            (vec![7.0], [7.0, 7.0, 7.0, 0.0]),
+        ] {
+            let d = of(values);
+            assert_eq!(["p50", "p95", "p99", "stddev"].map(|k| d[k].as_f64().unwrap()), want);
+        }
+        assert_eq!(of((1..=1000).map(f64::from).collect())["p99.9"], json!(999.0));
+        let input = PeriodicityInput { tick_times: &[], sti_events: &[], release_times: &[], task: "", lo: None, hi: None };
+        let times = [0, 10, 30, 60, 100].map(|t| json!(t));
+        assert_eq!(analyze_periodicity(&times, &[], None, "", &[], &input).unwrap()["p50"], json!(20.0));
+    }
+
     fn edge(from: &str, to: &str, kind: &'static str, weight: f64) -> Edge {
         Edge {
             from: from.into(),
@@ -1285,20 +1412,23 @@ mod tests {
 
     #[test]
     fn finding_readers() {
+        let magnitude = |f: &Value| magnitude(f, "");
         let f = json!({"title": "Low [266] blocked", "text": "waits 250 us on Mutex, jump:1205000.5"});
         assert_eq!(task_of(&f), "Low[266]");
         assert_eq!(time_of(&f), Some(1205000.5));
-        assert_eq!(magnitude(&f), 266.0);
+        assert_eq!(magnitude(&f), Some(0.25));
         assert_eq!(kind_of(&blob(&f)), "blocks");
         assert_eq!(task_of(&json!({"task": "  T 1 ", "title": "A[1]"})), "T 1");
         assert_eq!(time_of(&json!({"time": null, "ns": "x", "t": "12", "start": 5})), Some(12.0));
         assert_eq!(time_of(&json!({"when": true})), Some(1.0));
         assert_eq!(time_of(&json!({"title": "Jump:5"})), None);
-        assert_eq!(magnitude(&json!({"text": "took 250 US"})), 0.25);
-        assert_eq!(magnitude(&json!({"text": "took 250ns"})), 0.00025);
-        assert_eq!(magnitude(&json!({"text": "-.5 ms late"})), 0.5);
-        assert_eq!(magnitude(&json!({"text": "no digits"})), 1.0);
-        assert_eq!(magnitude(&json!({"pct": "-12.5", "text": "99 ms"})), 12.5);
+        // The longest time counts; ids, counts and shares are no times.
+        assert_eq!(magnitude(&json!({"text": "Med[7 ms] (n=5, 20.0%, Max 500.000 µs), Low[1] (Max 1.500 ms, 2 migrations)"})), Some(1.5));
+        assert_eq!(magnitude(&json!({"text": "took 250 US"})), Some(0.25));
+        assert_eq!(magnitude(&json!({"text": "took 0.5 s,1ms"})), Some(500.0));
+        assert_eq!(magnitude(&json!({"text": "Med[64] (n=228) x5 ms"})), None);
+        assert_eq!(magnitude(&json!({"text": "no digits"})), None);
+        assert_eq!(magnitude(&json!({"pct": "-12.5", "text": "99 ms"})), Some(12.5));
         assert_eq!(kind_of("nothing special"), "correlates-with");
         assert_eq!(kind_of("Priority INVERSION"), "inherits-priority-from");
     }
@@ -1363,14 +1493,9 @@ mod tests {
         };
         let ctx = DependencyContext {
             sync_holds: vec![hold("B[2]", 50, 0, false), hold("A[1]", 10, 30, true), hold("A[1]", 90, 5, false)],
-            preemptions: vec![PreemptRec { preemptor: "A[1]".into(), victim: "B[2]".into(), weight: 0 }],
+            preemptions: vec![PreemptRec { preemptor: "A[1]".into(), victim: "B[2]".into(), count: 7, weight: 0 }],
             migrations: vec![MigrationRec { task: "A[1]".into(), to_core: "Core_1".into() }],
-            priority_episodes: vec![EpisodeRec {
-                task: "B[2]".into(),
-                inherited: false,
-                inversion_suspect: true,
-                medium_tasks: vec![" ".into()],
-            }],
+            priority_episodes: vec![EpisodeRec { task: "B[2]".into(), inherited: true, start_ns: 50 }],
         };
         let got: Vec<String> = collect_dependency_edges(&ctx)
             .iter()
@@ -1386,14 +1511,130 @@ mod tests {
                 "B[2]>A[1]:depends-on:1:30:task",
                 "A[1]>mutex:0x1:waits-for:1:5:mutex",
                 "A[1]>B[2]:depends-on:1:1:task",
-                "A[1]>B[2]:preempts:1:1:task",
+                "A[1]>B[2]:preempts:7:1:task",
                 "A[1]>Core_1:migrates-to:1:1:core",
                 "B[2]>A[1]:blocks:1:1:task",
+                "B[2]>A[1]:inherits-priority-from:1:1:task",
                 "B[2]>mutex:0x1:owns:1:1:mutex",
                 "B[2]>mutex:0x1:waits-for:1:1:mutex",
-                "B[2]>priority:inherits-priority-from:1:1:resource",
             ]
         );
+    }
+
+    #[test]
+    fn priority_is_inherited_from_the_waiter_only_if_it_is_known() {
+        let hold = |key: &str, holder: &str, start: i64, stop: i64| HoldRec {
+            kind: "mutex".into(),
+            key: key.into(),
+            holder: holder.into(),
+            start_ns: start,
+            duration_ns: stop - start,
+            signal: false,
+        };
+        let donors = |sync_holds: &[HoldRec], start_ns: i64, inherited: bool| -> Vec<(String, String)> {
+            let ctx = DependencyContext {
+                sync_holds: sync_holds.to_vec(),
+                priority_episodes: vec![EpisodeRec { task: "Low[1]".into(), inherited, start_ns }],
+                ..Default::default()
+            };
+            let edges = collect_dependency_edges(&ctx).into_iter();
+            edges.filter(|e| e.kind == "inherits-priority-from").map(|e| (e.to, e.to_type)).collect()
+        };
+        let is = |to: &str, kind: &str| vec![(to.to_string(), kind.to_string())];
+        let one = vec![hold("mutex:A", "Low[1]", 0, 100), hold("mutex:A", "High[3]", 100, 120)];
+        let mut two = one.clone();
+        two.extend([hold("mutex:B", "Low[1]", 10, 90), hold("mutex:B", "Med[2]", 95, 99)]);
+        assert_eq!(donors(&one, 50, true), is("High[3]", "task"));
+        assert_eq!(donors(&one, 200, true), is("priority", "resource"));
+        assert_eq!(donors(&two, 50, true), is("priority", "resource"));
+        // A boost by vTaskPrioritySet() is not inheritance.
+        assert_eq!(donors(&one, 50, false), []);
+    }
+
+    #[test]
+    fn shares_come_from_times_not_from_task_ids() {
+        for tid in [3, 9000] {
+            let findings = vec![
+                json!({"title": "Highest CPU consumers",
+                       "text": format!("Largest share of active CPU time: Med[{tid}] (20.0%).")}),
+                json!({"title": "Largest execution-time maxima",
+                       "text": format!("Longest observed slices: Med[{tid}] (Max 500.000 µs).")}),
+                json!({"title": "Off-CPU gaps",
+                       "text": format!("blocked: Med[{tid}] (n=228, Max 0.500 ms), Low[1] (n=9, Max 1.500 ms)")}),
+                json!({"title": "Excessive core migration", "text": format!("Med[{tid}] (Migr=595)")}),
+            ];
+            let d = decompose_response_time(&findings, "");
+            assert_eq!(
+                d["parts"],
+                json!([{"bucket": "mutex_blocking", "ms": 1.5, "pct": 75.0}, {"bucket": "execution", "ms": 0.5, "pct": 25.0}])
+            );
+            assert_eq!(d["findings_used"], json!(2));
+            let ranked = &rank_root_causes(&findings, &[])["ranked"];
+            let rows: Vec<(&str, f64, bool)> = ranked
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| (r["id"].as_str().unwrap(), r["score"].as_f64().unwrap(), r.get("note").is_some()))
+                .collect();
+            assert_eq!(rows, [("mutex_blocking", 0.75, false), ("execution", 0.25, false), ("migration", 0.0, true)]);
+            let dist = analyze_distribution(&[], &findings, "", "", "", false).unwrap();
+            assert_eq!((&dist["n"], &dist["min"], &dist["max"]), (&json!(2), &json!(0.5), &json!(1.5)));
+            let hyp = rank_root_causes(&[], &[json!({"hypothesis": format!("Med[{tid}] starves")})]);
+            assert_eq!(hyp["ranked"][0]["score"], json!(0.55));
+        }
+        // Without any time, each finding counts the same.
+        let r = rank_root_causes(&[json!({"title": "Core thrashing"}), json!({"title": "Mutex contention"})], &[]);
+        assert_eq!(r["ranked"].as_array().unwrap().iter().map(|x| x["score"].as_f64().unwrap()).collect::<Vec<_>>(), [0.5, 0.5]);
+    }
+
+    #[test]
+    fn response_time_of_a_task_leaves_out_the_times_of_others() {
+        let findings = vec![
+            json!({"title": "Largest execution-time maxima",
+                   "text": "Longest observed slices: Runner[1] (Max 839.000 µs), Low[63] (Max 125.000 µs)."}),
+            json!({"title": "Off-CPU gaps",
+                   "text": "blocked: Med[64] (n=228, Max 9.000 ms), Low[63] (n=117, Max 6.969 ms)"}),
+            json!({"title": "Excessive core migration",
+                   "text": "High: Med[64] (Migr=30, Dwell=99.000 ms); Low[63] (Migr=22, Dwell=—)"}),
+            json!({"title": "Mutex wait", "text": "Low[63] waits 2 ms for Med[64]"}),
+        ];
+        let parts = |task: &str| -> Vec<(String, f64)> {
+            let d = decompose_response_time(&findings, task);
+            let rows = d["parts"].as_array().unwrap().iter();
+            rows.map(|p| (p["bucket"].as_str().unwrap().to_string(), p["ms"].as_f64().unwrap())).collect()
+        };
+        let is = |want: &[(&str, f64)]| want.iter().map(|(b, ms)| (b.to_string(), *ms)).collect::<Vec<_>>();
+        for task in ["Low[63]", "low"] {
+            assert_eq!(parts(task), is(&[("mutex_blocking", 8.969), ("execution", 0.125)]), "{task}");
+        }
+        // Without a task the longest of all counts.
+        assert_eq!(parts(""), is(&[("migration", 99.0), ("mutex_blocking", 11.0), ("execution", 0.839)]));
+    }
+
+    #[test]
+    fn a_claim_that_cannot_be_looked_up_is_inconclusive() {
+        let findings =
+            vec![json!({"title": "Mutex contention", "text": "CS[22] blocked on Mutex@0x1"}), json!({"title": "Core migration"})];
+        let verify = |claim: &str, subject: &str, evidence: &[Value]| verify_claim(claim, "", subject, "", evidence, &findings, None);
+        for claim in ["中斷導致延遲", "CS[22] 被互斥鎖阻塞", "CS[22] wird zu oft verschoben"] {
+            for (subject, evidence) in [("", vec![]), ("", vec![json!("jump:100")]), ("CS[22]", vec![])] {
+                assert_eq!(verify(claim, subject, &evidence)["verdict"], json!("inconclusive"), "{claim} {subject} {evidence:?}");
+            }
+        }
+        assert_eq!(
+            verify("CS[22] 被互斥鎖阻塞", "", &[])["checks"],
+            json!([
+                {"check": "evidence_lookup", "ok": false, "detail": "No English words in the claim to look up in the findings"},
+                {"check": "tasks", "ok": true, "detail": "1/1 claim tasks in findings"},
+            ])
+        );
+        assert_eq!(verify("XY[99] 被互斥鎖阻塞", "", &[])["checks"][1]["ok"], json!(false));
+        assert_eq!(verify("CS[22] blocked on mutex", "", &[])["verdict"], json!("confirmed"));
+        let other = verify_claim("mutex contention", "", "", "", &[], &[json!({"title": "Excessive core migration"})], None);
+        assert_eq!(other["verdict"], json!("rejected"));
+        // A jump time counts once as evidence.
+        let r = verify("mutex", "", &[json!("jump:100"), json!("200"), json!(300)]);
+        assert_eq!(r["evidence_times"], json!([100.0, 200.0, 300.0]));
     }
 
     #[test]

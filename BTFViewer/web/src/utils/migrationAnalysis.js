@@ -7,12 +7,10 @@ import { parseTaskName, taskLabelForMergeKey, taskReprGet, isIdleTaskName } from
 import { computeFindHits } from './findAnalysis.js'
 import { blockingTimeSamples, schedulingStats } from './statsAnalysis.js'
 import { segOverlapsRange } from './statsRange.js'
-import { formatMigrationGapTime, formatTime } from './timeFormat.js'
-import { roundHalfEven } from './numericFormat.js'
+import { formatMigrationGapTime, formatTime, unitsPerSecond } from './timeFormat.js'
+import { roundHalfEven, toFixedEven } from './numericFormat.js'
 import { prepareUxEvents } from './uxExplore.js'
 import { classifyLoadBalance, loadBalanceMetrics } from './loadBalanceGauge.js'
-
-const NS_PER_SCALE = { ns: 1e9, us: 1e6, ms: 1e3, s: 1 }
 
 /** Distinct cores with on-CPU slices or migrations in scope. */
 export function coresInScope(segs, migs, lo, hi) {
@@ -120,18 +118,18 @@ export function coreDwellSamples(segs, lo, hi) {
 
 export function formatMigrationRate(nMig, taskActive, tickCount, timeScale) {
   if (nMig <= 0) return { label: '-', ratePerS: -1 }
-  const div = NS_PER_SCALE[timeScale] || 1e9
+  const div = unitsPerSecond(timeScale)
   let perS = -1
   let perSLabel = null
   if (taskActive > 0) {
     const activeS = taskActive / div
     if (activeS > 0) {
       perS = nMig / activeS
-      perSLabel = `${perS.toFixed(2)}/s`
+      perSLabel = `${toFixedEven(perS, 2)}/s`
     }
   }
   if (tickCount > 0) {
-    const tickLabel = `${(nMig / tickCount).toFixed(3)}/tick`
+    const tickLabel = `${toFixedEven(nMig / tickCount, 3)}/tick`
     if (perSLabel) return { label: `${perSLabel} · ${tickLabel}`, ratePerS: perS }
     return { label: tickLabel, ratePerS: perS }
   }
@@ -214,17 +212,17 @@ export function corridorTreeCell(row, key, kind = 'corridor') {
   if (kind === 'task') {
     if (key === 'count') return String(row?.count || 0)
     if (key === 'handoff') {
-      return `${Number(row?.handoffPct ?? row?.bouncePct ?? 0).toFixed(0)}%`
+      return `${toFixedEven(row?.handoffPct ?? row?.bouncePct ?? 0, 0)}%`
     }
-    if (key === 'share') return `${Number(row?.sharePct || 0).toFixed(0)}%`
+    if (key === 'share') return `${toFixedEven(row?.sharePct || 0, 0)}%`
     return '—'
   }
   if (key === 'rate') return `${Number(row?.ratePerS || 0).toFixed(1)}/s`
   if (key === 'count') return String(row?.count || 0)
-  if (key === 'pingpong') return `${Number(row?.pingPongPct || 0).toFixed(0)}%`
-  if (key === 'dwell') return `${Number(row?.shortDwellShare || 0).toFixed(0)}%`
+  if (key === 'pingpong') return `${toFixedEven(row?.pingPongPct || 0, 0)}%`
+  if (key === 'dwell') return `${toFixedEven(row?.shortDwellShare || 0, 0)}%`
   if (key === 'handoff') {
-    return `${Number(row?.handoffPct ?? row?.bouncePct ?? 0).toFixed(0)}%`
+    return `${toFixedEven(row?.handoffPct ?? row?.bouncePct ?? 0, 0)}%`
   }
   if (key === 'net') {
     const net = Number(row?.net || 0)
@@ -235,14 +233,13 @@ export function corridorTreeCell(row, key, kind = 'corridor') {
   if (key === 'share') {
     const task = row?.primaryTask
     if (!task) return '—'
-    return `${Number(task.sharePct || 0).toFixed(0)}%`
+    return `${toFixedEven(task.sharePct || 0, 0)}%`
   }
   return '—'
 }
 
 export function corridorShortDwellThreshold(timeScale) {
-  const nsPer = NS_PER_SCALE[timeScale] || 1e9
-  return Math.max(1, Math.round((nsPer / 1000) * CORRIDOR_SHORT_DWELL_MS))
+  return Math.max(1, Math.round((unitsPerSecond(timeScale) / 1000) * CORRIDOR_SHORT_DWELL_MS))
 }
 
 function isIdleOrTick(raw) {
@@ -547,7 +544,7 @@ export function pairGapPlotPoints(trace, fromCore, toCore, lo = null, hi = null)
   for (const m of pairMigrations(trace, fromCore, toCore, lo, hi)) {
     if ((m.gapNs ?? 0) <= 0) continue
     const pt = { xNs: m.ns, yValue: m.gapNs, payload: m }
-    if (bounceNs.has(m.ns)) pt.fillColor = PAIR_BOUNCE_POINT_COLOR
+    if (bounceNs.has(lockBounceKey(m))) pt.fillColor = PAIR_BOUNCE_POINT_COLOR
     points.push(pt)
   }
   return points
@@ -566,7 +563,7 @@ export function pairRatePlotPoints(trace, fromCore, toCore, lo = null, hi = null
     const gap = cur.ns - migs[i - 1].ns
     if (gap <= 0) continue
     const pt = { xNs: cur.ns, yValue: gap, payload: cur }
-    if (bounceNs.has(cur.ns)) pt.fillColor = PAIR_BOUNCE_POINT_COLOR
+    if (bounceNs.has(lockBounceKey(cur))) pt.fillColor = PAIR_BOUNCE_POINT_COLOR
     points.push(pt)
   }
   return points
@@ -577,7 +574,7 @@ export function pairBouncePrefer(trace, fromCore, toCore, lo = null, hi = null) 
   const migs = pairMigrations(trace, fromCore, toCore, lo, hi)
   if (migs.length < 5) return false
   const bounceNs = buildLockBounceNsSet(trace)
-  const pct = 100 * migs.filter(m => bounceNs.has(m.ns)).length / migs.length
+  const pct = 100 * migs.filter(m => bounceNs.has(lockBounceKey(m))).length / migs.length
   return pct >= 25
 }
 
@@ -646,9 +643,18 @@ export function migrationHeatmapUsesMatrix(trace) {
   return (trace?.coreNames?.length ?? 0) > MIGRATION_HEATMAP_MATRIX_CORE_THRESHOLD
 }
 
+/** Task and time of a migration: another task may migrate at the same time. */
+export function lockBounceKey(m) {
+  return `${m.ns}\0${m.mergeKey ?? ''}`
+}
+
+export function lockBounceKeyNs(key) {
+  return Number(key.slice(0, key.indexOf('\0')))
+}
+
 /**
- * Build the set of migration ns timestamps that occurred during a mutex hold
- * that crossed cores (cache-line bounce). Result is cached on the trace object.
+ * Build the set of migrations (as lockBounceKey) of the holder during a mutex
+ * hold that crossed cores (cache-line bounce). Result is cached on the trace object.
  */
 export function buildLockBounceNsSet(trace) {
   if (!trace) return new Set()
@@ -659,7 +665,8 @@ export function buildLockBounceNsSet(trace) {
     for (const obj of trace.syncObjects.values()) {
       if (obj.kind !== 'mutex') continue
       for (const h of obj.holds || []) {
-        if (h.takeCore && h.giveCore && h.takeCore !== h.giveCore) {
+        // Without a known holder no migration can be put down to the lock.
+        if (h.holderMk && h.takeCore && h.giveCore && h.takeCore !== h.giveCore) {
           bounceHolds.push(h)
         }
       }
@@ -667,9 +674,9 @@ export function buildLockBounceNsSet(trace) {
     if (bounceHolds.length) {
       for (const m of trace.migrations || []) {
         for (const h of bounceHolds) {
-          if (h.holderMk && m.mergeKey !== h.holderMk) continue
+          if (m.mergeKey !== h.holderMk) continue
           if (m.ns >= h.startNs && m.ns <= h.stopNs) {
-            s.add(m.ns)
+            s.add(lockBounceKey(m))
             break
           }
         }
@@ -689,7 +696,7 @@ export function migrationHeatmapMatrix(trace, lo = null, hi = null, bounceOnly =
   const grid = Array.from({ length: n }, () => Array(n).fill(0))
   const bounceNs = bounceOnly ? buildLockBounceNsSet(trace) : null
   for (const m of migrationsInRange(trace, lo, hi)) {
-    if (bounceNs && !bounceNs.has(m.ns)) continue
+    if (bounceNs && !bounceNs.has(lockBounceKey(m))) continue
     const fi = coreIndex.get(m.fromCore)
     const ti = coreIndex.get(m.toCore)
     if (fi == null || ti == null || fi === ti) continue
@@ -722,7 +729,7 @@ export function migrationCoreOutgoingHeatmap(trace, fromCore, lo = null, hi = nu
   const bounceNs = bounceOnly ? buildLockBounceNsSet(trace) : null
   for (const m of migrationsInRange(trace, lo, hi)) {
     if (m.fromCore !== fromCore) continue
-    if (bounceNs && !bounceNs.has(m.ns)) continue
+    if (bounceNs && !bounceNs.has(lockBounceKey(m))) continue
     const pi = pairIndex.get(m.toCore)
     if (pi == null) continue
     const bi = heatmapBinIndexForNs(tMin, binW, timeBins, tHi, m.ns)
@@ -782,7 +789,7 @@ export function migrationHeatmapGrid(trace, lo = null, hi = null, timeBins = 32,
   const grid = pairs.map(() => Array(timeBins).fill(0))
   const bounceNs = bounceOnly ? buildLockBounceNsSet(trace) : null
   for (const m of migrationsInRange(trace, lo, hi)) {
-    if (bounceNs && !bounceNs.has(m.ns)) continue
+    if (bounceNs && !bounceNs.has(lockBounceKey(m))) continue
     const pi = pairIndex.get(`${m.fromCore}\0${m.toCore}`)
     if (pi == null) continue
     const bi = heatmapBinIndexForNs(tMin, binW, timeBins, tHi, m.ns)
@@ -814,6 +821,25 @@ export function heatmapBinIndexForNs(tMin, binW, timeBins, tMax, ns) {
     if (migrationNsInBin(ns, binLo, binHi, b, timeBins)) return b
   }
   return bi
+}
+
+/** Migrations and handoff suspects of a path from lo to hi, a time that is not
+ *  one of the bins. The end belongs to the next bin, except at the scope's end. */
+export function corridorWindowCounts(trace, corridor, lo, hi, scopeEnd, bounceOnly = false) {
+  const mks = new Set((corridor.tasks || []).map(t => t.mk))
+  const bounceNs = buildLockBounceNsSet(trace)
+  let count = 0
+  let bounces = 0
+  for (const m of migrationsInRange(trace, lo, hi)) {
+    if (m.fromCore !== corridor.fromCore || m.toCore !== corridor.toCore) continue
+    if (m.mergeKey && !mks.has(m.mergeKey)) continue
+    if (m.ns === hi && hi < scopeEnd) continue
+    const isBounce = bounceNs.has(lockBounceKey(m))
+    if (bounceOnly && !isBounce) continue
+    count++
+    if (isBounce) bounces++
+  }
+  return { count, bounces }
 }
 
 /** Merge keys of tasks with a migration from→to core in [binLo, binHi). */
@@ -881,7 +907,7 @@ export function buildCorePairRows(trace, lo = null, hi = null) {
     const key = `${m.fromCore}\x00${m.toCore}`
     const d = pairs.get(key) ?? { fromCore: m.fromCore, toCore: m.toCore, count: 0, bounces: 0, gapSum: 0 }
     d.count++
-    if (bounceNs.has(m.ns)) d.bounces++
+    if (bounceNs.has(lockBounceKey(m))) d.bounces++
     d.gapSum += (m.gapNs ?? 0)
     pairs.set(key, d)
   }
@@ -907,7 +933,7 @@ export function summarizeMigrations(trace, lo = null, hi = null) {
   const tMax = Number(trace?.timeMax ?? 0)
   const span = (lo != null && hi != null) ? Math.max(0, hi - lo) : Math.max(0, tMax - tMin)
   const scale = trace?.timeScale || 'us'
-  const perS = NS_PER_SCALE[scale] || 1e6
+  const perS = unitsPerSecond(scale)
   const spanS = span > 0 ? span / perS : 0
   const rate = spanS > 0 ? total / spanS : 0
   const rateLabel = (spanS > 0 && total) ? `${rate.toFixed(2)}/s` : '—'
@@ -950,7 +976,7 @@ export function summarizeMigrations(trace, lo = null, hi = null) {
   } else if (topPair && topPair.count > 0) {
     const bouncePct = 100 * topPair.bounces / topPair.count
     if (bouncePct >= 30) {
-      thrashHint = `Hot pair ${topPair.from}→${topPair.to} bounce ${bouncePct.toFixed(0)}%`
+      thrashHint = `Hot pair ${topPair.from}→${topPair.to} bounce ${toFixedEven(bouncePct, 0)}%`
     }
   }
 
@@ -1379,7 +1405,7 @@ export function buildCorridorInspectorModel(trace, lo = null, hi = null, opts = 
   const tHi = hi ?? trace.timeMax
   const span = Math.max(tHi - tMin, 1)
   const binW = span / timeBins
-  const scopeSec = span / (NS_PER_SCALE[trace.timeScale] || 1e9)
+  const scopeSec = span / unitsPerSecond(trace.timeScale)
 
   /** @type {Map<string, object>} */
   const byKey = new Map()
@@ -1388,7 +1414,8 @@ export function buildCorridorInspectorModel(trace, lo = null, hi = null, opts = 
   const fullGrid = Array.from({ length: nCores }, () => Array(nCores).fill(0))
   const scopedMigs = []
   for (const m of migrationsInRange(trace, lo, hi)) {
-    if (bounceOnly && !bounceNs.has(m.ns)) continue
+    const isBounce = bounceNs.has(lockBounceKey(m))
+    if (bounceOnly && !isBounce) continue
     if (m.fromCore === m.toCore) continue
     scopedMigs.push(m)
     const fi = coreIndex.get(m.fromCore)
@@ -1411,7 +1438,6 @@ export function buildCorridorInspectorModel(trace, lo = null, hi = null, opts = 
       byKey.set(key, row)
     }
     row.count++
-    const isBounce = bounceNs.has(m.ns)
     if (isBounce) row.bounces++
     row.gapSum += (m.gapNs ?? 0)
     const bi = heatmapBinIndexForNs(tMin, binW, timeBins, tHi, m.ns)
@@ -1425,6 +1451,7 @@ export function buildCorridorInspectorModel(trace, lo = null, hi = null, opts = 
           mk, count: 0, bounces: 0,
           bins: Array(timeBins).fill(0),
           bounceBins: Array(timeBins).fill(0),
+          pingPong: 0, dwells: [], shortDwells: 0,
         }
         row.tasks.set(mk, t)
       }
@@ -1457,6 +1484,9 @@ export function buildCorridorInspectorModel(trace, lo = null, hi = null, opts = 
           sharePct: row.count > 0 ? 100 * t.count / row.count : 0,
           bins: t.bins,
           bounceBins: t.bounceBins,
+          pingPong: t.pingPong,
+          dwells: t.dwells,
+          shortDwells: t.shortDwells,
         }
       })
     let peakBin = 0
@@ -1548,7 +1578,7 @@ export function buildCorridorInspectorModel(trace, lo = null, hi = null, opts = 
         peakBin: c.peakBin,
         task: offender,
         summary: offender
-          ? `Hotspot: ${offender.label} on ${c.label} (${c.count} mig, ${(c.pingPongPct || 0).toFixed(0)}% ping-pong)`
+          ? `Hotspot: ${offender.label} on ${c.label} (${c.count} mig, ${toFixedEven(c.pingPongPct || 0, 0)}% ping-pong)`
           : `Hotspot: ${c.label} (${c.count} migrations)`,
       }
     }
@@ -1725,10 +1755,16 @@ function corridorRestrictedToTasks(c, tasks) {
   let bounceBins = Array(n).fill(0)
   let count = 0
   let bounces = 0
+  let pingPong = 0
+  let shortDwells = 0
+  const dwells = []
   let hasTaskBounce = false
   for (const t of tasks) {
     count += t.count || 0
     bounces += t.bounces || 0
+    pingPong += t.pingPong || 0
+    shortDwells += t.shortDwells || 0
+    for (const d of t.dwells || []) dwells.push(d)
     const tb = t.bins || []
     const bb = t.bounceBins || []
     if (bb.length) hasTaskBounce = true
@@ -1760,6 +1796,7 @@ function corridorRestrictedToTasks(c, tasks) {
   const oldCount = c.count || 0
   const bouncePct = count ? 100 * bounces / count : 0
   const scale = oldCount ? count / oldCount : 1
+  dwells.sort((a, b) => a - b)
   return {
     ...c,
     count,
@@ -1767,8 +1804,10 @@ function corridorRestrictedToTasks(c, tasks) {
     bouncePct,
     handoffCount: bounces,
     handoffPct: bouncePct,
-    pingPong: Math.round((c.pingPong || 0) * scale),
-    pingPongPct: c.pingPongPct || 0,
+    pingPong,
+    pingPongPct: count ? 100 * pingPong / count : 0,
+    medianDwellNs: dwells.length ? dwells[Math.floor(dwells.length / 2)] : 0,
+    shortDwellShare: dwells.length ? 100 * shortDwells / dwells.length : 0,
     ratePerS: oldCount ? (c.ratePerS || 0) * scale : 0,
     bins,
     bounceBins,
@@ -1838,7 +1877,9 @@ function attachCorridorPathMetrics(byKey, migrations, timeScale) {
   }
   const ping = new Map()
   const dwells = new Map()
-  for (const list of byMk.values()) {
+  // Also kept per task, for the Inspector's task filter.
+  const taskRow = (key, mk) => byKey.get(key)?.tasks.get(mk)
+  for (const [mk, list] of byMk) {
     const ordered = [...list].sort((a, b) => a.ns - b.ns)
     for (let i = 0; i < ordered.length; i++) {
       const m = ordered[i]
@@ -1848,6 +1889,11 @@ function attachCorridorPathMetrics(byKey, migrations, timeScale) {
         const dwell = Math.max(0, next.ns - m.ns)
         if (!dwells.has(key)) dwells.set(key, [])
         dwells.get(key).push(dwell)
+        const t = taskRow(key, mk)
+        if (t) {
+          t.dwells.push(dwell)
+          if (dwell < shortTh) t.shortDwells++
+        }
       }
     }
     for (let i = 1; i < ordered.length; i++) {
@@ -1857,6 +1903,8 @@ function attachCorridorPathMetrics(byKey, migrations, timeScale) {
       if (a.toCore === b.fromCore && a.fromCore === b.toCore) {
         const key = `${a.fromCore}\0${a.toCore}`
         ping.set(key, (ping.get(key) || 0) + 1)
+        const t = taskRow(key, mk)
+        if (t) t.pingPong++
       }
     }
   }
@@ -1947,7 +1995,7 @@ export function buildCorridorOverview(trace, model, scope = {}) {
     : '—'
   const rateLabel = total ? `${rate.toFixed(1)}/s` : '—'
   const scopeLabel = scope.label || 'Full Trace'
-  const headline = `Scope: ${scopeLabel} · Load balance: ${lb.label} · ${total.toLocaleString()} migrations`
+  const headline = `Scope: ${scopeLabel} · Load balance: ${lb.label} · ${total.toLocaleString('en-US')} migrations`
   return {
     scopeLabel,
     scopeDetail: scope.detail || '',
@@ -1984,11 +2032,11 @@ export function buildCorridorEvidence(corridor, opts = {}) {
   const lines = [
     { key: 'Migration volume', value: String(corridor.count ?? 0) },
     { key: 'Rate', value: `${(corridor.ratePerS || 0).toFixed(1)}/s` },
-    { key: 'Ping-pong', value: corridor.pingPongPct != null ? `${corridor.pingPongPct.toFixed(0)}%` : '—' },
+    { key: 'Ping-pong', value: corridor.pingPongPct != null ? `${toFixedEven(corridor.pingPongPct, 0)}%` : '—' },
     { key: 'Median dwell', value: median },
-    { key: 'Short-dwell share', value: corridor.shortDwellShare != null ? `${corridor.shortDwellShare.toFixed(0)}%` : '—' },
-    { key: 'Handoff suspects', value: corridor.bounces != null ? `${corridor.bounces} (${(corridor.handoffPct ?? corridor.bouncePct ?? 0).toFixed(0)}%)` : '—' },
-    { key: 'Top migrating task', value: task ? `${task.label} · ${(task.sharePct || 0).toFixed(0)}%` : '—' },
+    { key: 'Short-dwell share', value: corridor.shortDwellShare != null ? `${toFixedEven(corridor.shortDwellShare, 0)}%` : '—' },
+    { key: 'Handoff suspects', value: corridor.bounces != null ? `${corridor.bounces} (${toFixedEven(corridor.handoffPct ?? corridor.bouncePct ?? 0, 0)}%)` : '—' },
+    { key: 'Top migrating task', value: task ? `${task.label} · ${toFixedEven(task.sharePct || 0, 0)}%` : '—' },
     { key: 'Evidence window', value: window },
   ]
   return {
@@ -2026,15 +2074,15 @@ export function buildCorridorAiContext({
     task ? `Selected task: ${task.label}` : 'Selected task: none',
     bin?.label ? `Selected time bin: ${bin.label}` : 'Selected time bin: none',
     corridor ? `Migrations: ${corridor.count} (${(corridor.ratePerS || 0).toFixed(1)}/s)` : null,
-    corridor && corridor.pingPongPct != null ? `Ping-pong: ${corridor.pingPongPct.toFixed(0)}%` : null,
+    corridor && corridor.pingPongPct != null ? `Ping-pong: ${toFixedEven(corridor.pingPongPct, 0)}%` : null,
     corridor && corridor.medianDwellNs != null
       ? `Median dwell: ${formatTime(corridor.medianDwellNs, scale)}`
       : null,
     corridor && corridor.shortDwellShare != null
-      ? `Short-dwell share: ${corridor.shortDwellShare.toFixed(0)}%`
+      ? `Short-dwell share: ${toFixedEven(corridor.shortDwellShare, 0)}%`
       : null,
     corridor
-      ? `Handoff suspects: ${corridor.bounces || 0} (${(corridor.handoffPct ?? corridor.bouncePct ?? 0).toFixed(0)}%). Heuristic synchronization association, not a measured cache-line transfer.`
+      ? `Handoff suspects: ${corridor.bounces || 0} (${toFixedEven(corridor.handoffPct ?? corridor.bouncePct ?? 0, 0)}%). Heuristic synchronization association, not a measured cache-line transfer.`
       : null,
     overview ? `Load balance: ${overview.loadBalance}` : null,
     inspectorFilters ? `Inspector filters: ${inspectorFilters}` : 'Inspector filters: none',

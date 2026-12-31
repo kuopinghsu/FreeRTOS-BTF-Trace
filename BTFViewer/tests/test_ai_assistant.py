@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -233,6 +234,18 @@ class AiAssistantHelpersTests(unittest.TestCase):
             "https://api.openai.com/v1",
         )
         self.assertEqual(normalize_ai_base_url(""), DEFAULT_AI_BASE_URL)
+
+    def test_a_chat_url_below_api_is_kept(self) -> None:
+        """Open WebUI: …/api is the OpenAI-compatible root there."""
+        url = "http://localhost:3000/api/chat/completions"
+        self.assertEqual(normalize_ai_base_url(url), "http://localhost:3000/api")
+        # Imported settings are normalized again when they are used.
+        patch = parse_ai_settings_json({"preset": "custom", "base_url": url})
+        self.assertEqual(
+            normalize_ai_base_url(patch["custom_base_url"]), "http://localhost:3000/api")
+        self.assertEqual(
+            parse_ai_settings_json({"preset": "custom", "base_url": "http://h:1/v1/"})[
+                "custom_base_url"], "http://h:1/v1")
 
     def test_normalize_ai_preset(self) -> None:
         self.assertEqual(normalize_ai_preset(None), DEFAULT_AI_PRESET)
@@ -882,6 +895,10 @@ class AiAssistantHelpersTests(unittest.TestCase):
         self.assertIn("C1=jump:1060000", msg)
         self.assertIn("C2=jump:1120000", msg)
         self.assertIn("Cursor region window: jump:1060000 … jump:1120000", msg)
+        # C1 is the cursor that was placed first, as on the timeline.
+        msg = build_ai_user_message("Around C1?", cursors=[1120000, 1060000])
+        self.assertIn("C1=jump:1120000, C2=jump:1060000", msg)
+        self.assertIn("Cursor region window: jump:1060000 … jump:1120000", msg)
         self.assertEqual(cursor_region_bounds([1120000, 1060000]), (1060000.0, 1120000.0))
         bounded = append_explain_region_bounds("Explain.", [1060000, 1120000])
         self.assertIn("jump:1060000 … jump:1120000", bounded)
@@ -959,10 +976,6 @@ class AiAssistantHelpersTests(unittest.TestCase):
         # user -> "Analysis completed · N.N s" -> collapsed "Tool Usage · X
         # calls / Y tools" -> final answer, with the model's interstitial
         # narration hidden.
-        from btf_viewer_pkg.ai_assistant import _ev_fold_id
-        from btf_viewer_pkg.ai_response_flow import format_tool_usage_summary_line
-        from btf_viewer_pkg.ai_investigation import evidence_panel_labels
-
         convo = [
             {"role": "user", "text": "Investigate the stall.",
              "turn_complete": True, "analysis_elapsed_s": 10.14},
@@ -986,14 +999,22 @@ class AiAssistantHelpersTests(unittest.TestCase):
         # user + one merged response block -> exactly one separator
         self.assertEqual(doc.count('class="ai-turn-sep"'), 1)
         # expand -> grouped "name ×N"
-        summ = format_tool_usage_summary_line(
-            [{"name": "correlate_events", "status": "applied", "result": "40 events"},
-             {"name": "verify_claim", "status": "applied", "result": "inconclusive"}],
-            evidence_panel_labels("English"))
-        fold_id = _ev_fold_id(summ, "toolusage:" + summ)
+        fold_id = re.search(r"btffold:open/(\w+)", doc).group(1)
         opened = _ai_log_document_html(convo, open_folds={fold_id})
         self.assertIn("correlate_events ×1", opened)
         self.assertIn("verify_claim ×1", opened)
+
+        # A second answer with the same counts has a fold of its own.
+        again = [dict(e) for e in convo]
+        for e in again:
+            if e.get("batch_id"):
+                e["batch_id"] += "1"
+        both = _ai_log_document_html(convo + again)
+        ids = re.findall(r"btffold:open/(\w+)", both)
+        self.assertEqual(len(set(ids)), 2, ids)
+        self.assertEqual(ids[0], fold_id)
+        one = _ai_log_document_html(convo + again, open_folds={fold_id})
+        self.assertEqual(one.count("correlate_events ×1"), 1)
 
         # A query still running: no status line yet, and per-round tool-only
         # turns are NOT shown in the chat (GUI actions auto-apply).
@@ -2092,6 +2113,58 @@ class AiAssistantHelpersTests(unittest.TestCase):
         self.assertIn("empty assistant message", msg.lower())
         self.assertIn("gemini", msg.lower())
         self.assertNotIn("Unexpected OpenAI-compatible response", msg)
+
+    def test_markdown_marks_around_code_and_task_names(self) -> None:
+        def line(text: str) -> str:
+            return markdown_to_safe_html(text)[len("<p>"):-len("</p>")]
+
+        # Bold that begins before a name in backticks and ends after it.
+        self.assertEqual(
+            line("**`Low[1]`** waits for **`High[2]`** here"),
+            "<strong><code>Low[1]</code></strong> waits for "
+            "<strong><code>High[2]</code></strong> here")
+        self.assertEqual(
+            line("**Task `Low[1]` blocked**"),
+            "<strong>Task <code>Low[1]</code> blocked</strong>")
+        self.assertEqual(line("`a ** b` and `c ** d`"),
+                         "<code>a ** b</code> and <code>c ** d</code>")
+        # A star is a mark only at the edge of a word.
+        for plain in ("Load = 3 * 4 * 5 us", "3*4*5", "vTask* and xQueue* calls",
+                      "vTask*, xQueue*", "char **argv and int **p here", "a ** b ** c"):
+            self.assertEqual(line(plain), plain)
+        self.assertEqual(line("f(char **a) and **bold** text"),
+                         "f(char **a) and <strong>bold</strong> text")
+        self.assertEqual(line("an *important* one, *two words*"),
+                         "an <em>important</em> one, <em>two words</em>")
+        self.assertEqual(line("這是*重要*的"), "這是<em>重要</em>的")
+        # A link's text may hold a task's [id], or code.
+        self.assertEqual(
+            line("[Open Core Migrations → CS[7]](btfstats:section/migrations)"),
+            '<a href="btfstats:section/migrations">Open Core Migrations → CS[7]</a>')
+        self.assertIn(">Low[266]</a>", line("[Low[266]](btfhighlight:Low%5B266%5D)"))
+        self.assertEqual(
+            line("CS[7]: see [`jump:5`](btfjump:time/5)"),
+            'CS[7]: see <a href="btfjump:time/5"><code>jump:5</code></a>')
+        self.assertNotIn("<a ", line("[x](http://h/`a`)"))
+        self.assertEqual(line("a\x00MD0\x00 `b`"), "aMD0 <code>b</code>")
+
+    def test_markdown_details_on_one_line(self) -> None:
+        def folds(text: str) -> str:
+            return re.sub(r' class="[^"]*"', "",
+                          markdown_to_safe_html(text, as_img=False))
+
+        self.assertEqual(
+            folds("<details><summary>Why</summary>The key fact</details>\n\nEnd"),
+            "<details><summary>Why</summary><div><p>The key fact</p></div></details>"
+            "<p>End</p>")
+        self.assertEqual(
+            folds("<details><summary>open it</summary>\n\nBody\nlast</details> End"),
+            "<details><summary>open it</summary><div><p>Body<br>last</p></div></details>"
+            "<p>End</p>")
+        # Tags that are quoted do not count.
+        self.assertIn(
+            "<code>&lt;/details&gt;</code> tag",
+            folds("<details open><summary>S</summary>\nThe `</details>` tag\n</details>"))
 
     def test_markdown_to_safe_html(self) -> None:
         html_out = markdown_to_safe_html(

@@ -76,6 +76,55 @@ class TraceCompareColumnFitTest(unittest.TestCase):
         self.assertIs(dlg._dec_card_values['mover'], dlg._dec_largest)
         self.assertFalse(dlg._dec_card_values['warnings'].isHidden())
 
+    def test_time_charts_use_the_unit_of_the_trace(self):
+        dlg = self._dialog()
+        for tab in dlg._win._tabs:
+            tab.trace.time_scale = "us"
+        dlg._refresh()
+        chart, _ = dlg._paired_charts["execution"]
+        rows = {r["label"]: r["a"] for r in chart._rows}
+        self.assertEqual(rows["A[1]"], 150)
+        for key in ("execution", "blocking", "inter_arrival", "mutex_block"):
+            self.assertEqual(dlg._paired_charts[key][0]._value_text(110223), "110.223 ms", key)
+        self.assertEqual(dlg._paired_charts["top"][0]._value_text(12.34), "12.3%")
+        self.assertEqual(dlg._core_util_chart._value_text(12.34), "12.3%")
+
+    def test_tables_under_a_chart_show_all_rows(self):
+        if QApplication.instance() is None:
+            QApplication([])
+        tr = _mini_trace(
+            {f"T{i}[{i}]": [(i * 100, i * 100 + 50, "Core_0"), (i * 100 + 5000, i * 100 + 5050, "Core_0")]
+             for i in range(1, 31)}, time_max=20000)
+        dlg = _TraceCompareDialog(win=_FakeWin([_Tab(tr, "a.btf"), _Tab(tr, "b.btf")]))
+        self.addCleanup(dlg.deleteLater)
+        for name in ("_top_table", "_exec_table", "_block_table", "_inter_table"):
+            table = getattr(dlg, name)
+            self.assertEqual(table.rowCount(), 30, name)
+            self.assertGreaterEqual(table.height(), table.verticalHeader().length(), name)
+        self.assertLess(dlg._mutex_table.height(), 60)      # no rows, no empty box
+
+    def test_search_still_holds_after_another_trace_was_chosen(self):
+        dlg = self._dialog()
+        search, _ = dlg._evidence_filters["core_distribution"]
+        table = dlg._evidence_tables["core_distribution"]
+
+        def shown():
+            return [table.item(r, 0).text() for r in range(table.rowCount())
+                    if not table.isRowHidden(r)]
+
+        search.setText("a[")
+        self.assertEqual(shown(), ["A[1]"])
+        self.assertEqual(table.rowCount(), 3)
+        dlg._combo_a.setCurrentIndex(1)                     # now A[1] and C[3]
+        self.assertEqual(table.rowCount(), 2)
+        self.assertEqual(shown(), ["A[1]"])
+        search.setText("c[")
+        self.assertEqual(shown(), ["C[3]"])
+        dlg._combo_a.setCurrentIndex(0)
+        self.assertEqual(shown(), ["C[3]"])
+        search.clear()
+        self.assertEqual(len(shown()), 3)
+
     def test_narrow_tables_stretch_columns_wide_table_does_not(self):
         dlg = self._dialog()
         self.assertEqual(

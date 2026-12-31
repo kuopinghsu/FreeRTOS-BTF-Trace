@@ -68,6 +68,8 @@ tracedata/trace.btf
 tracedata/trace.vcd
 ```
 
+To debug a program, start the simulator with `--gdb [ADDRESS:]PORT` and connect GDB to that port. Without `ADDRESS`, only this computer can connect. `0.0.0.0` allows every computer in the network, which can then read and write files through the simulated program.
+
 ### Experimental 128-core build
 
 FreeRTOS-Kernel V11.3.1 and current upstream `main` store task affinity in
@@ -150,6 +152,8 @@ Enable tickless idle with:
 ```bash
 make TICKLESS=1 run
 ```
+
+This suppresses ticks only with `CORES=1`. With several cores the tick keeps running, because every core has its own idle task.
 
 | # | Test | Purpose |
 |---:|---|---|

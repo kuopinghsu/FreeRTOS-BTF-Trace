@@ -4,9 +4,7 @@
 
 import { bisectRight } from './bisect.js'
 import { taskDisplayName, taskReprGet } from './colors.js'
-import { formatTime } from './timeFormat.js'
-
-const NS_PER_SCALE = { ns: 1e9, us: 1e6, ms: 1e3, s: 1 }
+import { formatTime, unitsPerSecond } from './timeFormat.js'
 
 /** Placed cursors sorted by timestamp (desktop _CursorBarWidget order). */
 export function cursorSortedPlaced(cursors) {
@@ -18,8 +16,7 @@ export function cursorSortedPlaced(cursors) {
 
 export function cursorDeltaFrequency(deltaTu, timeScale = 'ns') {
   if (deltaTu <= 0) return '∞ Hz'
-  const div = NS_PER_SCALE[timeScale] || 1e9
-  return `${(div / deltaTu).toFixed(1)} Hz`
+  return `${(unitsPerSecond(timeScale) / deltaTu).toFixed(1)} Hz`
 }
 
 /** Delta segments between consecutive sorted cursors (desktop status-bar format). */
@@ -82,10 +79,12 @@ export function tasksAtTime(trace, ns, coreFilter = null) {
 }
 
 /**
- * Rows for cursor comparison table.
+ * Rows for cursor comparison table: in time order, with the names that the cursors
+ * have in the timeline. The delta counts from the first row.
  * @param {string[]|Set<string>|null} [coreFilter] passed through to tasksAtTime.
+ * @param {number} [decimals] the "Decimals of times" setting.
  */
-export function cursorComparisonRows(trace, cursors, timeScale = 'ns', coreFilter = null) {
+export function cursorComparisonRows(trace, cursors, timeScale = 'ns', coreFilter = null, decimals = 3) {
   const placed = cursors
     .map((t, i) => ({ t, i }))
     .filter(x => x.t != null)
@@ -95,11 +94,11 @@ export function cursorComparisonRows(trace, cursors, timeScale = 'ns', coreFilte
   return placed.map(({ t, i }, row) => {
     const delta = row === 0
       ? '—'
-      : `${t >= c1 ? '+' : '-'}${formatTime(Math.abs(t - c1), timeScale)}`
+      : `${t >= c1 ? '+' : '-'}${formatTime(Math.abs(t - c1), timeScale, decimals)}`
     return {
       idx: i,
-      label: `C${row + 1}`,
-      time: formatTime(t, timeScale),
+      label: `C${i + 1}`,
+      time: formatTime(t, timeScale, decimals),
       task: tasksAtTime(trace, t, coreFilter),
       delta,
       ns: t,

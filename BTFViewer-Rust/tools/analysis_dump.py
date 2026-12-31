@@ -33,8 +33,8 @@ from btf_viewer_pkg.evidence_pack import build_evidence_pack_zip  # noqa: E402
 from btf_viewer_pkg.parser import _parse_btf, _parse_task_name  # noqa: E402
 from btf_viewer_pkg.timeline_util import _to_ns  # noqa: E402
 from btf_viewer_pkg.trace_quality import collect_trace_quality_warnings  # noqa: E402
-from btf_viewer_pkg.ux_explore import (best_finding_scope, harvest_mutex_holds, harvest_ux_events,  # noqa: E402
-                                       incident_overlay_times, pair_mutex_waits)  # noqa: E402
+from btf_viewer_pkg.ux_explore import (best_finding_scope, harvest_cpu_slices, harvest_ux_events,  # noqa: E402
+                                       incident_overlay_times, mutex_waits_in_range)  # noqa: E402
 from ai_dump import build_context  # noqa: E402
 
 EVENT_KEYS = ("kind", "task", "mk", "start", "stop", "duration")
@@ -62,7 +62,7 @@ def triage_of(findings):
     return st
 
 
-def outputs(findings, events, tmin, tmax, quality, title, waits, deadlines, time_scale):
+def outputs(findings, events, tmin, tmax, quality, title, waits, deadlines, time_scale, cpu):
     st = triage_of(findings)
     dash = P.analysis_dashboard(findings, quality_warnings=quality)
     cards = T.sort_findings_triage(findings)
@@ -87,14 +87,14 @@ def outputs(findings, events, tmin, tmax, quality, title, waits, deadlines, time
                       ("category", T.FINDING_CATEGORIES)):
         for v in vals:
             out[f"filter {v}"] = J([f.get("title") for f in T.filter_findings_triage(findings, **{key: v})])
-    out["marks"] = J(incident_overlay_times(findings, events, waits, None, time_scale))
-    out["marks deadlines"] = J(incident_overlay_times(findings, events, waits, deadlines, time_scale))
+    out["marks"] = J(incident_overlay_times(findings, events, waits, None, time_scale, *cpu))
+    out["marks deadlines"] = J(incident_overlay_times(findings, events, waits, deadlines, time_scale, *cpu))
     out["scopes"] = J([scope(best_finding_scope(f, events, tmin, tmax)) for f in cards])
     out["evidence"] = J([evidence(resolve_finding_evidence(f, events, tmin, tmax)) for f in cards])
     return out
 
 
-def case(label, findings, events, tmin, tmax, quality, title, trace="", waits=(), time_scale="ns"):
+def case(label, findings, events, tmin, tmax, quality, title, trace="", waits=(), time_scale="ns", cpu=()):
     # A deadline (in ns) the longest slice misses, set by plain name: it stands
     # for every task of that name.
     longest = max((e for e in events if e["kind"] == "exec"), key=lambda e: e["duration"], default=None)
@@ -103,7 +103,7 @@ def case(label, findings, events, tmin, tmax, quality, title, trace="", waits=()
         "findings": findings, "tmin": tmin, "tmax": tmax, "quality": quality, "title": title, "deadlines": deadlines,
         "time_scale": time_scale,
         "base": S._format_analysis_findings_text(findings, title)},
-        "out": outputs(findings, events, tmin, tmax, quality, title, waits, deadlines, time_scale)}
+        "out": outputs(findings, events, tmin, tmax, quality, title, waits, deadlines, time_scale, cpu)}
     if not trace:
         c["in"]["events"] = events
     return c
@@ -156,7 +156,8 @@ def main():
             ctx = build_context(trace, lo, hi)
             cases.append(case(label, ctx["findings"], harvest_ux_events(trace, lo, hi), trace.time_min, trace.time_max,
                               collect_trace_quality_warnings(trace), "" if lo is None else " (C1–C2)", a.trace,
-                              pair_mutex_waits(harvest_mutex_holds(trace, lo, hi)), trace.time_scale))
+                              mutex_waits_in_range(trace, lo, hi), trace.time_scale,
+                              (harvest_cpu_slices(trace, lo, hi), lo, hi)))
             cases[-1]["in"]["range"] = None if lo is None else [lo, hi]
     else:
         quality = ["Ring overflow.", " ", "Truncated.", "Third", "Fourth"]
@@ -177,9 +178,8 @@ def main():
         for i, saved in enumerate(recipes):
             out[f"prompts {i}"] = [C.investigation_template_prompt(t) for t in C.builtin_investigation_templates() + C.parse_user_investigation_templates(saved)]
             for name in ("Analysis recipe", "  ", "Über Test!"):
-                tpl = C.new_user_investigation_template(name, ["investigate", "correlate", "generate_report"])
-                items = [t for t in C.parse_user_investigation_templates(saved) if t.get("id") != tpl["id"]] + [tpl]
-                out[f"recipe {i} {name}"] = C.dump_user_investigation_templates(items)
+                out[f"recipe {i} {name}"] = C.dump_user_investigation_templates(C.add_user_investigation_template(
+                    C.parse_user_investigation_templates(saved), name, ["investigate", "correlate", "generate_report"]))
         for name in ("a.btf", "My Trace.BTF.gz", "x y+z", ".btf"):
             data, fn = build_evidence_pack_zip(base_name=S.re.sub(r"\.btf(\.gz)?$", "", name, flags=S.re.IGNORECASE), findings_text="t",
                                                session_json=json.dumps({"traceName": "é", "cursors": [1, None]}, indent=2),

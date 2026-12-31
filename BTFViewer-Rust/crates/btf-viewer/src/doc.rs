@@ -106,6 +106,8 @@ pub struct ZoomHist {
     pub scroll_y: f32,
     pub fit: bool,
     pub seg: SegKey,
+    /// The scale after the zoom.
+    pub zoomed_tpp: f64,
 }
 
 pub struct Doc {
@@ -187,6 +189,8 @@ pub struct Doc {
     pub find_hits: Vec<i64>,
     pub find_pos: Option<usize>,
     pub find_marker: Option<i64>,
+    /// The annotations as they were searched.
+    pub find_notes: Vec<(i64, String)>,
 
     /// Timeline incident markers, and the scope they were worked out for.
     pub incident_marks: Vec<f64>,
@@ -271,6 +275,7 @@ impl Doc {
             find_hits: vec![],
             find_pos: None,
             find_marker: None,
+            find_notes: vec![],
             incident_marks: vec![],
             incident_scope: None,
             trace,
@@ -486,9 +491,14 @@ impl Doc {
         n
     }
 
-    /// The first core that ran the task: its row in core view.
+    /// Whether the Core Filter leaves the core in core view.
+    pub fn core_shown(&self, core: &str) -> bool {
+        self.core_filter.is_empty() || self.core_filter.contains(core)
+    }
+
+    /// The first core shown that ran the task: its row in core view.
     pub fn core_of_task(&self, mk: &str) -> Option<String> {
-        let runs = |c: &&String| self.trace.core_task_order.get(*c).is_some_and(|t| t.iter().any(|raw| task_merge_key(raw) == mk));
+        let runs = |c: &&String| self.core_shown(c) && self.trace.core_task_order.get(*c).is_some_and(|t| t.iter().any(|raw| task_merge_key(raw) == mk));
         self.trace.core_names.iter().find(runs).cloned()
     }
 
@@ -507,6 +517,13 @@ impl Doc {
         if !off {
             self.show_task_row(mk, RevealHow::IfCut);
         }
+    }
+
+    /// `_select_task`: selects a task, also when it is selected already.
+    pub fn select_task(&mut self, mk: &str) {
+        self.locked_task = Some(mk.to_string());
+        self.locked_segment = None;
+        self.show_task_row(mk, RevealHow::IfCut);
     }
 
     // ------------------------------------------------------------ cursors
@@ -565,6 +582,14 @@ impl Doc {
         self.push_undo();
         self.keep_cursors(max.max(1) - 1);
         self.cursors.push(ns);
+    }
+
+    /// C1–C2 at `lo` and `hi`; one undo step brings back the cursors they replace.
+    pub fn set_range_cursors(&mut self, lo: i64, hi: i64) {
+        if self.cursors != [lo, hi] {
+            self.push_undo();
+            self.cursors = vec![lo, hi];
+        }
     }
 
     /// Drops the oldest cursors when there are more than `max`.

@@ -14,6 +14,9 @@
 #include <stdbool.h>
 
 #define GDB_BUFFER_SIZE 4096
+// Announced to GDB; leaves room for the frame and the checksum of a reply.
+#define GDB_PACKET_SIZE ( GDB_BUFFER_SIZE - 16 )
+#define GDB_MAX_THREADS 128
 
 #if defined( GDB_STUB_RISCV32 ) && defined( GDB_STUB_RISCV64 )
     #error "Define only one of GDB_STUB_RISCV32 or GDB_STUB_RISCV64"
@@ -84,13 +87,14 @@ typedef struct {
     watchpoint_t watchpoints[MAX_WATCHPOINTS];
     int watchpoint_count;
     bool single_step;
-    bool should_stop;
+    bool running;                   // false: stopped, waiting for GDB
     gdb_addr_t last_watchpoint_addr;  // Address of last hit watchpoint
     int last_stop_signal;           // Last stop signal sent
     bool breakpoint_hit;            // Flag indicating breakpoint was hit
     /* SMP thread state (GDB thread ids are 1-based hart ids). */
     int current_thread;             // Selected thread for register ops
-    int continue_thread;            // -1 = all harts, else 1-based thread id
+    int continue_thread;            // Selected by Hc: -1 = all harts, else 1-based thread id
+    char thread_action[GDB_MAX_THREADS + 1]; // Last resume, by thread id: 'c', 's' or 0 (stay stopped)
     int stop_thread;                // Thread that caused the last stop (1-based)
     bool multiprocess_active;       // Client negotiated multiprocess+ via qSupported
 } gdb_context_t;
@@ -99,8 +103,9 @@ typedef struct {
 typedef struct {
     gdb_reg_t (*read_reg)(void *sim, int reg_num);
     void (*write_reg)(void *sim, int reg_num, gdb_reg_t value);
-    gdb_reg_t (*read_mem)(void *sim, gdb_addr_t addr, int size);
-    void (*write_mem)(void *sim, gdb_addr_t addr, gdb_reg_t value, int size);
+    // Both return false when nothing can be accessed at addr.
+    bool (*read_mem)(void *sim, gdb_addr_t addr, gdb_reg_t *value, int size);
+    bool (*write_mem)(void *sim, gdb_addr_t addr, gdb_reg_t value, int size);
     gdb_addr_t (*get_pc)(void *sim);
     void (*set_pc)(void *sim, gdb_addr_t pc);
     void (*single_step)(void *sim);
@@ -118,13 +123,17 @@ typedef struct {
 extern "C" {
 #endif
 
-// Initialize GDB stub
-int gdb_stub_init(gdb_context_t *ctx, uint16_t port);
+// Initialize GDB stub; address is the IPv4 address to listen on
+int gdb_stub_init(gdb_context_t *ctx, const char *address, uint16_t port);
 
 // Accept client connection
 int gdb_stub_accept(gdb_context_t *ctx);
 
-// Process GDB commands
+// True if a packet or Ctrl-C has arrived, or the connection has ended. Never blocks.
+bool gdb_stub_has_packet(gdb_context_t *ctx);
+
+// Process one GDB command, waiting for it if there is none.
+// Returns 1 if the program is to run, 0 if nothing changes, -1 to end the session.
 int gdb_stub_process(gdb_context_t *ctx, void *simulator,
                      const gdb_callbacks_t *callbacks);
 
@@ -152,11 +161,17 @@ int gdb_stub_send_stop_signal(gdb_context_t *ctx, int signal);
 // Enhanced stop reason reporting
 int gdb_stub_send_stop_reason(gdb_context_t *ctx, int signal, gdb_addr_t addr);
 
+// Tell GDB that the program has ended
+int gdb_stub_send_exit(gdb_context_t *ctx, int code);
+
 // Record which thread (1-based hart id) caused a stop
 void gdb_stub_set_stop_thread(gdb_context_t *ctx, int thread_id);
 
-// True if continue/step should run the given thread (continue_thread == -1 means all)
+// True if the last continue/step should run the given thread
 bool gdb_stub_should_run_thread(gdb_context_t *ctx, int thread_id);
+
+// True if the given thread should stop again after one instruction
+bool gdb_stub_should_step_thread(gdb_context_t *ctx, int thread_id);
 
 #ifdef __cplusplus
 }

@@ -7,13 +7,15 @@
 //! the package is the Python dict as a `serde_json::Value`.
 use crate::ai::evidence::pyv::pystr;
 use crate::ai::pyjson::{dumps, Opts};
+use crate::ai::task_alias::{is_system_task, trace_task_names, TaskNameSwap};
 use crate::ai::truthy;
 use crate::compare::pyfmt::py_isspace;
 use crate::compare::trace_summary_snapshot;
 use crate::model::BtfTrace;
+use crate::names::task_display_name;
 use crate::stats::common::commas;
+use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
 
 pub const EVIDENCE_PACKAGE_SCHEMA: &str = "btf-viewer-evidence/1";
 
@@ -140,29 +142,62 @@ pub struct PackageInput<'a> {
     pub statistics: &'a [Value],
     pub event_context: &'a [Value],
     pub redact_names: bool,
+    /// The display names of all tasks of the trace, which `redact_names` looks
+    /// for in the texts (`entities` are only the first few).
+    pub task_names: &'a [String],
 }
 
-/// `_redact_name` with its `alias_map` (first-seen order → `task_N`).
+/// The aliases of the tasks (first-seen order → `task_N`), and what finds
+/// their names in texts.
 struct Redactor {
     on: bool,
-    order: Vec<String>,
-    alias: HashMap<String, String>,
+    alias: IndexMap<String, String>,
+    names: TaskNameSwap,
+    typed_names: TaskNameSwap,
 }
 
 impl Redactor {
+    fn new(p: &PackageInput) -> Self {
+        let known: Vec<String> = if p.redact_names { [p.task_names, p.entities].concat() } else { vec![] };
+        Self {
+            on: p.redact_names,
+            alias: IndexMap::new(),
+            names: TaskNameSwap::new(&known, false, "task_"),
+            typed_names: TaskNameSwap::new(&known, true, "task_"),
+        }
+    }
+
     /// `red(v)` = `_redact_name(str(v or ""), redact_names, alias_map)`.
     fn red(&mut self, v: &Value) -> String {
         let name = if truthy(v) { pystr(v) } else { String::new() };
-        if !self.on || name.is_empty() {
+        if !self.on || name.is_empty() || is_system_task(&name) {
             return name;
         }
-        if let Some(a) = self.alias.get(&name) {
-            return a.clone();
+        let next = self.alias.len() + 1;
+        self.alias.entry(name).or_insert_with(|| format!("task_{next}")).clone()
+    }
+
+    /// `text(v)`: the names in a text of the viewer.
+    fn text(&mut self, v: &Value) -> String {
+        let s = if truthy(v) { pystr(v) } else { String::new() };
+        if self.on { self.names.swap(&s, &mut self.alias) } else { s }
+    }
+
+    /// `text(v, typed=True)`: the user wrote it, who may leave out the id of a
+    /// task.
+    fn typed(&mut self, v: &Value) -> String {
+        let s = if truthy(v) { pystr(v) } else { String::new() };
+        if self.on { self.typed_names.swap(&s, &mut self.alias) } else { s }
+    }
+
+    /// `texts_in(v)`: every string value.
+    fn texts_in(&mut self, v: Value) -> Value {
+        match v {
+            Value::String(_) => json!(self.text(&v)),
+            Value::Array(a) => a.into_iter().map(|x| self.texts_in(x)).collect(),
+            Value::Object(m) => Value::Object(m.into_iter().map(|(k, x)| (k, self.texts_in(x))).collect()),
+            other => other,
         }
-        let a = format!("task_{}", self.order.len() + 1);
-        self.order.push(name.clone());
-        self.alias.insert(name, a.clone());
-        a
     }
 }
 
@@ -200,7 +235,8 @@ fn py_strip(s: &str) -> String {
 
 /// `build_evidence_package(...)`.
 pub fn build_evidence_package(p: &PackageInput) -> Value {
-    let mut r = Redactor { on: p.redact_names, order: vec![], alias: HashMap::new() };
+    // The aliases are numbered in the order of the calls below, as in Python.
+    let mut r = Redactor::new(p);
 
     let mut fnd: Vec<Value> = vec![];
     for (i, f) in p.findings.iter().enumerate() {
@@ -208,17 +244,20 @@ pub fn build_evidence_package(p: &PackageInput) -> Value {
             continue;
         }
         let rule = ["rule_id", "id"].iter().map(|k| g(f, k)).find(|v| truthy(v)).map(pystr).unwrap_or_default();
-        let obs = ["observation", "title", "text"].iter().map(|k| g(f, k)).find(|v| truthy(v)).map(pystr).unwrap_or_default();
+        let obs = r.text(["observation", "title", "text"].iter().map(|k| g(f, k)).find(|v| truthy(v)).unwrap_or(&NULL));
         let ents: Vec<Value> = list_or_empty(g(f, "entities")).iter().map(|e| json!(r.red(e))).collect();
+        let measured = r.texts_in(Value::Array(list_or_empty(g(f, "measured_values"))));
+        let basis = r.text(g(f, "comparison_basis"));
+        let limitations = r.texts_in(Value::Array(list_or_empty(g(f, "limitations"))));
         fnd.push(json!({
             "id": format!("F{}", i + 1),
             "rule_id": rule,
             "severity": s_or(f, "severity", "info"),
             "observation": obs,
             "entities": ents,
-            "measured_values": list_or_empty(g(f, "measured_values")),
-            "comparison_basis": s_or(f, "comparison_basis", ""),
-            "limitations": list_or_empty(g(f, "limitations")),
+            "measured_values": measured,
+            "comparison_basis": basis,
+            "limitations": limitations,
         }));
     }
 
@@ -228,12 +267,24 @@ pub fn build_evidence_package(p: &PackageInput) -> Value {
         if !b.is_object() {
             continue;
         }
-        let refs: Vec<Value> = list_or_empty(g(&b, "refs")).into_iter().filter(Value::is_object).collect();
+        let mut refs: Vec<Value> = list_or_empty(g(&b, "refs")).into_iter().filter(Value::is_object).collect();
+        for x in refs.iter_mut().filter(|_| p.redact_names) {
+            for key in ["label", "entity", "metric"] {
+                if truthy(g(x, key)) {
+                    let text = if key == "metric" { r.text(g(x, key)) } else { r.typed(g(x, key)) };
+                    x[key] = json!(text);
+                }
+            }
+        }
+        // The id of a bookmark is made of its title.
+        let id = if p.redact_names { format!("B{}", bms.len() + 1) } else { s_or(&b, "id", "") };
+        let title = r.typed(g(&b, "title"));
+        let note = r.typed(g(&b, "note"));
         bms.push(json!({
-            "id": s_or(&b, "id", ""),
+            "id": id,
             "type": s_or(&b, "type", "observation"),
-            "title": s_or(&b, "title", ""),
-            "note": s_or(&b, "note", ""),
+            "title": title,
+            "note": note,
             "refs": refs,
         }));
     }
@@ -290,14 +341,18 @@ pub fn build_evidence_package(p: &PackageInput) -> Value {
         _ => Value::Null,
     };
 
+    let question = r.typed(&json!(p.question));
+    let scope = r.text(&json!(p.scope));
     let entities: Vec<Value> = p.entities.iter().map(|e| json!(r.red(&json!(e)))).collect();
+    let conclusion = r.typed(g(&inv, "conclusion"));
+    let unresolved: Vec<Value> =
+        list_or_empty(g(&inv, "unresolved_questions")).iter().map(|q| json!(r.typed(q))).collect();
     let stat_names: Vec<String> = stats.iter().map(|s| s_or(s, "name", "")).collect();
-    let unresolved: Vec<Value> = list_or_empty(g(&inv, "unresolved_questions")).iter().map(|q| json!(pystr(q))).collect();
 
     let mut pkg = Map::new();
     pkg.insert("schema".into(), json!(EVIDENCE_PACKAGE_SCHEMA));
-    pkg.insert("question".into(), json!(py_strip(p.question)));
-    pkg.insert("scope".into(), json!(py_strip(p.scope)));
+    pkg.insert("question".into(), json!(py_strip(&question)));
+    pkg.insert("scope".into(), json!(py_strip(&scope)));
     pkg.insert(
         "analysis_range".into(),
         p.analysis_range.map(|(a, b)| json!({"start": a, "end": b})).unwrap_or(Value::Null),
@@ -317,12 +372,12 @@ pub fn build_evidence_package(p: &PackageInput) -> Value {
     pkg.insert("event_context".into(), Value::Array(evc));
     pkg.insert("findings".into(), Value::Array(fnd));
     pkg.insert("bookmarks".into(), Value::Array(bms));
-    pkg.insert("conclusion_so_far".into(), json!(s_or(&inv, "conclusion", "")));
+    pkg.insert("conclusion_so_far".into(), json!(conclusion));
     pkg.insert("unresolved_questions".into(), Value::Array(unresolved));
     pkg.insert("instructions".into(), json!(INSTRUCTIONS));
     pkg.insert("response_contract".into(), json!(RESPONSE_CONTRACT));
     pkg.insert("redacted".into(), json!(p.redact_names));
-    if p.redact_names && !r.order.is_empty() {
+    if p.redact_names && !r.alias.is_empty() {
         pkg.insert("alias_note".into(), json!("Task names replaced with task_N aliases for privacy."));
     }
     Value::Object(pkg)
@@ -453,6 +508,12 @@ pub fn format_evidence_package_preview(pkg: &Value) -> String {
     lines.join("\n") + "\n"
 }
 
+/// The `entities` of a package: the first 40 tasks by the names shown in the
+/// viewer (`trace.tasks` holds merge keys).
+pub fn package_entities(t: &BtfTrace) -> Vec<String> {
+    t.tasks.iter().take(40).map(|mk| task_display_name(t.task_repr.get(mk).unwrap_or(mk))).collect()
+}
+
 /// What `MainWindow._notebook_evidence_package(question)` builds once the
 /// save path is chosen.
 pub struct NotebookPackageArgs<'a> {
@@ -485,7 +546,6 @@ pub fn notebook_evidence_package(a: &NotebookPackageArgs) -> Value {
     let scope = if a.cursor_range.is_some() { format!("C1–C{}", a.n_cursors) } else { "Full trace".to_string() };
     let path = if a.trace_path.is_empty() { "trace.btf" } else { a.trace_path };
     let name = std::path::Path::new(path).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let entities: Vec<String> = a.trace.tasks.iter().take(40).cloned().collect();
     build_evidence_package(&PackageInput {
         question: a.question,
         scope: &scope,
@@ -495,11 +555,12 @@ pub fn notebook_evidence_package(a: &NotebookPackageArgs) -> Value {
         health: Some(&health),
         findings: &findings,
         investigation: a.investigation,
-        entities: &entities,
+        entities: &package_entities(a.trace),
         cores: &a.trace.core_names,
         statistics: &[],
         event_context: &[],
         redact_names: a.redact_names,
+        task_names: &trace_task_names(a.trace),
     })
 }
 
@@ -558,5 +619,67 @@ mod tests {
         let file = file_json(&pkg);
         assert!(file.starts_with("{\n  \"alias_note\":") && !file.ends_with('\n'));
         assert!(estimate_tokens(&pkg) >= 1);
+    }
+
+    #[test]
+    fn redaction_reaches_the_texts() {
+        let strs = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let findings = vec![json!({
+            "observation": "Slow: Runner[1] (Max=3), High load, IDLE short",
+            "entities": ["Runner[1]"], "comparison_basis": "against CS[13]",
+            "measured_values": [{"name": "Max of Runner[1]", "value": 3}],
+            "limitations": ["no exit of Logger"]})];
+        let investigation = json!({
+            "bookmarks": [{"id": "observation-runner-1-is-late", "type": "observation",
+                "title": "Runner[1] is late", "note": "Net waits for CS",
+                "refs": [{"kind": "entity", "entity": "CS", "label": "CS[13]"}]}],
+            "conclusion": "Logger blocks Runner", "unresolved_questions": ["Net[3]?"]});
+        let mut input = PackageInput {
+            question: "Why is Runner late?",
+            scope: "Runner[1]",
+            entities: &strs(&["CS[13]", "IDLE"]),
+            task_names: &strs(&["CS[13]", "Runner[1]", "Net[2]", "Net[3]", "Logger", "IDLE"]),
+            findings: &findings,
+            investigation: Some(&investigation),
+            redact_names: true,
+            ..Default::default()
+        };
+        let p = build_evidence_package(&input);
+        let everything = file_json(&p) + &format_evidence_package_preview(&p);
+        for name in ["Runner", "runner", "CS", "Net", "Logger", "Task-"] {
+            assert!(!everything.contains(name), "{name}: {everything}");
+        }
+        let (runner, cs) = (p["findings"][0]["entities"][0].as_str().unwrap(), p["entities"][0].as_str().unwrap());
+        assert_eq!(p["entities"], json!([cs, "IDLE"]));
+        assert_eq!(p["findings"][0]["observation"], format!("Slow: {runner} (Max=3), High load, IDLE short"));
+        assert_eq!(p["question"], format!("Why is {runner} late?"));
+        assert_eq!(p["bookmarks"][0]["id"], "B1");
+        assert_eq!(p["bookmarks"][0]["title"], format!("{runner} is late"));
+        assert_eq!(p["bookmarks"][0]["refs"], json!([{"kind": "entity", "entity": cs, "label": cs}]));
+        // Without the option everything stays as it is.
+        input.redact_names = false;
+        let p = build_evidence_package(&input);
+        assert_eq!(p["bookmarks"], investigation["bookmarks"]);
+        assert_eq!(p["findings"][0]["measured_values"], findings[0]["measured_values"]);
+    }
+
+    #[test]
+    fn a_notebook_package_names_the_tasks() {
+        let text = "#timeScale us\n0,Core_0,0,T,[0/7]Alpha,0,resume,\n9,Core_0,0,T,[0/7]Alpha,0,preempt,\n";
+        let t = crate::parser::parse_btf_text(text, &mut |_, _| {}).unwrap();
+        let mut args = NotebookPackageArgs {
+            trace: &t,
+            trace_path: "/x/t.btf",
+            cursor_range: None,
+            n_cursors: 0,
+            raw_findings: &[],
+            investigation: None,
+            question: "Is Alpha late?",
+            redact_names: false,
+        };
+        assert_eq!(notebook_evidence_package(&args)["entities"], json!(["Alpha[7]"]));
+        args.redact_names = true;
+        let p = notebook_evidence_package(&args);
+        assert_eq!((&p["entities"], &p["question"]), (&json!(["task_1"]), &json!("Is task_1 late?")));
     }
 }

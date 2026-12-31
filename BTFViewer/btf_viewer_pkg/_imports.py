@@ -68,7 +68,7 @@ from collections import defaultdict
 from copy import deepcopy
 from operator import attrgetter as _attrgetter
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence, Tuple, Any, Set, Union
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Any, Set, Union
 import xml.etree.ElementTree as ET
 
 from PySide6.QtCore import (

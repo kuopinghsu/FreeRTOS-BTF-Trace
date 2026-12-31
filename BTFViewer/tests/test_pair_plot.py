@@ -24,6 +24,9 @@ from btf_viewer_pkg.parser import (  # noqa: E402
     BtfTrace,
     MigrationEvent,
     _PAIR_BOUNCE_POINT_COLOR,
+    _build_corridor_inspector_model,
+    _build_lock_bounce_migration_set,
+    _core_pair_rows,
     _pair_gap_plot_points,
     _pair_plot_key,
     _pair_rate_plot_points,
@@ -43,7 +46,8 @@ def _trace_with_pair_migs(migs, bounce_ns=()):
         time_max=10_000,
         core_names=["Core_0", "Core_1", "Core_2"],
         migrations=list(migs),
-        lock_bounce_migration_ns=frozenset(bounce_ns),
+        lock_bounce_migration_ns=frozenset(
+            (m.merge_key, m.ns) for m in migs if m.ns in bounce_ns),
     )
 
 
@@ -73,6 +77,25 @@ class PairGapPlotTests(unittest.TestCase):
         self.assertEqual(pts[1][0], 200)
         self.assertEqual(pts[1][1], 30)
         self.assertEqual(pts[1][3], _PAIR_BOUNCE_POINT_COLOR)
+
+    def test_only_the_holder_bounces(self) -> None:
+        """Another task that migrates at the same tick is no bounce."""
+        migs = [
+            MigrationEvent(200, "T:1", "Core_0", "Core_1", gap_ns=30),
+            MigrationEvent(200, "T:2", "Core_1", "Core_2", gap_ns=40),
+        ]
+        holds = [{"take_core": "Core_0", "give_core": "Core_1", "holder_mk": "T:1",
+                  "start_ns": 100, "stop_ns": 300}]
+        tr = _trace_with_pair_migs(migs)
+        tr.lock_bounce_migration_ns = _build_lock_bounce_migration_set(
+            {"T:1": migs[:1], "T:2": migs[1:]}, {"m": {"kind": "mutex", "holds": holds}})
+        self.assertEqual(
+            {(fc, tc): bounces for fc, tc, _n, bounces, _gap in _core_pair_rows(tr)},
+            {("Core_0", "Core_1"): 1, ("Core_1", "Core_2"): 0})
+        self.assertEqual(len(_pair_gap_plot_points(tr, "Core_1", "Core_2")[0]), 3)
+        model = _build_corridor_inspector_model(tr, bounce_only=True)
+        self.assertEqual([(c["from_core"], c["bounces"]) for c in model["corridors"]],
+                         [("Core_0", 1)])
 
     def test_scope_filter(self) -> None:
         migs = [

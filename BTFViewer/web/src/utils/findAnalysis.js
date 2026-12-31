@@ -244,7 +244,9 @@ export function computeFindHits(trace, query, mode, annotations = [], representa
     } else if (modeKey === 'contains') {
       matched = hay.toLowerCase().includes(qLower)
     } else if (regexObj) {
-      matched = regexObj.test(hay)
+      // One name at a time, so that ^ and $ mean its start and end.
+      const name = mk.slice(mk.lastIndexOf('\0') + 1)
+      matched = [raw, disp, name].some((n) => regexObj.test(n))
     }
     if (matched) {
       for (const s of segs) hits.push(s.start)

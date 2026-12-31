@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
 import {
+  BTF_HTML_REPORT_CSS,
   HTML_REPORT_INTERACTIVE_SCRIPT,
+  HTML_REPORT_TOC_CSS,
   HTML_REPORT_TOC_SCRIPT,
   htmlApplyCollapsibleToc,
   htmlSectionSlug,
@@ -79,5 +81,52 @@ describe('htmlReport TOC', () => {
     // A card that is never closed stays as it is.
     const broken = '<section class="report-card"><h2>A</h2><section>x</section>'
     assert.equal(htmlApplyCollapsibleToc(broken), broken)
+  })
+
+  it('prints what waits for its animation', () => {
+    const printed = BTF_HTML_REPORT_CSS.split('@media print {').at(-1).split('\n}\n')[0]
+    for (const rule of [
+      'animation: none !important',
+      '.report-card.motion-ready, .kpi.kpi-animate { opacity: 1 !important;',
+      '.metric-animate { opacity: 1 !important;',
+      '.auto-chart .auto-donut { opacity: 1;',
+      '.lb-value-red { opacity: 1 !important;',
+    ]) assert.ok(printed.includes(rule), rule)
+  })
+
+  it('search hides the entries of the contents list', () => {
+    // `display: flex` of the entries beats the browser's rule for `hidden`.
+    assert.ok(HTML_REPORT_INTERACTIVE_SCRIPT.includes('li.hidden = !hit'))
+    assert.ok(HTML_REPORT_TOC_CSS.includes('.report-toc li[hidden] { display: none; }'))
+  })
+
+  it('table columns sort by the value of the cell', () => {
+    const body = HTML_REPORT_INTERACTIVE_SCRIPT.split('function parseVal(s) {')[1]
+      .split('function compactVal')[0]
+    const parseVal = new Function(`return function (s) {${body}`)()
+    for (const column of [
+      ['0.5%', '12.6%', '1,024%'],
+      ['0/s', '0.40/s', '112.08/s', '1007.15/s · 1.462/tick', '1013.16/s'],
+      ['−1560', '−683', '-11', '−8', '0', '+3'],
+      ['−1.008 ms', '−264 µs', '0 ns', '+900 ns', '+101 µs', '+1.127 ms', '+2 s'],
+      ['16.000 µs', '40.000 µs', '≥ 8.900 ms', '9.000 ms'],
+      ['−3.9 pp', '0.0 pp', '+2.0 pp', '+14.5 pp'],
+      ['−5.261 ms/s', '+4.856 s/s'],
+      ['−1.758 s / -69.7%', '+12 / +3.0%', '+179.407 ms'],
+    ]) {
+      const numbers = column.map(parseVal)
+      numbers.forEach((n, i) => assert.ok(i ? n > numbers[i - 1] : !Number.isNaN(n), column.join(' | ')))
+    }
+    for (const text of ['—', '-', '', '0/0', '2→4', '15 wakeups within 1 ms', '3× response', 'Task 1']) {
+      assert.ok(Number.isNaN(parseVal(text)), text)
+    }
+  })
+
+  it('names a CSV file after the heading only', () => {
+    // The summary also holds the "Copy link" button.
+    assert.ok(HTML_REPORT_INTERACTIVE_SCRIPT.includes("card.querySelector('summary h2')"))
+    assert.match(
+      htmlApplyCollapsibleToc('<!--TOC-->\n<section class="report-card"><h2>Response Time</h2><p>x</p></section>'),
+      /<summary><h2>Response Time<\/h2><\/summary>/)
   })
 })

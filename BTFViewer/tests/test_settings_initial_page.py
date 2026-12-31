@@ -356,6 +356,16 @@ class SettingsInitialPageTests(unittest.TestCase):
         self.assertEqual(api_key_env, "GEMINI_API_KEY")
         self.assertTrue(tls_verify)
 
+    def test_ai_test_uses_the_chosen_authentication(self) -> None:
+        dlg = self._dlg("AI")
+        self.addCleanup(dlg.deleteLater)
+        dlg._ai_preset_combo.setCurrentIndex(dlg._ai_preset_combo.findData("openai"))
+        dlg._ai_auth_combo.setCurrentIndex(dlg._ai_auth_combo.findData("none"))
+        with patch("btf_viewer_pkg.stats._AiTestWorker") as worker:
+            dlg._test_ollama_connection()
+        dlg._ollama_test_worker = None
+        self.assertEqual(worker.call_args[1]["auth_mode"], "none")
+
     def test_import_ai_settings_patch(self) -> None:
         dlg = self._dlg("AI")
         self.addCleanup(dlg.deleteLater)
@@ -423,6 +433,67 @@ class SettingsInitialPageTests(unittest.TestCase):
         if current and current not in ("alpha-model", "zeta-model"):
             self.assertIn(current, items)
         self.assertIn("Open the Model dropdown to pick one.", dlg._ollama_test_status.text())
+
+    def _choose_preset(self, dlg: _SettingsDialog, pid: str) -> None:
+        dlg._ai_preset_combo.setCurrentIndex(dlg._ai_preset_combo.findData(pid))
+
+    def test_model_list_stays_with_the_preset_it_was_asked_for(self) -> None:
+        dlg = self._dlg("AI")
+        self.addCleanup(dlg.deleteLater)
+        self._choose_preset(dlg, "ollama")
+        with patch("btf_viewer_pkg.stats._AiListModelsWorker.start"):
+            dlg._refresh_ai_models()
+            self._choose_preset(dlg, "openai")
+            dlg._on_ai_models_ok(["llama3", "qwen"])
+            self.assertEqual(dlg._ai_model_combo.findText("llama3"), -1)
+            self.assertEqual(dlg._ai_model_lists["openai"], [])
+            self.assertIn("Ollama", dlg._ollama_test_status.text())
+            self._choose_preset(dlg, "ollama")
+            self.assertGreaterEqual(dlg._ai_model_combo.findText("llama3"), 0)
+
+            # The next list belongs to the preset that is shown then.
+            self._choose_preset(dlg, "openai")
+            dlg._refresh_ai_models()
+            dlg._on_ai_models_ok(["gpt-x"])
+        self.assertGreaterEqual(dlg._ai_model_combo.findText("gpt-x"), 0)
+
+    def test_model_list_opens_only_while_it_can_be_seen(self) -> None:
+        dlg = self._dlg("AI")
+        self.addCleanup(dlg.deleteLater)
+        dlg.show()
+        QApplication.processEvents()
+        with patch.object(dlg._ai_model_combo, "showPopup") as popup:
+            dlg._on_ai_models_ok(["llama3"])
+            QTest.qWait(20)
+            self.assertEqual(popup.call_count, 1)
+            dlg.reject()
+            dlg._on_ai_models_ok(["llama3"])
+            QTest.qWait(20)
+            self.assertEqual(popup.call_count, 1)
+
+    def test_key_status_follows_the_typed_key(self) -> None:
+        dlg = self._dlg("AI")
+        self.addCleanup(dlg.deleteLater)
+        with patch.dict(os.environ):
+            os.environ.pop("OPENAI_API_KEY", None)
+            self._choose_preset(dlg, "openai")
+            self.assertIn("is not set", dlg._ai_auth_status.text())
+            dlg._ai_api_key_edit.setText("sk-test")
+            self.assertEqual(dlg._ai_auth_status.text(), "Key saved for this preset.")
+            dlg._ai_auth_combo.setCurrentIndex(dlg._ai_auth_combo.findData("browser"))
+            self.assertFalse(dlg._ai_logout_btn.isHidden())
+            dlg._ai_api_key_edit.clear()
+            self.assertTrue(dlg._ai_logout_btn.isHidden())
+            self.assertIn("Not signed in", dlg._ai_auth_status.text())
+
+    def test_reset_turns_off_incident_markers_and_linked_zoom(self) -> None:
+        dlg = self._dlg("Display")
+        self.addCleanup(dlg.deleteLater)
+        dlg._incident_overlay_cb.setChecked(True)
+        dlg._link_compare_cb.setChecked(True)
+        dlg._reset_to_defaults()
+        self.assertFalse(dlg.show_incident_overlay)
+        self.assertFalse(dlg.link_compare_viewports)
 
     def test_ai_signin_opens_browser(self) -> None:
         dlg = self._dlg("AI")

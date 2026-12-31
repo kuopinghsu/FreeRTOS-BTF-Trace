@@ -46,7 +46,7 @@
               Open load-balance details
             </button>
           </span>
-          <span><strong>Migrations</strong> {{ overview.migrations.toLocaleString() }} ({{ overview.migrationRateLabel }})</span>
+          <span><strong>Migrations</strong> {{ overview.migrations.toLocaleString('en-US') }} ({{ overview.migrationRateLabel }})</span>
           <span>
             <strong>Most affected task</strong>
             {{ overview.mostAffectedTask
@@ -519,7 +519,9 @@ import {
   CI_TREE_COL_MIN,
   corridorTreeCell,
   corridorTreeColDefaults,
+  corridorWindowCounts,
   defaultCorridorTopN,
+  heatmapBinIndexForNs,
   heatmapBinRange,
   inspectorAnalysisScope,
   traceHasCoreBounceHolds,
@@ -791,6 +793,8 @@ const selectedCorridor = ref(null)
 const selectedTaskMk = ref(null)
 const focusCoreIndices = ref([])
 const highlightBin = ref(-1)
+/** The time that was selected before the scope changed: { binLo, binHi } */
+const chosenWindow = ref(null)
 const hoverBin = ref(-1)
 const hoverRow = ref(-1)
 const gridHover = ref(null)
@@ -811,6 +815,7 @@ watch(() => props.trace, (t) => {
   bounceOnly.value = false
   selectedCorridor.value = null
   selectedTaskMk.value = null
+  chosenWindow.value = null
   focusCoreIndices.value = []
   if (t) {
     t._lockBounceNs = undefined
@@ -842,6 +847,28 @@ const baseModel = computed(() => {
     topPct: 100,
     timeBins: 32,
   })
+})
+
+/** The chosen time as far as the scope has it, or null. */
+function chosenWindowInScope({ tMin, tMax }) {
+  const binLo = Math.max(chosenWindow.value.binLo, tMin)
+  const binHi = Math.min(chosenWindow.value.binHi, tMax)
+  return binLo < binHi ? { binLo, binHi } : null
+}
+
+// In another scope the same bin is another time: keep the time, and mark the
+// bin it is in now.
+watch(baseModel, (m, old) => {
+  if (!selectedCorridor.value || (m.tMin === old.tMin && m.tMax === old.tMax)) return
+  if (!chosenWindow.value) {
+    if (highlightBin.value < 0) return
+    chosenWindow.value = heatmapBinRange(
+      old.tMin, old.binW, old.timeBins, old.tMax, highlightBin.value)
+  }
+  const w = chosenWindowInScope(m)
+  highlightBin.value = w
+    ? heatmapBinIndexForNs(m.tMin, m.binW, m.timeBins, m.tMax, Math.floor((w.binLo + w.binHi) / 2))
+    : -1
 })
 
 const model = computed(() => {
@@ -905,23 +932,29 @@ const selectedPathLabel = computed(() => {
 })
 
 const selectedBinRange = computed(() => {
-  const c = resolvedCorridor.value
+  if (!resolvedCorridor.value) return null
+  if (chosenWindow.value) return chosenWindowInScope(model.value)
   const bi = highlightBin.value
-  if (!c || bi == null || bi < 0) return null
+  if (bi == null || bi < 0) return null
   const { tMin, binW, timeBins, tMax } = model.value
-  return { bi, ...heatmapBinRange(tMin, binW, timeBins, tMax, bi), timeBins }
+  return heatmapBinRange(tMin, binW, timeBins, tMax, bi)
 })
 
-const selectedBinSummary = computed(() => {
+const selectedBinLabel = computed(() => {
   const c = resolvedCorridor.value
   const r = selectedBinRange.value
   if (!c || !r) return ''
-  const n = c.bins?.[r.bi] || 0
-  const b = c.bounceBins?.[r.bi] || 0
+  const { count: n, bounces: b } = chosenWindow.value
+    ? corridorWindowCounts(props.trace, c, r.binLo, r.binHi, model.value.tMax, bounceOnly.value)
+    : { count: c.bins?.[highlightBin.value] || 0, bounces: c.bounceBins?.[highlightBin.value] || 0 }
   const lo = formatTime(r.binLo, props.trace.timeScale)
   const hi = formatTime(r.binHi, props.trace.timeScale)
-  return `Selected: jump:${r.binLo}–jump:${r.binHi} · ${lo}–${hi} · ${n} migration${n === 1 ? '' : 's'}${b ? `, ${b} handoff` : ''}`
+  return `jump:${r.binLo}–jump:${r.binHi} · ${lo}–${hi} · ${n} migration${n === 1 ? '' : 's'}${b ? `, ${b} handoff` : ''}`
 })
+
+const selectedBinSummary = computed(() => (
+  selectedBinLabel.value ? `Selected: ${selectedBinLabel.value}` : ''
+))
 
 const heatmapTitle = computed(() => (
   `Migration activity over time — ${analysisScope.value.label}, trace unit: ${analysisScope.value.unit}`
@@ -983,9 +1016,10 @@ function toggleGroup(source) {
   else expandedGroups.add(source)
 }
 
-function selectCorridor(c, binIndex = null) {
+function selectCorridor(c, binIndex = null, window = null) {
   selectedCorridor.value = { fromCore: c.fromCore, toCore: c.toCore }
   selectedTaskMk.value = null
+  chosenWindow.value = window
   focusCoreIndices.value = []
   highlightBin.value = binIndex != null && binIndex >= 0 ? binIndex : (c.peakBin ?? -1)
   scheduleGridDraw()
@@ -995,26 +1029,26 @@ function selectTask(c, t) {
   expandedCorridors.add(c.label)
   selectedCorridor.value = { fromCore: c.fromCore, toCore: c.toCore }
   selectedTaskMk.value = t?.mk ?? null
+  chosenWindow.value = null
   focusCoreIndices.value = []
   highlightBin.value = c.peakBin ?? -1
   scheduleGridDraw()
 }
 
+/** The time for Focus and Filter: the given bin, else the selected time, else the peak. */
+function actionWindow(c, binIndex = null) {
+  const { tMin, binW, timeBins, tMax } = model.value
+  if (binIndex != null && binIndex >= 0) {
+    return heatmapBinRange(tMin, binW, timeBins, tMax, binIndex)
+  }
+  if (isCorridorSelected(c) && selectedBinRange.value) return selectedBinRange.value
+  if (c.peakBin != null) return heatmapBinRange(tMin, binW, timeBins, tMax, c.peakBin)
+  return { binLo: tMin, binHi: tMax }
+}
+
 function showEvents(c, binIndex = null) {
   if (!c) return
-  const { tMin, binW, timeBins, tMax } = model.value
-  let binLo = tMin
-  let binHi = tMax
-  const bi = binIndex != null && binIndex >= 0 ? binIndex : highlightBin.value
-  if (bi != null && bi >= 0) {
-    const r = heatmapBinRange(tMin, binW, timeBins, tMax, bi)
-    binLo = r.binLo
-    binHi = r.binHi
-  } else if (c.peakBin != null) {
-    const r = heatmapBinRange(tMin, binW, timeBins, tMax, c.peakBin)
-    binLo = r.binLo
-    binHi = r.binHi
-  }
+  const { binLo, binHi } = actionWindow(c, binIndex)
   emit('jump', {
     binLo,
     binHi,
@@ -1024,20 +1058,9 @@ function showEvents(c, binIndex = null) {
   })
 }
 
-function spotlightCorridor(c, binIndex = null) {
+function spotlightCorridor(c) {
   if (!c) return
-  const { tMin, binW, timeBins, tMax } = model.value
-  let binLo = tMin
-  let binHi = tMax
-  if (binIndex != null && binIndex >= 0) {
-    const r = heatmapBinRange(tMin, binW, timeBins, tMax, binIndex)
-    binLo = r.binLo
-    binHi = r.binHi
-  } else if (c.peakBin != null) {
-    const r = heatmapBinRange(tMin, binW, timeBins, tMax, c.peakBin)
-    binLo = r.binLo
-    binHi = r.binHi
-  }
+  const { binLo, binHi } = actionWindow(c)
   const picked = selectedTask.value
   const mergeKeys = picked ? [picked.mk] : c.tasks.map(t => t.mk)
   emit('spotlight', {
@@ -1054,12 +1077,12 @@ function spotlightCorridor(c, binIndex = null) {
 
 function showEventsFromSelection() {
   const c = resolvedCorridor.value
-  if (c) showEvents(c, highlightBin.value >= 0 ? highlightBin.value : null)
+  if (c) showEvents(c)
 }
 
 function filterTimelineFromSelection() {
   const c = resolvedCorridor.value
-  if (c) spotlightCorridor(c, highlightBin.value >= 0 ? highlightBin.value : null)
+  if (c) spotlightCorridor(c)
 }
 
 function filterInspectorFromSelection() {
@@ -1083,7 +1106,7 @@ function queryAi(action = 'path') {
     scope: analysisScope.value,
     corridor: resolvedCorridor.value,
     task: selectedTaskOrPrimary.value,
-    bin: selectedBinSummary.value ? { label: selectedBinSummary.value } : null,
+    bin: selectedBinLabel.value ? { label: selectedBinLabel.value } : null,
     overview: overview.value,
     inspectorFilters: inspectorFilterLabel.value,
     timeScale: props.trace?.timeScale,
@@ -1101,10 +1124,15 @@ function queryAi(action = 'path') {
   })
 }
 
+/** The chosen time, when the marked bin still stands for it. */
+function highlightedWindow() {
+  return highlightBin.value >= 0 ? chosenWindow.value : null
+}
+
 function onDialogKeydown(ev) {
   if (ev.key === 'Enter' && resolvedCorridor.value && ev.target === ev.currentTarget) {
     ev.preventDefault()
-    selectCorridor(resolvedCorridor.value, highlightBin.value)
+    selectCorridor(resolvedCorridor.value, highlightBin.value, highlightedWindow())
   }
 }
 
@@ -1170,11 +1198,11 @@ function onChordSelectCore(payload) {
 function onChordSelectPair(payload) {
   const cur = focusCoreIndices.value
   if (cur.length === 1 && cur[0] !== payload.coreIndex) {
+    onChordSelectCorridor({
+      fromCore: model.value.cores[cur[0]],
+      toCore: model.value.cores[payload.coreIndex],
+    })
     focusCoreIndices.value = [cur[0], payload.coreIndex]
-    const a = model.value.cores[cur[0]]
-    const b = model.value.cores[payload.coreIndex]
-    selectedCorridor.value = { fromCore: a, toCore: b }
-    selectedTaskMk.value = null
   } else {
     focusCoreIndices.value = [payload.coreIndex]
     selectedTaskMk.value = null
@@ -1191,6 +1219,8 @@ function onChordSelectCorridor(payload) {
   else {
     selectedCorridor.value = payload
     selectedTaskMk.value = null
+    chosenWindow.value = null
+    highlightBin.value = -1
   }
 }
 
@@ -1396,7 +1426,11 @@ function onGridMove(ev) {
   }
   hoverBin.value = hit.bi
   hoverRow.value = hit.ri
-  const top = hit.c.tasks[0]
+  // The task that moved most in this cell, not on the path as a whole.
+  let top = null
+  for (const t of hit.c.tasks) {
+    if ((t.bins[hit.bi] || 0) > (top?.bins[hit.bi] || 0)) top = t
+  }
   const text = [
     `${hit.c.label}`,
     `${formatTime(hit.binLo, props.trace.timeScale)} – ${formatTime(hit.binHi, props.trace.timeScale)}`,
@@ -1464,7 +1498,7 @@ function onGridKeydown(ev) {
     rightPane.value = 'info'
   } else if (ev.key === 'Enter') {
     ev.preventDefault()
-    selectCorridor(corridors[ri], bi)
+    selectCorridor(corridors[ri], bi, isCorridorSelected(corridors[ri]) ? highlightedWindow() : null)
     rightPane.value = 'info'
   } else if (ev.key === ' ') {
     ev.preventDefault()
@@ -1498,15 +1532,16 @@ onMounted(() => {
   if (props.initialMode === 'info') rightPane.value = 'info'
   else rightPane.value = 'topology'
   if (props.focusPair) applyFocusPair(props.focusPair)
-  nextTick(() => {
-    scheduleGridDraw()
-    const pane = gridScrollRef.value
-    if (pane && typeof ResizeObserver !== 'undefined') {
-      _ro = new ResizeObserver(() => scheduleGridDraw())
-      _ro.observe(pane)
-    }
-  })
+  nextTick(() => scheduleGridDraw())
 })
+
+// The pane is removed while no corridor matches, and a new one comes later.
+watch(gridScrollRef, (pane) => {
+  _ro?.disconnect()
+  if (!pane || typeof ResizeObserver === 'undefined') return
+  if (!_ro) _ro = new ResizeObserver(() => scheduleGridDraw())
+  _ro.observe(pane)
+}, { flush: 'post' })
 
 watch(() => props.focusPair, (f) => { if (f) applyFocusPair(f) })
 watch(() => props.initialMode, (m) => {

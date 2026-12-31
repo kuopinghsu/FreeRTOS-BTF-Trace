@@ -150,6 +150,18 @@ class SectionProjectionTests(unittest.TestCase):
         self.assertIn("Is the affinity mask correct?", open_texts)
         self.assertIn("pin CS[28]", open_texts)
 
+    def test_an_open_check_does_not_support_an_explanation(self) -> None:
+        def status(*links) -> str:
+            inv = _legacy_v1(links=[
+                {"from": a, "to": "h1", "relation": rel} for a, rel in links])
+            secs = {s["id"]: s for s in investigation_sections(inv)}
+            return secs["hypotheses"]["items"][0]["status"]
+
+        self.assertEqual(status(("v1", "verifies")), "open")
+        self.assertEqual(status(("v1", "verifies"), ("s1", "supports")), "supported")
+        self.assertEqual(status(("s1", "verifies")), "supported")
+        self.assertEqual(status(("v1", "contradicts")), "contradicted")
+
     def test_contradicting_link_marks_hypothesis(self) -> None:
         inv = new_investigation()
         inv = add_bookmark(inv, type="hypothesis", title="h", bookmark_id="h")

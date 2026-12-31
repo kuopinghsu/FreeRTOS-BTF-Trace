@@ -464,13 +464,17 @@ class _BatchRowItem(QGraphicsItem):
         supplied, xs is derived from seg_data.x() at construction time.
     time_decimals : int
         Decimal-digit precision used when formatting times in this segment's tooltip.
+    row_gap : float
+        Gap to the next row of a horizontal layout; with the row height it gives
+        the size of a highlighted segment.  A column already includes its gap.
     """
 
     def __init__(self, bounding_rect: QRectF, seg_data: list, time_scale: str,
                  label_font=None, label_fm=None, label_text: str = "",
                  presorted: bool = False, xs: Optional[list] = None,
                  time_min: int = 0, timescale_per_px: float = 0.0,
-                 trace: Optional["BtfTrace"] = None, time_decimals: int = 3):
+                 trace: Optional["BtfTrace"] = None, time_decimals: int = 3,
+                 row_gap: float = ROW_GAP):
         super().__init__()
         self._bounding_rect = bounding_rect
         self._seg_data      = seg_data      # [(QRectF, QBrush, QPen, seg|None)]
@@ -501,26 +505,21 @@ class _BatchRowItem(QGraphicsItem):
         self._horiz = bounding_rect.width() >= bounding_rect.height()
         # Qt clips paint() to boundingRect(), so expand it to accommodate 10%
         # segment size growth when at least one segment is highlighted.
-        # The enlarged rect is (ROW_HEIGHT+ROW_GAP)*1.10 in the relevant axis,
-        # centred on the inner segment rect's midpoint.  Geometry per orientation:
-        #   Horiz: inner rect height = ROW_HEIGHT-2, centre at row.y + ROW_HEIGHT/2
-        #          -> protrusion above row.y  = _new_dim/2 - ROW_HEIGHT/2  = 3.3 px
-        #   Vert:  inner rect width = col_w-2, centre at col.x + col_w/2
-        #          where col_w = ROW_HEIGHT+ROW_GAP  -> protrusion = 1.3 px
+        # The enlarged rect is 110% of the row slot (row height + gap, or the
+        # column width) in the relevant axis, centred on the segment's midpoint,
+        # which is the middle of the row.  With the default sizes it protrudes
+        # 3.3 px from a row and 1.3 px from a column.
         # Add 2 px for the 2.5-px pen half-width + rounding safety.
+        _band = bounding_rect.height() if self._horiz else bounding_rect.width()
+        self._hl_size = (_band + (row_gap if self._horiz else 0.0)) * 1.10
         _has_hl = any(p.widthF() > 2.0 for _, _, p, _ in seg_data) if seg_data else False
         if _has_hl:
-            _slot    = ROW_HEIGHT + ROW_GAP  # 26 px
-            _new_dim = _slot * 1.10          # 28.6 px
+            _hl_margin = (self._hl_size - _band) / 2 + 2.0
             if self._horiz:
-                # Outer band height = ROW_HEIGHT; protrusion = (_new_dim - ROW_HEIGHT) / 2
-                _hl_margin = (_new_dim - ROW_HEIGHT) / 2 + 2.0  # ~5.3 px
                 self._bounding_rect = QRectF(
                     bounding_rect.x(), bounding_rect.y() - _hl_margin,
                     bounding_rect.width(), bounding_rect.height() + _hl_margin * 2)
             else:
-                # Outer band width = col_w = _slot; protrusion = (_new_dim - _slot) / 2
-                _hl_margin = (_new_dim - _slot) / 2 + 2.0  # ~3.3 px
                 self._bounding_rect = QRectF(
                     bounding_rect.x() - _hl_margin, bounding_rect.y(),
                     bounding_rect.width() + _hl_margin * 2, bounding_rect.height())
@@ -692,18 +691,16 @@ class _BatchRowItem(QGraphicsItem):
                 painter.setPen(pen)
                 last_pen = pen
             # Enlarge highlighted segments (pen width > 2.0) by 10% of the
-            # full row slot (ROW_HEIGHT + ROW_GAP) so it visibly protrudes
+            # full row slot (row height + gap) so it visibly protrudes
             # past the row boundary into the inter-row gap.
             if pen.widthF() > 2.0:
                 if _horiz:
-                    _slot   = ROW_HEIGHT + ROW_GAP
-                    _new_h  = _slot * 1.10
+                    _new_h  = self._hl_size
                     _orig_cy = rect.y() + rect.height() / 2
                     draw_rect = QRectF(rect.x(), _orig_cy - _new_h / 2,
                                        rect.width(), _new_h)
                 else:
-                    _slot   = ROW_HEIGHT + ROW_GAP
-                    _new_w  = _slot * 1.10
+                    _new_w  = self._hl_size
                     _orig_cx = rect.x() + rect.width() / 2
                     draw_rect = QRectF(_orig_cx - _new_w / 2, rect.y(),
                                        _new_w, rect.height())
@@ -730,10 +727,10 @@ class _BatchRowItem(QGraphicsItem):
             _vp_left = (-_wt.dx() / _m11) if _m11 != 0.0 else -_wt.dx()
             _vp_top  = (-_wt.dy() / _m22) if _m22 != 0.0 else -_wt.dy()
             # Clip text to the visible timeline content area in scene coords.
-            # Adding viewport origin to row origin over-shifts the clamp and
-            # makes labels disappear after horizontal/vertical scrolling.
-            _content_left = max(_vp_left, self._bounding_rect.x())
-            _content_top  = max(_vp_top,  self._bounding_rect.y())
+            # The row starts right of the label column (a column below the label
+            # row) at scroll 0, and the frozen labels move with the viewport.
+            _content_left = _vp_left + self._bounding_rect.x()
+            _content_top  = _vp_top  + self._bounding_rect.y()
             if self._horiz:
                 # Fast path: draw in scene coordinates.
                 # Precision path: when scene X is very large, switch to device
@@ -761,7 +758,7 @@ class _BatchRowItem(QGraphicsItem):
                     if vis_rect.isEmpty():
                         continue
                     # Clamp text start to visible content area.
-                    text_x = max(vis_rect.x() + 2.0, _content_left)
+                    text_x = max(vis_rect.x(), _content_left) + 2.0
                     text_w = vis_rect.right() - 2.0 - text_x
                     if text_w <= 4.0:
                         continue
@@ -798,7 +795,7 @@ class _BatchRowItem(QGraphicsItem):
                     if vis_rect.isEmpty():
                         continue
                     # Clamp text start to visible content area.
-                    text_y = max(vis_rect.y() + 2.0, _content_top)
+                    text_y = max(vis_rect.y(), _content_top) + 2.0
                     text_h = vis_rect.bottom() - 2.0 - text_y
                     if text_h <= 0.0:
                         continue
@@ -830,8 +827,9 @@ class _BatchRowItem(QGraphicsItem):
             return
         seg = self._seg_data[idx][3]
         dur = seg.end - seg.start
-        tip = (f"<b>{seg.task}</b><br>"
-               f"Core: {seg.core}<br>"
+        core = html.escape(str(seg.core))
+        tip = (f"<b>{html.escape(str(seg.task))}</b><br>"
+               f"Core: {core}<br>"
                f"Start: {_format_time(seg.start, self._time_scale, decimals=self._time_decimals)}<br>"
                f"End:   {_format_time(seg.end,   self._time_scale, decimals=self._time_decimals)}<br>"
                f"Duration: {_format_time(dur, self._time_scale, decimals=self._time_decimals)}")
@@ -839,13 +837,13 @@ class _BatchRowItem(QGraphicsItem):
         if tr is not None:
             prev, nxt, seg_idx, total = _seg_core_neighbors(tr, seg)
             if seg_idx > 0:
-                tip += f"<br>Slice: #{seg_idx}/{total} on {seg.core}"
+                tip += f"<br>Slice: #{seg_idx}/{total} on {core}"
             if prev is not None:
                 _, _, pnm = _parse_task_name(prev.task)
-                tip += (f"<br>← Prev on core: {_task_display_name(prev.task)} "
+                tip += (f"<br>← Prev on core: {html.escape(_task_display_name(prev.task))} "
                         f"({_format_time(prev.end, self._time_scale, decimals=self._time_decimals)})")
             if nxt is not None:
-                tip += (f"<br>→ Next on core: {_task_display_name(nxt.task)} "
+                tip += (f"<br>→ Next on core: {html.escape(_task_display_name(nxt.task))} "
                         f"({_format_time(nxt.start, self._time_scale, decimals=self._time_decimals)})")
             if prev is not None:
                 gap = seg.start - prev.end
@@ -877,11 +875,13 @@ class _BatchStiItem(QGraphicsItem):
     """
 
     def __init__(self, bounding_rect: QRectF, markers: list, time_scale: str,
-                 horizontal: bool, axis: float, time_min: int = 0):
+                 horizontal: bool, axis: float, time_min: int = 0,
+                 time_decimals: int = 3):
         """
         markers  : list of (scene_coord, QColor, StiEvent) sorted by scene_coord.
                    scene_coord = scene_x (horizontal) or scene_y (vertical).
         axis     : fixed scene_y for horizontal rows; fixed scene_x for vertical.
+        time_decimals : digits of the time in the popup.
         """
         super().__init__()
         self._bounding_rect = bounding_rect
@@ -890,6 +890,7 @@ class _BatchStiItem(QGraphicsItem):
         self._time_min      = time_min
         self._horizontal    = horizontal
         self._axis          = axis
+        self._time_decimals = time_decimals
         self.setAcceptHoverEvents(bool(markers))
         self.setCacheMode(QGraphicsItem.CacheMode.NoCache)
 
@@ -959,33 +960,48 @@ class _BatchStiItem(QGraphicsItem):
                         ]))
         painter.restore()
 
+    def _first_marker_from(self, coord: float) -> int:
+        """Index of the first marker at *coord* or after it."""
+        lo, hi = 0, len(self._markers)
+        while lo < hi:
+            mid = (lo + hi) >> 1
+            if self._markers[mid][0] < coord:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
+
+    def _nearest_marker(self, pos: float, hit: float) -> Optional[tuple]:
+        """The marker closest to *pos*, or None if none is within *hit* px.
+
+        Of several at the same place it is the first one.
+        """
+        i = self._first_marker_from(pos)
+        near = self._markers[max(0, i - 1):i + 1]
+        if not near:
+            return None
+        coord = min((m[0] for m in near), key=lambda c: abs(c - pos))
+        if abs(coord - pos) > hit:
+            return None
+        return self._markers[self._first_marker_from(coord)]
+
     def hoverMoveEvent(self, event) -> None:
         if not self._markers:
             super().hoverMoveEvent(event)
             return
-        pos     = event.pos().x() if self._horizontal else event.pos().y()
-        markers = self._markers
-        HIT     = 8   # px hit-zone half-width
-        # Binary search for the nearest candidate
-        lo_lo, lo_hi = 0, len(markers)
-        while lo_lo < lo_hi:
-            mid = (lo_lo + lo_hi) >> 1
-            if markers[mid][0] < pos - HIT:
-                lo_lo = mid + 1
-            else:
-                lo_hi = mid
-        for k in range(max(0, lo_lo - 1), min(len(markers), lo_lo + 3)):
-            c, color, ev = markers[k]
-            if abs(c - pos) <= HIT:
-                tip = (f"<b>STI: {ev.note}</b><br>"
-                       f"Time: {_format_time(ev.time, self._time_scale)}<br>"
-                       f"Core: {ev.core}<br>"
-                       f"Target: {ev.target}<br>"
-                       f"Event: {ev.event}")
-                _get_popup().show_at(event.screenPos(), tip, host=event.widget())
-                super().hoverMoveEvent(event)
-                return
-        _hide_popup()
+        pos  = event.pos().x() if self._horizontal else event.pos().y()
+        HIT  = 8   # px hit-zone half-width
+        near = self._nearest_marker(pos, HIT)
+        if near is None:
+            _hide_popup()
+        else:
+            ev = near[2]
+            tip = (f"<b>STI: {html.escape(str(ev.note))}</b><br>"
+                   f"Time: {_format_time(ev.time, self._time_scale, decimals=self._time_decimals)}<br>"
+                   f"Core: {html.escape(str(ev.core))}<br>"
+                   f"Target: {html.escape(str(ev.target))}<br>"
+                   f"Event: {html.escape(str(ev.event))}")
+            _get_popup().show_at(event.screenPos(), tip, host=event.widget())
         super().hoverMoveEvent(event)
 
     def hoverLeaveEvent(self, event) -> None:
@@ -1043,7 +1059,7 @@ class _TaskLabelItem(QGraphicsRectItem):
         if self._tl_scene._locked_task != self._task_name:
             self.setBrush(QBrush(self._tl_scene._c_hover))
         if self._tooltip_text:
-            _get_popup().show_at(event.screenPos(), self._tooltip_text, host=event.widget())
+            _get_popup().show_at(event.screenPos(), html.escape(self._tooltip_text), host=event.widget())
         super().hoverEnterEvent(event)
         if self._tl_scene._hover_highlight:
             # Defer rebuild so it never runs while this item's event handler is active
@@ -1053,7 +1069,7 @@ class _TaskLabelItem(QGraphicsRectItem):
 
     def hoverMoveEvent(self, event):
         if self._tooltip_text:
-            _get_popup().show_at(event.screenPos(), self._tooltip_text, host=event.widget())
+            _get_popup().show_at(event.screenPos(), html.escape(self._tooltip_text), host=event.widget())
         super().hoverMoveEvent(event)
 
     def hoverLeaveEvent(self, event):
@@ -1233,7 +1249,8 @@ class _BatchStiWaveformItem(QGraphicsItem):
 
     def __init__(self, bounding_rect: QRectF, events: list, time_scale: str,
                  time_min: int, px_per_ns: float, x_offset: float,
-                 representation: str = "uint32", line_style: str = "step"):
+                 representation: str = "uint32", line_style: str = "step",
+                 time_decimals: int = 3):
         super().__init__()
         self._bounding_rect = bounding_rect
         self._events        = events      # all StiEvent objects for this channel
@@ -1243,6 +1260,7 @@ class _BatchStiWaveformItem(QGraphicsItem):
         self._x_offset      = x_offset
         self._representation = representation
         self._line_style    = line_style  # "step" (hold) or "linear" (point-to-point)
+        self._time_decimals = time_decimals
         self._category_map: dict = {}     # note -> stable int (for categorical channels)
         self.setCacheMode(QGraphicsItem.CacheMode.NoCache)
         self.setAcceptHoverEvents(True)
@@ -1365,13 +1383,13 @@ class _BatchStiWaveformItem(QGraphicsItem):
             representation = _TAG_REPRESENTATION_LABELS[_tag_preferences(self._representation)["format"]]
             alias = _tag_preferences(self._representation).get("alias", "")
             alias_html = f"Name: {html.escape(alias)}<br>" if alias else ""
-            tip = (f"<b>STI: {best_ev.note}</b><br>"
+            tip = (f"<b>STI: {html.escape(str(best_ev.note))}</b><br>"
                    f"Value: {value_text} ({representation})<br>"
-                   f"Time: {_format_time(best_ev.time, self._time_scale)}<br>"
-                   f"Core: {best_ev.core}<br>"
-                   f"Target: {best_ev.target}<br>"
+                   f"Time: {_format_time(best_ev.time, self._time_scale, decimals=self._time_decimals)}<br>"
+                   f"Core: {html.escape(str(best_ev.core))}<br>"
+                   f"Target: {html.escape(str(best_ev.target))}<br>"
                    f"{alias_html}"
-                   f"Event: {best_ev.event}")
+                   f"Event: {html.escape(str(best_ev.event))}")
             _get_popup().show_at(event.screenPos(), tip, host=event.widget())
         else:
             _hide_popup()
@@ -1393,7 +1411,7 @@ class _BatchStiWaveformColumnItem(QGraphicsItem):
     bounding_rect : QRectF   Full column area (x_left..x_right, y_offset..bottom)
     events        : list     Visible StiEvent objects for this channel
     all_events    : list     All StiEvent objects (used to compute stable value range)
-    time_min      : int      Trace time_min (scene Y = y_offset + (t - time_min) * px_per_ns)
+    time_min      : int      Scene origin (scene Y = y_offset + (t - time_min) * px_per_ns)
     px_per_ns     : float    Scene pixels per nanosecond (vertical axis)
     y_offset      : float    Scene Y coordinate of time=time_min
     representation: dict    format, scale, and includeZero preferences

@@ -127,6 +127,10 @@ class DesktopLookTests(unittest.TestCase):
         win._show_interaction_status_hint()
         self.assertEqual(bar.currentMessage(), "")
         win._end_inline_load()
+        bar.showMessage("Warning: read this")
+        win._show_interaction_status_hint()
+        self.assertEqual(bar.currentMessage(), "Warning: read this")
+        bar.clearMessage()
         win._show_interaction_status_hint()
         self.assertIn("zoom", bar.currentMessage())
 

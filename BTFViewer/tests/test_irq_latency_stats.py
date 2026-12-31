@@ -240,6 +240,8 @@ class TestInterruptLatencyWebParity(unittest.TestCase):
         from btf_viewer_pkg.stats_symptom_landing import recommend_symptom_from_finding
         self.assertEqual(finding_category(IRQ_FINDING), "general")
         self.assertEqual(recommend_symptom_from_finding(IRQ_FINDING), "unknown")
+        self.assertEqual(recommend_symptom_from_finding(
+            {"id": "missed_ticks", "title": "Estimated missed ticks"}), "unknown")
 
 
 if __name__ == "__main__":

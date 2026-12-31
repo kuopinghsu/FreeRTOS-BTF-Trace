@@ -21,6 +21,7 @@ class PlotSessionState:
     preemptor: Optional[str] = None
     open: bool = False
     interval_id: Optional[str] = None
+    mutex_object: Optional[str] = None
 
 @dataclass
 class StatsTabModel:

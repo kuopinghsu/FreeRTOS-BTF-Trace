@@ -35,16 +35,28 @@ _NOTE_RE = re.compile(
 )
 # A flowchart line is ``node (link node)*``. A label may be quoted
 # (``A["SM[46]"]``) and a square one may hold a task id (``A[SM[46]]``).
+# Two-character brackets (``((circle))``, ``([stadium])``, ``[(database)]``) are
+# tried first, and a class (``:::hot``) may follow any of them.
 _NODE_RE = re.compile(
     r"([A-Za-z0-9_]+)\s*(?:"
-    r'\[("[^"]*"|(?:[^\[\]]|\[[^\[\]]*\])+|[^\]]+)\]'
+    r'\({2,3}("[^"]*"|(?:[^()]|\([^()]*\))+)\){2,3}'
+    r'|\(\[("[^"]*"|(?:[^\[\]]|\[[^\[\]]*\])+)\]\)'
+    r'|\[\(("[^"]*"|(?:[^()]|\([^()]*\))+)\)\]'
+    r'|\[("[^"]*"|(?:[^\[\]]|\[[^\[\]]*\])+|[^\]]+)\]'
     r'|\(("[^"]*"|[^\)]+)\)'
     r'|\{\{("[^"]*"|[^}]+)\}\}'
     r'|\{("[^"]*"|[^}]+)\})?\s*'
+    r"(?::::[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*\s*)?"
 )
+_FLOW_AND_RE = re.compile(r"&\s*")
 # Supports A --> B, A -->|lab| B, and A -- lab --> B (models often emit the last).
 _LINK_RE = re.compile(
     r"(?:(?:-->|-\.->|==>|---)(?:\s*\|([^|]+)\|)?|--\s+(.+?)\s+-->)\s*"
+)
+# A line with a link, whether or not ``_flow_line`` can read it.
+_FLOW_ARROW_RE = re.compile(r"[^\s-].*?(?:-->|\.->|==>|---|--[xo]\s|~~~)")
+_FLOW_KEYWORD_RE = re.compile(
+    r"(?:subgraph|style|classdef|class|linkstyle|click|direction)\s", re.IGNORECASE
 )
 _BREAK_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
 _JUMP_RE = re.compile(r"jump:([0-9]+(?:\.[0-9]+)?)")
@@ -138,29 +150,42 @@ def _plain_label(text: Optional[str]) -> str:
     return _BREAK_RE.sub(" ", s).strip()
 
 
-def _flow_line(line: str) -> Tuple[List[Tuple[str, str]], List[str]]:
-    """``(nodes, links)`` of one flowchart line: ``(id, label)`` pairs and the
-    label of the link after each of them. Two empty lists when it is neither."""
+def _flow_line(
+    line: str,
+) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str, str]]]:
+    """``(nodes, edges)`` of one flowchart line: ``(id, label)`` pairs and
+    ``(from, to, label)`` triples. Two empty lists when it is neither."""
     nodes: List[Tuple[str, str]] = []
-    links: List[str] = []
+    edges: List[Tuple[str, str, str]] = []
+    # ``A & B --> C & D`` links every node of one group to every node of the next.
+    before: List[str] = []
+    group: List[str] = []
+    link = ""
     pos = 0
     while True:
         nm = _NODE_RE.match(line, pos)
         if not nm:
             return [], []
-        label = nm.group(2) or nm.group(3) or nm.group(4) or nm.group(5)
+        label = next((g for g in nm.groups()[1:] if g), "")
         nodes.append((nm.group(1), _plain_label(label)))
+        group.append(nm.group(1))
         pos = nm.end()
+        also = _FLOW_AND_RE.match(line, pos)
+        if also:
+            pos = also.end()
+            continue
+        edges.extend((a, b, link) for a in before for b in group)
         if pos >= len(line):
             break
         lm = _LINK_RE.match(line, pos)
         if not lm:
             return [], []
-        links.append(_plain_label(lm.group(1) or lm.group(2)))
+        link = _plain_label(lm.group(1) or lm.group(2))
+        before, group = group, []
         pos = lm.end()
-    if not links and nodes[0] == ("end", ""):
+    if not edges and nodes[0] == ("end", ""):
         return [], []  # closes a subgraph
-    return nodes, links
+    return nodes, edges
 
 
 def extract_mermaid_fences(text: str) -> List[str]:
@@ -387,7 +412,7 @@ def _link_row_html(source: str) -> str:
     return '<p class="ai-mermaid-links">' + " · ".join(parts) + "</p>"
 
 
-def _esc(text: str) -> str:
+def _svg_esc(text: str) -> str:
     return html.escape(text or "", quote=True)
 
 
@@ -479,7 +504,7 @@ def _sequence_svg(source: str, *, interactive: bool, is_dark: bool = True) -> st
     participants, index, rows = geom["participants"], geom["index"], geom["rows"]
     box_w, top, row_h = geom["box_w"], geom["top"], geom["row_h"]
     width, height, xs = geom["width"], geom["height"], geom["xs"]
-    fam = _esc(_svg_sans_family())
+    fam = _svg_esc(_svg_sans_family())
     pal = mermaid_palette(is_dark)
 
     parts = [
@@ -500,7 +525,7 @@ def _sequence_svg(source: str, *, interactive: bool, is_dark: bool = True) -> st
             f'<rect x="{bx}" y="{top - 14}" width="{box_w}" height="28" rx="4" '
             f'fill="{pal["node_fill"]}" stroke="{pal["node_stroke"]}"/>'
             f'<text x="{x}" y="{top + 5}" text-anchor="middle" fill="{pal["node_text"]}" '
-            f'font-size="11" font-family="{fam}">{_esc(label[:28])}</text>'
+            f'font-size="11" font-family="{fam}">{_svg_esc(label[:28])}</text>'
             f"</a>"
         )
 
@@ -520,7 +545,7 @@ def _sequence_svg(source: str, *, interactive: bool, is_dark: bool = True) -> st
             mx = (x1 + x2) / 2
             parts.append(
                 f'<text x="{mx}" y="{y - 6}" text-anchor="middle" fill="{pal["msg"]}" '
-                f'font-size="10" font-family="{fam}">{_esc(msg[:48])}</text>'
+                f'font-size="10" font-family="{fam}">{_svg_esc(msg[:48])}</text>'
             )
         else:
             who, note = row[1], row[2]
@@ -530,7 +555,7 @@ def _sequence_svg(source: str, *, interactive: bool, is_dark: bool = True) -> st
                 f'<rect x="{x - nw / 2}" y="{y - 16}" width="{nw}" height="28" '
                 f'rx="3" fill="{pal["note_fill"]}" stroke="{pal["note_stroke"]}"/>'
                 f'<text x="{x}" y="{y + 3}" text-anchor="middle" fill="{pal["note_text"]}" '
-                f'font-size="10" font-family="{fam}">{_esc(note[:40])}</text>'
+                f'font-size="10" font-family="{fam}">{_svg_esc(note[:40])}</text>'
             )
         y += row_h
 
@@ -561,11 +586,13 @@ def _parse_flowchart(
             continue
         if line.startswith("%%") or line.lower().startswith("style "):
             continue
-        found, links = _flow_line(line)
+        found, linked = _flow_line(line)
+        if (not found and _FLOW_ARROW_RE.match(line)
+                and not _FLOW_KEYWORD_RE.match(line)):
+            return {}, [], []  # better the source than a diagram without this link
         for nid, label in found:
             _add_node(nid, label)
-        for i, label in enumerate(links):
-            edges.append((found[i][0], found[i + 1][0], label))
+        edges.extend(linked)
     return nodes, order, edges
 
 
@@ -714,7 +741,7 @@ def _flowchart_svg(source: str, *, interactive: bool, is_dark: bool = True) -> s
         return ""
     nodes, order, pos = geom["nodes"], geom["order"], geom["pos"]
     width, height = geom["width"], geom["height"]
-    fam = _esc(_svg_sans_family())
+    fam = _svg_esc(_svg_sans_family())
     pal = mermaid_palette(is_dark)
 
     parts = [
@@ -734,7 +761,7 @@ def _flowchart_svg(source: str, *, interactive: bool, is_dark: bool = True) -> s
             parts.append(
                 f'<text x="{edge["lx"]:.1f}" y="{edge["ly"]:.1f}" text-anchor="middle" '
                 f'fill="{pal["edge_label"]}" font-size="10" font-family="{fam}">'
-                f"{_esc(label[:16])}</text>"
+                f"{_svg_esc(label[:16])}</text>"
             )
     for nid in order:
         x, y = pos[nid]
@@ -749,7 +776,7 @@ def _flowchart_svg(source: str, *, interactive: bool, is_dark: bool = True) -> s
             labels.append(
                 f'<text x="{x:.1f}" y="{y0 + i * 14.0:.1f}" text-anchor="middle" '
                 f'fill="{pal["node_text"]}" font-size="11" font-family="{fam}">'
-                f"{_esc(line)}</text>"
+                f"{_svg_esc(line)}</text>"
             )
         parts.append(
             f'<a{href}>'

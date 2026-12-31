@@ -1086,16 +1086,25 @@ def html_matrix_heatmap(
         + "</div>"
     )
     col_count = len(cols) + (1 if extra_label else 0)
+    grid_style = f"--col-count:{col_count}"
+    # Core names stay whole (a cut "Core_10" reads "Core_1"), so the columns
+    # must be wide enough for them; the wrapper scrolls if they need more room.
+    label_len = min(24, max(len(str(col)) for col in cols))
+    if label_len > 6:
+        grid_style += (
+            ";grid-template-columns:minmax(90px, 130px) "
+            f"repeat({col_count}, minmax(calc({label_len}ch + 16px), 1fr))"
+        )
     parts = [
         '<div class="heat-wrap">',
         head,
-        f'<div class="heat-grid" style="--col-count:{col_count}">',
+        f'<div class="heat-grid" style="{grid_style}">',
         '<div class="heat-grid-corner"></div>',
     ]
     for col in cols:
         col_s = str(col)
         parts.append(
-            f'<div class="heat-grid-collabel" title="{_esc(col_s)}">{_esc(col_s[:6])}</div>'
+            f'<div class="heat-grid-collabel" title="{_esc(col_s)}">{_esc(col_s)}</div>'
         )
     if extra_label:
         parts.append(
@@ -1281,14 +1290,21 @@ def html_tag_overview(
         plateau = max(plateau, run)
         unique = len(set(vals))
         mn, mx = min(vals), max(vals)
-        spark = _sparkline(vals, preferences=group[0].get("preferences"), times=[s.get("time_ns", 0) for s in group])
+        # ``time_ns`` is in the unit of the trace, so the axis takes the formatted times.
+        first_time, last_time = (
+            str((time_fmt(s) if callable(time_fmt) else s.get("time")) or "")
+            for s in (group[0], group[-1])
+        )
+        spark = _sparkline(vals, preferences=group[0].get("preferences"), times=[s.get("time_ns", 0) for s in group],
+                           time_labels=(first_time, last_time))
         extrema = sorted(group, key=lambda s: float(str(s.get("value") or 0).replace(",", "") or 0))
         shown = []
         if extrema:
             shown.append(extrema[0])
             if extrema[-1] is not extrema[0]:
                 shown.append(extrema[-1])
-            shown.append(group[0])
+            if group[0] not in shown:
+                shown.append(group[0])
             if group[-1] not in shown:
                 shown.append(group[-1])
         rows = "".join(
@@ -1300,7 +1316,7 @@ def html_tag_overview(
             f"<h3 class=\"sub\">{_esc(lab)}</h3>"
             f'<p class="detail-note">{len(group)} samples · {unique} distinct values · '
             f"{transitions} transitions · longest plateau {plateau} · "
-            f"min {mn:g} / max {mx:g}</p>"
+            f"min {_esc(_format_tag_value(mn))} / max {_esc(_format_tag_value(mx))}</p>"
             f"{spark}"
             f"<table><thead><tr><th>Time</th><th>Value</th><th>Core</th></tr></thead>"
             f"<tbody>{rows}</tbody></table>"
@@ -1308,7 +1324,7 @@ def html_tag_overview(
     return "".join(blocks) or '<p class="empty">No tag samples in scope</p>'
 
 
-def _sparkline(vals, *, preferences=None, times=None, width=640, height=180):
+def _sparkline(vals, *, preferences=None, times=None, time_labels=("", ""), width=640, height=180):
     if not vals:
         return ""
     lo, hi = _tag_axis_bounds(vals, preferences)
@@ -1325,7 +1341,7 @@ def _sparkline(vals, *, preferences=None, times=None, width=640, height=180):
         ticks.append(f'<path d="M{left} {y}H{right}" stroke="#94a3b8" opacity=".3"/><text x="{left-6}" y="{y+4}" text-anchor="end" fill="currentColor" font-size="11">{label}</text>')
     return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" role="img" aria-label="Tag time series, value versus time" style="width:100%;max-width:{width}px">'
             + "".join(ticks) + f'<path d="M{left} {top}V{bottom}H{right}" fill="none" stroke="currentColor"/><polyline class="sparkline-line" fill="none" stroke-width="1.5" points="{pts}"/>'
-            + f'<text x="{left}" y="{height-8}" fill="currentColor" font-size="11">{t0} ns</text><text x="{right}" y="{height-8}" text-anchor="end" fill="currentColor" font-size="11">{t1} ns</text></svg>')
+            + f'<text x="{left}" y="{height-8}" fill="currentColor" font-size="11">{_esc(time_labels[0])}</text><text x="{right}" y="{height-8}" text-anchor="end" fill="currentColor" font-size="11">{_esc(time_labels[1])}</text></svg>')
 
 
 _BM_TYPE_LABELS = {

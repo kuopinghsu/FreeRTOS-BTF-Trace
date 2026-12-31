@@ -24,8 +24,8 @@
         placeholder="Find task, annotation, migration…"
         :title="modeHelp"
         @input="onQueryChange"
-        @keydown.enter.exact.prevent="emit('next')"
-        @keydown.enter.shift.prevent="emit('prev')"
+        @keydown.enter.exact="onEnter"
+        @keydown.enter.shift="onShiftEnter"
       >
       <button
         v-if="localQuery"
@@ -130,6 +130,7 @@ import { ref, computed, watch } from 'vue'
 import DomSelect from './DomSelect.vue'
 import { FIND_MODE_CHOICES, findModeHelp } from '../utils/findAnalysis.js'
 import { emptyStateMessage } from '../utils/emptyState.js'
+import { unlessIme } from '../utils/imeKeys.js'
 
 const EXAMPLES = ['IDLE', 'TICK', 'Core_0']
 
@@ -160,6 +161,9 @@ const counterText = computed(() => {
   const pos = props.hitIndex >= 0 ? props.hitIndex + 1 : 1
   return `${pos} / ${props.hitCount}`
 })
+
+const onEnter = unlessIme(() => emit('next'))
+const onShiftEnter = unlessIme(() => emit('prev'))
 
 function onQueryChange() {
   emit('update:query', localQuery.value)

@@ -1,12 +1,11 @@
 //! `workspace.py`: the portable `.btfw` package (manifest + trace + view
 //! state + analysis + notebook + AI case + report in one ZIP).
 use super::zip_container::{self, is_safe_member};
-use crate::ai::pyjson::{dumps, Opts};
+use crate::ai::pyjson::{dumps, loads, Opts};
 use crate::ai::truthy;
 use crate::notebook::load_investigation;
 use crate::notebook::py::sort_keys_deep;
 use crate::notebook::sha256::Sha256;
-use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
@@ -201,6 +200,11 @@ fn migrate(manifest: &mut Map<String, Value>) -> bool {
     old
 }
 
+fn parse_json(raw: &[u8]) -> Result<Value, String> {
+    let text = std::str::from_utf8(raw).map_err(|e| e.to_string())?;
+    loads(text).map_err(|e| e.to_string())
+}
+
 /// `read_manifest`: only the manifest.
 pub fn read_manifest(path: &Path) -> Result<Value, String> {
     let not_zip = |_| format!("not a {CONTAINER_DESC} container");
@@ -212,7 +216,7 @@ pub fn read_manifest(path: &Path) -> Result<Value, String> {
     }
     let mut raw = Vec::new();
     m.take(MANIFEST_MAX_BYTES as u64).read_to_end(&mut raw).map_err(|e| e.to_string())?;
-    let mut v: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let mut v = parse_json(&raw)?;
     migrate(v.as_object_mut().ok_or("manifest.json is not an object")?);
     Ok(v)
 }
@@ -254,10 +258,8 @@ fn interpret(c: zip_container::Container) -> Result<Workspace, String> {
     if raw.len() > MANIFEST_MAX_BYTES {
         return Err("manifest.json is implausibly large".into());
     }
-    let mut manifest = match serde_json::from_slice::<Value>(raw) {
-        Ok(Value::Object(m)) => m,
-        Ok(_) => return Err("manifest.json is not an object".into()),
-        Err(e) => return Err(e.to_string()),
+    let Value::Object(mut manifest) = parse_json(raw)? else {
+        return Err("manifest.json is not an object".into());
     };
     // `migrate_manifest`: there are no older schemas with a migration step, so
     // an older one is stamped as current; newer and unknown ones are kept.
@@ -278,9 +280,18 @@ fn interpret(c: zip_container::Container) -> Result<Workspace, String> {
             warnings.push("embedded trace hash does not match the manifest".into());
         }
     }
-    let member = |m: &IndexMap<String, Vec<u8>>, n: &str| {
-        m.get(n).and_then(|b| serde_json::from_slice::<Value>(b).ok()).filter(|v| !v.is_null())
+    let mut member = |n: &str| {
+        let read = parse_json(members.get(n)?);
+        if let Err(e) = &read {
+            warnings.push(format!("{n} cannot be read: {e}"));
+        }
+        read.ok().filter(|v| !v.is_null())
     };
+    let view_state = member(STATE_VIEW);
+    let health = member(HEALTH);
+    let findings = member(FINDINGS);
+    let investigation = member(BOOKMARKS).map(|v| load_investigation(&v));
+    let ai_case = member(AI_CASE);
     let kind = text(&manifest, "kind");
     let has_demo = kind == "demo" || members.keys().any(|n| n.starts_with(DEMO_PREFIX) && !n.ends_with('/'));
     if has_demo && !members.contains_key("demo/script.xml") {
@@ -293,11 +304,11 @@ fn interpret(c: zip_container::Container) -> Result<Workspace, String> {
         trace_bytes,
         trace_embedded,
         trace_ref,
-        view_state: member(&members, STATE_VIEW),
-        health: member(&members, HEALTH),
-        findings: member(&members, FINDINGS),
-        investigation: member(&members, BOOKMARKS).map(|v| load_investigation(&v)),
-        ai_case: member(&members, AI_CASE),
+        view_state,
+        health,
+        findings,
+        investigation,
+        ai_case,
         report_html: members.get(REPORT).map(|b| String::from_utf8_lossy(b).into_owned()),
         has_demo,
         demo: members
@@ -389,6 +400,31 @@ mod tests {
         assert!(w.warnings.is_empty() && !w.read_only && !w.has_demo);
         assert_eq!(w.manifest["contents"], json!(["analysis/findings.json", "reports/report.html", "state/view.json", "trace/source.btf"]));
         assert_eq!(staged_trace_name(&w, &p), "t.btf");
+    }
+
+    /// Python writes a file name that is not UTF-8 with lone surrogates.
+    #[test]
+    fn a_name_that_is_not_utf8_opens() {
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in [
+            (MANIFEST, r#"{"schema": "btf-viewer-workspace/1", "trace": {"name": "\udcfcberlauf.btf"}}"#),
+            (STATE_VIEW, r#"{"version": 3, "traceName": "\udcfcberlauf.btf"}"#),
+            (AI_CASE, "{cut off"),
+        ] {
+            z.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(data.as_bytes()).unwrap();
+        }
+        let bytes = z.finish().unwrap().into_inner();
+        let w = open_bytes(&bytes).unwrap();
+        assert_eq!(w.manifest["trace"]["name"], "\u{fffd}berlauf.btf");
+        assert_eq!(w.view_state.as_ref().unwrap()["traceName"], "\u{fffd}berlauf.btf");
+        assert!(w.ai_case.is_none());
+        assert!(w.warnings.len() == 1 && w.warnings[0].starts_with("investigation/ai_case.json cannot be read: "), "{:?}", w.warnings);
+        let p = std::env::temp_dir().join(format!("btfw-name-{}.btfw", std::process::id()));
+        std::fs::write(&p, bytes).unwrap();
+        let man = read_manifest(&p);
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(man.unwrap()["trace"]["name"], "\u{fffd}berlauf.btf");
     }
 
     #[test]

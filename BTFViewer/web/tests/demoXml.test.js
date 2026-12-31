@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import {
   buildVariables,
   demoTimeToTraceUnits,
+  elementText,
   expandVars,
   parseDemoXml,
   parseXmlRoot,
@@ -66,6 +67,16 @@ describe('demoXml', () => {
     assert.equal(stripXmlComments('a<!-- x -->b'), 'ab')
     const vars = { XML_DIR: '/pack', voice: '${XML_DIR}/voice' }
     assert.equal(expandVars('${voice}/01.mp3', vars), '/pack/voice/01.mp3')
+  })
+
+  it('refuses variables that multiply', () => {
+    let meta = '<v0>xxxxxxxxxx</v0>'
+    for (let i = 1; i < 6; i++) meta += `<v${i}>${`\${v${i - 1}}`.repeat(10)}</v${i}>`
+    assert.throws(() => parseDemoXml(`<demo><meta>${meta}</meta></demo>`),
+      /^Error: Demo failed: the variables of the demo script are too long$/)
+    // A long text of its own is fine.
+    const long = 'y'.repeat(200_000)
+    assert.equal(expandVars(`${long}\${a}`, { a: 'b' }), `${long}b`)
   })
 
   it('parses sample demo XML', () => {
@@ -179,6 +190,15 @@ describe('demoPack', () => {
     const unopened = { name: btfw.name, arrayBuffer() { throw new Error('Opened during classification') } }
     const picked = await classifyPickedOpen(new Map([['demo_8cores.btfw', unopened]]))
     assert.deepEqual(picked, { kind: 'workspace', file: unopened })
+  })
+
+  it('returns every trace that was chosen', async () => {
+    const [one, notes, two] = ['one.btf', 'notes.txt', 'two.btf.gz'].map(n => new File(['x'], n))
+    const picked = await classifyPickedOpen(new Map([one, notes, two].map(f => [f.name, f])))
+    assert.equal(picked.kind, 'btf')
+    assert.equal(picked.file, one)
+    assert.deepEqual(picked.files, [one, two])
+    assert.equal(await classifyPickedOpen(new Map([[notes.name, notes]])), null)
   })
 
   it('asks for the pack folder when only the xml is opened', async () => {
@@ -744,6 +764,107 @@ describe('demoRunner', () => {
       URL.createObjectURL = prevCreate
       URL.revokeObjectURL = prevRevoke
     }
+  })
+
+  it('goes on when the browser refuses to play the sound', async () => {
+    const prev = { Audio: globalThis.Audio, create: URL.createObjectURL, revoke: URL.revokeObjectURL }
+    globalThis.Audio = class {
+      addEventListener() {}
+      removeEventListener() {}
+      play() { return Promise.reject(new DOMException('no user gesture', 'NotAllowedError')) }
+      pause() {}
+      load() {}
+      removeAttribute() {}
+    }
+    URL.createObjectURL = () => 'blob:fake'
+    URL.revokeObjectURL = () => {}
+    try {
+      const parsed = parseDemoXml(`<demo><defaults pause="0"/><steps>
+        <step id="1"><audio file="a.mp3"/><highlight task="A"/></step>
+        <step id="2"><audio file="a.mp3" block="true"/><highlight task="B"/></step></steps></demo>`)
+      const calls = []
+      const toasts = []
+      const host = { highlight: async t => { calls.push(t) }, toast: t => { toasts.push(t) } }
+      const blob = new File([new Uint8Array([1])], 'a.mp3')
+      const runner = createDemoRunner(host, { parsed, traceFile: null, resolve: () => blob })
+      const late = new Promise((_, rej) => setTimeout(() => {
+        runner.abort()
+        rej(new Error('waits for the sound'))
+      }, 1500))
+      await Promise.race([runner.run(), late])
+      assert.deepEqual(calls, ['A', 'B'])
+      assert.equal(toasts.length, 1)
+      assert.match(toasts[0], /blocks the sound/)
+    } finally {
+      globalThis.Audio = prev.Audio
+      URL.createObjectURL = prev.create
+      URL.revokeObjectURL = prev.revoke
+    }
+  })
+
+  it('resuming does not repeat a sound that has ended', async () => {
+    const prev = { Audio: globalThis.Audio, create: URL.createObjectURL, revoke: URL.revokeObjectURL }
+    let plays = 0
+    let sound = null
+    globalThis.Audio = class {
+      constructor() { sound = this; this.on = {}; this.ended = false }
+      addEventListener(ev, fn) { this.on[ev] = fn }
+      removeEventListener() {}
+      play() { plays += 1; return Promise.resolve() }
+      pause() {}
+      load() {}
+      removeAttribute() {}
+    }
+    URL.createObjectURL = () => 'blob:fake'
+    URL.revokeObjectURL = () => {}
+    try {
+      const parsed = parseDemoXml(`<demo><defaults pause="0"/><steps>
+        <step id="1"><audio file="a.mp3"/><wait seconds="0.05"/></step></steps></demo>`)
+      const blob = new File([new Uint8Array([1])], 'a.mp3')
+      const runner = createDemoRunner({}, { parsed, traceFile: null, resolve: () => blob })
+      const done = runner.run()
+      await new Promise(r => setTimeout(r, 10))
+      runner.pause()
+      runner.resume()
+      assert.equal(plays, 2)
+      sound.ended = true
+      sound.on.ended()
+      runner.pause()
+      runner.resume()
+      assert.equal(plays, 2)
+      await done
+    } finally {
+      globalThis.Audio = prev.Audio
+      URL.createObjectURL = prev.create
+      URL.revokeObjectURL = prev.revoke
+    }
+  })
+
+  it('reads CDATA as plain text', () => {
+    const { steps } = parseDemoXml(`<demo><steps>
+      <step id="1"><show_message><![CDATA[Task <A> & B &amp; <!-- C -->]]></show_message></step>
+      <!-- <![CDATA[ --><step id="2"/><step id="3"/></steps></demo>`)
+    assert.deepEqual(steps.map(s => s.id), ['1', '2', '3'])
+    const find = el => (el.tag === 'show_message' ? el : (el.children || []).map(find).find(Boolean))
+    assert.equal(elementText(find({ children: [steps[0].el || steps[0]] })), 'Task <A> & B &amp; <!-- C -->')
+  })
+
+  it('reads entities, and > inside a quoted attribute', () => {
+    const { steps } = parseDemoXml(`<demo><steps>
+      <step id="1" title="A &amp; B">
+        <show_message text="p99 > 2 ms" seconds="2"/>
+        <show_message text='say "x > y"'>
+          Reader &amp;amp; Writer &lt;1&gt; &#181;&#xB5; &nope;
+        </show_message>
+      </step>
+      <step id="2"><show_message text="Reader &amp; Writer &lt;1&gt;"/></step>
+    </steps></demo>`)
+    assert.deepEqual(steps.map(s => s.id), ['1', '2'])
+    assert.equal(steps[0].title, 'A & B')
+    assert.deepEqual(steps[0].children[0].attrib, { text: 'p99 > 2 ms', seconds: '2' })
+    assert.equal(steps[0].children[1].attrib.text, 'say "x > y"')
+    assert.equal(steps[0].children[1].text.trim(), 'Reader &amp; Writer <1> µµ &nope;')
+    assert.equal(steps[1].children[0].attrib.text, 'Reader & Writer <1>')
   })
 
   it('stale audio error after skipNext does not end the next section', async () => {

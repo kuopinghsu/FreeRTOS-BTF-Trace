@@ -88,6 +88,9 @@ fn cursor_region_bounds(cursors: &[f64]) -> Option<(f64, f64)> {
 pub struct EvidenceTracker {
     /// `self._evidence_payload`.
     pub payload: Option<Value>,
+    /// `_has_new_evidence()`: a tool of the current question added to the
+    /// payload. The session clears it with each question.
+    pub fresh: bool,
     /// `self._interpreted_query`.
     pub interpreted: Option<Value>,
     /// `_trace_time_unit()`: of the times in the active trace.
@@ -106,6 +109,13 @@ impl EvidenceTracker {
     /// `bool(self._evidence_payload)`.
     pub fn has_payload(&self) -> bool {
         matches!(&self.payload, Some(p) if truthy(p))
+    }
+
+    /// The hypotheses that the panel shows, with the statuses set so far
+    /// (`_ai_current_hypotheses()` without the results of the round).
+    pub fn hypotheses(&self) -> Vec<Value> {
+        let Some(p) = &self.payload else { return Vec::new() };
+        py_list(first_of(&[(p, "hypotheses_managed"), (p, "hypotheses")]))
     }
 
     /// `dict(self._evidence_payload or {})`.
@@ -150,10 +160,12 @@ impl EvidenceTracker {
                 self.sync(&payload, lang);
             }
         }
-        let mut prose: Vec<String> = Vec::new();
+        // One list for the whole chat: the links of earlier answers count in it too.
+        let mut prose: Vec<String> = py_list(payload.get("prose_nextsteps")).iter().map(pystr).collect();
+        let known = prose.len();
         let tagged = text::ensure_nextstep_lines(text, payload.get("next_steps"));
         let shown = text::linkify_next_check_lines(&tagged, &fl, &mut prose);
-        if !prose.is_empty() {
+        if prose.len() > known {
             set(&mut payload, "prose_nextsteps", json!(prose));
             self.payload = Some(payload);
         }
@@ -170,7 +182,7 @@ impl EvidenceTracker {
 
     /// `_sns_fallback_reply()`: wrap-up when the model wrote no text after tools.
     pub fn sns_fallback_reply(&self, lang: &str) -> String {
-        markdown::format_sns_fallback_reply(self.payload.as_ref(), lang)
+        markdown::format_sns_fallback_reply(self.payload.as_ref().filter(|_| self.fresh), lang)
     }
 
     /// `_attach_response_validation(text)`. `findings_text` and `cursors` are
@@ -275,6 +287,7 @@ impl EvidenceTracker {
             set(&mut payload, "analysis_findings", fv);
         }
         self.payload = Some(payload.clone());
+        self.fresh = true;
         self.sync(&payload, lang);
     }
 
@@ -291,6 +304,7 @@ impl EvidenceTracker {
             set(&mut payload, "finding", finding.clone());
         }
         self.payload = Some(payload.clone());
+        self.fresh = true;
         self.sync(&payload, lang);
         true
     }
@@ -382,7 +396,7 @@ mod tests {
         assert!(md.starts_with("**Verdict:**"), "{md}");
         assert!(md.contains("jump:100–jump:112"), "{md}");
         // extract never sets payload["finding"] and the case has no goal: no Focus line.
-        assert_eq!(tr.context_summary(), "Evidence: exec jump:100\nEvidence quality: weak");
+        assert_eq!(tr.context_summary(), "Evidence: exec jump:100\nEvidence quality: weak\nTools: find_critical_path");
         let shown = tr.finalize_assistant_text("Done.\nnextstep:{Open mutex blocking}\n", &[], 1, "English");
         assert!(shown.contains("Open mutex blocking [Run](btfnext:text/0) [Open Statistics](btfstats:section/block)"), "{shown}");
         assert!(tr.sns_fallback_reply("English").starts_with("Critical path: CS[22]"));
@@ -396,6 +410,139 @@ mod tests {
             tr.sns_fallback_reply("Japanese (日本語)"),
             "次の手順は Evidence & Validation にあります。[Run] で続行してください。"
         );
+    }
+
+    /// The cases of BTFViewer/tests/test_ai_tool_accuracy.py.
+    #[test]
+    fn run_links_of_earlier_answers_keep_their_step() {
+        let mut tr = EvidenceTracker::new();
+        let first = tr.finalize_assistant_text("nextstep:{Check mutex blocking}", &[], 1, "English");
+        let res = json!({"ok": true, "data": {"task": "CS[22]", "path": [{"detail": "exec", "time": 100, "duration": 12}]}});
+        tr.update_from_tool_result("find_critical_path", &res, &[], &[], 1, "English");
+        let second = tr.finalize_assistant_text("nextstep:{Check migrations}", &[], 1, "English");
+        assert!(first.contains("btfnext:text/0") && second.contains("btfnext:text/1"), "{first}\n{second}");
+        let steps = &tr.payload.as_ref().unwrap()["prose_nextsteps"];
+        assert_eq!((&steps[0], &steps[1]), (&json!("Check mutex blocking"), &json!("Check migrations")));
+    }
+
+    fn strong() -> Value {
+        let res = json!({"ok": true, "data": {"task": "CS[14]", "path": [
+            {"time": 1, "detail": "Core migration: a", "kind": "migration"},
+            {"time": 2, "detail": "Sync / mutex: b", "kind": "sync"}]}});
+        payload::merge_evidence_panel_payload(&Value::Null, &payload::extract_evidence_panel_payload("find_critical_path", &res).unwrap())
+    }
+
+    fn verified(verdict: &str, ok: bool, prev: &Value) -> Value {
+        let res = json!({"ok": true, "message": "x", "data": {"claim": "Mutex stalls Low", "verdict": verdict, "checks": [
+            {"check": "evidence_lookup", "ok": ok, "detail": "0/3 claim tokens in findings"},
+            {"check": "contradiction", "ok": ok, "detail": "findings favour migration, not mutex"}]}});
+        payload::merge_evidence_panel_payload(prev, &payload::extract_evidence_panel_payload("verify_claim", &res).unwrap())
+    }
+
+    /// What verify_claim says is what the Evidence panel shows.
+    #[test]
+    fn a_rejected_claim_is_not_confirmed() {
+        let prev = strong();
+        assert_eq!(markdown::conclusion_status(&prev), "correlated");
+        let mut p = verified("rejected", false, &prev);
+        assert_eq!(p["conclusion"], "Rejected: Mutex stalls Low");
+        assert_eq!(p["verification"]["reason"], "findings favour migration, not mutex");
+        assert_eq!(p["validation"]["ok"], false);
+        assert_eq!(p["evidence_score"], prev["evidence_score"]);
+        assert_eq!(p["evidence_quality"]["flags"]["metric_correlation"], false);
+        assert_ne!(markdown::conclusion_status(&p), "confirmed");
+        let text = format_evidence_panel_markdown(&p, "English");
+        assert!(text.contains("| evidence lookup | Not observed") && text.contains("| agrees with findings | Not observed"), "{text}");
+        assert!(!text.contains("Performance comparison"), "{text}");
+        // The verdict outlives a later tool and the check of the final reply.
+        let later = json!({"ok": true, "message": "m", "data": {"alternatives": []}});
+        p = payload::merge_evidence_panel_payload(&p, &payload::extract_evidence_panel_payload("challenge_conclusion", &later).unwrap());
+        set(&mut p, "validation", json!({"ok": true}));
+        set(&mut p, "evidence_quality", json!({"band": "strong", "flags": {"direct_evidence": true}}));
+        assert_eq!(markdown::conclusion_status(&p), "suspected");
+        // New evidence of its own, or a claim that holds, ends it.
+        assert!(payload::merge_evidence_panel_payload(&p, &prev).get("verification").is_none());
+        p = verified("confirmed", true, &p);
+        assert_eq!((&p["verification"]["verdict"], &p["validation"]["ok"]), (&json!("confirmed"), &json!(true)));
+        assert_eq!(markdown::conclusion_status(&p), "confirmed");
+    }
+
+    #[test]
+    fn coverage_does_not_fall_with_more_evidence() {
+        for (n, percent, seen) in [(3, 43, "3/7"), (7, 100, "7/7"), (15, 100, "15/15"), (20, 100, "20/20")] {
+            let ev: Vec<Value> = (0..n).map(|i| json!({"label": "sync: x", "time": i})).collect();
+            let list = json!(ev);
+            for c in [case::compute_evidence_coverage(None, Some(&list)), crate::ai::investigation::case::compute_evidence_coverage(&ev)] {
+                assert_eq!((&c["percent"], &c["directly_observed"]), (&json!(percent), &json!(seen)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_question_is_read_by_words_not_parts_of_words() {
+        for (question, kind) in [
+            ("Why did the spinlock wait so long?", "diagnose"),
+            ("How long does the spinlock take, it is slow", "diagnose"),
+            ("Why is Ping[4] slow?", "diagnose"),
+            ("Why is Runner slow after boot?", "diagnose"),
+            ("Why does Worker[3] stop after 5 ms?", "diagnose"),
+            ("Why does B run late after A releases the mutex?", "diagnose"),
+            ("What does Compare[1] do?", "quick"),
+            ("Why is Runner still slow although I pinned it?", "diagnose"),
+            ("Should I pin Runner to core 1?", "optimize"),
+            ("Would core pinning help?", "optimize"),
+            ("How can I make the slow task faster?", "optimize"),
+            ("Compare the two traces", "compare"),
+            ("Trace A vs. trace B", "compare"),
+            ("What is the before/after difference?", "compare"),
+            ("What got slower after the new firmware?", "compare"),
+            ("Which tasks were late in the old build but not after?", "compare"),
+            ("Write a report on why it stalls", "report"),
+            ("How do I fix the deadline miss after boot?", "diagnose"),
+            ("How can I fix the long blocking before the deadline?", "diagnose"),
+            ("What got slower after the mutex fix?", "compare"),
+            ("Is Runner late before my patch?", "compare"),
+        ] {
+            assert_eq!(interpret_investigation_query(question, &[], None, None)["kind"], kind, "{question}");
+        }
+    }
+
+    #[test]
+    fn only_tools_that_ran_are_listed() {
+        let f = [json!({"severity": "warning", "title": "Long blocking", "text": "CS[22] blocked"})];
+        let res = crate::ai::investigation::investigate_finding(&f, "", 2);
+        assert!(truthy(&res["data"]["suggested_tools"]));
+        let p = payload::extract_evidence_panel_payload("investigate", &res).unwrap();
+        let case = &p["investigation_case"];
+        assert_eq!(case["tools_executed"], json!(["investigate"]));
+        let calls: Vec<_> = case["tool_usage"]["calls"].as_array().unwrap().iter().map(|c| (&c["name"], &c["ok"])).collect();
+        assert_eq!(calls, [(&json!("investigate"), &json!(true))]);
+    }
+
+    #[test]
+    fn the_regression_is_the_finding() {
+        let conclusion = |status: &str| {
+            let check = json!({"label": "Migrations (total)", "status": status});
+            let res = json!({"ok": true, "data": {"primary_regression": check, "checks": [check]}});
+            payload::extract_evidence_panel_payload("compare_performance", &res).unwrap()["conclusion"].clone()
+        };
+        assert_eq!(conclusion("fail"), json!("Migrations (total)"));
+        assert_eq!(conclusion("pass"), json!("Performance comparison"));
+    }
+
+    #[test]
+    fn a_bar_in_a_note_stays_in_its_cell() {
+        let md = markdown::format_evidence_panel_markdown(
+            &json!({
+                "conclusion": "c",
+                "evidence": [{"label": "sync: rx|tx", "time": 5, "task": "A[1]", "core": "Core_0"}],
+                "checks": [{"label": "a|b", "status": "pass", "detail": "c|d"}],
+            }),
+            "English",
+        );
+        assert!(md.contains("| jump:5 | sync: rx\\|tx | A[1] | Core_0 |"), "{md}");
+        let check = md.lines().find(|l| l.starts_with("| a\\|b | ")).unwrap_or_else(|| panic!("{md}"));
+        assert!(check.ends_with("c\\|d |"), "{check}");
     }
 
     #[test]

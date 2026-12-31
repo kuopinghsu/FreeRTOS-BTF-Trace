@@ -18,7 +18,7 @@ use crate::compare::pyfmt::str_repr;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 // ---------------------------------------------------------------------------
 // §9 — one Notebook-level "Collaborate with AI" entry point
@@ -173,16 +173,23 @@ macro_rules! ws {
     };
 }
 
+/// Models like to write the prefix, or the whole line, in bold.
 static SUGGESTED_QUESTION_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(concat!(r"(?i)Suggested question:", ws!(), r"*(.+)")).unwrap());
+    Lazy::new(|| Regex::new(concat!(r"(?i)Suggested question[*_`]*:[*_`]*", ws!(), r"*(.+)")).unwrap());
 
 /// `parse_question_suggestion(reply_text)`: the text after `Suggested
-/// question:` (stripped of whitespace and quotes), or `""`.
+/// question:` (without quotes and Markdown marks), or `""`.
 pub fn parse_question_suggestion(reply_text: &str) -> String {
-    match SUGGESTED_QUESTION_RE.captures(reply_text) {
-        Some(c) => strip(&c[1]).trim_matches(|ch| ch == '"' || ch == '\'').to_string(),
-        None => String::new(),
+    let Some(c) = SUGGESTED_QUESTION_RE.captures(reply_text) else {
+        return String::new();
+    };
+    // The title is plain text: Markdown marks would stay visible in it.
+    let clean = rb_clean(&c[1]);
+    let question = clean.trim_matches([' ', '*', '`', '"', '\'']);
+    if question.starts_with('_') && question.ends_with('_') {
+        return question.trim_matches('_').trim_matches([' ', '"', '\'']).to_string();
     }
+    question.to_string()
 }
 
 static RB_HEADING_HASH_RE: Lazy<Regex> = Lazy::new(|| Regex::new(concat!(r"^#{1,6}", ws!(), "+")).unwrap());
@@ -523,6 +530,69 @@ fn texts(items: &[Value], cond: impl Fn(&Value) -> PyResult<bool>) -> PyResult<V
     Ok(out)
 }
 
+/// `_numbered_bookmarks(sections)`: `("E1", bookmark id)`, `("H1", …)` as the
+/// Notebook numbers its cards. The AI sees and cites these numbers, not the
+/// bookmark ids.
+fn numbered_bookmarks(sections: &Value) -> PyResult<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for s in iter_or_empty(sections)? {
+        let id = get(&s, "id")?;
+        let letter = match id.as_str() {
+            Some("evidence") => 'E',
+            Some("hypotheses") => 'H',
+            _ => continue,
+        };
+        for (i, it) in iter_or_empty(g(&s, "items"))?.iter().enumerate() {
+            out.push((format!("{letter}{}", i + 1), s_or(get(it, "bookmark_id")?)));
+        }
+    }
+    Ok(out)
+}
+
+/// `proposal_with_bookmark_ids(proposal, sections)`: `proposal` with the
+/// numbers it cites (E1, H1) replaced by the bookmark ids they stand for in
+/// `sections`; ids that match nothing stay as they are.
+pub fn proposal_with_bookmark_ids(proposal: &Value, sections: &Value) -> Value {
+    let mut raw = if proposal.is_object() { proposal.clone() } else { json!({}) };
+    let Some(Value::Array(ops)) = raw.get_mut("operations") else { return raw };
+    let numbered = numbered_bookmarks(sections).unwrap_or_default();
+    let known: HashSet<String> = sections
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| g(s, "items").as_array())
+        .flatten()
+        .map(|it| s_or(g(it, "bookmark_id")))
+        .filter(|id| !id.is_empty())
+        .collect();
+    let real_id = |value: &Value| {
+        let text = if value.is_null() { String::new() } else { strip(&pystr(value)).to_string() };
+        if !known.contains(&text) {
+            let number = text.trim_matches(['[', ']', ' ']).to_uppercase();
+            if let Some((_, id)) = numbered.iter().rev().find(|(n, id)| *n == number && !id.is_empty()) {
+                return json!(id);
+            }
+        }
+        json!(text)
+    };
+    for op in ops.iter_mut().filter(|op| op.is_object()) {
+        for key in ["bookmark_id", "from", "to", "hypothesis_id"] {
+            if truthy(g(op, key)) {
+                let id = real_id(g(op, key));
+                set(op, key, id);
+            }
+        }
+        let ids = match g(op, "evidence_ids") {
+            Value::Null => continue,
+            Value::Array(ids) => ids.iter().map(real_id).collect(),
+            id @ Value::String(_) => vec![real_id(id)],
+            _ => vec![],
+        };
+        set(op, "evidence_ids", Value::Array(ids));
+    }
+    raw
+}
+
 /// `collaborate_digest(ctx)` — see [`collaborate_digest`].
 pub fn try_collaborate_digest(ctx: &Value) -> PyResult<String> {
     let empty = json!({});
@@ -547,6 +617,8 @@ pub fn try_collaborate_digest(ctx: &Value) -> PyResult<String> {
             return Err(PyErr::TypeError);
         }
     }
+    let number: HashMap<String, String> = numbered_bookmarks(g(inv, "sections"))?.into_iter().map(|(n, id)| (id, n)).collect();
+    let numbered = |item: &Value| number.get(&s_or(g(item, "bookmark_id"))).map(|n| format!("{n} ")).unwrap_or_default();
     let sec_try = |k: &str| -> PyResult<Vec<Value>> {
         match by_id.get(k) {
             Some(v) => iter_or_empty(v),
@@ -570,7 +642,7 @@ pub fn try_collaborate_digest(ctx: &Value) -> PyResult<String> {
         for h in &hyp {
             let st = get(h, "status")?;
             let st = if truthy(st) { format!("  _({})_", pystr(st)) } else { String::new() };
-            out.push(format!("- {}{st}", pystr(g(h, "text"))));
+            out.push(format!("- {}{}{st}", numbered(h), pystr(g(h, "text"))));
         }
     }
     let sel = g(c, "selected_evidence");
@@ -601,7 +673,7 @@ pub fn try_collaborate_digest(ctx: &Value) -> PyResult<String> {
             let note_full = s_or(g(e, "note"));
             let note = strip(note_full.split('\n').next().unwrap_or("")).to_string();
             let stale = if truthy(g(e, "stale")) { "  ⚠ stale reference" } else { "" };
-            let mut line = format!("- _[{lab}]_ {}", pystr(g(e, "text")));
+            let mut line = format!("- {}_[{lab}]_ {}", numbered(e), pystr(g(e, "text")));
             if !note.is_empty() {
                 line.push_str(&format!(" — {note}"));
             }
@@ -701,7 +773,11 @@ fn annotate_op(inv: &Value, op: &Value, trace_hash: &str, allow_other_trace: boo
             set(&mut out, "role", json!(role));
             if role == BM_HYPOTHESIS {
                 set(&mut out, "status", json!(OP_OK));
-                if !(truthy(g(op, "evidence_ids")) || !strip(&s_or(g(op, "rationale"))).is_empty()) {
+                let unknown: Vec<String> =
+                    iter_or_empty(g(op, "evidence_ids"))?.iter().map(pystr).filter(|id| !bidx.contains_key(id)).collect();
+                if !unknown.is_empty() {
+                    set(&mut out, "reason", json!(format!("unknown evidence id: {}", unknown.join(", "))));
+                } else if !(truthy(g(op, "evidence_ids")) || !strip(&s_or(g(op, "rationale"))).is_empty()) {
                     set(&mut out, "reason", json!("hypothesis cites no evidence id"));
                 }
                 return Ok(out);
@@ -731,23 +807,33 @@ fn annotate_op(inv: &Value, op: &Value, trace_hash: &str, allow_other_trace: boo
             Ok(out)
         }
         "update" => {
-            let Some(target) = bidx.get(&s_or(g(op, "bookmark_id"))) else {
-                status_reason(&mut out, OP_REJECTED, "unknown bookmark_id");
-                return Ok(out);
+            let changes = match g(op, "changes") {
+                c @ Value::Object(_) => c.clone(),
+                _ => json!({}),
+            };
+            set(&mut out, "changes", changes.clone());
+            // The conclusion belongs to the investigation, not to a bookmark.
+            let concludes = has_key(&changes, "conclusion");
+            let target = match bidx.get(&s_or(g(op, "bookmark_id"))) {
+                Some(t) => t,
+                None if concludes => &NULL,
+                None => {
+                    status_reason(&mut out, OP_REJECTED, "unknown bookmark_id");
+                    return Ok(out);
+                }
             };
             let card = match g(target, "evidence") {
                 c @ Value::Object(_) => c.clone(),
                 _ => json!({}),
             };
-            let ch = g(op, "changes");
-            let ch_or = if truthy(ch) { ch.clone() } else { json!({}) };
-            let (_allowed, mut rejected) = try_guard_evidence_changes(&card, Some(&ch_or))?;
+            let (_allowed, mut rejected) = try_guard_evidence_changes(&card, Some(&changes))?;
             if !rejected.is_empty() {
                 rejected.sort();
                 status_reason(&mut out, OP_REJECTED, &format!("measured data not changed: {}", rejected.join(", ")));
                 return Ok(out);
             }
-            if eq_str(g(target, "type"), BM_CONCLUSION) || contains_or_empty(ch, "conclusion")? {
+            let replaces = concludes && !strip(&s_or(g(inv, "conclusion"))).is_empty();
+            if eq_str(g(target, "type"), BM_CONCLUSION) || replaces {
                 status_reason(&mut out, OP_CONFIRM, "replaces a conclusion");
                 return Ok(out);
             }
@@ -808,7 +894,7 @@ pub fn try_validate_proposal(
     let inv = try_load_investigation(inv)?;
     let trace_hash = s_or(g(g(&inv, "trace_identity"), "hash"));
     let empty = json!({});
-    let raw = if proposal.is_object() { proposal } else { &empty };
+    let raw = &proposal_with_bookmark_ids(proposal, &try_investigation_sections(&inv, None)?);
     let ops = g(raw, "operations").as_array().map(Vec::as_slice).unwrap_or(&[]);
     let mut annotated = Vec::with_capacity(ops.len());
     for op in ops {

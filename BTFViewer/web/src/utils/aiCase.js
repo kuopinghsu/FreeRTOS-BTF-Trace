@@ -26,6 +26,19 @@ export const CASE_VERSION = 1
 
 const JUMP_RE = /jump:([0-9]+(?:\.[0-9]+)?)/gi
 const TASK_NAME_RE = /\b([A-Za-z][A-Za-z0-9_.-]*\[\d+\])/g
+/** IDLE and TICK are the same in every trace, so redaction leaves them readable. */
+export const SYSTEM_TASK_RE = /^(?:[Ii][Dd][Ll][Ee]\s*\d*|TICK)(?:\[\d+\])?$/
+const TASK_ALIAS_RE = /^Task-\d+$/
+const TASK_ALIAS_IN_TEXT_RE = /(?<![A-Za-z0-9_-])Task-(\d+)(\[\d+\])?(?!\d)/gi
+// Words of tool results that are no task there, even if a task has that name.
+const TOOL_DATA_WORDS = new Set([
+  'high', 'medium', 'med', 'low', 'critical', 'warning', 'info', 'error',
+  'normal', 'none', 'unknown', 'task', 'core', 'idle',
+])
+// A letter that would go on with a name. Chinese, Japanese and Korean text
+// has no spaces around a name, so their letters don't count.
+const NAME_LETTER = '(?![\\u1100-\\u11ff\\u2e80-\\u9fff\\uac00-\\ud7af\\uf900-\\ufaff\\uff66-\\uff9f])'
+  + '[\\p{L}\\p{N}_]'
 const METRIC_WORDS = [
   'migrations', 'blocking', 'execution', 'wcet', 'latency',
   'priority', 'inheritance', 'mutex', 'tick', 'deadline',
@@ -182,6 +195,9 @@ export const AI_EMPTY_REPLY_NUDGE = (
   'Your previous reply was empty (no text and no tool call). '
   + 'Answer now with a short analysis, or call a tool.'
 )
+/** How the viewer's own messages in the role of the user begin. */
+const VIEWER_MESSAGE_STARTS = [
+  AI_LANGUAGE_REMINDER_MARKER, AI_TOOL_ROUND_LIMIT_PROMPT, AI_EMPTY_REPLY_NUDGE]
 
 // Clustering, simulation, optimization, memory and export are on-request
 // capabilities (see AI_CONTEXT_ON_REQUEST_TOOLS) — never baseline triage.
@@ -740,9 +756,10 @@ export function compactChatHistory(messages, mode = null, investigationSummary =
   const userIdxs = []
   rest.forEach((msg, i) => {
     if (String(msg.role || '') !== 'user') return
-    const content = String(msg.content || '').toLowerCase()
-    if (content.includes('tool-call limit')) return
-    if (content.includes('reply language (mandatory)')) return
+    // Messages of the viewer itself are no turn. A question may end with the
+    // language reminder, so only the start of the message counts.
+    const content = String(msg.content || '').trimStart()
+    if (VIEWER_MESSAGE_STARTS.some(own => content.startsWith(own))) return
     userIdxs.push(i)
   })
   let omitted = 0
@@ -927,14 +944,15 @@ function dumpSessionTools(raw) {
 export function dumpInvestigationSession({ payload = null, plan = null, messages = [] } = {}) {
   const msgs = []
   let total = 0
-  const src = Array.isArray(messages) ? messages.slice(-AI_SESSION_MAX_MESSAGES) : []
+  // Newest first, so that the limit cuts off the oldest messages.
+  const src = Array.isArray(messages) ? messages.slice(-AI_SESSION_MAX_MESSAGES).reverse() : []
   for (const raw of src) {
     const role = String(raw?.role || raw?.[0] || '')
-    const text = String(raw?.content || raw?.text || raw?.[1] || '')
+    const text = String(raw?.content || raw?.text || raw?.[1] || '').slice(0, 8000)
     if (!['user', 'assistant', 'evidence'].includes(role)) continue
     if (total + text.length > AI_SESSION_MAX_CHARS) break
     total += text.length
-    const msg = { role, content: text.slice(0, 8000) }
+    const msg = { role, content: text }
     // Tool Usage fold metadata: `tools` rides on the assistant turn(s),
     // `turn_complete`/`analysis_elapsed_s` on the user turn that started the
     // query. Both are needed for planQueryBlocks() to reproduce the fold
@@ -951,6 +969,7 @@ export function dumpInvestigationSession({ payload = null, plan = null, messages
     }
     msgs.push(msg)
   }
+  msgs.reverse()
   return JSON.stringify({
     v: 1,
     payload: payload && typeof payload === 'object' ? payload : null,
@@ -976,10 +995,11 @@ export function parseInvestigationSession(raw) {
     const tools = dumpSessionTools(m)
     if (tools) msg.tools = tools
     // Wire keys are snake_case (see dumpInvestigationSession); translate to
-    // the camelCase shape the live component/planQueryBlocks expect.
-    if (m.turn_complete) {
+    // the camelCase shape the live component/planQueryBlocks expect. Older
+    // versions of this app saved the camelCase names.
+    if (m.turn_complete || m.turnComplete) {
       msg.turnComplete = true
-      msg.analysisElapsedS = Number(m.analysis_elapsed_s) || 0
+      msg.analysisElapsedS = Number(m.analysis_elapsed_s ?? m.analysisElapsedS) || 0
     }
     messages.push(msg)
   }
@@ -1117,17 +1137,29 @@ export function enrichHypotheses(hypotheses = [], {
   return out
 }
 
-export function setHypothesisStatus(hypotheses, hypothesisId, status, { reason = '' } = {}) {
+/** Whether `hypothesisId` names `item` by id, name or 1-based position. */
+function isHypothesis(item, index, hypothesisId) {
   const want = String(hypothesisId || '').trim().toLowerCase()
+  return [
+    String(item.id || `h${index + 1}`).toLowerCase(),
+    String(item.hypothesis || '').trim().toLowerCase(),
+    String(index + 1),
+  ].includes(want)
+}
+
+/** Whether one of `hypotheses` is the one setHypothesisStatus would change. */
+export function hasHypothesis(hypotheses, hypothesisId) {
+  return (hypotheses || []).some((h, i) => h && typeof h === 'object' && isHypothesis(h, i, hypothesisId))
+}
+
+export function setHypothesisStatus(hypotheses, hypothesisId, status, { reason = '' } = {}) {
   let st = String(status || '').trim().toLowerCase()
   if (!HYPOTHESIS_STATUSES.includes(st)) st = 'need_evidence'
   const out = []
   ;(hypotheses || []).forEach((h, i) => {
     if (!h || typeof h !== 'object') return
     const item = { ...h }
-    const hid = String(item.id || `h${i + 1}`).toLowerCase()
-    const name = String(item.hypothesis || '').trim().toLowerCase()
-    if (hid === want || name === want || String(i + 1) === want) {
+    if (isHypothesis(item, i, hypothesisId)) {
       item.status = st
       if (reason) item.why = String(reason).trim()
       if (st === 'supported') item.confidence = Math.max(safeInt(item.confidence, 70), 70)
@@ -1273,13 +1305,20 @@ export function qualityBar(band, width = 10) {
   return '█'.repeat(filled) + '░'.repeat(width - filled) + ` ${label}`
 }
 
+/** The checks that back a conclusion: none if a verified claim failed one. */
+export function supportingChecks(checks) {
+  const chks = (checks || []).filter(c => c && typeof c === 'object')
+  const failed = chks.some(c => String(c.status || '').trim().toLowerCase() === 'not observed')
+  return failed ? [] : chks
+}
+
 export function computeEvidenceQuality({
   score = 0, breakdown = [], evidence = [], alternatives = [],
   checks = [], evidenceChain = '',
 } = {}) {
   const ev = (evidence || []).filter(e => e && typeof e === 'object')
   const alts = (alternatives || []).filter(a => a && typeof a === 'object')
-  const chks = (checks || []).filter(c => c && typeof c === 'object')
+  const chks = supportingChecks(checks)
   const hasDirect = ev.some(e => e.time != null)
   const kinds = new Set()
   for (const e of ev) {
@@ -1365,7 +1404,8 @@ export function computeEvidenceCoverage({
   // Timed evidence on the panel is coverage. Validation claims extracted
   // from the final reply must not collapse the meter to 0%.
   if (ev.length && (!claimItems.length || observed === 0)) {
-    observed = Math.min(ev.length, 7)
+    // Seven pieces are full coverage; more must not lower the percentage.
+    observed = ev.length
     total = Math.max(ev.length, 7)
     timeline = ev.filter(e => e.time != null).length
     pct = Math.round(100.0 * Math.min(1, observed / Math.max(total, 1)))
@@ -1432,13 +1472,6 @@ export function shouldConfirmInterpretedQuery(query = '', {
   return true
 }
 
-const COMPARE_PERCENT_ALIASES = {
-  migrations: 'migrations',
-  migrated_tasks: 'migrations',
-  blocking: 'blocking',
-  execution: 'execution',
-}
-
 export function experimentPercentsFromCompare(compare = null) {
   let data = compare && typeof compare === 'object' ? compare : {}
   if (data.data && typeof data.data === 'object' && !data.checks) data = data.data
@@ -1447,10 +1480,7 @@ export function experimentPercentsFromCompare(compare = null) {
     const value = Number(pct)
     if (!Number.isFinite(value)) return
     const key = String(rawKey || '').trim().toLowerCase().replace(/ /g, '_')
-    if (!key) return
-    const alias = COMPARE_PERCENT_ALIASES[key] || key
-    out[alias] = value
-    if (alias !== key) out[key] = value
+    if (key) out[key] = value
   }
   for (const c of data.checks || []) {
     if (!c || typeof c !== 'object') continue
@@ -1879,8 +1909,11 @@ export function computeNextSteps(payload = null, {
   return { steps: normalizeNextSteps(steps, { limit: cap }), stop_reason: null }
 }
 
+const OUTSIDE_TRACE_DETAIL = 'timestamp outside the trace'
+
 export function extractClaims(text, {
   knownTasks = [], knownMetrics = null, cursorLo = null, cursorHi = null,
+  traceLo = null, traceHi = null,
 } = {}) {
   const src = String(text || '')
   const tasks = new Set((knownTasks || []).map(t => String(t).trim()).filter(Boolean))
@@ -1912,13 +1945,23 @@ export function extractClaims(text, {
       inScope = false
       detail = 'timestamp after cursor window'
     }
+    if ((traceLo != null && t < Number(traceLo)) || (traceHi != null && t > Number(traceHi))) {
+      inScope = false
+      detail = OUTSIDE_TRACE_DETAIL
+    }
     add('jump', t, inScope, detail)
   }
   TASK_NAME_RE.lastIndex = 0
   while ((m = TASK_NAME_RE.exec(src))) {
     const name = m[1]
     if (tasks.size) {
-      const ok = name.toLowerCase() in tasksL
+      const nameL = name.toLowerCase()
+      let ok = nameL in tasksL
+      if (!ok) {
+        // The pattern sees only the end of names like "Tmr Svc[5]".
+        const upto = src.slice(0, m.index + name.length).toLowerCase()
+        ok = Object.keys(tasksL).some(t => t.endsWith(nameL) && upto.endsWith(t))
+      }
       add('task', name, ok, ok ? '' : 'task not in trace/findings')
     } else {
       add('task', name, true, 'no known-task list; accepted')
@@ -1945,9 +1988,13 @@ export function validateAiResponse(text, opts = {}) {
   const knownTimes = o.knownTimes || o.times || []
   const cursorLo = o.cursorLo ?? o.cursor_lo ?? null
   const cursorHi = o.cursorHi ?? o.cursor_hi ?? null
+  const traceLo = o.traceLo ?? o.trace_lo ?? null
+  const traceHi = o.traceHi ?? o.trace_hi ?? null
   const toolResults = o.toolResults || o.tool_results || []
   const allowEstimates = o.allowEstimates !== false && o.allow_estimates !== false
-  const extracted = extractClaims(text, { knownTasks, knownMetrics, cursorLo, cursorHi })
+  const extracted = extractClaims(text, {
+    knownTasks, knownMetrics, cursorLo, cursorHi, traceLo, traceHi,
+  })
   const claims = Array.isArray(extracted) ? extracted : (extracted.claims || [])
   const times = new Set()
   for (const t of knownTimes || []) {
@@ -1974,7 +2021,8 @@ export function validateAiResponse(text, opts = {}) {
       if (Number.isFinite(val) && !times.has(val) && ![...times].some(t => Math.abs(val - t) < 1e-6)) {
         if (!c.ok) {
           unverified += 1
-          flags.push(`jump:${c.value} outside cursor window`)
+          const where = c.detail === OUTSIDE_TRACE_DETAIL ? 'the trace' : 'cursor window'
+          flags.push(`jump:${c.value} outside ${where}`)
         }
       }
     } else if (c.kind === 'task' && !c.ok) {
@@ -2005,27 +2053,42 @@ export function validateAiResponse(text, opts = {}) {
   }
 }
 
+const OTHER_VERSION_WORDS =
+  '\\b(?:builds?|versions?|firmware|commits?|upgrade|baseline|traces|recordings)\\b'
+// "before" / "after" alone is mostly about a moment in the trace ("after boot").
+// "fix" and "patch" are mostly verbs: only "after the fix" is about a version.
+const COMPARE_QUERY_RE = new RegExp(
+  'compar|regress|\\b(?:vs|versus)\\b'
+  + '|\\bbefore\\s*(?:/|&|and|or)\\s*after\\b'
+  + '|\\b(?:before|after)\\s+(?:(?:the|my|our|this|that|a)\\s+(?:\\w+\\s+){0,2})?(?:fix|patch)\\b'
+  + `|\\b(?:before|after)\\b.*${OTHER_VERSION_WORDS}`
+  + `|${OTHER_VERSION_WORDS}.*\\b(?:before|after)\\b`, 's')
+const OPTIMIZE_QUERY_RE = /optimi|faster|improve|what[- ]if|\b(?:un)?pin(?:s|ned|ning)?\b/
+const REPORT_QUERY_RE = /\breports?\b|write-up|summary for/
+
 export function interpretInvestigationQuery(question, {
   findings = [], cursorLo = null, cursorHi = null,
 } = {}) {
   const q = String(question || '').trim()
   const blob = q.toLowerCase()
+  // A task name such as Compare[1] says nothing about the kind of question.
+  const words = q.replace(TASK_NAME_RE, ' ').trim().toLowerCase()
   const items = (findings || []).filter(f => f && typeof f === 'object')
   let kind = 'diagnose'
   let scopes = ['execution', 'blocking']
-  if (['compar', 'regress', 'vs ', 'versus', 'before', 'after'].some(w => blob.includes(w))) {
+  if (COMPARE_QUERY_RE.test(words)) {
     kind = 'compare'
     scopes = ['execution', 'blocking', 'migrations', 'tick']
-  } else if (['optimi', 'faster', 'improve', 'what-if', 'what if', 'pin'].some(w => blob.includes(w))) {
+  } else if (OPTIMIZE_QUERY_RE.test(words) && !/\bwhy\b/.test(words)) {
     kind = 'optimize'
     scopes = ['migrations', 'blocking', 'execution']
-  } else if (['report', 'write-up', 'summary for'].some(w => blob.includes(w))) {
+  } else if (REPORT_QUERY_RE.test(words) && !/^why\b/.test(words)) {
     kind = 'report'
     scopes = ['findings']
-  } else if (['why', 'cause', 'root', 'investigat', 'slow'].some(w => blob.includes(w))) {
+  } else if (['why', 'cause', 'root', 'investigat', 'slow'].some(w => words.includes(w))) {
     kind = 'diagnose'
     scopes = ['execution', 'blocking', 'migrations', 'priority inheritance']
-  } else if (['what', 'explain', 'triage'].some(w => blob.includes(w))) {
+  } else if (['what', 'explain', 'triage'].some(w => words.includes(w))) {
     kind = 'quick'
     scopes = ['findings']
   }
@@ -2217,6 +2280,24 @@ export function newUserInvestigationTemplate(label, steps = []) {
   if (!seq.length) seq = [...(investigationModePlan('diagnose').tools || ['investigate'])]
   const tid = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'user'
   return { id: tid, label: name, steps: seq, user: true }
+}
+
+/**
+ * The saved templates with a new one, which replaces one of the same name.
+ *
+ * Different names can give the same id (all names without Latin letters do),
+ * so names are compared, and the new template gets an id that is not in use.
+ */
+export function addUserInvestigationTemplate(items, label, steps = []) {
+  const nameOf = it => String(it.label || '').trim().split(/\s+/).join(' ').toLowerCase()
+  const tpl = newUserInvestigationTemplate(label, steps)
+  const out = (items || [])
+    .filter(it => it && typeof it === 'object' && nameOf(it) !== nameOf(tpl))
+  const used = new Set(out.map(it => String(it.id || '')))
+  const base = tpl.id
+  for (let n = 2; used.has(tpl.id); n++) tpl.id = `${base}_${n}`
+  out.push(tpl)
+  return out
 }
 
 export const VALIDATE_EXPERIMENT_PROMPT =
@@ -2475,14 +2556,18 @@ export function inferModelCapabilities(modelName, { endpointIsLocal = true } = {
   const cloud = (!endpointIsLocal) || [
     'gpt-', 'gemini', 'claude', 'kimi', 'moonshot', 'deepseek', 'grok', 'o1', 'o3',
   ].some(k => name.includes(k))
-  const small = /(^|[^\d])([1-3]b)\b/.test(name) || name.includes('mini') || name.includes('phi')
+  // "mini" and "phi" only as a word of their own (not in "gemini", "dolphin"),
+  // and not the "3b" of "30b-a3b", which counts the active parameters only.
+  const small = /(^|[^\d])(?<![-_:.]a)([1-3]b)\b|(^|[^a-z])(mini|phi)([^a-z]|$)/.test(name)
   const largeLocal = /([7-9]b|\d{2,}b)\b/.test(name)
   const toolCalling = (cloud || largeLocal) ? 'yes' : (small ? 'partial' : 'unknown')
   const chaining = (cloud || largeLocal) ? 'yes' : 'partial'
   const longCtx = cloud ? 'yes' : 'partial'
   const reasoning = cloud ? 'yes' : 'partial'
+  // "3.8b" ends like a large size but is not one.
+  const largeSize = /(?<![\d.])([7-9]|\d{2,})(\.\d+)?b\b/.test(name)
   let recommended = ''
-  if (small) recommended = 'qwen2.5:7b (or larger) for Investigation'
+  if (small && !cloud && !largeSize) recommended = 'qwen2.5:7b (or larger) for Investigation'
   return {
     ok: true,
     model: String(modelName || '').trim(),
@@ -2540,36 +2625,188 @@ export function anonymizeTaskName(name, mapping = {}) {
   return { alias, mapping: mp }
 }
 
-export function extractTaskNamesFromText(text) {
-  const seen = []
-  const re = new RegExp(TASK_NAME_RE.source, 'g')
-  let m
-  const src = String(text || '')
-  while ((m = re.exec(src)) !== null) {
-    if (!seen.includes(m[1])) seen.push(m[1])
-  }
-  return seen
+/**
+ * Replace task names with stable Task-N aliases, numbered as they appear.
+ *
+ * `taskNames` are the display names of the trace. Anything else written as
+ * `Name[id]` is replaced too. Names in `mapping` keep their alias.
+ * `bareNames`: also replace `Name` without its id. It gets the alias of its
+ * `Name[id]`, or one of its own if several tasks have that name.
+ */
+export function anonymizeText(text, taskNames = null, mapping = {}, {
+  bareNames = false, prefix = 'Task-',
+} = {}) {
+  const mp = { ...(mapping || {}) }
+  return { text: taskNameSwap(taskNames, taskAliasMaker(mp, taskNames, prefix), { bareNames })(text), mapping: mp }
 }
 
-export function anonymizeText(text, taskNames = null, mapping = {}) {
-  let src = String(text || '')
-  let mp = { ...(mapping || {}) }
-  let names = (taskNames || []).map(n => String(n || '').trim()).filter(Boolean)
-  if (!names.length) names = extractTaskNamesFromText(src)
-  names = [...new Set(names)].sort((a, b) => b.length - a.length)
-  for (const name of names) {
-    const { alias, mapping: next } = anonymizeTaskName(name, mp)
-    mp = next
-    if (name && alias && src.includes(name)) src = src.split(name).join(alias)
+/** Gives out the aliases of `mp` (task name -> alias) and adds new ones to it. */
+function taskAliasMaker(mp, taskNames, prefix = 'Task-') {
+  const used = new Set(Object.values(mp))
+  // A task may be called "Task-1": that is no alias for another one.
+  const real = new Set()
+  for (const raw of taskNames || []) {
+    const n = String(raw ?? '').trim().toLowerCase()
+    real.add(n)
+    real.add(n.replace(/\[[^[\]]*\]$/, '').trim())
   }
-  return { text: src, mapping: mp }
+  let last = 0
+  return {
+    used,
+    alias(name) {
+      if (!Object.hasOwn(mp, name)) {
+        last = Math.max(last, Object.keys(mp).length) + 1
+        while (used.has(`${prefix}${last}`) || real.has(`${prefix}${last}`.toLowerCase())) last += 1
+        mp[name] = `${prefix}${last}`
+        used.add(mp[name])
+      }
+      return mp[name]
+    },
+  }
 }
 
+/**
+ * `text => text` for `anonymizeText`; `aliases` is a `taskAliasMaker`.
+ *
+ * `toolData`: for the results of tools. These also write `Name93` and
+ * `Name'93'` (diagrams), and "High" is a rating there, not a task.
+ * `keepAliases`: the text may hold aliases already, which stay.
+ */
+function taskNameSwap(taskNames, aliases, { bareNames = false, toolData = false, keepAliases = false } = {}) {
+  const names = [...new Set((taskNames || []).map(n => String(n ?? '').trim()))]
+    .filter(n => n && !SYSTEM_TASK_RE.test(n))
+  const words = new Map() // a name without an id -> the task it means
+  if (bareNames) {
+    for (const n of names) {
+      const bare = n.replace(/\[[^[\]]*\]$/, '').trim()
+      if (toolData && (TOOL_DATA_WORDS.has(bare.toLowerCase()) || TASK_ALIAS_RE.test(bare))) continue
+      // One letter, or a word such as "blocking", is no name in a sentence.
+      if (bare !== n && bare.length > 1 && !KNOWN_METRICS.has(bare)) {
+        words.set(bare, words.has(bare) ? bare : n)
+      }
+    }
+  }
+  for (const n of names) if (!n.endsWith(']')) words.set(n, n)
+  if (toolData) {
+    for (const n of names) {
+      const m = /^(.+)\[(\d+)\]$/s.exec(n)
+      if (!m || TASK_ALIAS_RE.test(m[1])) continue
+      for (const w of [`${m[1]}${m[2]}`, `${m[1]}'${m[2]}'`]) if (!words.has(w)) words.set(w, n)
+    }
+  }
+  // One pass, longest first: an alias is never taken for a name, and "Net"
+  // never replaces a part of "Net Task[3]". Names with an id come first.
+  // Grouped by the first character: much faster with many tasks.
+  const quote = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const groups = [new Map(), new Map()] // with an id, without: first character -> rests
+  for (const n of [...new Set([...names, ...words.keys()])].sort((a, b) => b.length - a.length)) {
+    const group = groups[words.has(n) ? 1 : 0]
+    const first = String.fromCodePoint(n.codePointAt(0))
+    if (!group.has(first)) group.set(first, [])
+    group.get(first).push(quote(n.slice(first.length)))
+  }
+  const parts = groups.flatMap((group, noId) => [...group].map(([first, rests]) => (
+    `${quote(first)}(?<!${NAME_LETTER}.)(?:${rests.join('|')})`
+    + (noId ? `(?!${NAME_LETTER})(?:\\[\\d+\\])?` : ''))))
+  parts.push(`[A-Za-z_](?<!${NAME_LETTER}.)[A-Za-z0-9_.-]*\\[\\d+\\]`)
+  const rx = new RegExp(parts.join('|'), 'gsu')
+  return text => String(text || '').replace(rx, (hit) => {
+    const name = words.get(hit) ?? hit
+    if (SYSTEM_TASK_RE.test(name) || (keepAliases && aliases.used.has(hit))) return hit
+    return aliases.alias(name)
+  })
+}
+
+/**
+ * Copies of chat `messages` with aliases for the task names, also in tool calls
+ * and tool results. Aliases stay as they are, so messages may go through it again.
+ */
+export function anonymizeChatMessages(messages, taskNames = null, mapping = {}) {
+  const mp = { ...(mapping || {}) }
+  const aliases = taskAliasMaker(mp, taskNames)
+  const swapText = taskNameSwap(taskNames, aliases, { keepAliases: true })
+  const swapQuestion = taskNameSwap(taskNames, aliases, { bareNames: true, keepAliases: true })
+  const swapData = taskNameSwap(taskNames, aliases, { bareNames: true, toolData: true, keepAliases: true })
+  // A question may be older than the redaction, so it can still name a task
+  // without its id. The findings in front of it write the ids.
+  const swapUser = (text) => {
+    if (VIEWER_MESSAGE_STARTS.some(own => text.trimStart().startsWith(own))) return swapText(text)
+    const mark = '### User Question\n'
+    const at = text.indexOf(mark)
+    const from = at < 0 ? 0 : at + mark.length
+    const cut = text.lastIndexOf(`\n\n${AI_LANGUAGE_REMINDER_MARKER}`)
+    const to = cut < from ? text.length : cut
+    return swapText(text.slice(0, from)) + swapQuestion(text.slice(from, to)) + text.slice(to)
+  }
+  const walk = (value) => {
+    if (typeof value === 'string') return swapData(value)
+    if (Array.isArray(value)) return value.map(walk)
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(Object.entries(value).map(([k, v]) => [swapText(k), walk(v)]))
+    }
+    return value
+  }
+  const swapJson = (raw) => {
+    if (typeof raw !== 'string') return walk(raw)
+    let data
+    try {
+      data = JSON.parse(raw)
+    } catch {
+      return swapData(raw)
+    }
+    return data && typeof data === 'object' ? JSON.stringify(walk(data)) : swapData(raw)
+  }
+  const out = (messages || []).map((msg) => {
+    if (!msg || typeof msg !== 'object' || msg.role === 'system') return msg
+    const copy = { ...msg }
+    if (msg.role === 'tool') copy.content = swapJson(msg.content)
+    else if (typeof msg.content === 'string') {
+      copy.content = (msg.role === 'user' ? swapUser : swapData)(msg.content)
+    }
+    if (Array.isArray(msg.tool_calls)) {
+      copy.tool_calls = msg.tool_calls.map(call => (call?.function && 'arguments' in call.function
+        ? { ...call, function: { ...call.function, arguments: swapJson(call.function.arguments) } }
+        : call))
+    }
+    return copy
+  })
+  return { messages: out, mapping: mp }
+}
+
+/**
+ * `value` (the arguments of a tool call) with the real names in place of the
+ * aliases of `mapping`. A task that is really called `Task-1[5]` stays.
+ */
+export function restoreTaskNames(value, mapping = {}, taskNames = null) {
+  const real = new Map(Object.entries(mapping || {}).map(([name, alias]) => [String(alias), name]))
+  if (!real.size) return value
+  const known = new Set(taskNames || [])
+  const walk = (v) => {
+    if (typeof v === 'string') {
+      return v.replace(TASK_ALIAS_IN_TEXT_RE, (hit, num, id) => (
+        id && known.has(hit) ? hit : real.get(`Task-${num}`) ?? hit))
+    }
+    if (Array.isArray(v)) return v.map(walk)
+    if (v && typeof v === 'object') {
+      return Object.fromEntries(Object.entries(v).map(([k, x]) => [walk(k), walk(x)]))
+    }
+    return v
+  }
+  return walk(value)
+}
+
+/**
+ * Block a cloud send when sensitive; optionally anonymize task names.
+ *
+ * `mapping` holds the aliases that the conversation uses already. Pass the
+ * returned one with the next question, or Task-1 would become another task.
+ */
 export function applyCloudPrivacy(findingsText = '', query = '', {
   taskNames = null,
   endpointIsLocal = true,
   redactTaskNames = false,
   sensitive = false,
+  mapping: known = null,
 } = {}) {
   const privacy = classifyTracePrivacy({
     endpointIsLocal, redactTaskNames, sensitive,
@@ -2577,18 +2814,18 @@ export function applyCloudPrivacy(findingsText = '', query = '', {
   const blocked = !!(sensitive && !endpointIsLocal)
   let text = String(findingsText || '')
   let q = String(query || '')
-  let mapping = {}
+  let mapping = { ...(known || {}) }
   if (!endpointIsLocal && !blocked) {
     text = sanitizeAnnotationsText(text)
     q = sanitizeAnnotationsText(q)
   }
   if (redactTaskNames && !endpointIsLocal && !blocked) {
-    let names = (taskNames || []).map(n => String(n || '').trim()).filter(Boolean)
-    if (!names.length) names = extractTaskNamesFromText(`${text}\n${q}`)
-    const a = anonymizeText(text, names, mapping)
+    // The findings write tasks with their ids. A bare "High" or "Low" there
+    // is a word; in a question it can be a task.
+    const a = anonymizeText(text, taskNames, mapping)
     text = a.text
     mapping = a.mapping
-    const b = anonymizeText(q, names, mapping)
+    const b = anonymizeText(q, taskNames, mapping, { bareNames: true })
     q = b.text
     mapping = b.mapping
   }
@@ -3081,7 +3318,7 @@ export function buildInvestigationCase(investigateCtx = null, {
     ? toolsRun
     : (toolsExecuted && toolsExecuted.length)
       ? toolsExecuted
-      : (ctx.toolsExecuted || ctx.tools_executed || ctx.suggested_tools || [])
+      : (ctx.toolsExecuted || ctx.tools_executed || [])
   const quality = computeEvidenceQuality({
     score: score.score ?? ctx.evidence_score ?? 0,
     breakdown: score.breakdown || ctx.evidence_score_breakdown,
@@ -3472,7 +3709,7 @@ export function evidenceQualityFromScore(score, breakdown = [], extra = {}) {
 
 export function buildValidationCatalog({
   findingsText = '', evidence = [], tasks = [], metrics = null,
-  cursorLo = null, cursorHi = null, toolTimes = [],
+  cursorLo = null, cursorHi = null, toolTimes = [], traceLo = null, traceHi = null,
 } = {}) {
   const knownTasks = (tasks || []).map(t => String(t)).filter(Boolean)
   const src = String(findingsText || '')
@@ -3492,18 +3729,18 @@ export function buildValidationCatalog({
     const n = Number(t)
     if (Number.isFinite(n)) times.push(n)
   }
-  let lo = cursorLo
-  let hi = cursorHi
-  lo = lo == null || lo === '' ? null : Number(lo)
-  hi = hi == null || hi === '' ? null : Number(hi)
-  if (!Number.isFinite(lo)) lo = null
-  if (!Number.isFinite(hi)) hi = null
+  const bound = (value) => {
+    const n = value == null || value === '' ? NaN : Number(value)
+    return Number.isFinite(n) ? n : null
+  }
   return {
     tasks: knownTasks,
     metrics: [...(metrics || KNOWN_METRICS)].map(x => String(x)).sort(),
     times,
-    cursor_lo: lo,
-    cursor_hi: hi,
+    cursor_lo: bound(cursorLo),
+    cursor_hi: bound(cursorHi),
+    trace_lo: bound(traceLo),
+    trace_hi: bound(traceHi),
   }
 }
 

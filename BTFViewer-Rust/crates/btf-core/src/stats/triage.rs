@@ -21,6 +21,7 @@
 //! half-to-even (Rust `{:.n}` does the same, see [`round_to`]).
 
 use crate::names::NumOrd;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use indexmap::IndexMap;
@@ -869,14 +870,14 @@ fn migration_bursts(events: &[UxEvent], time_scale: &str) -> Vec<Episode> {
     out
 }
 
-/// `core_busy_anomalies(events)` over `core_util_over_time(events, bins=16)`.
-fn core_busy_anomalies(events: &[UxEvent]) -> Vec<Episode> {
+/// `core_busy_anomalies(cpu_slices, lo, hi)` over `core_util_over_time(cpu_slices, bins=16)`.
+fn core_busy_anomalies(events: &[UxEvent], range: Option<(i64, i64)>) -> Vec<Episode> {
     let execs: Vec<&UxEvent> = events.iter().filter(|e| e.kind == "exec").collect();
     if execs.is_empty() {
         return Vec::new();
     }
-    let t0 = execs.iter().map(|e| e.start).min().unwrap();
-    let mut t1 = execs.iter().map(|e| e.stop).max().unwrap();
+    let (t0, mut t1) = range
+        .unwrap_or_else(|| (execs.iter().map(|e| e.start).min().unwrap(), execs.iter().map(|e| e.stop).max().unwrap()));
     if t1 <= t0 {
         t1 = t0 + 1;
     }
@@ -1053,15 +1054,18 @@ pub fn deadline_misses<'a>(
 /// migration / preemption / wakeup / ISR bursts, response tails, mutex
 /// wait spikes, deadline misses (`deadlines`: mk or task → limit in ns;
 /// `time_scale` is the unit of the event times), CPU utilization spikes
-/// and unusual idle gaps — sorted by (duration desc, start), first `limit`.
+/// and unusual idle gaps — sorted by (duration desc, start). The first `limit`
+/// are returned (40 at most), with `None` all of them.
+/// `cpu_slices` (`ux::harvest_cpu_slices`) and `range` are for the CPU spikes.
 pub fn detect_timeline_anomalies(
     events: &[UxEvent],
-    limit: usize,
+    limit: Option<usize>,
     mutex_waits: &[MutexWait],
     deadlines: &IndexMap<String, i64>,
     time_scale: &str,
+    cpu_slices: &[UxEvent],
+    range: Option<(i64, i64)>,
 ) -> Vec<Episode> {
-    let lim = if limit == 0 { 12 } else { limit }.clamp(1, 40);
     let mut fl = Flagger::default();
 
     let mut by_group: IndexMap<(&'static str, &str), Vec<&UxEvent>> = IndexMap::new();
@@ -1202,7 +1206,7 @@ pub fn detect_timeline_anomalies(
         let t = |v| format_time(v, time_scale, 3);
         fl.add_ep(item, format!("deadline miss ({} > {})", t(resp[i].duration as f64), t(limit)));
     }
-    for ev in core_busy_anomalies(events) {
+    for ev in core_busy_anomalies(cpu_slices, range) {
         let r = ev.reason.clone();
         fl.add_ep(ev, r);
     }
@@ -1217,7 +1221,9 @@ pub fn detect_timeline_anomalies(
             .cmp(&a.duration)
             .then_with(|| a.start.cmp(&b.start))
     });
-    flagged.truncate(lim);
+    if let Some(n) = limit {
+        flagged.truncate(if n == 0 { 12 } else { n.min(40) });
+    }
     flagged
 }
 
@@ -1728,12 +1734,15 @@ fn sample_cv_ratio(samples: &[i64]) -> (f64, f64, usize) {
     (cv, ratio, n)
 }
 
-/// `health_inputs_from_events(events, span_ns, deadline_mks)`.
+/// `health_inputs_from_events(events, span_ns, deadline_mks, cpu_slices)`:
+/// `cpu_slices` (`ux::harvest_cpu_slices`) are for the CPU share.
 pub fn health_inputs_from_events(
     events: &[UxEvent],
     span_ns: i64,
     deadline_mks: &[String],
+    cpu_slices: &[UxEvent],
 ) -> Vec<HealthInput> {
+    #[derive(Default)]
     struct Rec<'a> {
         task: &'a str,
         exec: Vec<i64>,
@@ -1750,22 +1759,22 @@ pub fn health_inputs_from_events(
         }
         let rec = by_mk.entry(mk).or_insert_with(|| Rec {
             task: if e.task.is_empty() { mk } else { &e.task },
-            exec: vec![],
-            block: vec![],
-            inter: vec![],
-            mig: 0,
-            cpu_ns: 0,
+            ..Default::default()
         });
         let dur = e.duration;
         match e.kind {
-            "exec" if dur > 0 => {
-                rec.exec.push(dur);
-                rec.cpu_ns += dur;
-            }
+            "exec" if dur > 0 => rec.exec.push(dur),
             "block" if dur > 0 => rec.block.push(dur),
             "inter" if dur > 0 => rec.inter.push(dur),
             "migration" => rec.mig += 1,
             _ => {}
+        }
+    }
+    for e in cpu_slices {
+        let mk = mk_or_task(e);
+        if !mk.is_empty() {
+            let task = if e.task.is_empty() { mk } else { &e.task };
+            by_mk.entry(mk).or_insert_with(|| Rec { task, ..Default::default() }).cpu_ns += e.duration;
         }
     }
     let span = span_ns.max(1);
@@ -1776,7 +1785,7 @@ pub fn health_inputs_from_events(
         .collect();
     let mut out = Vec::new();
     for (mk, rec) in by_mk {
-        if rec.exec.is_empty() {
+        if rec.exec.is_empty() && rec.cpu_ns == 0 {
             continue;
         }
         let (e_cv, e_ratio, e_n) = sample_cv_ratio(&rec.exec);
@@ -2058,15 +2067,17 @@ pub fn dispatch_sample_map(
     out
 }
 
-/// `unified_jitter(events, dispatch_by_mk)`: exec / block / inter /
+/// `unified_jitter(events, dispatch_by_mk, task_repr)`: exec / block / inter /
 /// response / dispatch / wakeup jitter per task, sorted by
-/// (max(response, exec, dispatch jitter) desc, task).
+/// (max(response, exec, dispatch jitter) desc, task). `task_repr` names the
+/// tasks that have only dispatch samples.
 pub fn unified_jitter(
     events: &[UxEvent],
     dispatch_by_mk: &IndexMap<String, Vec<i64>>,
+    task_repr: &IndexMap<String, String>,
 ) -> Vec<JitterRow> {
     struct Rec<'a> {
-        task: &'a str,
+        task: Cow<'a, str>,
         s: [Vec<i64>; 6],
     }
     let ri = response_impl(events);
@@ -2083,7 +2094,7 @@ pub fn unified_jitter(
             continue;
         }
         let rec = by_mk.entry(mk).or_insert_with(|| Rec {
-            task: if e.task.is_empty() { mk } else { &e.task },
+            task: if e.task.is_empty() { mk } else { &e.task }.into(),
             s: Default::default(),
         });
         if e.duration > 0 {
@@ -2096,7 +2107,7 @@ pub fn unified_jitter(
             continue;
         }
         let rec = by_mk.entry(mk).or_insert_with(|| Rec {
-            task: if r.task.is_empty() { mk } else { r.task },
+            task: if r.task.is_empty() { mk } else { r.task }.into(),
             s: Default::default(),
         });
         if r.duration > 0 {
@@ -2108,7 +2119,7 @@ pub fn unified_jitter(
     }
     for (mk, samples) in dispatch_by_mk {
         let rec = by_mk.entry(mk.as_str()).or_insert_with(|| Rec {
-            task: mk.as_str(),
+            task: task_display_name(task_repr.get(mk).unwrap_or(mk)).into(),
             s: Default::default(),
         });
         rec.s[4].extend(samples.iter().copied().filter(|&s| s > 0));
@@ -2150,18 +2161,33 @@ pub fn task_health(cx: &StatsCtx) -> Vec<TaskHealthRow> {
         cx.ux_events(),
         cx.total_ns().max(1),
         &dead,
+        cx.cpu_slices(),
     ))
 }
 
-/// The mutex waits of a range, or of the whole trace.
+/// The mutex waits cut to a range, or of the whole trace (`mutex_waits_in_range`,
+/// as in `stats::syncs`): paired first, then cut.
 pub fn mutex_waits(t: &BtfTrace, lo: Option<i64>, hi: Option<i64>) -> Vec<MutexWait> {
-    pair_mutex_waits(&harvest_mutex_holds(t, lo, hi), crate::stats::syncs::mutex_handoff_slack(t))
+    let mut waits = pair_mutex_waits(&harvest_mutex_holds(t, None, None), crate::stats::syncs::mutex_handoff_slack(t));
+    if let (Some(lo), Some(hi)) = (lo, hi) {
+        waits.retain_mut(|w| {
+            (w.start, w.stop) = (w.start.max(lo), w.stop.min(hi));
+            (w.duration, w.jump_ns) = (w.stop - w.start, w.start);
+            w.duration > 0
+        });
+    }
+    waits
 }
 
 /// Timeline Anomalies rows (limit 12, scoped mutex waits, task deadlines).
 pub fn timeline_anomalies(cx: &StatsCtx) -> Vec<Episode> {
+    anomalies_up_to(cx, Some(12))
+}
+
+fn anomalies_up_to(cx: &StatsCtx, limit: Option<usize>) -> Vec<Episode> {
     let waits = mutex_waits(cx.t, cx.lo, cx.hi);
-    detect_timeline_anomalies(cx.ux_events(), 12, &waits, &cx.task_deadlines_ns, &cx.t.time_scale)
+    let range = cx.lo.zip(cx.hi);
+    detect_timeline_anomalies(cx.ux_events(), limit, &waits, &cx.task_deadlines_ns, &cx.t.time_scale, cx.cpu_slices(), range)
 }
 
 /// Worst Events rows (limit 12).
@@ -2174,9 +2200,9 @@ pub fn critical_path(cx: &StatsCtx) -> Vec<CritPathRow> {
     critical_path_rows(cx.ux_events(), 8)
 }
 
-/// Recurring Patterns rows (over the 12 timeline anomalies, min count 2).
+/// Recurring Patterns rows (over all timeline anomalies, min count 2).
 pub fn patterns(cx: &StatsCtx) -> Vec<PatternRow> {
-    recurring_patterns(&timeline_anomalies(cx), 2)
+    recurring_patterns(&anomalies_up_to(cx, None), 2)
 }
 
 /// Period / Jitter rows (≥ 3 inter-arrival gaps).
@@ -2191,7 +2217,7 @@ pub fn response_times(cx: &StatsCtx) -> Vec<ResponseRow> {
 
 /// Unified Jitter rows (with scoped dispatch-latency samples).
 pub fn jitter(cx: &StatsCtx) -> Vec<JitterRow> {
-    unified_jitter(cx.ux_events(), &dispatch_sample_map(cx.t, cx.lo, cx.hi))
+    unified_jitter(cx.ux_events(), &dispatch_sample_map(cx.t, cx.lo, cx.hi), &cx.t.task_repr)
 }
 
 // ---------------------------------------------------------------------------
@@ -2424,6 +2450,7 @@ mod tests {
                 duration: duration / unit,
                 jump_ns: start / unit,
                 core: String::new(),
+                prev_core: String::new(),
                 section: "",
                 reason: String::new(),
             };
@@ -2436,7 +2463,7 @@ mod tests {
                 }
             }
             evs.extend([200, 210, 260].map(|ms| ev("exec", "A[1]".into(), ms * 1_000_000, 1_000_000)));
-            let got: Vec<(&str, String, i64, String)> = detect_timeline_anomalies(&evs, 40, &[], &deadlines, scale)
+            let got: Vec<(&str, String, i64, String)> = detect_timeline_anomalies(&evs, Some(40), &[], &deadlines, scale, &evs, None)
                 .into_iter()
                 .map(|e| (e.kind, e.task, e.start * unit, e.reason))
                 .collect();
@@ -2452,10 +2479,66 @@ mod tests {
             assert_eq!(misses, [(211_000_000, "deadline miss (50.000 ms > 20.000 ms)")], "{scale}");
             // A plain name stands for every task of that name.
             let plain = IndexMap::from([("A".to_string(), 20_000_000)]);
-            let by_name: Vec<_> = detect_timeline_anomalies(&evs, 40, &[], &plain, scale).into_iter().map(|e| e.reason).collect();
+            let by_name: Vec<_> = detect_timeline_anomalies(&evs, Some(40), &[], &plain, scale, &evs, None).into_iter().map(|e| e.reason).collect();
             assert_eq!(by_name, got.iter().map(|g| g.3.clone()).collect::<Vec<_>>());
             assert_eq!(&got, want.get_or_insert(got.clone()));
         }
+    }
+
+    /// Not only those among the 12 longest of a trace, as in
+    /// test_shared_patterns_count_every_anomaly of tests/test_ux_explore.py.
+    #[test]
+    fn patterns_count_every_anomaly() {
+        let mut slices: Vec<(String, i64)> = Vec::new();
+        for t in 0..20 {
+            slices.extend((0..30).map(|_| (format!("Long{t}[{t}]"), 10)));
+            slices.push((format!("Long{t}[{t}]"), 5000 + t));
+        }
+        slices.extend((0..200).map(|_| ("Short[99]".to_string(), 1)));
+        slices.extend((0..3).map(|_| ("Short[99]".to_string(), 50)));
+        let mut text = String::from("#version 2.2.0\n#timeScale us\n");
+        let mut at = 0;
+        for (task, dur) in slices {
+            text += &format!("{at},Core_0,0,T,{task},0,resume,\n{},Core_0,0,T,{task},0,preempt,\n", at + dur);
+            at += dur + 100;
+        }
+        let t = crate::parser::parse_btf_text(&text, &mut |_, _| {}).unwrap();
+        let cx = StatsCtx::new(&t, None, 0);
+        assert_eq!(timeline_anomalies(&cx).len(), 12);
+        let rows = patterns(&cx);
+        let short = rows.iter().find(|r| (r.task.as_str(), r.kind) == ("Short[99]", "exec")).unwrap();
+        assert_eq!(short.count, 3);
+        let html = crate::report::statistics_html(&crate::report::ReportInput::new(&t, "t.btf", ""));
+        assert!(html.contains(&short.reason), "{}", short.reason);
+        let tables = crate::compare::build_trace_compare_rows(&t, &t, None, None, None, None, &IndexMap::new(), None, None);
+        let field = |p: &crate::compare::SharedPattern, k: &str| p.fields[k].text();
+        let row = tables.shared_patterns.iter().find(|p| (field(p, "task").as_str(), field(p, "kind").as_str()) == ("Short[99]", "exec")).unwrap();
+        assert_eq!((field(row, "count_a"), field(row, "count_b")), ("3".into(), "3".into()));
+    }
+
+    /// The cases of JitterNameTests in BTFViewer/tests/test_ux_range_accounting.py.
+    #[test]
+    fn jitter_names_a_task_with_only_dispatch_samples() {
+        let mk = "\0\x37\0Worker".to_string();
+        let samples = IndexMap::from([(mk.clone(), vec![5, 50])]);
+        assert_eq!(unified_jitter(&[], &samples, &IndexMap::new())[0].task, "Worker[7]");
+        let names = IndexMap::from([(mk, "[0/0x7]Worker".to_string())]);
+        assert_eq!(unified_jitter(&[], &samples, &names)[0].task, "Worker[0x7]");
+
+        // In 0-1000 Worker is dispatched, but its slice ends later.
+        let text = "#version 2.2.0\n#timeScale us\n0,Core_0,0,T,Main[1],0,resume,\n\
+                    100,Core_0,0,T,Worker[0x7],0,preempt,create pri:3\n200,Core_0,0,T,Main[1],0,preempt,\n\
+                    210,Core_0,0,T,Worker[0x7],0,resume,\n5000,Core_0,0,T,Worker[0x7],0,preempt,\n\
+                    5010,Core_0,0,T,Main[1],0,resume,\n5100,Core_0,0,T,Main[1],0,preempt,\n";
+        let t = crate::parser::parse_btf_text(text, &mut |_, _| {}).unwrap();
+        let rows = jitter(&StatsCtx::new(&t, Some((0, 1000)), 2));
+        assert!(rows.iter().any(|r| r.task == "Worker[0x7]"), "{rows:?}");
+        let mut input = crate::report::ReportInput::new(&t, "t.btf", "");
+        input.stats_range = Some((0, 1000, 2));
+        assert!(!crate::report::statistics_html(&input).contains('\0'));
+        input.anonymize = true;
+        let anon = crate::report::statistics_html(&input);
+        assert!(!anon.contains('\0') && !anon.contains("Worker"));
     }
 
     #[test]

@@ -1,7 +1,9 @@
 """BTF Viewer — stats module (source). Do not edit btf_viewer.py; run make bundle."""
 from __future__ import annotations
 
-from .anonymize_export import anonymize_json_strings
+from .anonymize_export import (
+    anonymize_json_strings, anonymize_report_html, report_text_anonymizer,
+)
 from .compare_evidence import COMPARE_EVIDENCE, format_evidence_cell
 from ._imports import *  # noqa: F403,F401
 from .config import *  # noqa: F403,F401
@@ -84,6 +86,7 @@ from .stats_html import (
     html_util_section,
 )
 from .trace_health import build_trace_health_result, trace_health_status_label
+from .verify_rules import snapshot_in_ns
 from .investigation_findings import (
     NO_FINDINGS_UNDER_RULES,
     build_investigation_findings,
@@ -93,6 +96,7 @@ from .investigation_notebook import (
     conclusion_evidence_chains,
     detect_broken_references,
     load_investigation,
+    top_findings_for_start,
     trace_identity,
 )
 from .ai_planner import analysis_dashboard, format_analysis_story
@@ -133,14 +137,14 @@ from .ux_explore import (
     distribution_explorer,
     distribution_metric_samples,
     DISTRIBUTION_KINDS,
-    harvest_mutex_holds,
+    harvest_cpu_slices,
     harvest_ux_events,
     health_inputs_from_events,
     incident_overlay_times,
     mutex_blocking_table,
-    pair_mutex_waits,
+    mutex_waits_in_range,
     preemption_matrix,
-    preemption_pairs,
+    PreemptionPairs,
     preemptor_ranking,
     recurring_patterns,
     top_blocking_contributors,
@@ -158,12 +162,14 @@ from .parser import (  # private symbols are not pulled in by import *
     _recommend_tag_representation,
     _tag_representation,
     _exec_slice_samples,
+    _segs_cpu_ns,
     _interval_boundary_count,
     _interval_boundary_note,
     _sync_exclusion_note,
     _sync_kind_display,
     _QUEUE_PAIRING_NOTE,
     PERCENTILE_METHOD_NOTE,
+    _percentile_sample_index,
     _percentile_sample_note,
     _affinity_change_note,
     _dispatch_source_note,
@@ -216,6 +222,9 @@ from .parser import (  # private symbols are not pulled in by import *
     _chord_hit_ring,
     _chord_ring_geometry,
     _heatmap_bin_range,
+    _heatmap_bin_index_for_ns,
+    _migrations_in_range,
+    _seg_open_at_end,
     _core_util_pct_rows,
     _trace_summary_snapshot,
     _task_segs_in_range,
@@ -245,9 +254,10 @@ from .parser import (  # private symbols are not pulled in by import *
 )
 from .timeline_util import *  # noqa: F403,F401
 from .timeline_util import (  # noqa: F401 — star-import skips leading _
-    _copy_pixmap_to_clipboard, _cursor_delta_frequency, _format_time, _format_time_trim,
+    _common_time_scale, _copy_pixmap_to_clipboard, _cursor_delta_frequency, _format_time,
+    _format_time_trim,
     _get_fixed_font_family, _get_sans_font_family, _monospace_font,
-    _normalize_grab_pixmap, _save_snapshot_png, _time_label_sort_key,
+    _normalize_grab_pixmap, _save_snapshot_png, _time_label_sort_key, _to_ns,
 )
 from .graphics_items import *  # noqa: F403,F401
 from .scene import *  # noqa: F403,F401
@@ -264,7 +274,7 @@ from .ai_case import (
     EXPLAIN_LEVELS,
     ai_context_mode_settings_overview,
     normalize_ai_context_mode,
-    new_user_investigation_template,
+    add_user_investigation_template,
     dump_user_investigation_templates,
     parse_user_investigation_templates,
 )
@@ -314,7 +324,6 @@ from .ai_assistant import (  # noqa: F401
     qt_wrap_tooltip,
     sanitize_ai_preset_id,
 )
-from .ai_assistant import _FlowLayout
 from .rc_secrets import (
     SECRET_LEGACY,
     SecretStorageError,
@@ -347,12 +356,14 @@ class _AiTestWorker(QObject):
         api_key: str = "",
         preset_id: str = "",
         api_key_env: str = "",
+        auth_mode: str = "",
         tls_verify: bool = True,
         log_mcp: bool = False,
     ) -> None:
         super().__init__(parent)
         self._base_url = base_url
         self._model = model_name
+        self._auth_mode = auth_mode
         self._api_key = api_key
         self._preset_id = preset_id
         self._api_key_env = api_key_env
@@ -370,6 +381,7 @@ class _AiTestWorker(QObject):
                 api_key=self._api_key,
                 preset_id=self._preset_id,
                 api_key_env=self._api_key_env,
+                auth_mode=self._auth_mode,
                 tls_verify=self._tls_verify,
                 on_progress=lambda s: self.progress.emit(s),
                 log_mcp=self._log_mcp,
@@ -645,8 +657,9 @@ def _capped_width(wants: Sequence[int], room: int) -> int:
 
 class _CursorBarWidget(QWidget):
     """A row of per-cursor badge+delete pills in the status bar."""
-    jump_requested          = Signal(int)   # ns - scroll timeline
-    cursor_delete_requested = Signal(int)   # ns - remove this cursor
+    # ns, which can be more than Qt's 32-bit int holds
+    jump_requested          = Signal(object)   # scroll timeline
+    cursor_delete_requested = Signal(object)   # remove this cursor
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -885,7 +898,7 @@ class _ShortTexts(QObject):
         return False
 
 
-class _FlowLayout(QLayout):
+class _StretchFlowLayout(QLayout):
     """Wrapping row layout (trimmed Qt "Flow Layout" example).
 
     Items flow left-to-right and wrap onto the next line when they no longer
@@ -1074,7 +1087,7 @@ class _StatsFlowHost(QWidget):
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self._flow = _FlowLayout(self, spacing=UI_SP_1)
+        self._flow = _StretchFlowLayout(self, spacing=UI_SP_1)
         policy = self.sizePolicy()
         policy.setHeightForWidth(True)
         self.setSizePolicy(policy)
@@ -1234,6 +1247,7 @@ class _LegendWidget(QWidget):
         self.setAutoFillBackground(True)
         self._is_dark: bool = True
         self._trace_ref = None        # cached for update_theme() rebuild
+        self._rebuild_no = 0
         self._show_sti_flag: bool = True
         self._task_items: Dict[str, QListWidgetItem] = {}
         self._task_display: Dict[str, str] = {}
@@ -1442,6 +1456,8 @@ class _LegendWidget(QWidget):
     def rebuild(self, trace: Optional[BtfTrace], *, show_sti: bool = True) -> None:
         self._trace_ref      = trace
         self._show_sti_flag  = show_sti
+        self._rebuild_no    += 1
+        rebuild_no           = self._rebuild_no
         self._task_items.clear()
         self._task_display.clear()
         self._sti_rows = []
@@ -1458,7 +1474,6 @@ class _LegendWidget(QWidget):
             self._empty_item = None
             if trace is None:
                 return
-            app = QApplication.instance()
             row_h = _row_h() - 1
             for i, _mk in enumerate(trace.tasks):
                 _rep_raw = trace.task_repr.get(_mk, _mk)
@@ -1471,8 +1486,10 @@ class _LegendWidget(QWidget):
                 self._task_list.addItem(item)
                 self._task_items[_mk] = item
                 self._task_display[_mk] = display
-                if app is not None and i > 0 and (i % 256) == 0:
-                    app.processEvents()
+                if i > 0 and (i % 256) == 0:
+                    _process_ui_events_safely()
+                    if rebuild_no != self._rebuild_no:
+                        return      # a timer has filled the list anew
             self._filter_tasks(self._search.text())
         finally:
             self._task_list.setUpdatesEnabled(True)
@@ -1749,7 +1766,7 @@ class _ScatterWidget(_ZoomPlot):
         points = list(points)
         others = [p[:2] for p in points] != [p[:2] for p in self._points]
         self._points = points
-        if self._highlight >= len(self._points):
+        if others:
             self._highlight = -1
         if self._hover_idx >= len(self._points):
             self._hover_idx = -1
@@ -1801,10 +1818,11 @@ class _ScatterWidget(_ZoomPlot):
         x0, x1 = self._x_range()
         if self._view is None:
             span = max(x1 - x0, 1)
-            return [(v, _format_time(int(v), self._time_scale, decimals=1))
-                    for v in (x0 + span * i / 2 for i in range(3))]
-        ticks = _hist_view_ticks(self._view, False, True)
-        decimals = _hist_view_decimals(ticks, self._time_scale)
+            ticks = [x0 + span * i / 2 for i in range(3)]
+        else:
+            ticks = _hist_view_ticks(self._view, False, True)
+        # All samples at one time: there is nothing to tell apart.
+        decimals = _hist_view_decimals(ticks, self._time_scale) if x1 > x0 else 1
         return [(v, _format_time(v, self._time_scale, decimals=decimals)) for v in ticks]
 
     def set_dark(self, is_dark: bool) -> None:
@@ -1892,7 +1910,7 @@ class _ScatterWidget(_ZoomPlot):
             val = self._chart_y_inverse(self._chart_y(y0) + (self._chart_y(y1) - self._chart_y(y0)) * fi / 4)
             gy  = MT + ph - int(fi / 4 * ph)
             if self._y_as_time:
-                lbl = _format_time(_axis_time_value(val), self._time_scale, decimals=1)
+                lbl = _format_time(val, self._time_scale, decimals=1)
             else:
                 lbl = _format_tag_value(val)
             p.drawText(QRect(0, gy - 12, ML - 8, 24), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, lbl)
@@ -1969,7 +1987,7 @@ class _ScatterWidget(_ZoomPlot):
         if self._hover_idx >= 0 and self._hover_idx < len(self._points):
             hpt = self._points[self._hover_idx]
             if self._y_as_time:
-                line1 = _format_time(int(hpt[1]), self._time_scale)
+                line1 = _format_time(hpt[1], self._time_scale)
             else:
                 line1 = _format_tag_value(hpt[1])
             line2 = "@ " + _format_time(int(hpt[0]), self._time_scale)
@@ -2099,8 +2117,7 @@ def _hist_percentile(sorted_vals: list, p: float) -> float:
     n = len(sorted_vals)
     if n == 0:
         return 0.0
-    idx = min(n - 1, max(0, int(math.floor(p * (n - 1)))))
-    return float(sorted_vals[idx])
+    return float(sorted_vals[_percentile_sample_index(n, p)])
 
 def _hist_summarize(values: list) -> dict:
     vals = sorted(values)
@@ -2139,12 +2156,14 @@ def _hist_detect_scale_mode(values: list, summary: dict) -> str:
     return "linear"
 
 def _hist_positive_span(lo: float, hi: float, *, value_as_time: bool = True) -> float:
-    """A strictly-positive (hi - lo). Duration/time data floors at 1 (whole
-    nanosecond); a free-form value (e.g. a float32 tag payload) keeps its
-    real span so small-magnitude data doesn't collapse into a single bin."""
+    """A strictly-positive (hi - lo). Times that are all the same get one unit
+    of the trace; those that are not may be less than a unit apart (interrupt
+    latencies). A free-form value (e.g. a float32 tag payload) keeps its real
+    span so small-magnitude data doesn't collapse into a single bin."""
     span = hi - lo
     if value_as_time:
-        return max(1.0, span)
+        # Less than this is only the rounding of equal fractions.
+        return span if span >= 1.0 or span > abs(hi) * 1e-12 else 1.0
     if span > 0:
         return span
     return abs(hi) * 1e-6 or 1e-9
@@ -2521,24 +2540,15 @@ def _hist_build_caption(scale_mode: str, summary: dict, bin_spec: dict,
         parts.append("linear scale")
     if log_y:
         parts.append("log-scaled counts")
-    fmt = (lambda v: _format_time(_axis_time_value(v), time_scale, decimals=1)) if value_as_time else _format_tag_value
+    fmt = (lambda v: _format_time(v, time_scale, decimals=1)) if value_as_time else _format_tag_value
     parts.append(f"full range {fmt(summary['min'])}–{fmt(summary['max'])}")
     return " · ".join(parts)
 
-def _axis_time_value(val: float):
-    """Axis value in trace units: whole units, except sub-10-unit values keep
-    their fraction (e.g. interrupt latency in a us-scale trace) so ticks
-    do not all read 0."""
-    return val if abs(val) < 10 else int(val)
-
-
 def _hist_format_axis_value(val: float, time_scale: str, *, value_as_time: bool,
                             decimals: Optional[int] = None) -> str:
-    """*decimals*: those of a view; the usual view has one, of whole units."""
-    if value_as_time and decimals is not None:
-        return _format_time(val, time_scale, decimals=decimals)
+    """*decimals*: as many as tell neighbours apart; one without."""
     if value_as_time:
-        return _format_time(_axis_time_value(val), time_scale, decimals=1)
+        return _format_time(val, time_scale, decimals=1 if decimals is None else decimals)
     return _format_tag_value(val)
 
 def _hist_build_model(values: list, time_scale: str, scale_mode: str = "auto",
@@ -2588,11 +2598,14 @@ def _hist_build_model(values: list, time_scale: str, scale_mode: str = "auto",
     else:
         to, back = _hist_axis_maps(log)
         lo, hi = map(to, ends)
-        for fi in range(3):
-            val = back(lo + (hi - lo) * fi / 2)
+        vals = [back(lo + (hi - lo) * fi / 2) for fi in range(3)]
+        decimals = (_hist_view_decimals(vals, time_scale)
+                    if value_as_time and vals[0] < vals[1] < vals[2] else None)
+        for fi, val in enumerate(vals):
             x_ticks.append((region_left + int(fi / 2 * regular_w),
                             _hist_format_axis_value(val, time_scale,
-                                                    value_as_time=value_as_time)))
+                                                    value_as_time=value_as_time,
+                                                    decimals=decimals)))
         if bin_spec["has_overflow_bin"]:
             x_ticks.append((margin_left + int((leading + regular_slots + 0.5) * _sw), ">p95"))
 
@@ -4226,6 +4239,7 @@ class _CompareBarChart(QWidget):
         self._rows: List[dict] = []
         self._title = "Core Utilization"
         self._unit = "%"
+        self._time_scale = ""  # set: the values are times in this unit
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setMinimumHeight(0)
         self.hide()
@@ -4241,6 +4255,11 @@ class _CompareBarChart(QWidget):
         self.setFixedHeight(self._metrics()[-1])
         self.show()
         self.update()
+
+    def _value_text(self, value: float) -> str:
+        if self._time_scale:
+            return _format_time_trim(value, self._time_scale)
+        return f"{value:.1f}{self._unit}"
 
     def _metrics(self) -> Tuple[int, int, int, int, int]:
         """Height of a line, a row, a bar, the title, and all of it."""
@@ -4275,7 +4294,7 @@ class _CompareBarChart(QWidget):
         right_w = (5 if util else 8) * _ui_font_px()
         if util:
             right_w = max([right_w] + [
-                fm.horizontalAdvance(f"{float(r.get(k) or 0):.1f}{self._unit}") + 8
+                fm.horizontalAdvance(self._value_text(max(0.0, float(r.get(k) or 0)))) + 8
                 for r in rows for k in ("a", "b")])
         plot_x = pad + label_w
         plot_w = max(40.0, w - plot_x - right_w - pad)
@@ -4309,7 +4328,7 @@ class _CompareBarChart(QWidget):
                 for k, (key, color) in enumerate((("a", baseline), ("b", candidate))):
                     v = max(0.0, float(row.get(key) or 0))
                     fill(plot_x, y + k * line + (line - bar) / 2, plot_w * v / max_v, color)
-                    text(end_x, y + k * line, right_w, line, left, f"{v:.1f}{self._unit}", color)
+                    text(end_x, y + k * line, right_w, line, left, self._value_text(v), color)
         else:
             subtitle = "Δ = A − B" if self._kind == "heatmap" else "Candidate B − Baseline A"
             text(pad, 10, w - 2 * pad, line, right, subtitle, muted)
@@ -4591,6 +4610,7 @@ class _TraceCompareDialog(QDialog):
         self._trends_table.setHorizontalHeaderLabels(
             ["Trace", "Tasks", "Migrations", "Load balance", "Tick health", "Span"])
         self._evidence_tables = {}
+        self._evidence_filters = {}
         self._evidence_widgets_by_key = {}
         self._evidence_widgets = {page: [] for page in ('summary', 'migrations', 'response')}
         for key, title, page, headers in COMPARE_EVIDENCE:
@@ -4608,6 +4628,7 @@ class _TraceCompareDialog(QDialog):
                     table.setRowHidden(row, not any(text.lower() in (table.item(row, col).text() if table.item(row, col) else '').lower() for col in range(table.columnCount())))
             search.textChanged.connect(filter_rows)
             self._evidence_tables[key] = table
+            self._evidence_filters[key] = (search, filter_rows)
             self._evidence_widgets_by_key[key] = [_dialog_label(title, strong=True), search, table]
             self._evidence_widgets[page].extend(self._evidence_widgets_by_key[key])
         self._all_tables = (
@@ -4644,6 +4665,11 @@ class _TraceCompareDialog(QDialog):
             self._core_util_table,
             self._mig_table,
             self._response_table,
+            self._top_table,
+            self._exec_table,
+            self._block_table,
+            self._inter_table,
+            self._mutex_table,
         )
         for tbl in self._chart_tables:
             self._prepare_compare_embedded_table(tbl)
@@ -4687,17 +4713,16 @@ class _TraceCompareDialog(QDialog):
         # table, so it lives here rather than in the all-tabs formula banner).
         self._paired_charts = {}
         paired_pages = {}
-        for key, title, table, a_idx, b_idx, limit, delta, unit in (
-            ('top', 'Top CPU consumers', self._top_table, 1, 2, 12, False, '%'),
-            ('execution', 'Largest execution-time changes', self._exec_table, 5, 6, 10, True, ' ns'),
-            ('blocking', 'Largest blocking-time changes', self._block_table, 5, 6, 10, True, ' ns'),
-            ('inter_arrival', 'Largest inter-arrival changes', self._inter_table, 3, 4, 10, True, ' ns'),
-            ('mutex_block', 'Largest mutex-blocking totals', self._mutex_table, 1, 2, 10, False, ' ns'),
+        for key, title, table, a_idx, b_idx, limit, delta in (
+            ('top', 'Top CPU consumers', self._top_table, 1, 2, 12, False),
+            ('execution', 'Largest execution-time changes', self._exec_table, 5, 6, 10, True),
+            ('blocking', 'Largest blocking-time changes', self._block_table, 5, 6, 10, True),
+            ('inter_arrival', 'Largest inter-arrival changes', self._inter_table, 3, 4, 10, True),
+            ('mutex_block', 'Largest mutex-blocking totals', self._mutex_table, 1, 2, 10, False),
         ):
             chart = _CompareBarChart('util')
-            chart._title, chart._unit = title, unit
+            chart._title = title
             self._paired_charts[key] = (chart, dict(a_idx=a_idx, b_idx=b_idx, limit=limit, sort_by_delta=delta))
-            self._prepare_compare_embedded_table(table)
             paired_pages[key] = self._make_compare_scroll_page(chart, table)
         # Chart + table pages share one scroll viewport (Web compare-table-wrap parity).
         summary_page = self._make_compare_scroll_page(
@@ -4815,6 +4840,12 @@ class _TraceCompareDialog(QDialog):
 
     def _selected_tab_indices(self) -> Tuple[Optional[int], Optional[int]]:
         return self._combo_a.currentData(), self._combo_b.currentData()
+
+    def renumber_tabs(self, new_index: Dict[int, int]) -> None:
+        """Tabs were moved or closed while this window is open: old -> new place."""
+        for combo in (self._combo_a, self._combo_b):
+            for i in range(combo.count()):
+                combo.setItemData(i, new_index.get(combo.itemData(i)))
 
     def _query_with_ai(self) -> None:
         idx_a, idx_b = self._selected_tab_indices()
@@ -5033,10 +5064,14 @@ class _TraceCompareDialog(QDialog):
             return
         tables = _build_trace_compare_rows(
             *args, deadlines=self._compare_deadlines(), row_limit=None, top_limit=None)
+        # The unit that _build_trace_compare_rows brings the times of both traces to.
+        time_scale = _common_time_scale(args[0].time_scale, args[1].time_scale)[0]
         for key, (chart, options) in self._paired_charts.items():
+            chart._time_scale = "" if key == 'top' else time_scale
             chart.set_rows(_paired_bar_items(tables.get('evidence', {}).get('_charts', {}).get(key, tables.get(key, [])), **options))
         for key, table in self._evidence_tables.items():
             rows = [[format_evidence_cell(key, v, i) for i, v in enumerate(row)] for row in tables.get('evidence', {}).get(key, [])]
+            table.setRowCount(0)  # forgets which rows the search has hidden
             self._fill_table(table, rows, table.columnCount(), fit_embedded=True)
             table.setSortingEnabled(False)
             for ri, raw in enumerate(tables.get('evidence', {}).get(key, [])):
@@ -5045,6 +5080,9 @@ class _TraceCompareDialog(QDialog):
                     item.setToolTip(str(rows[ri][ci]))
                     table.setItem(ri, ci, item)
             _enable_stats_sorting(table)
+            search, filter_rows = self._evidence_filters[key]
+            if search.text():
+                filter_rows(search.text())
         self._update_compare_strip(tables)
         if self._on_compare is not None:
             try:
@@ -5117,7 +5155,11 @@ class _TraceCompareDialog(QDialog):
         saver = getattr(self._win, "_ai_update_baseline_from_trace", None)
         if ta is None or saver is None:
             return
-        saver(ta)
+        if not saver(ta):
+            QMessageBox.information(
+                self, "Baseline",
+                "Nothing was saved: the Analysis Findings of Trace A name no task.")
+            return
         QMessageBox.information(
             self, "Baseline", "Saved Trace A metrics as the regression baseline.")
 
@@ -5127,7 +5169,13 @@ class _TraceCompareDialog(QDialog):
         load_fn = getattr(self._win, "_ai_load_baseline_profile", None)
         if ta is None or snap_fn is None or load_fn is None:
             return
-        result = score_against_baseline(load_fn(), snap_fn(trace=ta))
+        snapshot = snap_fn(trace=ta)
+        if not snapshot.get("tasks"):
+            QMessageBox.information(
+                self, "Baseline score",
+                "Nothing to score: the Analysis Findings of Trace A name no task.")
+            return
+        result = score_against_baseline(load_fn(), snapshot)
         QMessageBox.information(
             self, "Baseline score", str(result.get("message") or ""))
 
@@ -5550,22 +5598,43 @@ class _ChordDiagramWidget(QWidget):
             self.corridor_dbl.emit(self._cores[i], self._cores[j])
         return super().mouseDoubleClickEvent(event)
 
+    def _direction_hides(self, i: int, j: int) -> bool:
+        """True for a path that Egress Only / Ingress Only leaves out."""
+        if not self._focus_cores:
+            return False
+        core = self._focus_cores[0]
+        return ((self._direction_mode == "egress" and i != core)
+                or (self._direction_mode == "ingress" and j != core))
+
+    def _matrix_cell(self, w: int, h: int) -> float:
+        """Side of a matrix cell: all cores fit, there is nothing to scroll."""
+        n = max(1, len(self._cores))
+        pad_l, pad_t = self._matrix_pads()
+        return max(0.1, min((w - pad_l - 8) / n, (h - pad_t - 8) / n))
+
     def _hit_matrix_cell(self, mx: float, my: float) -> Optional[Tuple[int, int]]:
         n = len(self._cores)
         if not n:
             return None
-        w, h = self.width(), self.height()
         pad_l, pad_t = self._matrix_pads()
-        cell = max(4.0, min((w - pad_l - 8) / n, (h - pad_t - 8) / n))
-        j = int((mx - pad_l) / cell)
-        i = int((my - pad_t) / cell)
-        if i < 0 or j < 0 or i >= n or j >= n or i == j:
+        cell = self._matrix_cell(self.width(), self.height())
+        j = math.floor((mx - pad_l) / cell)
+        i = math.floor((my - pad_t) / cell)
+        if i < 0 or j < 0 or i >= n or j >= n:
             return None
-        row = self._grid[i] if i < len(self._grid) else []
-        v = row[j] if j < len(row) else 0
-        if not v:
-            return None
-        return i, j
+        # Cells of a pixel or two are met from next to them as well.
+        reach = 0 if cell >= 4 else math.ceil(2 / cell)
+        best = None
+        for bi in range(max(0, i - reach), min(n, i + reach + 1)):
+            row = self._grid[bi] if bi < len(self._grid) else []
+            for bj in range(max(0, j - reach), min(n, j + reach + 1)):
+                if (bi == bj or not (row[bj] if bj < len(row) else 0)
+                        or self._direction_hides(bi, bj)):
+                    continue
+                d = (bi - i) ** 2 + (bj - j) ** 2
+                if best is None or d < best[0]:
+                    best = (d, bi, bj)
+        return best and best[1:]
 
     def _hit_arc(self, mx: float, my: float) -> Optional[Tuple[int, str]]:
         if self._view_mode == "matrix":
@@ -5628,7 +5697,7 @@ class _ChordDiagramWidget(QWidget):
         for i in range(n):
             row = grid[i] if i < len(grid) else []
             for j in range(n):
-                if i == j:
+                if i == j or self._direction_hides(i, j):
                     continue
                 count = row[j] if j < len(row) else 0
                 if not count:
@@ -5754,7 +5823,8 @@ class _ChordDiagramWidget(QWidget):
         if not n:
             return
         pad_l, pad_t = self._matrix_pads()
-        cell = max(4.0, min((w - pad_l - 8) / n, (h - pad_t - 8) / n))
+        cell = self._matrix_cell(w, h)
+        gap = min(1.0, cell / 4)
         max_c = float(self._max_count or 1)
         label_color = QColor(str(_ci_chrome_colors(self)["fg_dim"]))
         p.setFont(self._mono_font(11))
@@ -5775,8 +5845,9 @@ class _ChordDiagramWidget(QWidget):
             if not _chord_label_visible(i, step, extra):
                 continue
             name = _core_short_name(core)
+            # A row can be lower than its name.
             p.drawText(
-                QRectF(0, pad_t + i * cell, pad_l - 4, cell),
+                QRectF(0, pad_t + (i + 0.5) * cell - 10, pad_l - 4, 20),
                 int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
                 name)
             p.save()
@@ -5785,25 +5856,22 @@ class _ChordDiagramWidget(QWidget):
             p.drawText(QPointF(0, 0), name)
             p.restore()
         grid = self._grid
-        focus_pair = self._focus_pair
-        dmode = self._direction_mode
-        focus_cores = self._focus_cores
         for i in range(n):
             row = grid[i] if i < len(grid) else []
             for j in range(n):
                 v = 0 if i == j else (row[j] if j < len(row) else 0)
-                if dmode == "egress" and focus_cores and i != focus_cores[0]:
-                    v = 0
-                if dmode == "ingress" and focus_cores and j != focus_cores[0]:
+                if self._direction_hides(i, j):
                     v = 0
                 x = pad_l + j * cell
                 y = pad_t + i * cell
                 is_dim = self._is_dim_pair(i, j)
-                r = QRectF(x, y, max(1.0, cell - 1), max(1.0, cell - 1))
+                r = QRectF(x, y, cell - gap, cell - gap)
                 if not v:
                     p.setOpacity(0.05)
                     p.fillRect(r, QColor(str(_ci_chrome_colors(self)["text"])))
                 else:
+                    if cell < 4:  # still to be seen among 128 cores
+                        r = QRectF(x + cell / 2 - 1.5, y + cell / 2 - 1.5, 3, 3)
                     p.setOpacity(
                         (0.08 if is_dim else 0.9)
                         * min(1.0, 0.25 + 0.75 * (v / max_c)))
@@ -5834,13 +5902,7 @@ class _ChordDiagramWidget(QWidget):
                 if i == j:
                     continue
                 count = row[j] if j < len(row) else 0
-                if not count:
-                    continue
-                focus_cores = self._focus_cores
-                dmode = self._direction_mode
-                if dmode == "egress" and focus_cores and i != focus_cores[0]:
-                    continue
-                if dmode == "ingress" and focus_cores and j != focus_cores[0]:
+                if not count or self._direction_hides(i, j):
                     continue
                 bidir = (grid[j][i] if j < len(grid) and i < len(grid[j]) else 0) > 0
                 a0 = layout.egress_tick_angle(i, j)
@@ -6348,9 +6410,14 @@ class _CorridorTimelineCanvas(QWidget):
         if bv:
             lines.append(
                 f"{bv} handoff suspect{'s' if bv != 1 else ''}")
-        tasks = c.get("tasks") or []
-        if n and tasks:
-            lines.append(f"top task: {tasks[0].get('label', '')}")
+        # The task that moved most in this cell, not on the path as a whole.
+        moved, top = 0, None
+        for t in c.get("tasks") or []:
+            in_bin = t["bins"][bi] if bi < len(t.get("bins") or []) else 0
+            if in_bin > moved:
+                moved, top = in_bin, t
+        if n and top:
+            lines.append(f"top task: {top.get('label', '')}")
         if n:
             lines.append(
                 "click to select bin · double-click to show events")
@@ -6856,6 +6923,10 @@ class _CorridorInspectorDialog(QDialog):
         self._model: dict = {}
         self._selected = None
         self._selected_task = None
+        self._selected_mk: Optional[str] = None
+        # (lo, hi) of the selected bin once the bins of the scope are others.
+        self._chosen_window: Optional[Tuple[int, int]] = None
+        self._bin_label = ""
         self._display_corridors: list = []
         self._display_groups: list = []
         self._direction_mode = "all"
@@ -7133,7 +7204,7 @@ class _CorridorInspectorDialog(QDialog):
         actions_col.addWidget(self._actions_label)
         btn_row = QWidget()
         btn_row.setObjectName("ciActionsRow")
-        btn_flow = _FlowLayout(btn_row, spacing=6)
+        btn_flow = _StretchFlowLayout(btn_row, spacing=6)
         for b in (self._show_events_btn, self._filter_tl_btn, self._inspect_task_btn,
                   self._ask_ai_btn):
             btn_flow.addWidget(b)
@@ -7159,7 +7230,7 @@ class _CorridorInspectorDialog(QDialog):
             "Select a core path to inspect ping-pong, dwell, and handoff suspects.")
         self._card_empty.setWordWrap(True)
         self._card_empty.setProperty("tone", "dim")
-        ev_btns = _FlowLayout(spacing=6)
+        ev_btns = _StretchFlowLayout(spacing=6)
         self._show_tl_btn = QPushButton("Focus this window")
         self._show_tl_btn.setToolTip(_CI_FOCUS_WINDOW_TIP)
         self._show_tl_btn.clicked.connect(self._on_show_events)
@@ -7318,6 +7389,8 @@ class _CorridorInspectorDialog(QDialog):
                 scope=scope,
                 corridor=self._selected,
                 task=self._selected_task or (self._selected or {}).get("primary_task"),
+                bin_label=(self._bin_label
+                           if self._selected and self._selected_bin() >= 0 else None),
                 overview=_build_corridor_overview(self._trace, self._model or {}, scope),
                 inspector_filters=self._inspector_filter_label(),
                 time_scale=self._trace.time_scale,
@@ -7390,13 +7463,16 @@ class _CorridorInspectorDialog(QDialog):
         self._ov_mig.setText(f"<b>Migrations</b> {mig:,} ({rate})")
         task = ov.get("most_affected_task")
         share = float(ov.get("most_affected_share") or 0)
+        # Names of tasks and cores are no markup: Queue<int>
         task_s = (
-            f"{task.get('label')} ({share:.0f}%)" if task else "—"
+            f"{html.escape(str(task.get('label')))} ({share:.0f}%)" if task else "—"
         )
         self._ov_task.setText(f"<b>Most affected task</b> {task_s}")
-        self._ov_path.setText(f"<b>Hottest path</b> {ov.get('hottest_path') or '—'}")
+        self._ov_path.setText(
+            f"<b>Hottest path</b> {html.escape(str(ov.get('hottest_path') or '—'))}")
         self._ov_concern.setText(f"<b>Main concern</b> {ov.get('main_concern') or 'None'}")
-        self._ov_concern.setToolTip(ov.get("main_concern_detail") or "")
+        concern_tip = html.escape(str(ov.get("main_concern_detail") or ""))
+        self._ov_concern.setToolTip(f"<span>{concern_tip}</span>" if concern_tip else "")
         if getattr(self, "_lb_btn", None) is not None:
             self._lb_btn.setVisible(not ov.get("evaluated", True))
         if getattr(self, "_filter_lbl", None) is not None:
@@ -7459,6 +7535,7 @@ class _CorridorInspectorDialog(QDialog):
     def _clear_inspector_filters(self) -> None:
         self._task_query = ""
         self._direction_mode = "all"
+        had_bounce_only = self._bounce_only
         self._bounce_only = False
         if getattr(self, "_task_edit", None) is not None:
             self._task_edit.blockSignals(True)
@@ -7471,16 +7548,16 @@ class _CorridorInspectorDialog(QDialog):
         if getattr(self, "_bounce_btn", None) is not None:
             self._bounce_btn.setChecked(False)
             self._bounce_btn.setText("All Migrations")
-        self._refresh_filtered_view()
+        if had_bounce_only:
+            self._rebuild()  # the model has the handoff suspects only
+        else:
+            self._refresh_filtered_view()
 
     def _on_show_events(self) -> None:
         c = self._selected
         if not c:
             return
-        bi = self._selected_bin()
-        if not (isinstance(bi, int) and bi >= 0):
-            bi = c.get("peak_bin", -1)
-        self._jump_corridor_bin(c, bi if isinstance(bi, int) and bi >= 0 else None)
+        self._jump_corridor_window(c, *self._action_window(c))
 
     def _on_show_events_bin(self, c: dict, bi: int) -> None:
         self._select_corridor(c, bi)
@@ -7492,15 +7569,54 @@ class _CorridorInspectorDialog(QDialog):
         bi = getattr(canvas, "_highlight_bin", -1) if canvas is not None else -1
         return bi if isinstance(bi, int) else -1
 
-    def _jump_corridor_bin(self, c: dict, bin_index: Optional[int] = None) -> None:
-        t_min = self._model.get("t_min", 0)
-        t_max = self._model.get("t_max", 1)
-        bin_w = self._model.get("bin_w", 1)
-        time_bins = self._model.get("time_bins", 32)
-        if isinstance(bin_index, int) and bin_index >= 0:
-            bin_lo, bin_hi = _heatmap_bin_range(t_min, bin_w, time_bins, t_max, bin_index)
-        else:
-            bin_lo, bin_hi = t_min, t_max
+    def _bin_window(self, bin_index: int) -> Tuple[int, int]:
+        m = self._model
+        return _heatmap_bin_range(
+            m.get("t_min", 0), m.get("bin_w", 1), m.get("time_bins", 32),
+            m.get("t_max", 1), bin_index)
+
+    def _selected_window(self) -> Optional[Tuple[int, int]]:
+        """(lo, hi) of the selected bin. After a change of the scope still the
+        time that was selected, as far as the scope has it."""
+        if not self._selected or not self._model:
+            return None
+        if self._chosen_window is None:
+            bi = self._selected_bin()
+            return self._bin_window(bi) if bi >= 0 else None
+        lo = max(self._chosen_window[0], self._model.get("t_min", 0))
+        hi = min(self._chosen_window[1], self._model.get("t_max", 1))
+        return (lo, hi) if lo < hi else None
+
+    def _action_window(self, c: dict) -> Tuple[int, int]:
+        """The window for Focus and Filter: the selected one, else the peak."""
+        window = self._selected_window()
+        if window is not None:
+            return window
+        bi = c.get("peak_bin", -1)
+        if isinstance(bi, int) and bi >= 0:
+            return self._bin_window(bi)
+        return self._model.get("t_min", 0), self._model.get("t_max", 1)
+
+    def _chosen_window_counts(self, c: dict, lo: int, hi: int) -> Tuple[int, int]:
+        """Migrations and handoff suspects of a path from lo to hi, a time
+        that is not one of the bins."""
+        mks = {t.get("mk") for t in c.get("tasks") or []}
+        bounces = self._trace.lock_bounce_migration_ns
+        n = suspects = 0
+        for m in _migrations_in_range(self._trace, lo, hi):
+            if (m.from_core != c.get("from_core") or m.to_core != c.get("to_core")
+                    or (m.merge_key and m.merge_key not in mks)
+                    # The end belongs to the next bin, except in the last one.
+                    or (m.ns == hi and hi < self._model.get("t_max", 1))):
+                continue
+            suspect = (m.merge_key, m.ns) in bounces
+            if self._bounce_only and not suspect:
+                continue
+            n += 1
+            suspects += suspect
+        return n, suspects
+
+    def _jump_corridor_window(self, c: dict, bin_lo: int, bin_hi: int) -> None:
         if self._on_jump is not None:
             self._on_jump({
                 "binLo": bin_lo, "binHi": bin_hi,
@@ -7756,10 +7872,54 @@ class _CorridorInspectorDialog(QDialog):
         self._refresh_filtered_view()
 
     def _rebuild(self) -> None:
+        old, window = self._model, self._selected_window()
         self._model = _build_corridor_inspector_model(
             self._trace, self._scope_lo, self._scope_hi,
             bounce_only=self._bounce_only, top_pct=100)
+        self._keep_selected_window(old, window)
         self._refresh_filtered_view()
+
+    def _keep_selected_window(self, old: dict, window: Optional[Tuple[int, int]]) -> None:
+        """In another scope the same bin is another time: keep the time, and
+        mark the bin it is in now."""
+        m = self._model
+        if not self._selected or (
+                old.get("t_min"), old.get("t_max")) == (m["t_min"], m["t_max"]):
+            return
+        if self._chosen_window is None:
+            self._chosen_window = window
+        window = self._selected_window() if self._chosen_window else None
+        bi = -1 if window is None else _heatmap_bin_index_for_ns(
+            m["t_min"], m["bin_w"], m["time_bins"], m["t_max"],
+            (window[0] + window[1]) // 2)
+        # Not through the grid: that would scroll to the path.
+        self._grid._canvas.set_selection(self._selected, bi)
+
+    def _resolve_selection(self, shown: list) -> None:
+        """The selected path and task with the numbers of the current model."""
+        sel = self._selected
+        if not sel:
+            return
+        pair = (sel.get("from_core"), sel.get("to_core"))
+        for c in list(shown) + list(self._model.get("all_corridors") or []):
+            if (c.get("from_core"), c.get("to_core")) == pair:
+                break
+        else:
+            # No migrations here; the path stays selected for the next scope.
+            bins = [0] * self._model.get("time_bins", 32)
+            c = {
+                "from_core": pair[0], "to_core": pair[1], "label": sel.get("label"),
+                "count": 0, "rate_per_s": 0.0, "bounces": 0, "bounce_pct": 0.0,
+                "handoff_count": 0, "handoff_pct": 0.0, "ping_pong": 0,
+                "ping_pong_pct": 0.0, "median_dwell_ns": 0, "short_dwell_share": 0.0,
+                "peak_bin": -1, "peak_count": 0, "bins": bins, "bounce_bins": bins,
+                "tasks": [], "primary_task": None,
+            }
+        self._selected = c
+        self._selected_task = None
+        if self._selected_mk:
+            self._selected_task = next(
+                (t for t in c.get("tasks") or [] if t.get("mk") == self._selected_mk), None)
 
     def _refresh_filtered_view(self) -> None:
         q = (self._task_query or "").strip()
@@ -7776,6 +7936,7 @@ class _CorridorInspectorDialog(QDialog):
             vis, getattr(self, "_sort_by", "rate"),
             getattr(self, "_sort_desc", True))
         self._display_corridors = vis
+        self._resolve_selection(vis)
         group_by = bool(self._model.get("group_by_source"))
         self._display_groups = (
             _corridor_groups_by_source(vis) if group_by else [])
@@ -7989,7 +8150,10 @@ class _CorridorInspectorDialog(QDialog):
         if item is not None:
             item.setExpanded(key in self._expanded_corridors)
         bi = self._selected_bin()
-        self._select_corridor(c, bi if bi >= 0 else None)
+        window = self._chosen_window if (
+            bi >= 0 and self._selected
+            and self._corridor_key(self._selected) == key) else None
+        self._select_corridor(c, bi if bi >= 0 else None, window=window)
 
     def _set_card(self, title: str = "", lines: Optional[list] = None,
                   *, can_spotlight: bool = False,
@@ -8007,6 +8171,7 @@ class _CorridorInspectorDialog(QDialog):
             self._card.setText("")
             self._card_assessment.setText("")
             self._card_quality.setText("")
+            self._bin_label = ""
             self._bin_summary.setText(
                 "Empty bins: no migrations in that interval")
             self._sync_filter_buttons()
@@ -8021,7 +8186,7 @@ class _CorridorInspectorDialog(QDialog):
         else:
             self._card.setText("")
         if assessment:
-            self._card_assessment.setText(f"<b>Assessment</b> {assessment}")
+            self._card_assessment.setText(f"<b>Assessment</b> {html.escape(assessment)}")
         else:
             self._card_assessment.setText("")
         if quality:
@@ -8043,19 +8208,19 @@ class _CorridorInspectorDialog(QDialog):
         c = self._selected
         if not c:
             return
-        bi = self._selected_bin()
-        if not (isinstance(bi, int) and bi >= 0):
-            bi = c.get("peak_bin", -1)
-        self._spotlight_corridor(c, bi if isinstance(bi, int) and bi >= 0 else None)
+        self._spotlight_corridor(c, window=self._action_window(c))
 
     def _show_core_card(self, core_index: int) -> None:
         self._set_card()
 
     def _select_corridor(self, c: dict, bin_index: Optional[int] = None,
                          *, reveal_tree: bool = True,
-                         task: Optional[dict] = None) -> None:
+                         task: Optional[dict] = None,
+                         window: Optional[Tuple[int, int]] = None) -> None:
         self._selected = c
         self._selected_task = task
+        self._selected_mk = (task or {}).get("mk")
+        self._chosen_window = window
         self._locked_cores = []
         if self._direction_mode != "all":
             self._refresh_filtered_view()
@@ -8071,24 +8236,26 @@ class _CorridorInspectorDialog(QDialog):
                        task: Optional[dict] = None) -> None:
         bin_lo = bin_hi = None
         bi = bin_index
-        if isinstance(bi, int) and bi >= 0:
-            t_min = self._model.get("t_min", 0)
-            t_max = self._model.get("t_max", 1)
-            bin_w = self._model.get("bin_w", 1)
-            time_bins = self._model.get("time_bins", 32)
-            rng = _heatmap_bin_range(t_min, bin_w, time_bins, t_max, bi)
-            bin_lo, bin_hi = rng[0], rng[1]
+        window = self._selected_window() if self._chosen_window else None
+        if window is not None:
+            bin_lo, bin_hi = window
+            n, bv = self._chosen_window_counts(c, bin_lo, bin_hi)
+        elif self._chosen_window is None and isinstance(bi, int) and bi >= 0:
+            bin_lo, bin_hi = self._bin_window(bi)
             n = c["bins"][bi] if bi < len(c.get("bins") or []) else 0
             bv = (c["bounce_bins"][bi]
                   if bi < len(c.get("bounce_bins") or []) else 0)
+        if bin_lo is not None and bin_hi is not None:
             extra = f"{n} migration" + ("" if n == 1 else "s")
             if bv:
                 extra += f", {bv} handoff"
-            self._bin_summary.setText(
-                f"Selected: jump:{bin_lo}–jump:{bin_hi} · "
+            self._bin_label = (
+                f"jump:{bin_lo}–jump:{bin_hi} · "
                 f"{_format_time(bin_lo, self._trace.time_scale)}–"
                 f"{_format_time(bin_hi, self._trace.time_scale)} · {extra}")
+            self._bin_summary.setText(f"Selected: {self._bin_label}")
         else:
+            self._bin_label = ""
             self._bin_summary.setText(
                 "Empty bins: no migrations in that interval")
         scope = self._current_inspector_scope()
@@ -8210,17 +8377,14 @@ class _CorridorInspectorDialog(QDialog):
     def _spotlight_corridor_bin(self, c: dict, bi: int) -> None:
         self._spotlight_corridor(c, bi)
 
-    def _spotlight_corridor(self, c: dict, bin_index: Optional[int] = None) -> None:
+    def _spotlight_corridor(self, c: dict, bin_index: Optional[int] = None,
+                            window: Optional[Tuple[int, int]] = None) -> None:
         if not self._on_spotlight:
             return
         self._freeze_scope()
-        t_min = self._model["t_min"]
-        t_max = self._model["t_max"]
-        bin_w = self._model["bin_w"]
-        time_bins = self._model["time_bins"]
         if bin_index is None:
             bin_index = c.get("peak_bin", 0)
-        bin_lo, bin_hi = _heatmap_bin_range(t_min, bin_w, time_bins, t_max, bin_index)
+        bin_lo, bin_hi = window or self._bin_window(bin_index)
         mks = {t["mk"] for t in c.get("tasks") or []}
         primary = (c.get("primary_task") or {}).get("mk")
         self._on_spotlight(c["from_core"], c["to_core"], c["label"],
@@ -8330,9 +8494,7 @@ class _CorridorInspectorDialog(QDialog):
                 return []
         return []
 
-    def refresh_scope(self) -> None:
-        mode = getattr(self, "_analysis_mode", "auto")
-        scope = self._current_inspector_scope(mode)
+    def _sync_cursor_scope_entry(self, scope: dict) -> None:
         combo = getattr(self, "_scope_combo", None)
         if combo is not None:
             idx = combo.findData("cursor")
@@ -8340,6 +8502,20 @@ class _CorridorInspectorDialog(QDialog):
                 item = combo.model().item(idx)
                 if item is not None:
                     item.setEnabled(bool(scope.get("can_cursor")))
+
+    def refresh_cursor_scope(self) -> None:
+        """After a change of the cursors. Another scope than Cursor C1–Cn
+        stays as it is: Focus places cursors without moving the scope."""
+        if getattr(self, "_analysis_mode", "auto") == "cursor":
+            self.refresh_scope()
+        else:
+            self._sync_cursor_scope_entry(self._current_inspector_scope())
+
+    def refresh_scope(self) -> None:
+        mode = getattr(self, "_analysis_mode", "auto")
+        scope = self._current_inspector_scope(mode)
+        combo = getattr(self, "_scope_combo", None)
+        self._sync_cursor_scope_entry(scope)
         if not scope.get("can_cursor") and mode == "cursor":
             self._analysis_mode = "auto"
             if combo is not None:
@@ -8472,8 +8648,10 @@ def _lb_gauge_svg_body(
         f'<text x="{cx}" y="{value_y:.0f}" text-anchor="middle" class="{value_cls}" '
         f'font-family="{sans}" font-size="12" font-weight="700">'
         f"{value_label}</text>"
-        f'<text x="{cx}" y="{cy + 16:.0f}" text-anchor="middle" class="lb-muted" '
-        f'font-family="{sans}" font-size="9">{legend}</text>'
+        + "".join(
+            f'<text x="{cx}" y="{cy + 16 + 11 * i:.0f}" text-anchor="middle" class="lb-muted" '
+            f'font-family="{sans}" font-size="9">{line}</text>'
+            for i, line in enumerate(legend.split("\n")))
     )
 
 
@@ -8510,7 +8688,8 @@ def _load_balance_gauge_svg(metrics: dict, *, width: int = 300) -> str:
         zone=score_zone,
         title="Load Balance Score",
         value_label=f"{score:.0f}%",
-        legend="100 = evenly distributed · 0 = highly uneven",
+        # Two lines: one would be wider than the half of the picture.
+        legend="100 = evenly distributed\n0 = highly uneven",
     )
     right = _lb_gauge_svg_body(
         uid=f"{uid}D",
@@ -8753,6 +8932,17 @@ def _finding(
     return out
 
 
+def _tick_health_severity(tick: dict) -> str:
+    """``ok`` / ``warning`` / ``error`` for a ``_tick_health_report``.
+
+    Tickless idle leaves long gaps, so these alone are no error in that mode.
+    """
+    health = str(tick.get("health") or "").lower()
+    if not tick.get("tick_count") or health in ("", "good"):
+        return "ok"
+    return "error" if health == "critical" and not tick.get("is_tickless") else "warning"
+
+
 def _build_workflow_analysis_findings(
     *,
     core_rows: List[Tuple[str, float]],
@@ -8984,12 +9174,17 @@ def _build_workflow_analysis_findings(
         health = str(tick.get("health", "")).lower()
         missed = int(tick.get("missed_estimate") or 0)
         if health and health != "good":
+            advice = (
+                "Long gaps are normal while a tickless system idles; "
+                "investigate those in which tasks ran."
+                if tick.get("is_tickless")
+                else "Investigate large TICK gaps and long slices.")
             findings.append(_finding(
-                "warning" if health != "bad" else "error",
+                _tick_health_severity(tick),
                 f"Trace Health (TICK) = {health.upper()}",
                 f"Mode={'TICKLESS' if tick.get('is_tickless') else 'TICK'}, "
                 f"CV={float(tick.get('tick_cv') or 0) * 100:.2f}%, "
-                f"missed≈{missed}. Investigate large TICK gaps and long slices.",
+                f"missed≈{missed}. {advice}",
                 fid="tick_health",
                 inspect="Trace Health (TICK)",
                 confidence="High — measured TICK intervals",
@@ -10028,8 +10223,8 @@ class _AnalysisFindingsDialog(QDialog):
         finding = self._selected_finding()
         if finding is None:
             return
-        self._on_apply_scope(finding)
-        self._mark_context_stale()
+        if self._on_apply_scope(finding) is not False:
+            self._mark_context_stale()
 
     def _show_evidence_selected(self) -> None:
         if self._on_show_evidence is None:
@@ -10124,8 +10319,6 @@ class _AnalysisFindingsDialog(QDialog):
             self, "Save recipe", "Template name:", text="Analysis recipe")
         if not ok:
             return
-        tpl = new_user_investigation_template(
-            name, ["investigate", "correlate", "generate_report"])
         wnd = self.parent()
         panel = getattr(wnd, "_ai_panel", None)
         getter = getattr(wnd, "_ai_read_settings", None)
@@ -10133,10 +10326,10 @@ class _AnalysisFindingsDialog(QDialog):
         if getter is None or saver is None:
             return
         cfg = getter() or {}
-        items = parse_user_investigation_templates(
-            cfg.get("user_investigation_templates"))
-        items = [it for it in items if it.get("id") != tpl["id"]]
-        items.append(tpl)
+        items = add_user_investigation_template(
+            parse_user_investigation_templates(
+                cfg.get("user_investigation_templates")),
+            name, ["investigate", "correlate", "generate_report"])
         saver({"user_investigation_templates": dump_user_investigation_templates(items)})
         rebuild = getattr(panel, "_rebuild_investigation_menu", None)
         if callable(rebuild):
@@ -10434,9 +10627,11 @@ def _performance_overview_html(
 class _StatsPanel(QWidget):
     """Dock panel showing trace statistics (span, core utilization, top tasks)."""
 
-    task_clicked = Signal(str)   # merge key of the clicked task row
-    segment_jump   = Signal(int)    # ns - scroll timeline to this timestamp
-    plot_point_clicked = Signal(object, int, str)  # payload, mark_ns, note
+    task_clicked = Signal(str)   # merge key of the clicked task row (a second click unselects)
+    task_select_requested = Signal(str)  # merge key to select, for clicks that lead elsewhere
+    # Not int: that has 32 bits, and a trace in ns passes them after 2.1 s.
+    segment_jump   = Signal(object)  # int, ns - scroll timeline to this timestamp
+    plot_point_clicked = Signal(object, object, str)  # payload, mark_ns, note
     stats_reference_requested = Signal(str)  # section_id — open Statistics Reference
     explore_range_requested = Signal(object)  # {lo, hi, mk, section, note, ns}
     core_clicked = Signal(str)   # core name of the clicked core row
@@ -10590,6 +10785,14 @@ class _StatsPanel(QWidget):
         _sg_lay = QVBoxLayout(self._symptom_guide_panel)
         _sg_lay.setContentsMargins(0, 0, 0, 4)
         _sg_lay.setSpacing(0)
+        self._symptom_guide_rec = QLabel("")
+        self._symptom_guide_rec.setProperty("tone", "dim")
+        self._symptom_guide_rec.setWordWrap(True)
+        self._symptom_guide_rec.setMinimumWidth(0)
+        self._symptom_guide_rec.setContentsMargins(0, 0, 0, 6)
+        self._symptom_guide_rec.setVisible(False)
+        _sg_lay.addWidget(self._symptom_guide_rec)
+        self.rebuilt.connect(self._refresh_open_symptom_guide)
         self._symptom_guide_grid_host = QWidget()
         self._symptom_guide_grid = QGridLayout(self._symptom_guide_grid_host)
         self._symptom_guide_grid.setContentsMargins(0, 0, 0, 0)
@@ -10621,7 +10824,7 @@ class _StatsPanel(QWidget):
         self._cat_filter_row.setObjectName("stats_cat_filter")
         self._cat_filter_row.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-        _cat_flow = _FlowLayout(self._cat_filter_row, spacing=6)
+        _cat_flow = _StretchFlowLayout(self._cat_filter_row, spacing=6)
         for _cat in STATS_SECTION_CATEGORIES:
             _pill = QToolButton()
             _pill.setObjectName("stats_cat_pill")
@@ -10635,7 +10838,7 @@ class _StatsPanel(QWidget):
                 lambda on, c=_cat: self._on_category_pill_toggled(c, on))
             _cat_flow.addWidget(_pill)
             self._cat_pills[_cat] = _pill
-        # Find section — same row, after Detail badge; Expanding so _FlowLayout
+        # Find section — same row, after Detail badge; Expanding so _StretchFlowLayout
         # stretches it into remaining panel width (web flex:1 parity).
         # Custom popup (not QCompleter): Up/Down + reusable after each pick.
         self._section_find = QLineEdit()
@@ -10894,6 +11097,16 @@ class _StatsPanel(QWidget):
         self._ux_events_cached = evs
         return evs
 
+    def _cpu_slices(self, trace, lo=None, hi=None):
+        """Like _ux_events, with the slices that CPU time is counted from."""
+        key = (id(trace), lo, hi)
+        if getattr(self, "_cpu_slices_key", None) == key:
+            return self._cpu_slices_cached
+        rows = harvest_cpu_slices(trace, lo, hi, self._ux_events(trace, lo, hi))
+        self._cpu_slices_key = key
+        self._cpu_slices_cached = rows
+        return rows
+
     def _dispatch_sample_map(self, trace, lo=None, hi=None) -> dict:
         out = {}
         for mk, rec in _dispatch_latency_by_mk(trace, lo, hi).items():
@@ -10918,6 +11131,8 @@ class _StatsPanel(QWidget):
         self._defer_heavy_sections = False
         self._ux_events_key = None
         self._ux_events_cached = None
+        self._cpu_slices_key = None
+        self._cpu_slices_cached = None
         self._table_grips.clear()
         self._util_scroll_areas.clear()
         self._util_scroll_filters.clear()
@@ -12097,11 +12312,25 @@ class _StatsPanel(QWidget):
             return
         self._hide_section_find_popup()
 
+    def _refresh_open_symptom_guide(self) -> None:
+        """Another trace or Scope has other findings."""
+        if not self._symptom_guide_panel.isHidden():  # it may be behind another tab
+            self._rebuild_symptom_guide_panel()
+
     def _rebuild_symptom_guide_panel(self) -> None:
         from .stats_symptom_landing import (
             available_symptom_cards,
+            recommend_symptom_from_finding,
+            symptom_card,
             symptom_section_id,
         )
+        # An "info" is no problem to look into, such as a load in good balance.
+        top = [f for f in top_findings_for_start(self.build_analysis_findings()[0], limit=1)
+               if f.get("severity") != "info"]
+        rec = symptom_card(recommend_symptom_from_finding(top[0]) or "") if top else None
+        self._symptom_guide_rec.setText(
+            f"Recommended from Findings: {rec['title']}" if rec else "")
+        self._symptom_guide_rec.setVisible(rec is not None)
         grid = getattr(self, "_symptom_guide_grid", None)
         if grid is None:
             return
@@ -12154,24 +12383,29 @@ class _StatsPanel(QWidget):
         )
         return True, "Cursor range", detail
 
-    def _build_plot_points(self, trace: "BtfTrace", mk: str, kind: str
+    def _build_plot_points(self, trace: "BtfTrace", mk: str, kind: str,
+                           whole_trace: bool = False
                            ) -> Optional[Tuple[str, list, "QColor"]]:
         """Return (title, points, color) for a task metric chart, or None if no task."""
-        rng = self._stats_range()
+        rng = None if whole_trace else self._stats_range()
         lo = hi = None
         if rng is not None:
             lo, hi, _ = rng
         scope = self._scope_suffix()
         if kind == "tick":
-            times = list(trace.tick_sti_times)
-            if lo is not None and hi is not None:
-                times = [t for t in times if lo <= t <= hi]
-            if len(times) < 2:
-                return None
+            counts = trace.tick_sti_counts or []
+            ticks = [(t, counts[i] if i < len(counts) else None)
+                     for i, t in enumerate(trace.tick_sti_times)
+                     if lo is None or hi is None or lo <= t <= hi]
+            # The same count again is a caught-up tick, not an interval, as in
+            # _tick_health_report.
             pts = [
-                (times[i], times[i] - times[i - 1], None)
-                for i in range(1, len(times))
+                (t, t - prev_t, None)
+                for (prev_t, prev_n), (t, n) in zip(ticks, ticks[1:])
+                if n is None or n != prev_n
             ]
+            if not pts:
+                return None
             title = f"Tick Interval Distribution{scope}"
             return title, pts, QColor("#64B5F6")
         if kind == "interval":
@@ -12235,7 +12469,7 @@ class _StatsPanel(QWidget):
             if not migs:
                 return None
             bounce_ns = trace.lock_bounce_migration_ns
-            bounces = sum(1 for m in migs if m.ns in bounce_ns)
+            bounces = sum(1 for m in migs if (m.merge_key, m.ns) in bounce_ns)
             bounce_pct = 100.0 * bounces / len(migs)
             avg_gap = sum(m.gap_ns for m in migs) // len(migs)
             hdr = (
@@ -12323,7 +12557,7 @@ class _StatsPanel(QWidget):
             return title, pts, color
         if kind == "mutex_wait":
             obj = self._plot_mutex_object or ""
-            waits = pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale)
+            waits = mutex_waits_in_range(trace, lo, hi)
             pts = _mutex_wait_plot_points(waits, mk, obj)
             if not pts:
                 return None
@@ -12342,7 +12576,7 @@ class _StatsPanel(QWidget):
             if lo is not None and hi is not None:
                 segs = [s for s in segs if _seg_fully_in_range(s, lo, hi)]
             pts = [(s.start, s.end - s.start, s)
-                   for s in segs if s.end > s.start]
+                   for s in segs if s.end > s.start and not _seg_open_at_end(s, trace)]
             title = f"{name} — Execution Time{scope}"
         elif kind == "block":
             ordered = sorted(segs, key=lambda s: s.start)
@@ -12385,7 +12619,7 @@ class _StatsPanel(QWidget):
             preemptor = self._plot_preemptor
             if not preemptor:
                 ranks = preemptor_ranking(
-                    preemption_pairs(self._ux_events(trace, lo, hi)), 16)
+                    PreemptionPairs(self._ux_events(trace, lo, hi)).for_victim(mk), None)
                 rec = next(
                     (r for r in ranks if str(r.get("mk") or "") == mk), None)
                 tops = (rec or {}).get("top") or []
@@ -12513,11 +12747,13 @@ class _StatsPanel(QWidget):
 
     def capture_plot_session(
         self,
-    ) -> Tuple[Optional[str], Optional[str], bool, Optional[str], Optional[str]]:
-        """Return (mk, kind, visible, preemptor, interval_id) for the metrics plot dialog."""
+    ) -> Tuple[Optional[str], Optional[str], bool, Optional[str], Optional[str],
+               Optional[str]]:
+        """Return (mk, kind, visible, preemptor, interval_id, mutex_object) for the
+        metrics plot dialog."""
         open_ = self._plot_dlg is not None and self._plot_dlg.isVisible()
         return (self._plot_mk, self._plot_kind, open_, self._plot_preemptor,
-                self._plot_interval_id)
+                self._plot_interval_id, self._plot_mutex_object)
 
     def clear_plot_session(self) -> None:
         """Close the metrics plot and clear tracking (used on tab switch)."""
@@ -12532,29 +12768,40 @@ class _StatsPanel(QWidget):
         self._plot_kind = None
         self._plot_preemptor = None
         self._plot_interval_id = None
+        self._plot_mutex_object = None
 
     def restore_plot_session(self, trace: Optional["BtfTrace"],
                              mk: Optional[str], kind: Optional[str],
                              open_: bool,
                              preemptor: Optional[str] = None,
-                             interval_id: Optional[str] = None) -> None:
+                             interval_id: Optional[str] = None,
+                             mutex_object: Optional[str] = None) -> None:
         """Re-open the metrics plot saved for a trace tab, if it was visible."""
         self.clear_plot_session()
         if not open_ or not kind or trace is None:
             return
         if kind == "tick":
-            self._open_tick_dist_plot(trace)
+            self._open_plot(trace, "__tick_dist__", "tick", even_empty=True)
             return
         if kind in ("tag", "tag_interval") and mk:
-            self._open_plot(trace, mk, kind)
+            self._open_plot(trace, mk, kind, even_empty=True)
             return
         if kind == "interval" and mk:
             iid = interval_id or mk
-            self._open_interval_plot(trace, iid)
+            self._open_plot(trace, iid, "interval", interval_id=iid, even_empty=True)
             return
         if not mk:
             return
-        self._open_plot(trace, mk, kind, preemptor=preemptor)
+        self._open_plot(trace, mk, kind, preemptor=preemptor, mutex_object=mutex_object,
+                        even_empty=True)
+
+    @staticmethod
+    def _empty_plot_title(title: str, kind: str) -> str:
+        """The title of a chart without samples in the range, from one with samples."""
+        if kind.startswith("pair_"):
+            # This title counts the migrations.
+            title = re.sub(r" · .*(?= — )", "", title)
+        return title
 
     def _refresh_open_plot(self) -> None:
         """Live-update the metrics popup when cursors or scope change."""
@@ -12565,8 +12812,10 @@ class _StatsPanel(QWidget):
             return
         built = self._build_plot_points(self._trace, self._plot_mk, self._plot_kind)
         if built is None:
-            return
-        title, pts, _color = built
+            # No samples in this range: an empty chart, not that of the old range.
+            title, pts = self._empty_plot_title(dlg._title, self._plot_kind), []
+        else:
+            title, pts, _color = built
         scoped, badge, detail = self._plot_scope_banner()
         if self._plot_kind == "tag" and hasattr(dlg, "_tag_representation"):
             dlg._tag_representation.setText(_TAG_REPRESENTATION_LABELS[_tag_representation(self._trace, self._plot_mk)] + " ▾")
@@ -12577,17 +12826,31 @@ class _StatsPanel(QWidget):
     def _open_plot(self, trace, mk: str, kind: str,
                    preemptor: Optional[str] = None,
                    interval_id: Optional[str] = None,
-                   mutex_object: Optional[str] = None) -> None:
-        """Open a metrics distribution popup for the given task and metric kind."""
+                   mutex_object: Optional[str] = None,
+                   even_empty: bool = False) -> None:
+        """Open a metrics distribution popup for the given task and metric kind.
+
+        Without samples in the range nothing opens, unless *even_empty* and
+        there are some elsewhere in the trace.
+        """
+        before = (self._plot_preemptor, self._plot_interval_id, self._plot_mutex_object)
         self._plot_preemptor = preemptor
         self._plot_interval_id = interval_id
         self._plot_mutex_object = mutex_object
         built = self._build_plot_points(trace, mk, kind)
+        if even_empty and (built is None or not built[1]):
+            built = self._build_plot_points(trace, mk, kind, whole_trace=True)
+            if built is not None and built[1]:
+                built = (self._empty_plot_title(built[0], kind), [], built[2])
+            else:
+                built = None
+        elif built is not None and not built[1]:
+            built = None
         if built is None:
+            # The chart that is open stays, with what it was opened for.
+            self._plot_preemptor, self._plot_interval_id, self._plot_mutex_object = before
             return
         title, pts, color = built
-        if not pts:
-            return
         scoped, badge, detail = self._plot_scope_banner()
         self._plot_mk = mk
         self._plot_kind = kind
@@ -12684,7 +12947,7 @@ class _StatsPanel(QWidget):
         if len(migs) < _WF_PAIR_COUNT_MIN:
             return False
         bounce_ns = trace.lock_bounce_migration_ns
-        pct = 100.0 * sum(1 for m in migs if m.ns in bounce_ns) / len(migs)
+        pct = 100.0 * sum(1 for m in migs if (m.merge_key, m.ns) in bounce_ns) / len(migs)
         return pct >= _WF_PAIR_BOUNCE_PCT
 
     def _open_pair_plot(self, trace: "BtfTrace",
@@ -12697,7 +12960,8 @@ class _StatsPanel(QWidget):
         if self._trace is None:
             return
         if payload is None and self._plot_kind not in (
-                "tick", "switch_overhead", "concurrency"):
+                "tick", "switch_overhead", "concurrency",
+                "idle", "ready_gap", "activation"):
             return
         note = _format_plot_point_note(
             self._trace, self._plot_kind or "", self._plot_mk,
@@ -12772,10 +13036,13 @@ class _StatsPanel(QWidget):
             chev.setPixmap(self._section_chevron_pixmap(collapsed))
 
     def _ensure_section_body(self, section_id: str) -> None:
-        """Create a section body on first expand; reuse on later toggles."""
+        """Create a section body on first expand; reuse on later toggles.
+        It stays out of sight with its header while its category is hidden."""
+        hidden = (STATS_SECTION_CATEGORY.get(section_id)
+                  in (getattr(self, "_stats_hidden_categories", None) or ()))
         body = self._section_bodies.get(section_id)
         if body is not None:
-            body.setVisible(True)
+            body.setVisible(not hidden)
             return
         populate = self._section_populate.get(section_id)
         hdr_row = self._section_header_rows.get(section_id)
@@ -12793,6 +13060,8 @@ class _StatsPanel(QWidget):
         populate(blay)
         idx = self._ilay.indexOf(hdr_row)
         self._ilay.insertWidget(idx + 1, body)
+        if hidden:
+            body.setVisible(False)
         self._section_bodies[section_id] = body
         filt = self._section_drag_filter_by_id.get(section_id)
         if filt is not None:
@@ -13380,7 +13649,7 @@ class _StatsPanel(QWidget):
             if summary is None:
                 continue
             mn, avg, mx, jitter, stddev, p50, p95, p99 = summary
-            cpu_pct = 100.0 * sum(_exec_slice_samples(segs, lo, hi)) / total_ns
+            cpu_pct = 100.0 * _segs_cpu_ns(segs, lo, hi) / total_ns
             rows.append((
                 mk, _task_display_name(raw), len(samples), cpu_pct,
                 mn, avg, mx, jitter, stddev, p50, p95, p99,
@@ -13541,6 +13810,18 @@ class _StatsPanel(QWidget):
     def _on_percentile_click(self, trace: "BtfTrace", mk: str, kind: str,
                              lo: Optional[int], hi: Optional[int],
                              p: float) -> None:
+        if kind == "dispatch":
+            points = (_dispatch_latency_by_mk(trace, lo, hi).get(mk) or {}).get("points")
+            if points:
+                ranked = sorted(points, key=lambda pt: pt[1])
+                _at, lat_ns, seg = ranked[_percentile_sample_index(len(ranked), p)]
+                note = (
+                    f"{_task_display_name(trace.task_repr.get(mk, mk))} — "
+                    f"p{int(round(p * 100))} dispatch latency "
+                    f"({_format_time(lat_ns, trace.time_scale)} ready→run)"
+                )
+                self.plot_point_clicked.emit(seg, seg.start, note)
+            return
         segs = trace.seg_map_by_merge_key.get(mk, [])
         if kind == "exec":
             seg = _find_percentile_exec_segment(segs, p, lo, hi, trace)
@@ -13601,7 +13882,7 @@ class _StatsPanel(QWidget):
             if summary is None:
                 continue
             mn, avg, tmean, mx, jitter, stddev, p50, p95 = summary
-            cpu_pct = 100.0 * sum(_exec_slice_samples(segs, lo, hi)) / total_ns
+            cpu_pct = 100.0 * _segs_cpu_ns(segs, lo, hi) / total_ns
             rows.append((
                 mk, _task_display_name(raw), len(samples), cpu_pct,
                 mn, avg, tmean, mx, jitter, stddev, p50, p95,
@@ -14058,6 +14339,11 @@ class _StatsPanel(QWidget):
         if not self._ai_enabled:
             return
         ev = self._last_anomaly
+        rng = self._stats_range()
+        if isinstance(ev, dict) and rng is not None:
+            start = int(ev.get("start") or 0)
+            if start > rng[1] or int(ev.get("stop") or start) < rng[0]:
+                ev = None       # the cursors have moved away from it
         if not isinstance(ev, dict):
             ev = (rows or [None])[0] if rows else None
         if not isinstance(ev, dict):
@@ -14278,7 +14564,8 @@ class _StatsPanel(QWidget):
             selected.clear()
             selected.update(payload or {})
             # Showing a cell redraws the panel, so the choice outlives this table.
-            self._task_core_selection = (trace, dict(selected))
+            # A weak reference: it also outlives the tab of the trace.
+            self._task_core_selection = (weakref.ref(trace), dict(selected))
             mk = str(selected.get("mk") or "")
             task = str(selected.get("task") or mk)
             core = str(selected.get("core") or "")
@@ -14296,7 +14583,7 @@ class _StatsPanel(QWidget):
         def _on_highlight() -> None:
             mk = str(selected.get("mk") or "")
             if mk:
-                self.task_clicked.emit(mk)
+                self.task_select_requested.emit(mk)
 
         def _on_filter() -> None:
             mk = str(selected.get("mk") or "")
@@ -14310,14 +14597,14 @@ class _StatsPanel(QWidget):
         def _on_migrations() -> None:
             mk = str(selected.get("mk") or "")
             if mk:
-                self.task_clicked.emit(mk)
+                self.task_select_requested.emit(mk)
             self.scroll_to_section("migrations")
 
         btn_hl.clicked.connect(_on_highlight)
         btn_ft.clicked.connect(_on_filter)
         btn_mig.clicked.connect(_on_migrations)
-        kept_trace, kept = getattr(self, "_task_core_selection", (None, {}))
-        if kept_trace is trace and any(r.get("mk") == kept.get("mk") for r in rows):
+        kept_trace, kept = getattr(self, "_task_core_selection", (lambda: None, {}))
+        if kept_trace() is trace and any(r.get("mk") == kept.get("mk") for r in rows):
             _set_selection(kept)
 
         headers = ["Task"] + cores
@@ -14486,11 +14773,13 @@ class _StatsPanel(QWidget):
             if not isinstance(data, dict):
                 return
             mk = str(data.get("mk") or "")
-            if mk:
-                self.task_clicked.emit(mk)
             if col >= 2:
+                if mk:
+                    self.task_select_requested.emit(mk)
                 sid = HEALTH_BAND_SECTION.get(band_keys[col - 2], "task_health")
                 self.scroll_to_section(sid)
+            elif mk:
+                self.task_clicked.emit(mk)
 
         table.cellClicked.connect(_cell_clicked)
         self._wire_stats_table_click_cursor(table)
@@ -14512,9 +14801,13 @@ class _StatsPanel(QWidget):
             return
         # Intentional Evidence/Investigate/Find jump — skip scroll restore after rebuild.
         self._scroll_to_section_requested = True
+        was_collapsed = bool(self._section_collapsed.get(sid, False))
         self._section_collapsed[sid] = False
         self._ensure_section_body(sid)
         self._update_section_header_icon(sid)
+        if was_collapsed:
+            self._notify_section_collapsed()
+        self._show_section_category(sid)
         if sid not in self._section_header_rows:
             return
         app = QApplication.instance()
@@ -14539,6 +14832,15 @@ class _StatsPanel(QWidget):
     def _expire_scroll_to_section_flag(self) -> None:
         self._scroll_to_section_requested = False
 
+    def _show_section_category(self, section_id: str) -> None:
+        """Switch the category of *section_id* on again if its pill hides it."""
+        cat = STATS_SECTION_CATEGORY.get(section_id)
+        hidden = getattr(self, "_stats_hidden_categories", None)
+        if hidden and cat in hidden:
+            hidden.discard(cat)
+            self._apply_category_filter()
+            self._sync_category_pills()
+
     def scroll_to_category(self, category: str) -> None:
         """Expand every section in *category* and scroll to the first one.
 
@@ -14553,16 +14855,7 @@ class _StatsPanel(QWidget):
         ]
         if not ids:
             return
-        hidden = getattr(self, "_stats_hidden_categories", None)
-        if hidden is not None and cat in hidden:
-            hidden.discard(cat)
-            pill = getattr(self, "_cat_pills", {}).get(cat)
-            if pill is not None:
-                pill.blockSignals(True)
-                pill.setChecked(True)
-                pill.blockSignals(False)
-            self._apply_category_filter()
-            self._sync_category_pills()
+        self._show_section_category(ids[0])
         for sid in ids:
             self._section_collapsed[sid] = False
             self._ensure_section_body(sid)
@@ -14785,9 +15078,10 @@ class _StatsPanel(QWidget):
         return incident_overlay_times(
             findings,
             self._ux_events(self._trace, lo, hi),
-            pair_mutex_waits(harvest_mutex_holds(self._trace, lo, hi), time_scale=self._trace.time_scale),
+            mutex_waits_in_range(self._trace, lo, hi),
             self._task_deadlines_ns,
-            self._trace.time_scale)
+            self._trace.time_scale,
+            self._cpu_slices(self._trace, lo, hi), lo, hi)
 
     def _on_export_anonymize_toggled(self, on: bool) -> None:
         """Footer 'Anonymize' check box → per-export task-name redaction."""
@@ -14812,36 +15106,30 @@ class _StatsPanel(QWidget):
         numbered = sorted(names) + sorted(unscheduled - names)
         return {nm: f"Task-{i}" for i, nm in enumerate(numbered, 1)}
 
-    def _make_notebook_anonymizer(self):
-        """``fn(value)`` for Notebook content, identity unless anonymizing.
+    @staticmethod
+    def _with_bare_names(amap: dict) -> dict:
+        """*amap* plus each name without its id, which people, the AI and the
+        names of intervals use. It gets the alias of its (first) ``Name[id]``."""
+        out = dict(amap)
+        for nm, alias in amap.items():
+            bare = nm.rsplit("[", 1)[0]
+            if any(c.isalpha() for c in bare):  # "1" would be any number
+                out.setdefault(bare, alias)
+        return out
 
-        People and the AI also write a task by its bare name, which the
-        ``Name[id]`` replacement would miss. It gets the alias of its (first)
-        ``Name[id]``.
-        """
-        amap = self._export_alias_map()
-        for nm, alias in list(amap.items()):
-            amap.setdefault(nm.rsplit("[", 1)[0], alias)
+    def _make_notebook_anonymizer(self, amap: Optional[dict] = None):
+        """``fn(value)`` for Notebook content, identity unless anonymizing."""
+        amap = self._with_bare_names(self._export_alias_map() if amap is None else amap)
         return lambda v: anonymize_json_strings(v, amap) if amap else v
 
-    def _make_export_anonymizer(self):
+    def _make_export_anonymizer(self, amap: Optional[dict] = None):
         """Return ``(fn, active)`` — ``fn`` maps task names to stable Task-N
         aliases when ``report --anonymize`` is set, else identity."""
         if not getattr(self, "_export_anonymize", False) or self._trace is None:
             return (lambda v: v), False
-        amap = self._export_alias_map()
-        ordered = sorted(amap, key=len, reverse=True)
-
-        def _anon(v):
-            if not isinstance(v, str) or not v:
-                return v
-            out = v
-            for nm in ordered:
-                if nm in out:
-                    out = out.replace(nm, amap[nm])
-            return out
-
-        return _anon, True
+        swap = report_text_anonymizer(self._with_bare_names(
+            self._export_alias_map() if amap is None else amap))
+        return (lambda v: swap(v) if isinstance(v, str) else v), True
 
     def _resolve_export_trace_name(self) -> str:
         """Best-effort trace filename for report headers.
@@ -14926,7 +15214,11 @@ class _StatsPanel(QWidget):
         tag_samples = _tag_sample_detail_rows(trace, lo, hi, limit=0)
         ctx_count, core_gaps = _scheduling_stats(trace, lo, hi)
         tick = _tick_health_report(trace, lo, hi)
-        _anon, _ = self._make_export_anonymizer()
+        # Until the page is done, one private character stands for each alias:
+        # a task may be called "Task" or "Task-2" itself.
+        _amap = self._export_alias_map()
+        _marks = {nm: chr(0xF0000 + i) for i, nm in enumerate(_amap)}
+        _anon, _ = self._make_export_anonymizer(_marks)
 
         def _esc(v: object) -> str:
             return html.escape(_anon(_trim_time_pad(v)), quote=True)
@@ -15304,7 +15596,7 @@ class _StatsPanel(QWidget):
         )
 
         sl_rows_html = _sched_load_over_time_rows(
-            trace, self._ux_events(trace, lo, hi), lo, hi)
+            trace, self._cpu_slices(trace, lo, hi), lo, hi)
         sl_body = "".join(
             f"<tr><td>{_esc(_format_time_trim(int(r.get('start') or 0), ts))}</td>"
             f"<td>{int(r.get('ctx') or 0)}</td>"
@@ -15484,7 +15776,8 @@ class _StatsPanel(QWidget):
 
         _span_ns = max(1, (hi - lo) if lo is not None and hi is not None
                        else (trace.time_max - trace.time_min))
-        _tc = task_core_matrix(_ux_evs, list(trace.core_names or []), _span_ns)
+        _tc = task_core_matrix(
+            self._cpu_slices(trace, lo, hi), list(trace.core_names or []), _span_ns)
         _tc_cores = _tc.get("cores") or []
         _tc_head = "<th>Task</th>" + "".join(f"<th>{_esc(c)}</th>" for c in _tc_cores)
         _tc_body = "".join(
@@ -15514,8 +15807,9 @@ class _StatsPanel(QWidget):
         # cell to the same faint shade; cap the color scale at the 90th
         # percentile so normal task variation stays distinguishable, and
         # say so under the matrix (values above the cap still show their
-        # real number, only the color saturates).
-        _tc_cap = _hist_percentile(_tc_nonzero, 0.90) if _tc_nonzero else 0.0
+        # real number, only the color saturates). The index is rounded down,
+        # so that the cap leaves out the hottest of a few cells too.
+        _tc_cap = _tc_nonzero[int(0.90 * (len(_tc_nonzero) - 1))] if _tc_nonzero else 0.0
         _tc_heat = html_matrix_heatmap(
             [r.get("task") or "" for r in _tc_matrix_rows],
             _tc_cores,
@@ -15569,7 +15863,8 @@ class _StatsPanel(QWidget):
         for item in _cv:
             if len(item) > 3:
                 _dead_mks.append(item[3])
-        _th_rows = task_health_scores(health_inputs_from_events(_ux_evs, _span_ns, _dead_mks))
+        _th_rows = task_health_scores(health_inputs_from_events(
+            _ux_evs, _span_ns, _dead_mks, self._cpu_slices(trace, lo, hi)))
         _th_body = "".join(
             f"<tr><td>{_esc(r.get('task') or '')}</td><td>{int(r.get('score') or 0)}</td>"
             + "".join(
@@ -15610,12 +15905,14 @@ class _StatsPanel(QWidget):
             '<th>Extra</th><th>Burst</th><th>Spark</th></tr></thead>'
             f'<tbody>{_per_body}</tbody></table></section>'
         )
-        _an_rows = detect_timeline_anomalies(
-            _ux_evs, 12,
-            pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale),
+        _an_all = detect_timeline_anomalies(
+            _ux_evs, None,
+            mutex_waits_in_range(trace, lo, hi),
             self._task_deadlines_ns,
             trace.time_scale,
+            self._cpu_slices(trace, lo, hi), lo, hi,
         )
+        _an_rows = _an_all[:12]
         _an_body = "".join(
             f"<tr><td>{_esc(_format_time_trim(int(r.get('start') or 0), trace.time_scale))}</td>"
             f"<td>{_esc(KIND_LABEL.get(str(r.get('kind') or ''), str(r.get('kind') or '')))}</td>"
@@ -15643,7 +15940,7 @@ class _StatsPanel(QWidget):
             '<th>Duration</th><th>Why</th></tr></thead>'
             f'<tbody>{_woe_body}</tbody></table>'
         )
-        _wo = waiter_owner_matrix(pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale))
+        _wo = waiter_owner_matrix(mutex_waits_in_range(trace, lo, hi))
         _wo_tasks = _wo.get("tasks") or []
         _wo_cells = _wo.get("cells") or {}
         if _wo_tasks:
@@ -15726,7 +16023,7 @@ class _StatsPanel(QWidget):
             '<th>Mig (overlap)</th></tr></thead>'
             f'<tbody>{_cp_body}</tbody></table>'
         )
-        _pat_rows = recurring_patterns(_an_rows, 2)
+        _pat_rows = recurring_patterns(_an_all, 2)
         _pat_body = "".join(
             f"<tr><td>{_esc(r.get('task') or '')}</td>"
             f"<td>{_esc(KIND_LABEL.get(str(r.get('kind') or ''), str(r.get('kind') or '')))}</td>"
@@ -15748,7 +16045,8 @@ class _StatsPanel(QWidget):
             crit_note=crit_note,
             scope_title=scope_title,
         )
-        _jit_rows = unified_jitter(_ux_evs, self._dispatch_sample_map(trace, lo, hi))
+        _jit_rows = unified_jitter(
+            _ux_evs, self._dispatch_sample_map(trace, lo, hi), trace.task_repr)
         _jit_body = "".join(
             f"<tr><td>{_esc(r.get('task') or '')}</td>"
             f"<td>{_esc(_format_time_trim(int(r.get('exec_jitter_ns') or 0), trace.time_scale))}</td>"
@@ -15773,7 +16071,7 @@ class _StatsPanel(QWidget):
             '<th>Wake CV</th></tr></thead>'
             f'<tbody>{_jit_body}</tbody></table></section>'
         )
-        _pm_rows = preemptor_ranking(preemption_pairs(_ux_evs), 16)
+        _pm_rows = preemptor_ranking(PreemptionPairs(_ux_evs), None)
         _pm_body = "".join(
             f"<tr><td>{_esc(r.get('task') or '')}</td><td>{r.get('count') or 0}</td>"
             f"<td>{_esc(_format_time_trim(int(r.get('total_ns') or 0), trace.time_scale))}</td>"
@@ -15787,7 +16085,7 @@ class _StatsPanel(QWidget):
             '<th>Max</th><th>Top preemptors</th></tr></thead>'
             f'<tbody>{_pm_body}</tbody></table></section>'
         )
-        _mb_rows = mutex_blocking_table(pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale))
+        _mb_rows = mutex_blocking_table(mutex_waits_in_range(trace, lo, hi), None)
         _mb_body = "".join(
             f"<tr><td>{_esc(r.get('task') or '')}</td><td>{_esc(r.get('object') or '')}</td>"
             f"<td>{_esc(r.get('owner') or '')}</td><td>{r.get('count') or 0}</td>"
@@ -15801,7 +16099,8 @@ class _StatsPanel(QWidget):
             '<th>Count</th><th>Total</th><th>Max</th></tr></thead>'
             f'<tbody>{_mb_body}</tbody></table></section>'
         )
-        _ct = core_util_over_time(_ux_evs, list(trace.core_names or []), lo, hi)
+        _ct = core_util_over_time(
+            self._cpu_slices(trace, lo, hi), list(trace.core_names or []), lo, hi)
         _ct_cores = _ct.get("cores") or []
         core_time_html = _core_utilization_over_time_html(_ct, _ct_cores, trace.time_scale, scope_title)
 
@@ -15859,7 +16158,7 @@ class _StatsPanel(QWidget):
                 analysis_findings, total_span_ns=_inv_span)
             _cur_ident = trace_identity(trace, trace_name)
             # References are checked against the real names, then replaced.
-            _nb_anon = self._make_notebook_anonymizer()
+            _nb_anon = self._make_notebook_anonymizer(_marks)
             _broken = _nb_anon(detect_broken_references(
                 _inv, trace=trace,
                 known_rule_ids=[c.get("rule_id") for c in _inv_findings],
@@ -15890,10 +16189,7 @@ class _StatsPanel(QWidget):
                 worst_rt = r
         mig_total = sum(int(r[2]) for r in mig_rows) if mig_rows else 0
         tick_label = str(tick.get("health") or "n/a").upper() if tick.get("tick_count") else "No TICK"
-        tick_kind = "ok"
-        if tick.get("tick_count"):
-            h = str(tick.get("health") or "").lower()
-            tick_kind = "error" if h == "bad" else ("warn" if h and h != "good" else "ok")
+        tick_kind = {"error": "error", "warning": "warn"}.get(_tick_health_severity(tick), "ok")
         dl_n = 0
         if self._cpu_budget_pct > 0 or self._task_deadlines_ns:
             dl_n = len(_dl_viols.get("slice_violations") or []) + len(_dl_viols.get("cpu_violations") or [])
@@ -15962,7 +16258,8 @@ class _StatsPanel(QWidget):
             )
         filter_parts: list = []
         fl = getattr(self, "_filter_label", None)
-        if fl is not None and fl.isVisible():
+        # Not isVisible(): that is False while another panel tab is in front.
+        if fl is not None:
             raw = str(fl.text() or "").strip()
             if raw.lower().startswith("filtered:"):
                 raw = raw.split(":", 1)[1].strip()
@@ -16077,18 +16374,19 @@ class _StatsPanel(QWidget):
             report_class="report-wide",
         )
 
+        # Task-name redaction over the text of the assembled document: catches
+        # the fragments of the stats_html helpers, which escape the names
+        # themselves. Markup, CSS and scripts stay as they are.
+        if _marks:
+            report = anonymize_report_html(
+                report, self._with_bare_names(_marks), stats_names=True).translate(
+                {ord(mark): _amap[nm] for nm, mark in _marks.items()})
+
         out = html_apply_collapsible_toc(
             report,
             default_expanded=True,
             toc_groups=STATS_TOC_GROUPS,
         )
-        # Blanket task-name redaction over the assembled document — mirrors the
-        # web export's per-cell anonymiser and the CSV export's cell_transform,
-        # and catches fragments built by stats_html helpers that use their own
-        # plain escaper. Alias keys always contain "[<id>]", so they never
-        # collide with markup, CSS or the static interactive script.
-        if anonymize:
-            out = _anon(out)
 
         if return_html or path is None:
             return out
@@ -16198,7 +16496,7 @@ class _StatsPanel(QWidget):
             writer.writerow(["Scope", scope_type])
             fl = getattr(self, "_filter_label", None)
             filters_csv = "None"
-            if fl is not None and fl.isVisible():
+            if fl is not None:
                 raw = str(fl.text() or "").strip()
                 if raw.lower().startswith("filtered:"):
                     raw = raw.split(":", 1)[1].strip()
@@ -16357,7 +16655,7 @@ class _StatsPanel(QWidget):
                 "LB score",
             ])
             _sl_csv = _sched_load_over_time_rows(
-                trace, self._ux_events(trace, lo, hi), lo, hi)
+                trace, self._cpu_slices(trace, lo, hi), lo, hi)
             if _sl_csv:
                 for _rec in _sl_csv:
                     writer.writerow([
@@ -16384,7 +16682,7 @@ class _StatsPanel(QWidget):
                     "at",
                     _us(_format_time(int(_idle_all_start), trace.time_scale)),
                 ])
-            writer.writerow(["Core", "Idle total", "Longest", "Frags", "p95"])
+            writer.write_fixed_row(["Core", "Idle total", "Longest", "Frags", "p95"])
             if _idle_csv:
                 for core, total, longest, _st, frags, p95 in _idle_csv:
                     writer.writerow([
@@ -16444,7 +16742,8 @@ class _StatsPanel(QWidget):
                 writer.writerow(["No affinity_set events", "", "", ""])
 
             _tc_csv = task_core_matrix(
-                _ux_evs_csv, list(trace.core_names or []), _span_ns_csv)
+                self._cpu_slices(trace, lo, hi), list(trace.core_names or []),
+                _span_ns_csv)
             _tc_cores_csv = _tc_csv.get("cores") or []
             writer.writerow([])
             writer.writerow([f"Task × Core{scope_suffix}"])
@@ -16462,7 +16761,7 @@ class _StatsPanel(QWidget):
                 writer.writerow(["No on-CPU slices"] + [""] * len(_tc_cores_csv))
 
             _ct_csv = core_util_over_time(
-                _ux_evs_csv, list(trace.core_names or []), lo, hi)
+                self._cpu_slices(trace, lo, hi), list(trace.core_names or []), lo, hi)
             _ct_cores_csv = _ct_csv.get("cores") or []
             writer.writerow([])
             writer.writerow([f"Core Utilization Over Time{scope_suffix}"])
@@ -16524,8 +16823,9 @@ class _StatsPanel(QWidget):
                 for item in _dl_for_health.get("cpu_violations") or []:
                     if len(item) > 3:
                         _dead_mks_csv.append(item[3])
-            _th_csv = task_health_scores(
-                health_inputs_from_events(_ux_evs_csv, _span_ns_csv, _dead_mks_csv))
+            _th_csv = task_health_scores(health_inputs_from_events(
+                _ux_evs_csv, _span_ns_csv, _dead_mks_csv,
+                self._cpu_slices(trace, lo, hi)))
             writer.writerow([])
             writer.writerow([f"Task Health{scope_suffix}"])
             writer.writerow([
@@ -16546,12 +16846,14 @@ class _StatsPanel(QWidget):
             writer.writerow([])
             writer.writerow([f"Timeline Anomalies{scope_suffix}"])
             writer.writerow(["Time", "Kind", "Task", "Duration", "Why"])
-            _an_csv = detect_timeline_anomalies(
-                _ux_evs_csv, 12,
-                pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale),
+            _an_all_csv = detect_timeline_anomalies(
+                _ux_evs_csv, None,
+                mutex_waits_in_range(trace, lo, hi),
                 self._task_deadlines_ns,
                 trace.time_scale,
+                self._cpu_slices(trace, lo, hi), lo, hi,
             )
+            _an_csv = _an_all_csv[:12]
             if _an_csv:
                 for r in _an_csv:
                     writer.writerow([
@@ -16588,7 +16890,8 @@ class _StatsPanel(QWidget):
                 "Preempt, Wait and Migration overlap (Wait includes preemption "
                 "gaps); these columns do not sum to Duration.",
             ])
-            writer.writerow(["Task", "Duration", "Exec", "Preempt", "Wait", "Mig", "Other"])
+            writer.write_fixed_row(
+                ["Task", "Duration", "Exec", "Preempt", "Wait", "Mig", "Other"])
             _cp_csv = critical_path_rows(_ux_evs_csv, 8)
             if _cp_csv:
                 for r in _cp_csv:
@@ -16607,7 +16910,7 @@ class _StatsPanel(QWidget):
             writer.writerow([])
             writer.writerow([f"Recurring Patterns{scope_suffix}"])
             writer.writerow(["Task", "Kind", "Count", "Worst", "Why"])
-            _pat_csv = recurring_patterns(_an_csv, 2)
+            _pat_csv = recurring_patterns(_an_all_csv, 2)
             if _pat_csv:
                 for r in _pat_csv:
                     writer.writerow([
@@ -16825,7 +17128,7 @@ class _StatsPanel(QWidget):
                 "Dispatch", "Disp CV", "Wake", "Wake CV",
             ])
             _jit_csv = unified_jitter(
-                _ux_evs_csv, self._dispatch_sample_map(trace, lo, hi))
+                _ux_evs_csv, self._dispatch_sample_map(trace, lo, hi), trace.task_repr)
             if _jit_csv:
                 for r in _jit_csv:
                     writer.writerow([
@@ -16858,7 +17161,7 @@ class _StatsPanel(QWidget):
             writer.writerow([])
             writer.writerow([f"Preemption Matrix{scope_suffix}"])
             writer.writerow(["Victim", "Count", "Total", "Max", "Top preemptors"])
-            _pm_csv = preemptor_ranking(preemption_pairs(_ux_evs_csv), 16)
+            _pm_csv = preemptor_ranking(PreemptionPairs(_ux_evs_csv), None)
             if _pm_csv:
                 for r in _pm_csv:
                     writer.writerow([
@@ -16932,14 +17235,14 @@ class _StatsPanel(QWidget):
                     writer.writerow(["No pairing issues in scope", "", "", "", "", ""])
 
             _wo_csv = waiter_owner_matrix(
-                pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale))
+                mutex_waits_in_range(trace, lo, hi))
             _wo_tasks_csv = _wo_csv.get("tasks") or []
             _wo_cells_csv = _wo_csv.get("cells") or {}
             writer.writerow([])
             writer.writerow([f"Waiter × Owner{scope_suffix}"])
             writer.writerow(
                 ["Waiter \\ Owner"] + [
-                    t.get("task") or t.get("mk") for t in _wo_tasks_csv])
+                    _anon(t.get("task") or t.get("mk")) for t in _wo_tasks_csv])
             if _wo_tasks_csv:
                 for w in _wo_tasks_csv:
                     row_vals = [w.get("task") or w.get("mk") or ""]
@@ -16959,7 +17262,7 @@ class _StatsPanel(QWidget):
             writer.writerow([f"Mutex Blocking{scope_suffix}"])
             writer.writerow(["Task", "Object", "Owner", "Count", "Total", "Max"])
             _mb_csv = mutex_blocking_table(
-                pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale))
+                mutex_waits_in_range(trace, lo, hi), None)
             if _mb_csv:
                 for r in _mb_csv:
                     writer.writerow([
@@ -17116,13 +17419,14 @@ class _StatsPanel(QWidget):
                 "lo": lo,
                 "hi": hi,
             },
-            "summary": _trace_summary_snapshot(trace, lo, hi),
+            # The names say ns, whatever the time unit of the trace is.
+            "summary": snapshot_in_ns(_trace_summary_snapshot(trace, lo, hi), ts),
             "tick_health": {
                 "status": tick.get("health"),
                 "mode": "tickless" if tick.get("is_tickless") else "tick",
                 "cv": tick.get("tick_cv"),
-                "avg_period_ns": tick.get("avg_period"),
-                "max_gap_ns": tick.get("max_gap"),
+                "avg_period_ns": _to_ns(tick.get("avg_period") or 0, ts),
+                "max_gap_ns": _to_ns(tick.get("max_gap") or 0, ts),
                 "missed_estimate": tick.get("missed_estimate"),
                 "tick_count": tick.get("tick_count"),
             },
@@ -17182,12 +17486,15 @@ class _StatsPanel(QWidget):
                 ],
                 current_identity=trace_identity(
                     trace, self._resolve_export_trace_name())))
-            _inv_norm = _nb_anon(load_investigation(_inv))
-            for _b in _inv_norm.get("bookmarks") or []:
-                _b["title"] = _anon(_b.get("title") or "")
-                _b["note"] = _anon(_b.get("note") or "")
-            _inv_norm["title"] = _anon(_inv_norm.get("title") or "")
-            _inv_norm["conclusion"] = _anon(_inv_norm.get("conclusion") or "")
+            # The texts from the original: "Task" must not match in an alias.
+            _inv_real = load_investigation(_inv)
+            _inv_norm = _nb_anon(_inv_real)
+            for _b, _real in zip(_inv_norm.get("bookmarks") or [],
+                                 _inv_real.get("bookmarks") or []):
+                _b["title"] = _anon(_real.get("title") or "")
+                _b["note"] = _anon(_real.get("note") or "")
+            _inv_norm["title"] = _anon(_inv_real.get("title") or "")
+            _inv_norm["conclusion"] = _anon(_inv_real.get("conclusion") or "")
             _inv_norm["chains"] = conclusion_evidence_chains(_inv_norm)
             _inv_norm["broken_references"] = _broken
             payload["investigation"] = _inv_norm
@@ -17198,6 +17505,7 @@ class _StatsPanel(QWidget):
     def clear_trace(self) -> None:
         """Empty Statistics when no trace tab is open (welcome / close-all)."""
         self.clear_plot_session()
+        self._last_anomaly = None
         self._set_symptom_guide_open(False)
         self._defer_heavy_collapse_done = False
         self._trace = None
@@ -17226,6 +17534,8 @@ class _StatsPanel(QWidget):
         if trace is None:
             self.clear_trace()
             return
+        if trace is not self._trace:
+            self._last_anomaly = None
         self._trace = trace
         # Fresh open / empty pins: SMP-active → expand+pin Core Utilization once.
         # Persisted pins and later rebuilds (scope/filter) keep user state.
@@ -17492,7 +17802,7 @@ class _StatsPanel(QWidget):
             # -- Scheduling load over time (A2 + A9) -------------------------
             def _populate_sched_load(blay: QVBoxLayout) -> None:
                 _sl_rows = _sched_load_over_time_rows(
-                    trace, self._ux_events(trace, lo, hi), lo, hi)
+                    trace, self._cpu_slices(trace, lo, hi), lo, hi)
                 scale = trace.time_scale
 
                 def _sl_ev(rec) -> Optional[dict]:
@@ -17680,7 +17990,7 @@ class _StatsPanel(QWidget):
             if _tick["tick_count"] == 0:
                 blay.addWidget(self._lbl("No STI TICK events", color="dim", ui_fs=_fs))
                 return
-            colors = {"good": "ok", "warning": "warn", "critical": "err"}
+            colors = {"ok": "ok", "warning": "warn", "error": "err"}
 
             # --- health summary (full width; wraps in narrow stats dock) ---
             cv_pct = _tick["tick_cv"] * 100.0
@@ -17689,7 +17999,7 @@ class _StatsPanel(QWidget):
                 f"{_tick['health'].upper()}  ·  {_tick['tick_count']:,} ticks  ·  "
                 f"avg {_format_time(_tick['avg_period'], trace.time_scale)}  ·  "
                 f"max gap {_format_time(_tick['max_gap'], trace.time_scale)}",
-                color=colors.get(_tick["health"], "dim"),
+                color=colors[_tick_health_severity(_tick)],
                 ui_fs=_fs,
             )
             health_lbl.setWordWrap(True)
@@ -17754,14 +18064,24 @@ class _StatsPanel(QWidget):
                         str(missed),
                     )):
                         item = _StatsSortItem(val, keys[c])
+                        item.setData(Qt.ItemDataRole.UserRole, start)
                         item.setBackground(_item_bg)
                         item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                        item.setToolTip("Click to jump to this gap in the timeline")
                         table.setItem(r, c, item)
                 table.setAlternatingRowColors(False)
                 table.setWordWrap(False)
                 table.resizeColumnsToContents()
                 table.setColumnWidth(3, min(table.columnWidth(3), 76))
                 _enable_stats_sorting(table)
+
+                def _on_gap_row(row: int, col: int, table=table) -> None:
+                    item = table.item(row, col)
+                    if item is not None:
+                        self.segment_jump.emit(int(item.data(Qt.ItemDataRole.UserRole)))
+
+                table.cellClicked.connect(_on_gap_row)
+                self._wire_stats_table_click_cursor(table)
                 self._wire_stats_table_row_hover(table)
                 host = QWidget()
                 hlay = QVBoxLayout(host)
@@ -17820,7 +18140,7 @@ class _StatsPanel(QWidget):
                     btn_tc.setToolTip("Open Task × Core for the most migrated task")
                     btn_tc.clicked.connect(
                         lambda _=False, mk=str(top["mk"]): (
-                            self.task_clicked.emit(mk),
+                            self.task_select_requested.emit(mk),
                             self.scroll_to_section("task_core"),
                         ))
                     strip_lay.addWidget(btn_tc, 0)
@@ -17907,7 +18227,7 @@ class _StatsPanel(QWidget):
                     return
                 self.segment_jump.emit(int(target["ns"]))
                 if mk:
-                    self.task_clicked.emit(mk)
+                    self.task_select_requested.emit(mk)
 
             def _on_filter_pair() -> None:
                 fc = str(selected.get("from") or "")
@@ -18004,9 +18324,10 @@ class _StatsPanel(QWidget):
         # -- Timeline anomalies / worst events ----------------------------
         def _populate_anomalies(blay: QVBoxLayout) -> None:
             evs = self._ux_events(trace, lo, hi)
-            waits = pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale)
+            waits = mutex_waits_in_range(trace, lo, hi)
             rows = detect_timeline_anomalies(
-                evs, 12, waits, self._task_deadlines_ns, trace.time_scale)
+                evs, 12, waits, self._task_deadlines_ns, trace.time_scale,
+                self._cpu_slices(trace, lo, hi), lo, hi)
             inv_row = QHBoxLayout()
             inv_btn = QPushButton("Investigate…")
             inv_btn.setSizePolicy(
@@ -18090,10 +18411,11 @@ class _StatsPanel(QWidget):
         def _populate_patterns(blay: QVBoxLayout) -> None:
             evs = self._ux_events(trace, lo, hi)
             rows = recurring_patterns(detect_timeline_anomalies(
-                evs, 12,
-                pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale),
+                evs, None,
+                mutex_waits_in_range(trace, lo, hi),
                 self._task_deadlines_ns,
                 trace.time_scale,
+                self._cpu_slices(trace, lo, hi), lo, hi,
             ), 2)
             scale = trace.time_scale
             blay.addWidget(self._build_click_rows_table(
@@ -18512,7 +18834,7 @@ class _StatsPanel(QWidget):
         def _populate_jitter(blay: QVBoxLayout) -> None:
             evs = self._ux_events(trace, lo, hi)
             disp = self._dispatch_sample_map(trace, lo, hi)
-            rows = unified_jitter(evs, disp)
+            rows = unified_jitter(evs, disp, trace.task_repr)
             scale = trace.time_scale
 
             def _on_jitter_cell(row: dict, col: int) -> None:
@@ -18586,7 +18908,7 @@ class _StatsPanel(QWidget):
             task_box = QComboBox()
             names = []
             seen = set()
-            for r in unified_jitter(evs, disp):
+            for r in unified_jitter(evs, disp, trace.task_repr):
                 mk = str(r.get("mk") or "")
                 if mk and mk not in seen:
                     seen.add(mk)
@@ -18651,7 +18973,7 @@ class _StatsPanel(QWidget):
                 plot_kind = str(model.get("plot_kind") or kind)
                 preemptor = None
                 if plot_kind == "preempt":
-                    ranks = preemptor_ranking(preemption_pairs(evs), 16)
+                    ranks = preemptor_ranking(PreemptionPairs(evs).for_victim(mk), None)
                     rec = next(
                         (r for r in ranks if str(r.get("mk") or "") == mk),
                         None,
@@ -18748,10 +19070,14 @@ class _StatsPanel(QWidget):
 
         def _populate_preempt_matrix(blay: QVBoxLayout) -> None:
             evs = self._ux_events(trace, lo, hi)
-            pairs = preemption_pairs(evs)
+            pairs = PreemptionPairs(evs)
             ranks = preemptor_ranking(pairs, 16)
             matrix = preemption_matrix(pairs, 12)
             scale = trace.time_scale
+            if matrix["victims"] > len(ranks):
+                blay.addWidget(self._lbl(
+                    f"Showing top {len(ranks)} of {matrix['victims']:,} victims by total. "
+                    "The exports list all.", color="dim", ui_fs=_fs))
             blay.addWidget(self._build_click_rows_table(
                 ranks,
                 ["Victim", "Count", "Total", "Max", "Top preemptors", "Story"],
@@ -18763,7 +19089,7 @@ class _StatsPanel(QWidget):
                     r.get("top_label") or "",
                     r.get("story") or "",
                 ],
-                lambda r: r.get("worst") or r,
+                lambda r: {**(r.get("worst") or {}), "mk": r.get("mk"), "task": r.get("task")},
                 _fs, "No preemption overlaps in this scope",
                 "preempt_matrix", trace,
                 keys_fn=lambda r: [
@@ -19262,8 +19588,7 @@ class _StatsPanel(QWidget):
             )
 
         def _populate_wait_owner(blay: QVBoxLayout) -> None:
-            holds = harvest_mutex_holds(trace, lo, hi)
-            waits = pair_mutex_waits(holds, time_scale=trace.time_scale)
+            waits = mutex_waits_in_range(trace, lo, hi)
             matrix = waiter_owner_matrix(waits)
             blay.addWidget(self._build_wait_owner_table(
                 matrix, _fs, "No mutex handoffs in this scope", trace))
@@ -19276,8 +19601,13 @@ class _StatsPanel(QWidget):
         )
 
         def _populate_mutex_block(blay: QVBoxLayout) -> None:
-            waits = pair_mutex_waits(harvest_mutex_holds(trace, lo, hi), time_scale=trace.time_scale)
-            rows = mutex_blocking_table(waits)
+            waits = mutex_waits_in_range(trace, lo, hi)
+            rows = mutex_blocking_table(waits, None)
+            if len(rows) > 24:
+                blay.addWidget(self._lbl(
+                    f"Showing top 24 of {len(rows):,} pairs by total wait. "
+                    "The exports list all.", color="dim", ui_fs=_fs))
+                rows = rows[:24]
             scale = trace.time_scale
             def _on_mutex_block_row(r):
                 if not isinstance(r, dict):
@@ -19382,8 +19712,9 @@ class _StatsPanel(QWidget):
             for r, row in enumerate(lc_rows):
                 mk, label, create_ns, delete_ns, susp, res, alive_ns, evt_count, run_count = row
                 _lc_create_ns[mk] = create_ns
-                def _cell(text: str, *, align=Qt.AlignmentFlag.AlignLeft) -> QTableWidgetItem:
-                    it = _StatsSortItem(text)
+                def _cell(text: str, sort_key=None, *,
+                          align=Qt.AlignmentFlag.AlignLeft) -> QTableWidgetItem:
+                    it = _StatsSortItem(text, sort_key)
                     it.setTextAlignment(align | Qt.AlignmentFlag.AlignVCenter)
                     it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
                     it.setBackground(_item_bg)
@@ -19392,17 +19723,14 @@ class _StatsPanel(QWidget):
                 _name_item.setData(Qt.ItemDataRole.UserRole, mk)
                 _name_item.setToolTip(f"Click to highlight \u2018{label}\u2019 in the timeline")
                 table.setItem(r, 0, _name_item)
-                table.setItem(r, 1, _cell(_format_time(create_ns, ts) if create_ns is not None else "—",
-                                          align=Qt.AlignmentFlag.AlignRight))
-                table.setItem(r, 2, _cell(_format_time(delete_ns, ts) if delete_ns is not None else "—",
-                                          align=Qt.AlignmentFlag.AlignRight))
-                _susres_item = _cell(f"{susp}/{res}", align=Qt.AlignmentFlag.AlignRight)
-                _susres_item._sort_key = susp + res
-                table.setItem(r, 3, _susres_item)
-                table.setItem(r, 4, _cell(_format_time(alive_ns, ts) if alive_ns is not None else "—",
-                                          align=Qt.AlignmentFlag.AlignRight))
-                table.setItem(r, 5, _cell(str(evt_count), align=Qt.AlignmentFlag.AlignRight))
-                table.setItem(r, 6, _cell(str(run_count), align=Qt.AlignmentFlag.AlignRight))
+                for c, ns in ((1, create_ns), (2, delete_ns), (4, alive_ns)):
+                    table.setItem(r, c, _cell(
+                        _format_time(ns, ts) if ns is not None else "—",
+                        ns if ns is not None else -1, align=Qt.AlignmentFlag.AlignRight))
+                for c, text, count in ((3, f"{susp}/{res}", susp + res),
+                                       (5, str(evt_count), evt_count),
+                                       (6, str(run_count), run_count)):
+                    table.setItem(r, c, _cell(text, count, align=Qt.AlignmentFlag.AlignRight))
             _enable_stats_sorting(table)
 
             def _on_lifecycle_row(row: int, _col: int) -> None:
@@ -19497,7 +19825,7 @@ class _StatsPanel(QWidget):
         )
 
         def _populate_task_core(blay: QVBoxLayout) -> None:
-            evs = self._ux_events(trace, lo, hi)
+            evs = self._cpu_slices(trace, lo, hi)
             if lo is not None and hi is not None:
                 span = max(1, hi - lo)
             else:
@@ -19514,7 +19842,7 @@ class _StatsPanel(QWidget):
         )
 
         def _populate_core_time(blay: QVBoxLayout) -> None:
-            evs = self._ux_events(trace, lo, hi)
+            evs = self._cpu_slices(trace, lo, hi)
             grid = core_util_over_time(
                 evs, list(trace.core_names or []), lo, hi)
             cores = grid.get("cores") or []
@@ -19701,7 +20029,8 @@ class _StatsPanel(QWidget):
                 for item in (viols.get("cpu_violations") or []):
                     if len(item) > 3:
                         dead.append(item[3])
-            inputs = health_inputs_from_events(evs, span, dead)
+            inputs = health_inputs_from_events(
+                evs, span, dead, self._cpu_slices(trace, lo, hi))
             rows = task_health_scores(inputs)
             blay.addWidget(self._build_task_health_table(
                 rows, _fs, "No task slices in this scope", trace))
@@ -19815,7 +20144,7 @@ class _JumpToTimeDialog(QDialog):
     """Modal dialog that lets the user type a time and jump the timeline to it.
 
     Accepted input formats (case-insensitive):
-        - Raw integer nanoseconds: "123456789"
+        - Raw time stamp in the time unit of the trace: "123456789"
         - With unit:  "10 ns", "2.5 us",  "1.5 ms", "0.001 s",
                        "10us", "1.5ms"  (no space between value and unit)
     """
@@ -19826,6 +20155,7 @@ class _JumpToTimeDialog(QDialog):
         self.setModal(True)
         self.setMinimumWidth(360)
         self._ns: Optional[int] = None
+        self._time_scale = trace.time_scale if trace is not None else "ns"
 
         lbl = _dialog_label("Enter a time value (e.g. 1.5\u00a0µs, 200\u00a0ns, 0.001\u00a0ms):")
         self._edit = QLineEdit()
@@ -19854,8 +20184,7 @@ class _JumpToTimeDialog(QDialog):
         lay.addWidget(buttons)
 
     def _accept(self) -> None:
-        text = self._edit.text().strip()
-        ns = _parse_time_input(text)
+        ns = _parse_jump_time(self._edit.text(), self._time_scale)
         if ns is None:
             self._note.setText("Unrecognised format. Try: 1.5 us, 200 ns, 1500000")
             self._note.setProperty("tone", "err")
@@ -19866,32 +20195,45 @@ class _JumpToTimeDialog(QDialog):
         self.accept()
 
     def result_ns(self) -> Optional[int]:
+        """The time in the time unit of the trace, as the timeline takes it."""
         return self._ns
+
+def _split_time_input(text: str) -> Optional[Tuple[float, int]]:
+    """The number of a time string and how many nanoseconds its unit has: 0
+    for a number without a unit. None if the text is not a time."""
+    import re as _re
+    # Two characters look like µ: the micro sign and the Greek letter mu.
+    text = text.strip().replace("\u00b5", "u").replace("\u03bc", "u")
+    m = _re.fullmatch(r"([+-]?\d+(?:\.\d*)?(?:e[+-]?\d+)?)\s*(ns?|us?|ms?|s)?",
+                      text, _re.IGNORECASE)
+    if not m:
+        return None
+    unit = (m.group(2) or "").lower()
+    mult = {"": 0, "n": 1, "u": 1_000, "m": 1_000_000, "s": 1_000_000_000}.get(unit[:1])
+    val = float(m.group(1))
+    if mult is None or not math.isfinite(val * (mult or 1)):
+        return None
+    return val, mult
 
 def _parse_time_input(text: str) -> Optional[int]:
     """Parse a human-readable time string into nanoseconds.
 
     Accepts: "1234", "1.5 us", "200ns", "2.5 ms", "0.001 s",
              case-insensitive, optional space between value and unit.
-    Returns None on parse failure.
+    Returns None on parse failure. Web jumpTime.js mirrors this.
     """
-    import re as _re
-    text = text.strip()
-    m = _re.fullmatch(r"([+-]?\d+(?:\.\d*)?(?:e[+-]?\d+)?)\s*(ns?|us?|\u00b5s?|ms?|s)?",
-                      text, _re.IGNORECASE)
-    if not m:
+    parts = _split_time_input(text)
+    return None if parts is None else int(round(parts[0] * (parts[1] or 1)))
+
+def _parse_jump_time(text: str, time_scale: str) -> Optional[int]:
+    """Parse a time string into the time unit of the trace. A number without a
+    unit is in that unit already, like the time stamps of the file."""
+    parts = _split_time_input(text)
+    if parts is None:
         return None
-    val_str, unit = m.group(1), (m.group(2) or "ns").lower()
-    try:
-        val = float(val_str)
-    except ValueError:
-        return None
-    unit = unit.rstrip("s") if unit.endswith("s") and len(unit) > 1 else unit
-    # "\u00b5" (µ) is micro too — "2 µs" was read as 2 ns. Web jumpTime.js mirrors this.
-    multipliers = {"n": 1, "u": 1_000, "\u00b5": 1_000, "m": 1_000_000, "s": 1_000_000_000}
-    prefix = unit[0] if unit else "n"
-    mult = multipliers.get(prefix, 1)
-    return int(round(val * mult))
+    val, mult = parts
+    val = _from_ns(val * mult, time_scale) if mult else val
+    return int(round(val)) if math.isfinite(val) else None
 
 class _PlainKeys:
     """A number field that takes the keys as they are. An input method would
@@ -22185,9 +22527,13 @@ class _SettingsDialog(QDialog):
         self._ai_active_preset = normalize_ai_preset(ai_preset)
         self._load_ai_preset_fields(self._ai_active_preset)
         self._ai_preset_combo.currentIndexChanged.connect(self._on_ai_preset_changed)
+        # The status below the key and its buttons follow what is typed.
+        self._ai_api_key_edit.textChanged.connect(self._update_ai_auth_ui)
+        self._ai_url_edit.textChanged.connect(self._update_ai_auth_ui)
 
         self._ollama_test_worker = None
         self._ai_list_worker = None
+        self._ai_list_preset = ""  # the preset whose models are being listed
 
         # -- What a search finds ----------------------------------------------
         self._results = QWidget()
@@ -22393,7 +22739,7 @@ class _SettingsDialog(QDialog):
     def _on_ai_auth_mode_changed(self, *_args) -> None:
         self._update_ai_auth_ui()
 
-    def _update_ai_auth_ui(self) -> None:
+    def _update_ai_auth_ui(self, *_args) -> None:
         _pid, label, def_base, _def_model = ai_preset_info(self._ai_active_preset)
         base = self._ai_url_edit.text().strip() or def_base
         mode = normalize_ai_auth_mode(
@@ -22723,30 +23069,53 @@ class _SettingsDialog(QDialog):
         worker.failed.connect(
             self._on_ai_models_err, Qt.ConnectionType.QueuedConnection)
         self._ai_list_worker = worker
+        self._ai_list_preset = self._ai_active_preset
         worker.start()
 
     def _on_ai_models_ok(self, names: object) -> None:
         listed = [str(n) for n in (names or []) if n]
         listed.sort(key=str.lower)
-        self._ai_model_lists[self._ai_active_preset] = listed
-        current = self._ai_model_text()
-        self._fill_ai_model_combo(listed, current)
-        if listed:
+        # Another preset may have been chosen while the list was loading.
+        pid = self._ai_list_preset or self._ai_active_preset
+        if self._ai_preset_combo.findData(pid) >= 0:
+            self._ai_model_lists[pid] = listed
+        if pid != self._ai_active_preset:
+            label = ai_preset_info(pid)[1]
+            if listed:
+                self._set_ai_status(
+                    f"{len(listed)} model(s) from the {label} endpoint. "
+                    "Choose that preset to pick one.",
+                    "ok")
+            else:
+                self._set_ai_status(f"The {label} endpoint listed no models.", "error")
+        elif listed:
+            self._fill_ai_model_combo(listed, self._ai_model_text())
             self._set_ai_status(
                 f"{len(listed)} model(s) from the endpoint. "
                 "Open the Model dropdown to pick one.",
                 "ok")
-            QTimer.singleShot(0, self._ai_model_combo.showPopup)
+            QTimer.singleShot(0, self._show_ai_model_popup)
         else:
+            self._fill_ai_model_combo(listed, self._ai_model_text())
             self._set_ai_status("Endpoint listed no models.", "error")
         self._cleanup_ai_list_worker()
 
+    def _show_ai_model_popup(self) -> None:
+        # Not after the window was closed or another page was opened.
+        if self._ai_model_combo.isVisible():
+            self._ai_model_combo.showPopup()
+
     def _on_ai_models_err(self, msg: str) -> None:
-        self._set_ai_status(msg or "Cannot list models.", "error")
+        msg = msg or "Cannot list models."
+        pid = self._ai_list_preset or self._ai_active_preset
+        if pid != self._ai_active_preset:
+            msg = f"{ai_preset_info(pid)[1]}: {msg}"
+        self._set_ai_status(msg, "error")
         self._cleanup_ai_list_worker()
 
     def _cleanup_ai_list_worker(self) -> None:
         self._ai_model_refresh.setEnabled(True)
+        self._ai_list_preset = ""
         worker = self._ai_list_worker
         self._ai_list_worker = None
         if worker is not None:
@@ -22774,6 +23143,7 @@ class _SettingsDialog(QDialog):
             api_key=api_key,
             preset_id=self._ai_active_preset,
             api_key_env=api_key_env,
+            auth_mode=str(self._ai_auth_combo.currentData() or ""),
             tls_verify=tls_verify,
             log_mcp=self._ai_mcp_log_cb.isChecked(),
         )
@@ -22828,6 +23198,8 @@ class _SettingsDialog(QDialog):
         self._find_cb.setChecked(True)
         self._ai_cb.setChecked(True)
         self._cpu_load_cb.setChecked(True)
+        self._incident_overlay_cb.setChecked(False)
+        self._link_compare_cb.setChecked(False)
         self._hover_hl_cb.setChecked(_HOVER_HIGHLIGHT_ENABLED)
         self._label_width_spin.setValue(LABEL_WIDTH)
         self._row_height_spin.setValue(ROW_HEIGHT)
@@ -22868,8 +23240,12 @@ class _SettingsDialog(QDialog):
             self._ai_model_lists[_pid] = []
         self._fit_list(self._ai_preset_combo)
         self._ai_active_preset = DEFAULT_AI_PRESET
+        # Without the signal: it would keep the fields of the preset that was
+        # shown, with its key, as those of the default one.
+        self._ai_preset_combo.blockSignals(True)
         self._ai_preset_combo.setCurrentIndex(
             max(0, self._ai_preset_combo.findData(DEFAULT_AI_PRESET)))
+        self._ai_preset_combo.blockSignals(False)
         self._load_ai_preset_fields(DEFAULT_AI_PRESET)
         self._response_lang_combo.setCurrentIndex(
             max(0, self._response_lang_combo.findText(DEFAULT_AI_RESPONSE_LANGUAGE)))
@@ -24759,9 +25135,12 @@ class SnapshotEditorDialog(QDialog):
 
     def _set_crop(self, x: float, y: float, w: float, h: float) -> None:
         iw, ih = self._orig_pixmap.width(), self._orig_pixmap.height()
-        x = max(0.0, min(x, iw))
-        y = max(0.0, min(y, ih))
-        self._crop = {'x': x, 'y': y, 'w': min(iw - x, w), 'h': min(ih - y, h)}
+        # What was dragged beyond the picture is cut off on every side.
+        x2, y2 = min(x + w, iw), min(y + h, ih)
+        x, y = max(0.0, x), max(0.0, y)
+        if x2 - x < 1 or y2 - y < 1:
+            return  # A slip: there would be nothing in it.
+        self._crop = {'x': x, 'y': y, 'w': x2 - x, 'h': y2 - y}
         self._push_history()
         self._canvas.refresh()
         self._show_crop_info()
@@ -25263,6 +25642,10 @@ class SnapshotEditorDialog(QDialog):
         if handle == 'ne': return (x, y + h)
         if handle == 'se': return (x, y)
         if handle == 'sw': return (x + w, y)
+        # A side: only the coordinate of the opposite one counts.
+        if handle == 'n': return (x, y + h)
+        if handle == 'w': return (x + w, y)
+        if handle in ('s', 'e'): return (x, y)
         return None
 
     def _cursor_for_handle(self, handle: str):
@@ -25288,16 +25671,17 @@ class SnapshotEditorDialog(QDialog):
             return
         if t not in self._BOX_TOOLS:
             return
-        if handle == 'n':
-            bottom = s['y'] + s['h']; s['y'] = min(y, bottom); s['h'] = abs(bottom - y); return
-        if handle == 's':
-            top = s['y']; s['y'] = min(top, y); s['h'] = abs(y - top); return
-        if handle == 'w':
-            right = s['x'] + s['w']; s['x'] = min(x, right); s['w'] = abs(right - x); return
-        if handle == 'e':
-            left = s['x']; s['x'] = min(left, x); s['w'] = abs(x - left); return
-        if handle in ('nw', 'ne', 'se', 'sw') and self._drag_anchor is not None:
-            ax, ay = self._drag_anchor
+        # From the start of the drag: once the pointer has crossed the opposite
+        # side, the shape itself no longer tells which one stays.
+        anchor = self._drag_anchor or self._get_handle_anchor(s, handle)
+        if anchor is None:
+            return
+        ax, ay = anchor
+        if handle in ('n', 's'):
+            s['y'] = min(y, ay); s['h'] = abs(y - ay); return
+        if handle in ('w', 'e'):
+            s['x'] = min(x, ax); s['w'] = abs(x - ax); return
+        if handle in ('nw', 'ne', 'se', 'sw'):
             x1, y1 = x, y
             if force_snap:
                 dx = x1 - ax; dy = y1 - ay

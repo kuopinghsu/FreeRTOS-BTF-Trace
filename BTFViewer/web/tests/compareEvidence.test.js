@@ -15,6 +15,17 @@ test('focused evidence preserves presence, zero baselines, migration signs and c
   assert.equal(formatEvidenceCell('relative_changes', 0, 4), '0.0')
   assert.equal(out.relative_changes.find(r => r[0] === 'Execution Max / same')[4], 100)
 })
+// The same cases as tests/test_compare_evidence.py.
+test('numbers have the digits of the desktop', () => {
+  for (const [value, text] of [
+    [1234567, '1234567'], [-297346000, '-297346000'], [1234567.25, '1234567.25'],
+    [46876.123456, '46876.123'], [12.5, '12.5'], [66.66666666666667, '66.6667'],
+    [0.000125, '0.000125'], [0, '0'], [null, '\u2014'],
+  ]) assert.equal(formatEvidenceCell('timing_change_candidates', value, 1), text)
+  assert.equal(formatEvidenceCell('relative_changes', 12.345, 4), '12.3')
+  assert.equal(formatEvidenceCell('relative_changes', 12.25, 4), '12.2')
+  assert.equal(formatEvidenceCell('timing_change_candidates', 1000.0625, 1), '1000.062')
+})
 test('core distribution compares actual sets and primary identity', () => {
   assert.equal(describeCoreDistribution(task(), task()), 'Stable')
   assert.equal(describeCoreDistribution(task(), task({ cores: ['Core_1'] })), 'Core set changed')

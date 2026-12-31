@@ -332,6 +332,18 @@ describe('computeEvidenceScore', () => {
     assert.equal(interpreted.investigation_case?.conclusion, 'Why is TaskA slow?')
   })
 
+  it('orders the critical path by time when no timestamp is given, as the desktop apps do', () => {
+    const { path } = buildCriticalPath([
+      { time: 10, kind: 'execution' },
+      { time: 20, kind: 'blocking' },
+      { time: 30, kind: 'execution' },
+      { time: 40, kind: 'execution' },
+      { time: 40, kind: 'blocking' },
+    ])
+    assert.deepEqual(path.map(s => s.time), [10, 20, 30, 40, 40])
+    assert.match(path[3].detail, /^Blocked/)
+  })
+
   it('keeps find_critical_path mermaid in the Evidence panel payload', () => {
     const path = buildCriticalPath([
       { time: 1000, kind: 'blocking', detail: 'Low[266] wait' },

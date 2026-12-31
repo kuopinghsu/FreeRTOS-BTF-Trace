@@ -6,10 +6,11 @@
 use crate::io::{list_zip_btf_members, sniff_compression, split_zip_member_path, Compression, ZIP_MEMBER_SEP};
 use std::path::{Component, Path, PathBuf};
 
-/// `_cli_validate_range_pair`.
-pub fn validate_range_pair(lo: Option<i64>, hi: Option<i64>, label: &str) -> Option<String> {
+/// `_cli_validate_range_pair`. `suffix` ends the option names: `-a` for
+/// `--lo-a` and `--hi-a`.
+pub fn validate_range_pair(lo: Option<i64>, hi: Option<i64>, label: &str, suffix: &str) -> Option<String> {
     if lo.is_none() != hi.is_none() {
-        return Some(format!("error: {label} requires both endpoints (e.g. --{label}-lo and --{label}-hi)"));
+        return Some(format!("error: {label} requires both endpoints (--lo{suffix} and --hi{suffix})"));
     }
     if let (Some(l), Some(h)) = (lo, hi) {
         if h <= l {

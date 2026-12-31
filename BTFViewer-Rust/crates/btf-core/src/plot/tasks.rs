@@ -11,7 +11,7 @@ use crate::model::{BtfTrace, MigrationEvent, TaskSegment};
 use crate::names::task_display_name;
 use crate::stats::common::{py_round, seg_fully_in_range, seg_overlaps_range};
 use crate::stats::sched::pair_migrations;
-use crate::stats::syncs::{collect_preemption_events, preemption_pairs, preemptor_ranking};
+use crate::stats::syncs::{for_each_preemption_event, preemptor_ranking, PreemptionPairs};
 use crate::stats::timing::{classify_offcpu_gaps, dispatch_latency_by_mk};
 use crate::stats::triage::{analyze_response_times, analyze_task_periods};
 use crate::stats::ux::UxEvent;
@@ -137,8 +137,7 @@ pub fn build(cx: &StatsCtx, req: &PlotRequest) -> Option<PlotData> {
             if migs.is_empty() {
                 return None;
             }
-            let bounce_ns = &t.lock_bounce_migration_ns;
-            let bounces = migs.iter().filter(|m| bounce_ns.contains(&m.ns)).count();
+            let bounces = migs.iter().filter(|m| t.is_lock_bounce(&m.merge_key, m.ns)).count();
             let bounce_pct = 100.0 * bounces as f64 / migs.len() as f64;
             let gap_sum: i128 = migs.iter().map(|m| m.gap_ns as i128).sum();
             let avg_gap = gap_sum.div_euclid(migs.len() as i128) as i64;
@@ -314,7 +313,7 @@ pub fn build(cx: &StatsCtx, req: &PlotRequest) -> Option<PlotData> {
         "preempt" => {
             let mut preemptor = req.preemptor.clone().filter(|p| !p.is_empty());
             if preemptor.is_none() {
-                let ranks = preemptor_ranking(&preemption_pairs(cx.ux_events()), 16);
+                let ranks = preemptor_ranking(&PreemptionPairs::new(cx.ux_events()), 16);
                 if let Some(top) = ranks
                     .iter()
                     .find(|r| r.mk == mk)
@@ -330,11 +329,12 @@ pub fn build(cx: &StatsCtx, req: &PlotRequest) -> Option<PlotData> {
                 }
             }
             let pre = preemptor.clone().filter(|p| !p.is_empty())?;
-            let points = collect_preemption_events(t, lo, hi)
-                .into_iter()
-                .filter(|e| e.victim_mk == mk && e.preemptor == pre)
-                .map(|e| pt(e.time_ns, e.duration_ns, seg_payload(&e.preemptor_seg)))
-                .collect();
+            let mut points = Vec::new();
+            for_each_preemption_event(t, lo, hi, |e| {
+                if e.victim_mk == mk && e.preemptor == pre {
+                    points.push(pt(e.time_ns, e.duration_ns, seg_payload(e.preemptor_seg)));
+                }
+            });
             preemptor_out = Some(pre.clone());
             (format!("{name} ← preempted by {pre}"), points)
         }
@@ -406,9 +406,8 @@ fn mig_gap_points(t: &BtfTrace, mk: &str, lo: Option<i64>, hi: Option<i64>) -> V
         .unwrap_or_default()
 }
 
-fn bounce_color(t: &BtfTrace, ns: i64) -> Option<u32> {
-    t.lock_bounce_migration_ns
-        .contains(&ns)
+fn bounce_color(t: &BtfTrace, m: &MigrationEvent) -> Option<u32> {
+    t.is_lock_bounce(&m.merge_key, m.ns)
         .then_some(PAIR_BOUNCE_POINT_COLOR)
 }
 
@@ -417,7 +416,7 @@ fn pair_gap_points(t: &BtfTrace, migs: &[&MigrationEvent]) -> Vec<PlotPoint> {
     migs.iter()
         .filter(|m| m.gap_ns > 0)
         .map(|m| PlotPoint {
-            color: bounce_color(t, m.ns),
+            color: bounce_color(t, m),
             ..pt(m.ns, m.gap_ns, mig_payload(m))
         })
         .collect()
@@ -443,7 +442,7 @@ fn pair_rate_points(
             continue;
         }
         out.push(PlotPoint {
-            color: bounce_color(t, cur.ns),
+            color: bounce_color(t, cur),
             ..pt(cur.ns, gap, mig_payload(cur))
         });
     }

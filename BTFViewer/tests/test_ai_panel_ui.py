@@ -1092,6 +1092,27 @@ class AiPanelUiTests(unittest.TestCase):
         self.assertIn("jump:3200000", json.dumps(shared))
         self.assertIn("Old[9]", ai_entry_text(panel._entries[0]))
 
+    def test_the_case_has_the_statuses_that_the_panel_shows(self) -> None:
+        panel = self._panel()
+        hyps = [{"id": "h1", "hypothesis": "Lock held too long", "status": "possible"},
+                {"id": "h2", "hypothesis": "Priority too low", "status": "possible"}]
+
+        def statuses():
+            payload = panel._evidence_payload
+            case = [h["status"] for h in payload["investigation_case"]["hypotheses"]]
+            self.assertEqual(case, [h["status"] for h in payload["hypotheses_managed"]])
+            return case
+
+        panel._update_evidence_from_tool_result("investigate", {"ok": True, "data": {
+            "finding": {"title": "Blocked", "evidence": [{"label": "x", "time": 5}]},
+            "hypotheses": hyps}})
+        panel._update_evidence_from_tool_result("manage_hypotheses", {"ok": True, "data": {
+            "hypotheses": [{**hyps[0], "status": "rejected"}, hyps[1]]}})
+        self.assertEqual(statuses(), ["rejected", "possible"])
+        panel._update_evidence_from_tool_result("validate_experiment", {"ok": True, "data": {
+            "result": "VALIDATED", "experiment": {"result": "VALIDATED"}}})
+        self.assertEqual(statuses(), ["rejected", "supported"])
+
     def test_evidence_syncs_to_log_for_export(self) -> None:
         from btf_viewer_pkg.ai_assistant import format_ai_conversation_html
 
@@ -1396,6 +1417,24 @@ class AiPanelUiTests(unittest.TestCase):
         self.assertIn("Critical path: Low[266]", log)
         self.assertIn("Inspect core-pair migrations", log)
 
+    def test_question_goes_out_with_the_authentication(self) -> None:
+        """"None" lets an Ollama on another machine answer without a key."""
+        import time
+        from btf_viewer_pkg import ai_assistant as aa
+        panel = self._panel(get_settings=lambda: {
+            "enabled": "true", "preset": "openai", "openai_auth_mode": "none",
+            "openai_base_url": "http://192.168.1.5:11434/v1",
+        })
+        app = QApplication.instance()
+        with patch.object(aa, "ai_chat_completion",
+                          return_value={"content": "Answer.", "tool_calls": []}) as chat:
+            panel._send_query("why?", {"findings_text": "f"})
+            deadline = time.time() + 10
+            while panel._busy and time.time() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+        self.assertEqual(chat.call_args[1]["auth_mode"], "none")
+
     def test_view_request_context_link_matches_web(self) -> None:
         """Each assistant reply links to what its request sent (web .ai-view-context)."""
         import time
@@ -1610,6 +1649,93 @@ class AiPanelUiTests(unittest.TestCase):
         self.assertIn("btfstats:section/migrations", log)
         self.assertIn('href="btfnext:text/0"', log)
         self.assertIn("Run Open Statistics", panel._log.toPlainText())
+
+    def test_save_template_keeps_others_with_non_latin_names(self) -> None:
+        cfg = {"enabled": "true"}
+        panel = self._panel(
+            get_settings=lambda: cfg, on_save_settings=cfg.update)
+        for name in ("中斷延遲", "排程分析"):
+            with patch(
+                "btf_viewer_pkg.ai_assistant.QInputDialog.getText",
+                return_value=(name, True),
+            ):
+                panel._save_investigation_template()
+        self.assertEqual(
+            [t["label"] for t in panel._user_investigation_templates()],
+            ["中斷延遲", "排程分析"])
+
+    def test_reply_time_outside_the_trace_is_flagged(self) -> None:
+        from types import SimpleNamespace
+
+        from btf_viewer_pkg.mainwindow import MainWindow
+
+        window = SimpleNamespace(
+            _stats_panel=SimpleNamespace(build_analysis_findings=lambda: ([], "")),
+            _trace=SimpleNamespace(
+                time_min=1000, time_max=2000, time_scale="ns", core_names=[]),
+        )
+        panel = self._panel(
+            get_context=lambda: MainWindow._ai_build_context(window))
+        panel._attach_response_validation("See jump:1500 and jump:99999999999999.")
+        payload = panel._evidence_payload
+        self.assertEqual(
+            payload["validation"]["flags"], ["timestamp outside the trace"])
+        self.assertEqual(payload["coverage"]["timeline_verified"], 1)
+
+    def test_reply_may_name_any_task_of_the_trace(self) -> None:
+        from types import SimpleNamespace
+
+        from btf_viewer_pkg.mainwindow import MainWindow
+
+        window = SimpleNamespace(
+            _stats_panel=SimpleNamespace(build_analysis_findings=lambda: (
+                [{"id": "x", "title": "CS[22] migrates", "text": "CS[22]"}], "")),
+            _trace=SimpleNamespace(
+                time_min=0, time_max=9, time_scale="ns", core_names=[],
+                task_repr={"a": "[0/0022]CS", "b": "[0/0053]PF"},
+                task_create_repr={"c": "[0/0054]Never"}),
+        )
+        panel = self._panel(
+            get_context=lambda: MainWindow._ai_build_context(window))
+        panel._attach_response_validation("PF[53] waits for Never[54] and Ghost[9].")
+        self.assertEqual(
+            panel._evidence_payload["validation"]["flags"], ["unknown task Ghost[9]"])
+        # The answer to a Compare question names tasks of the other trace too.
+        panel._asked_tasks = ["Ghost[9]"]
+        panel._attach_response_validation("Ghost[9] is new.")
+        self.assertEqual(panel._evidence_payload["validation"]["flags"], [])
+
+    def test_task_aliases_last_as_long_as_the_chat(self) -> None:
+        import time
+        from btf_viewer_pkg import ai_assistant as aa
+        ctx = {"findings_text": "Low[7] waits", "tasks": ["VeryLongName[9]", "Low[7]"]}
+        panel = self._panel(
+            get_context=lambda: dict(ctx),
+            get_settings=lambda: {"enabled": "true", "redact_task_names": "true"})
+        app = QApplication.instance()
+        sent = []
+
+        def reply(*_args, **kwargs):
+            sent.append(kwargs["messages"])
+            return {"content": "Task-1 is late.", "tool_calls": []}
+
+        with patch.object(aa, "ai_chat_completion", side_effect=reply), \
+                patch.object(aa, "is_local_ai_host", return_value=False):
+            for query in ("Why Low?", "And VeryLongName versus Low[7]?"):
+                panel._send_query(query, dict(ctx))
+                deadline = time.time() + 10
+                while panel._busy and time.time() < deadline:
+                    app.processEvents()
+                    time.sleep(0.02)
+        self.assertEqual(len(sent), 2)
+        text = "\n".join(
+            str(m.get("content")) for m in sent[-1] if m.get("role") != "system")
+        self.assertIn("Why Task-1?", text)
+        self.assertIn("And Task-2 versus Task-1?", text)
+        self.assertNotIn("Low", text)
+        self.assertNotIn("VeryLongName", text)
+        panel.clear_conversation()
+        self.assertEqual(panel._task_aliases, {})
 
     def test_quick_mode_sends_without_interpret_gate(self) -> None:
         panel = self._panel()

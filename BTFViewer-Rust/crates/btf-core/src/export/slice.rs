@@ -1,8 +1,10 @@
 //! `btf_slice.py`: cursor-range slice of a BTF text stream.
 use crate::compare::pyfmt::strip;
 use crate::io::read_trace_text;
-use crate::names::{task_display_name, try_parse_btf_int};
+use crate::model::{StiEvent, TaskSegment};
+use crate::names::{is_core_entity, parse_task_name, try_parse_btf_int};
 use crate::BtfTrace;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 
@@ -16,18 +18,23 @@ fn join(lines: &[String]) -> String {
 
 /// `_filter_btf_lines` over a text stream with universal newlines: the header
 /// with the earlier task creations (their times are not part of what is
-/// drawn), and the events in `[lo, hi]`.
-fn filter_lines(text: &str, lo: i64, hi: i64) -> (Vec<String>, Vec<String>) {
+/// drawn), the events in `[lo, hi]`, and the tasks that their resumes name
+/// instead of a core.
+fn filter_lines(text: &str, lo: i64, hi: i64) -> (Vec<String>, Vec<String>, HashSet<String>) {
     let mut head = vec![format!("#sliced {lo}-{hi}")];
     let mut events = Vec::new();
+    let mut sources = HashSet::new();
     // "\r\n" gives one empty piece, which is skipped like any blank line.
     for line in text.split(['\n', '\r']) {
         let s = strip(line);
         if s.is_empty() {
             continue;
         }
-        if s.starts_with('#') {
-            head.push(s.to_string());
+        if let Some(meta) = s.strip_prefix('#') {
+            // Without the range of an earlier slice.
+            if meta.split_whitespace().next() != Some("sliced") {
+                head.push(s.to_string());
+            }
             continue;
         }
         let parts: Vec<&str> = s.splitn(9, ',').collect();
@@ -44,6 +51,13 @@ fn filter_lines(text: &str, lo: i64, hi: i64) -> (Vec<String>, Vec<String>) {
         };
         if lo <= t && t <= hi {
             events.push(s.to_string());
+            if kind == "T" && parts.get(6).is_some_and(|e| strip(e) == "resume") {
+                let source = strip(parts[1]);
+                // A name like [1/5]Task has the core.
+                if !is_core_entity(source) && parse_task_name(source).0.is_none() {
+                    sources.insert(source.to_string());
+                }
+            }
         } else if t < lo && kind == "T" {
             let note = strip(parts.get(7).copied().unwrap_or("")).to_lowercase();
             if note.starts_with("create") || note.starts_with("task_create") {
@@ -51,7 +65,29 @@ fn filter_lines(text: &str, lo: i64, hi: i64) -> (Vec<String>, Vec<String>) {
             }
         }
     }
-    (head, events)
+    (head, events, sources)
+}
+
+/// `_core_lines`: lines that tell the core of tasks that stopped before the
+/// slice.
+///
+/// A resume can name the task that ran before instead of the core. For the
+/// first one of a core that task has no other line in the slice.
+fn core_lines(t: &BtfTrace, lo: i64, sources: &HashSet<String>) -> Vec<String> {
+    if sources.is_empty() {
+        return Vec::new();
+    }
+    let mut last: Vec<&TaskSegment> = Vec::new();
+    let mut place: HashMap<&str, usize> = HashMap::new();
+    for seg in t.segments.iter().filter(|s| s.end <= lo && sources.contains(&*s.task)) {
+        let i = *place.entry(&seg.task).or_insert(last.len());
+        if i == last.len() {
+            last.push(seg);
+        } else if (seg.end, seg.start) >= (last[i].end, last[i].start) {
+            last[i] = seg;
+        }
+    }
+    last.iter().map(|s| format!("{},{},0,T,{},0,preempt,", s.end.min(lo.saturating_sub(1)), s.core, s.task)).collect()
 }
 
 /// `_edge_lines`: events for the tasks that run at the edges, which the lines
@@ -69,9 +105,10 @@ fn edge_lines(t: &BtfTrace, lo: i64, hi: i64) -> (Vec<String>, Vec<String>) {
 /// start or stop there.
 pub fn filter_text(text: &str, lo: i64, hi: i64, trace: Option<&BtfTrace>) -> (String, usize) {
     let (lo, hi) = (lo.min(hi), lo.max(hi));
-    let (mut lines, events) = filter_lines(text, lo, hi);
+    let (mut lines, events, sources) = filter_lines(text, lo, hi);
     let (starts, stops) = trace.map(|t| edge_lines(t, lo, hi)).unwrap_or_default();
     let kept = starts.len() + events.len() + stops.len();
+    lines.extend(trace.map(|t| core_lines(t, lo, &sources)).unwrap_or_default());
     lines.extend(starts.into_iter().chain(events).chain(stops));
     (join(&lines), kept)
 }
@@ -84,13 +121,36 @@ pub fn filter_file(path: &str, lo: i64, hi: i64, trace: Option<&BtfTrace>) -> Re
 /// `reconstruct_btf_slice`: best effort when the source text is unavailable.
 pub fn reconstruct(t: &BtfTrace, lo: i64, hi: i64) -> (String, usize) {
     let (lo, hi) = (lo.min(hi), lo.max(hi));
-    let mut lines: Vec<String> = t.meta.iter().map(|(k, v)| format!("#{k} {v}")).collect();
+    let mut lines: Vec<String> =
+        t.meta.iter().filter(|(k, _)| *k != "sliced").map(|(k, v)| format!("#{k} {v}")).collect();
     if !t.time_scale.is_empty() && !t.meta.contains_key("timeScale") {
         lines.push(format!("#timeScale {}", t.time_scale));
     }
     lines.push(format!("#sliced {lo}-{hi}"));
-    let mut ev: Vec<(i64, String)> = Vec::new();
-    let or = |s: &str, d: &str| if s.is_empty() { d.to_string() } else { s.to_string() };
+    // (time, place, rank, line): within a tick, tasks stop before others start,
+    // and everything else keeps its order, on which locks and intervals depend.
+    // The switches of a core come first, or after the locks that the task that
+    // ran before took or gave in this tick.
+    let core_of = |s: &str| if s.is_empty() { "Core_0".to_string() } else { s.to_string() };
+    let sti: Vec<&StiEvent> = t.sti_events.iter().filter(|e| lo <= e.time && e.time <= hi).collect();
+    let mut switch_place: HashMap<(i64, String), usize> = HashMap::new();
+    let mut switched: HashSet<(i64, String)> = HashSet::new();
+    for (i, e) in sti.iter().enumerate().filter(|(_, e)| matches!(&*e.target, "mutex" | "sem" | "queue")) {
+        let at = (e.time, core_of(&e.core));
+        if switched.contains(&at) {
+            continue;
+        }
+        if e.runner.is_empty() {
+            switch_place.insert(at, 2 * i + 3);
+        } else {
+            switch_place.entry(at.clone()).or_insert(2 * i + 1);
+            switched.insert(at);
+        }
+    }
+    let place = |at: i64, core: &str| switch_place.get(&(at, core.to_string())).copied().unwrap_or(0);
+    let mut ev: Vec<(i64, usize, u8, String)> = Vec::new();
+    let mut resumed: HashSet<(i64, String)> = HashSet::new();
+    let mut stops: Vec<(i64, String, String)> = Vec::new();
     for seg in &t.segments {
         if seg.end < lo || seg.start > hi {
             continue;
@@ -99,24 +159,31 @@ pub fn reconstruct(t: &BtfTrace, lo: i64, hi: i64) -> (String, usize) {
         if a >= b {
             continue;
         }
-        let core = or(&seg.core, "Core_0");
-        let raw: &str = t.task_repr.get(&*seg.task).map_or(&*seg.task, |s| s.as_str());
-        let name = if raw.is_empty() { seg.task.to_string() } else { task_display_name(raw) };
-        let name = or(&name, &seg.task).replace(',', " ");
-        ev.push((a, format!("{a},{core},0,T,{name},0,resume,")));
-        ev.push((b, format!("{b},{core},0,T,{name},0,preempt,")));
+        let core = core_of(&seg.core);
+        let name = seg.task.replace(',', " ");
+        ev.push((a, place(a, &core), 1, format!("{a},{core},0,T,{name},0,resume,")));
+        resumed.insert((a, name.clone()));
+        stops.push((b, core, name));
     }
-    for e in t.sti_events.iter().filter(|e| lo <= e.time && e.time <= hi) {
-        let core = or(&e.core, "Core_0");
+    for (b, core, name) in stops {
+        // A task that goes on in the same tick, maybe on another core, only
+        // resumes there: a preempt would end its new slice.
+        let line = format!("{b},{core},0,T,{name},0,preempt,");
+        if !resumed.contains(&(b, name)) {
+            ev.push((b, place(b, &core), 0, line));
+        }
+    }
+    for (i, e) in sti.iter().enumerate() {
+        let core = core_of(&e.core);
         let note = e.note.replace('\n', " ");
-        ev.push((e.time, format!("{},{core},0,STI,{},0,{},{note}", e.time, e.target, e.event)));
+        ev.push((e.time, 2 * i + 2, 0, format!("{},{core},0,STI,{},0,{},{note}", e.time, e.target, e.event)));
     }
     for &ts in t.tick_sti_times.iter().filter(|&&ts| lo <= ts && ts <= hi) {
-        ev.push((ts, format!("{ts},Core_0,0,STI,TICK,0,trigger,")));
+        ev.push((ts, 2 * sti.len() + 2, 0, format!("{ts},Core_0,0,STI,TICK,0,trigger,")));
     }
-    ev.sort();
+    ev.sort_by_key(|e| (e.0, e.1, e.2));
     let n = ev.len();
-    lines.extend(ev.into_iter().map(|e| e.1));
+    lines.extend(ev.into_iter().map(|e| e.3));
     (join(&lines), n)
 }
 
@@ -171,6 +238,117 @@ mod tests {
             assert_eq!(part(&t, lo, hi), part(&whole, lo, hi), "{lo}-{hi}\n{text}");
             assert_eq!((t.time_min, t.time_max), (lo, hi), "{text}");
             assert_eq!(t.task_base_priority.get("B[2]"), whole.task_base_priority.get("B[2]"));
+        }
+    }
+
+    fn parse(text: &str) -> BtfTrace {
+        crate::parser::parse_btf_text(text, &mut |_, _| {}).unwrap()
+    }
+
+    #[test]
+    fn the_core_is_known_when_a_resume_names_the_task_before() {
+        let src = "#timeScale us\n0,Core_0,0,T,IDLE0,0,resume,\n0,Core_1,0,T,IDLE1,0,resume,\n\
+                   100,IDLE1,0,T,Worker[5],0,resume,\n200,Worker[5],0,T,IDLE1,0,resume,\n\
+                   300,IDLE0,0,T,Motor[6],0,resume,\n400,Motor[6],0,T,IDLE0,0,resume,\n";
+        let whole = parse(src);
+        for lo in [100, 101, 200, 300] {
+            let text = filter_text(src, lo, 350, Some(&whole)).0;
+            let t = parse(&text);
+            assert_eq!(part(&t, 0, 1000), part(&whole, lo, 350), "{lo}\n{text}");
+            assert_eq!((t.time_min, t.time_max), (lo, 350), "{text}");
+        }
+        assert!(filter_text(src, 100, 350, Some(&whole)).0.contains("\n99,Core_1,0,T,IDLE1,0,preempt,\n"));
+        // Lines that name the core need no help.
+        let named = src.replace("IDLE1,0,T,Worker", "Core_1,0,T,Worker").replace("Worker[5],0,T", "Core_1,0,T");
+        let text = filter_text(&named, 100, 150, Some(&whole)).0;
+        assert!(!text.split("150,").next().unwrap().contains(",preempt,"), "{text}");
+    }
+
+    #[test]
+    fn a_slice_keeps_its_range_when_nothing_runs_at_the_edges() {
+        let mut src = String::from("#timeScale us\n");
+        for k in 0..10 {
+            let (a, b) = (k * 1000, k * 1000 + 100);
+            src += &format!("{a},Core_0,0,T,Ctl[3],0,resume,\n{b},Core_0,0,T,Ctl[3],0,preempt,\n");
+        }
+        let span = |t: &BtfTrace| (t.time_min, t.time_max);
+        let whole = parse(&src);
+        assert_eq!(span(&whole), (0, 9100));
+        let text = filter_text(&src, 500, 1500, Some(&whole)).0;
+        let slice = parse(&text);
+        assert_eq!(span(&slice), (500, 1500));
+        assert_eq!(slice.core_util_pct["Core_0"], 10.0);
+        assert_eq!(span(&parse(&reconstruct(&whole, 500, 1500).0)), (500, 1500));
+        // A slice of a slice has the inner range, also one written before with both.
+        for inner in [filter_text(&text, 800, 1200, Some(&slice)).0, reconstruct(&slice, 800, 1200).0] {
+            assert_eq!(inner.matches("#sliced").count(), 1, "{inner}");
+            assert_eq!(span(&parse(&inner)), (800, 1200), "{inner}");
+        }
+        let both = "#sliced 800-1200\n#sliced 500-1500\n#timeScale us\n\
+                    1000,Core_0,0,T,Ctl[3],0,resume,\n1100,Core_0,0,T,Ctl[3],0,preempt,\n";
+        assert_eq!(span(&parse(both)), (800, 1200));
+        assert_eq!(span(&parse("#sliced 800-1200\n")), (800, 1200));
+    }
+
+    #[test]
+    fn a_wrong_range_in_the_header_hides_nothing() {
+        let body = "100,Core_0,0,T,A[1],0,resume,\n200,Core_0,0,T,A[1],0,preempt,\n";
+        for (value, want) in [
+            ("150-160", (100, 200)),
+            ("160-150", (100, 200)),
+            ("x", (100, 200)),
+            ("0-9999999999999999999", (100, 200)),
+            ("-5-250", (-5, 250)),
+        ] {
+            let t = parse(&format!("#sliced {value}\n{body}"));
+            assert_eq!((t.time_min, t.time_max), want, "{value}");
+        }
+    }
+
+    #[test]
+    fn reconstruct_keeps_the_order_within_a_tick() {
+        let whole = parse(
+            "#timeScale us\n10,Core_0,0,T,A[1],0,resume,\n10,Core_1,0,T,B[2],0,resume,\n\
+             100,Core_0,0,STI,mutex,0,trigger,take 0x10\n100,Core_0,0,STI,mutex,0,trigger,give 0x10\n\
+             150,Core_0,0,STI,interval_start,0,trigger,x tid:1\n160,Core_0,0,STI,interval_stop,0,trigger,x tid:1\n\
+             160,Core_0,0,STI,interval_start,0,trigger,x tid:1\n170,Core_0,0,STI,interval_stop,0,trigger,x tid:1\n\
+             500,A[1],0,T,[0/3]IDLE,0,resume,\n500,B[2],0,T,A[1],0,resume,\n900,A[1],0,T,[1/4]IDLE,0,resume,\n\
+             1000,Core_0,0,T,[0/3]IDLE,0,preempt,\n1000,Core_1,0,T,[1/4]IDLE,0,preempt,\n",
+        );
+        let content = |t: &BtfTrace| {
+            let spans: Vec<_> = t.interval_instances.iter().map(|i| (i.start_ns, i.stop_ns)).collect();
+            (part(t, 0, 1000), spans, t.sync_issues.len())
+        };
+        let want = content(&whole);
+        assert_eq!((&want.1[..], want.2), (&[(150, 160), (160, 170)][..], 0));
+        assert!(want.0.contains(&"Core_1 A[1] 500-900".to_string()), "{want:?}");
+        let text = reconstruct(&whole, 10, 1000).0;
+        assert_eq!(content(&parse(&text)), want, "{text}");
+        // A run that touches the task's one before.
+        let whole = parse(
+            "#timeScale us\n0,Core_0,0,T,A[1],0,resume,\n100,Core_0,0,T,A[1],0,resume,\n\
+             200,Core_0,0,T,A[1],0,preempt,\n200,Core_0,0,T,IDLE,0,resume,\n300,Core_0,0,T,IDLE,0,preempt,\n",
+        );
+        let again = parse(&reconstruct(&whole, 0, 300).0);
+        assert_eq!(again.segments.iter().filter(|s| &*s.task == "A[1]").map(|s| s.dur()).sum::<i64>(), 200);
+    }
+
+    #[test]
+    fn reconstruct_keeps_who_took_a_lock_in_the_tick_of_a_switch() {
+        let whole = parse(
+            "#timeScale us\n0,Core_0,0,T,A[1],0,resume,\n50,Core_0,0,STI,mutex,0,trigger,take 0x10\n\
+             100,Core_0,0,STI,mutex,0,trigger,give 0x10\n100,Core_0,0,T,A[1],0,preempt,\n\
+             100,Core_0,0,T,B[2],0,resume,\n100,Core_0,0,STI,mutex,0,trigger,take 0x10\n\
+             200,Core_0,0,STI,mutex,0,trigger,give 0x10\n300,Core_0,0,T,B[2],0,preempt,\n",
+        );
+        for t in [&whole, &parse(&reconstruct(&whole, 0, 300).0)] {
+            let holds: Vec<_> = t.sync_objects["mutex:0x10"]
+                .holds
+                .iter()
+                .map(|h| (h.holder_label.as_str(), h.start_ns, h.stop_ns))
+                .collect();
+            assert_eq!(holds, [("A[1]", 50, 100), ("B[2]", 100, 200)]);
+            assert!(t.sync_issues.is_empty());
         }
     }
 }

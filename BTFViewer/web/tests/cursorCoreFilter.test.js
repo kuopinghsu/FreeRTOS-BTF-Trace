@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { parseBtf } from '../src/parser/btfParser.js'
 import { finalizeAndEnrich } from '../src/parser/tracePack.js'
 import { decompressBtfBytes } from '../src/utils/btfLoad.js'
-import { tasksAtTime, cursorComparisonRows } from '../src/utils/cursorAnalysis.js'
+import { tasksAtTime, cursorBarModel, cursorComparisonRows } from '../src/utils/cursorAnalysis.js'
 import { filteredTaskViewTasks, taskCoreSets, taskPassesRowFilter } from '../src/utils/taskFilter.js'
 import { buildRowLayout } from '../src/renderer/TimelineRenderer.js'
 import { taskMergeKey } from '../src/utils/colors.js'
@@ -89,6 +89,29 @@ describe('cursor Core Filter — Task at cursor', () => {
     // Same cursor, so time / delta are unchanged by the core filter.
     assert.equal(filtered[0].time, unfiltered[0].time)
     assert.equal(filtered[0].delta, unfiltered[0].delta)
+  })
+})
+
+describe('Task at cursor', () => {
+  it('names the cursors like the timeline', () => {
+    const trace = { segByMergeKey: new Map(), taskRepr: new Map() }
+    const cursors = [800, null, 200]
+    const rows = cursorComparisonRows(trace, cursors, 'us', null, 0)
+    assert.deepEqual(rows.map(r => [r.label, r.ns, r.delta]), [['C3', 200, '—'], ['C1', 800, '+600 µs']])
+    assert.deepEqual(cursorBarModel(cursors, 'us', 0).pills.map(p => p.label.split(':')[0]), ['C3', 'C1'])
+    const panel = readFileSync(new URL('../src/components/CursorPanel.vue', import.meta.url), 'utf8')
+    assert.match(panel, /<th>Δ \{\{ comparisonRows\[0\]\.label \}\}<\/th>/)
+  })
+
+  it('follows the "Decimals of times" setting', () => {
+    const trace = { segByMergeKey: new Map(), taskRepr: new Map() }
+    const times = decimals => cursorComparisonRows(trace, [800, 1400], 'us', null, decimals).map(r => [r.time, r.delta])
+    assert.deepEqual(times(0), [['800 µs', '—'], ['1 ms', '+600 µs']])
+    assert.deepEqual(times(undefined), [['800.000 µs', '—'], ['1.400 ms', '+600.000 µs']])
+    const panel = readFileSync(new URL('../src/components/CursorPanel.vue', import.meta.url), 'utf8')
+    assert.match(panel, /cursorComparisonRows\([^)]*props\.timeDecimals\)/)
+    const app = readFileSync(new URL('../src/App.vue', import.meta.url), 'utf8')
+    assert.match(app, /<CursorPanel[^>]*:time-decimals="appSettings\.timeDecimals"/)
   })
 })
 

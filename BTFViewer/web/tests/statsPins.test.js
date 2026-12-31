@@ -6,19 +6,23 @@ import {
   STATS_PINNABLE_SECTIONS,
   STATS_SECTION_CATEGORIES,
   STATS_SECTION_CATEGORY,
+  STATS_SECTION_ORDER_VERSION,
   STATS_SECTION_TITLES,
   defaultSectionCollapsed,
   defaultStatsPresentation,
   findStatsSections,
   mergeSectionCollapsed,
+  moveStatsSection,
   normalizeStatsPins,
   normalizeStatsSectionOrder,
   resolveStatsSectionId,
   statsCategoryBadgeColors,
+  statsSectionOrderFromSettings,
   statsSectionTitle,
   statsTraceIsSmpActive,
   toggleStatsPin,
 } from '../src/utils/statsPins.js'
+import { loadSettings, saveSettings } from '../src/utils/settingsStore.js'
 
 describe('statsPins', () => {
   it('normalizes and dedupes', () => {
@@ -110,11 +114,55 @@ describe('statsPins', () => {
     })
   })
 
-  it('section order: heals catalogue with IDs tacked on at the end', () => {
+  it('section order: loading heals catalogue with IDs tacked on at the end', () => {
     const cat = [...STATS_PINNABLE_SECTIONS]
     const stale = [...cat.slice(0, 22), ...cat.slice(24), ...cat.slice(22, 24)]
     assert.notDeepEqual(stale, cat)
-    assert.deepEqual(normalizeStatsSectionOrder(stale), cat)
+    assert.deepEqual(statsSectionOrderFromSettings(stale), cat)
+    // One saved by this version is what the user chose.
+    assert.deepEqual(statsSectionOrderFromSettings(stale, STATS_SECTION_ORDER_VERSION), stale)
+    const far = [cat[7], ...cat.filter((_, i) => i !== 7)]
+    assert.deepEqual(statsSectionOrderFromSettings(far), far)
+    assert.deepEqual(statsSectionOrderFromSettings(undefined), cat)
+  })
+
+  it('section order: a dropped section takes the place of the target', () => {
+    const cat = [...STATS_PINNABLE_SECTIONS]
+    cat.forEach((src, i) => cat.forEach((dst, j) => {
+      const moved = moveStatsSection(cat, src, dst)
+      assert.equal(moved.indexOf(src), j, `${src} to ${dst}`)
+      assert.deepEqual(normalizeStatsSectionOrder(moved), moved)
+      assert.deepEqual(moved.filter(sid => sid !== src), cat.filter((_, k) => k !== i))
+    }))
+  })
+
+  it('section order: a section dragged to the end is there after a reload', () => {
+    const cat = [...STATS_PINNABLE_SECTIONS]
+    const store = new Map()
+    const before = globalThis.localStorage
+    globalThis.localStorage = {
+      getItem: k => store.get(k) ?? null,
+      setItem: (k, v) => { store.set(k, v) },
+    }
+    try {
+      const dragged = moveStatsSection(cat, 'exec', cat.at(-1))
+      saveSettings({ ...loadSettings(), statsSectionOrder: dragged })
+      assert.deepEqual(loadSettings().statsSectionOrder, dragged)
+
+      // The settings of an older version, and then a change of something else.
+      const [key] = store.keys()
+      const old = JSON.parse(store.get(key))
+      delete old.statsSectionOrderVersion
+      old.statsSectionOrder = [...cat.slice(0, 22), ...cat.slice(24), ...cat.slice(22, 24)]
+      store.set(key, JSON.stringify(old))
+      const settings = loadSettings()
+      assert.deepEqual(settings.statsSectionOrder, cat)
+      saveSettings({ ...settings, darkMode: !settings.darkMode })
+      assert.deepEqual(loadSettings().statsSectionOrder, cat)
+    } finally {
+      if (before === undefined) delete globalThis.localStorage
+      else globalThis.localStorage = before
+    }
   })
 
   it('section order: splices a missing section into its group', () => {

@@ -72,10 +72,40 @@ class BuildTests(unittest.TestCase):
         alias = p["entities"][0]
         self.assertTrue(alias.startswith("task_"))
         self.assertEqual(p["findings"][0]["entities"][0], alias)
-        # Structured task-name fields are aliased (the user's free-text question
-        # is left as written).
-        structured = json.dumps({k: v for k, v in p.items() if k != "question"})
-        self.assertNotIn("ControlTask", structured)
+        # Also in what the user wrote, such as the question.
+        self.assertEqual(p["question"], f"Why does {alias} miss its deadline?")
+        self.assertNotIn("ControlTask", json.dumps(p))
+
+    def test_redaction_reaches_the_texts(self):
+        kw = dict(
+            question="Why is Runner late?", scope="Runner[1]", entities=["CS[13]", "IDLE"],
+            task_names=["CS[13]", "Runner[1]", "Net[2]", "Net[3]", "Logger", "IDLE"],
+            findings=[{"observation": "Slow: Runner[1] (Max=3), High load, IDLE short",
+                       "entities": ["Runner[1]"], "comparison_basis": "against CS[13]",
+                       "measured_values": [{"name": "Max of Runner[1]", "value": 3}],
+                       "limitations": ["no exit of Logger"]}],
+            investigation={
+                "bookmarks": [{"id": "observation-runner-1-is-late", "type": "observation",
+                               "title": "Runner[1] is late", "note": "Net waits for CS",
+                               "refs": [{"kind": "entity", "entity": "CS", "label": "CS[13]"}]}],
+                "conclusion": "Logger blocks Runner", "unresolved_questions": ["Net[3]?"]})
+        p = build_evidence_package(redact_names=True, **kw)
+        everything = json.dumps(p) + format_evidence_package_preview(p)
+        for name in ("Runner", "runner", "CS", "Net", "Logger"):
+            self.assertNotRegex(everything, rf"\b{name}\b")
+        self.assertNotIn("Task-", everything)
+        runner, cs = p["findings"][0]["entities"][0], p["entities"][0]
+        self.assertEqual(p["entities"], [cs, "IDLE"])
+        self.assertEqual(p["findings"][0]["observation"],
+                         f"Slow: {runner} (Max=3), High load, IDLE short")
+        self.assertEqual(p["question"], f"Why is {runner} late?")
+        self.assertEqual(p["bookmarks"][0]["title"], f"{runner} is late")
+        self.assertEqual(p["bookmarks"][0]["refs"],
+                         [{"kind": "entity", "entity": cs, "label": cs}])
+        # Without the option everything stays as it is.
+        p = build_evidence_package(**kw)
+        self.assertEqual(p["bookmarks"], kw["investigation"]["bookmarks"])
+        self.assertEqual(p["findings"][0]["measured_values"], kw["findings"][0]["measured_values"])
 
     def test_size_and_token_estimate(self):
         p = self._pkg()
@@ -144,8 +174,18 @@ class CliReportAiPackageTests(unittest.TestCase):
         pkg = json.loads(out_pkg.read_text("utf-8"))
         self.assertEqual(pkg["question"], "Is SMP load balanced?")
         self.assertEqual(pkg["schema"], EVIDENCE_PACKAGE_SCHEMA)
+        self.assertIn("Runner[1]", pkg["entities"])
+        self.assertFalse([e for e in pkg["entities"] if "\x00" in e])
         self.assertIn("tokens", buf_err.getvalue())
         self.assertIn(str(out_pkg), buf_out.getvalue())
+        # The same with --redact-names: no task is left, in the findings either.
+        args.redact_names, args.question = True, "Is Runner late?"
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(_cli_report_run(args), 0)
+        text = out_pkg.read_text("utf-8")
+        self.assertTrue(json.loads(text)["findings"])
+        self.assertNotIn("Runner", text)
+        self.assertNotRegex(text, r"[A-Za-z]\w*\[\d+\]")
 
 
 if __name__ == "__main__":

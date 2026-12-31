@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Sequence
 
-from .ux_explore import _JUMP_RE, best_finding_scope, finding_task, finding_worst_event
+from .ux_explore import _JUMP_ANY_CASE_RE, best_finding_scope, finding_task, finding_worst_event
 
 # Visible affordance glyph used next to actionable Evidence timestamps.
 EVIDENCE_GLYPH = "\u2197"  # ↗
@@ -35,7 +35,7 @@ def parse_evidence_timestamps(*texts: str) -> List[int]:
     Every other number is a duration ("Max 30.741 ms"), a count or a share.
     """
     return list(dict.fromkeys(
-        int(float(t)) for text in texts for t in _JUMP_RE.findall(str(text or ""))))
+        int(float(t)) for text in texts for t in _JUMP_ANY_CASE_RE.findall(str(text or ""))))
 
 
 def resolve_finding_evidence(

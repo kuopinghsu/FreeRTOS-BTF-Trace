@@ -9,6 +9,7 @@ import {
   buildTaskAliasMap,
   reportTextAnonymizer,
   traceTaskAliasMap,
+  traceTaskNames,
 } from '../src/utils/anonymizeExport.js'
 
 const NAMES = ['ControlTask', 'IdleHook', 'ControlTaskHelper', 'Sensor']
@@ -53,6 +54,25 @@ describe('traceTaskAliasMap', () => {
   })
 })
 
+describe('traceTaskNames', () => {
+  it('has the display names of all tasks, also of those that never ran', () => {
+    const one = {
+      taskRepr: new Map([['\x001\x00Runner', '[0/1]Runner'], ['Logger', 'Logger']]),
+      taskCreateTimes: new Map([['\x001\x00Runner', 0], ['\x009\x00Assistant', 5]]),
+      stiEvents: [
+        { target: 'task', note: 'delete Gone[8]' },
+        { target: 'task', note: 'suspend Runner[1]' },
+        { target: 'task', note: 'resume/isr' },
+        { target: 'mutex', note: 'create Other[3]' },
+      ],
+    }
+    const names = ['Runner[1]', 'Logger', 'Assistant[9]', 'Gone[8]']
+    assert.deepEqual(traceTaskNames(one), names)
+    const two = { taskRepr: new Map([['Logger', 'Logger'], ['b', 'Worker[7]']]) }
+    assert.deepEqual(traceTaskNames(one, two, null), [...names, 'Worker[7]'])
+  })
+})
+
 describe('reportTextAnonymizer', () => {
   it('replaces names inside joined labels, not inside words', () => {
     const anon = reportTextAnonymizer(buildTaskAliasMap(['A', 'CS', 'Runner']))
@@ -81,6 +101,18 @@ describe('anonymizeWithMap', () => {
       anonymizeWithMap('ControlTaskHelper ran after ControlTask', m),
       'Task-2 ran after Task-1',
     )
+  })
+
+  // The same cases as tests/test_anonymize_export.py.
+  it('replaces a name before punctuation', () => {
+    const aliases = buildTaskAliasMap(['Alpha', 'Beta'])
+    for (const [text, want] of [
+      ['Tasks: Beta, Alpha. Inspect', 'Tasks: Task-2, Task-1. Inspect'],
+      ['Ends with Alpha.', 'Ends with Task-1.'],
+      ['Alpha... Beta?', 'Task-1... Task-2?'],
+      ['Alpha->Beta', 'Task-1->Task-2'],
+      ['Alpha.x Alpha-2 x.Alpha x-Alpha', 'Alpha.x Alpha-2 x.Alpha x-Alpha'],
+    ]) assert.equal(anonymizeWithMap(text, aliases), want)
   })
 
   it('rewrites BTF csv lines', () => {
@@ -134,6 +166,11 @@ describe('names that are also words of the formats', () => {
   it('leaves the Perfetto codes alone', () => {
     const m = new Map([['X', 'A'], ['task', 'B']])
     assert.deepEqual(anonymizeJsonStrings({ ph: 'X', cat: 'task', name: 'X' }, m), { ph: 'X', cat: 'task', name: 'A' })
+    const fixed = { s: 't', displayTimeUnit: 'ns', timeScale: 'us', time_scale: 'us' }
+    assert.deepEqual(
+      anonymizeJsonStrings({ ...fixed, name: 't' }, new Map([['t', 'A'], ['ns', 'B'], ['us', 'C']])),
+      { ...fixed, name: 'A' },
+    )
   })
 })
 

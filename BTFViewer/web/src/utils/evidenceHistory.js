@@ -3,6 +3,9 @@
  * Keep in sync with btf_viewer_pkg/evidence_history.py.
  */
 
+import { taskLabelForMergeKey } from './colors.js'
+import { formatTime } from './timeFormat.js'
+
 export const SHOW_ON_TIMELINE_LABEL = 'Show on timeline'
 
 export function emptyEvidenceHistory() {
@@ -40,6 +43,19 @@ export function stepEvidenceHistory(history, direction) {
   idx = Math.max(-1, Math.min(entries.length - 1, idx + step))
   out.index = idx
   out.entries = entries
+  return out
+}
+
+/**
+ * A copy of `entry` for `formatEvidenceInspector`, with the task's name and
+ * the time with its unit. The entry itself keeps the task's key and the bare
+ * time for Back / Forward.
+ */
+export function readableEvidenceEntry(entry, trace, decimals = 3) {
+  if (!entry || typeof entry !== 'object' || !trace) return entry
+  const out = { ...entry }
+  if (out.task) out.task = taskLabelForMergeKey(trace, String(out.task))
+  if (out.time != null) out.time = formatTime(Math.trunc(Number(out.time)), trace.timeScale, decimals)
   return out
 }
 

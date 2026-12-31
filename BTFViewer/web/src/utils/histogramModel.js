@@ -1,4 +1,5 @@
 /** Histogram model for metrics plots (skew-aware binning + optional CDF). */
+import { percentileSampleIndex } from './statsAnalysis.js'
 
 export const HISTOGRAM_SCALE_MODES = ['auto', 'linear', 'percentile', 'log']
 
@@ -6,11 +7,10 @@ const DEFAULT_BIN_COUNT = 40
 const MAX_BIN_COUNT = 80
 const MIN_BIN_COUNT = 12
 
+/** Nearest rank, as in the statistics tables and the scatter plot. */
 export function percentile(sorted, p) {
   const n = sorted.length
-  if (n === 0) return 0
-  const idx = Math.min(n - 1, Math.max(0, Math.floor(p * (n - 1))))
-  return sorted[idx]
+  return n === 0 ? 0 : sorted[percentileSampleIndex(n, p)]
 }
 
 export function summarizeNumericSamples(samples) {
@@ -54,12 +54,14 @@ export function detectHistogramScaleMode(values, summary) {
   return 'linear'
 }
 
-/** A strictly-positive (hi - lo). Duration/time data floors at 1 (whole
- * nanosecond); a free-form value (e.g. a float32 tag payload) keeps its real
+/** A strictly-positive (hi - lo). Times that are all the same get one unit of
+ * the trace; those that are not may be less than a unit apart (interrupt
+ * latencies). A free-form value (e.g. a float32 tag payload) keeps its real
  * span so small-magnitude data doesn't collapse into a single bin. */
 function positiveSpan(lo, hi, valueAsTime = true) {
   const span = hi - lo
-  if (valueAsTime) return Math.max(1, span)
+  // Less than this is only the rounding of equal fractions.
+  if (valueAsTime) return span >= 1 || span > Math.abs(hi) * 1e-12 ? span : 1
   if (span > 0) return span
   return Math.abs(hi) * 1e-6 || 1e-9
 }

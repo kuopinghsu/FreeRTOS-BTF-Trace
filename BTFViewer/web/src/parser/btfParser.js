@@ -26,7 +26,9 @@ import {
 } from '../utils/intervalAnalysis.js'
 import { buildTagData, tagRawUint32, isTagChannel } from '../utils/tagAnalysis.js'
 import { buildPriorityData, parseCreatePriority } from '../utils/priorityAnalysis.js'
-import { buildSyncObjectData } from '../utils/syncObjectAnalysis.js'
+import { SYNC_OBJECT_TARGETS, buildSyncObjectData } from '../utils/syncObjectAnalysis.js'
+
+const SLICED_RANGE_RE = /^(-?\d{1,19})-(-?\d{1,19})$/ // of "#sliced lo-hi"
 
 // LOD bin counts imported from lod.js (LOD_SUMMARY_BINS, LOD_SUMMARY_BINS_ULTRA).
 
@@ -151,6 +153,11 @@ export async function parseBtf(text, progressCallback, { includeUxEvents = true 
   const taskCreateRaw = new Map()
   // raw task name → { time, priority } from create pri:N
   const taskCreatePriRaw = new Map()
+  // The range of a saved slice. A slice of a slice can name both: the inner one.
+  let sliceLo = -Number.MAX_SAFE_INTEGER
+  let sliceHi = Number.MAX_SAFE_INTEGER
+  // tick → [T events of the tick before it in the file, sync event][]
+  const syncInTick = new Map()
 
   // -----------------------------------------------------------------------
   // Phase 1 – File reading (line-at-a-time so progress can update during scan)
@@ -186,6 +193,11 @@ export async function parseBtf(text, progressCallback, { includeUxEvents = true 
               timeScale = normalizeTimeScale(value)
             } else {
               meta[key] = value
+              const range = key === 'sliced' ? SLICED_RANGE_RE.exec(value) : null
+              if (range) {
+                sliceLo = Math.max(sliceLo, Number(range[1]))
+                sliceHi = Math.min(sliceHi, Number(range[2]))
+              }
             }
           }
         }
@@ -252,13 +264,21 @@ export async function parseBtf(text, progressCallback, { includeUxEvents = true 
                 const tickCount = tryParseBtfInt(tickNote)
                 tickStiCounts.push([t, tickCount])
               } else {
-                stiEvents.push({
+                const sti = {
                   time:   t,
                   core:   parts[1].trim(),
                   target: stiTarget,
                   event:  parts[6].trim(),
                   note:   parts.length > 7 ? parts[7].trim() : '',
-                })
+                }
+                stiEvents.push(sti)
+                const group = SYNC_OBJECT_TARGETS.has(stiTarget) ? tEventsByTime.get(t) : null
+                if (group) {
+                  const before = Array.isArray(group) ? group.length : 1
+                  const syncs = syncInTick.get(t)
+                  if (syncs) syncs.push([before, sti])
+                  else syncInTick.set(t, [[before, sti]])
+                }
               }
             }
           }
@@ -273,6 +293,18 @@ export async function parseBtf(text, progressCallback, { includeUxEvents = true 
       await yieldToHost()
     }
   }
+
+  // Nothing need run or happen at the edges of a slice; what runs at its end
+  // runs up to there.
+  const isSlice = -Number.MAX_SAFE_INTEGER < sliceLo && sliceLo < sliceHi && sliceHi < Number.MAX_SAFE_INTEGER
+  if (isSlice) {
+    timeMin = firstEvent ? sliceLo : Math.min(timeMin, sliceLo)
+    timeMax = firstEvent ? sliceHi : Math.max(timeMax, sliceHi)
+  }
+
+  // The rows of a file may be in any order, for example per-core logs joined one
+  // after the other. Stable: the events of one tick stay as in the file.
+  stiEvents.sort((a, b) => a.time - b.time)
 
   // -----------------------------------------------------------------------
   // Phase 2 – State-machine segment reconstruction
@@ -317,18 +349,25 @@ export async function parseBtf(text, progressCallback, { includeUxEvents = true 
     // Build core-preempt map: preempted-task → core (for Core_N src events)
     let corePreempts
     let resumeSources
+    let lastResume  // task → {pos, source}
     if (events.length > 1) {
       corePreempts = new Map()
       resumeSources = new Set()
-      for (const ev of events) {
+      lastResume = new Map()
+      for (let pos = 0; pos < events.length; pos++) {
+        const ev = events[pos]
         if (ev.event === 'preempt') {
           const srcCore = isCoreName(ev.source) ? ev.source : coreFromTaskEntity(ev.source)
           if (srcCore !== null) corePreempts.set(ev.target, srcCore)
         } else if (ev.event === 'resume') {
           resumeSources.add(ev.source)
+          lastResume.set(ev.target, { pos, source: ev.source })
         }
       }
     }
+
+    const syncHere = syncInTick.get(ts)
+    const switchedIn = []  // {task, core} of each resume
 
     // Pass A – resume events
     for (const ev of events) {
@@ -345,11 +384,30 @@ export async function parseBtf(text, progressCallback, { includeUxEvents = true 
       }
       closeSeg(ev.source, ts)
       openSegFn(ev.target, ts, core)
+      if (syncHere) switchedIn.push({ task: ev.target, core })
+    }
+
+    // A lock event right after a task switch, in the same tick, is of the task
+    // switched in, as only the order in the file tells.
+    for (const [before, sti] of syncHere || []) {
+      let resumes = 0
+      for (let pos = 0; pos < before; pos++) if (events[pos].event === 'resume') resumes++
+      const last = switchedIn.slice(0, resumes).reverse().find(s => s.core === sti.core)
+      if (last?.task && !isCoreName(last.task) && parseTaskName(last.task).name !== 'TICK') {
+        sti.runner = last.task
+      }
     }
 
     // Pass B – preempt events without matching resume
-    for (const ev of events) {
+    for (let pos = 0; pos < events.length; pos++) {
+      const ev = events[pos]
       if (ev.event !== 'preempt') continue
+      const resumed = lastResume?.get(ev.target)
+      // Resumed later in the file, or on another core: files put together per
+      // core may have the lines of a tick reversed.
+      if (resumed && (resumed.pos > pos || (
+        ev.source !== resumed.source && isCoreName(ev.source) && isCoreName(resumed.source)
+      ))) continue
       if (!resumeSources?.has(ev.target)) {
         closeSeg(ev.target, ts)
         if (isCoreName(ev.source)) {
@@ -534,7 +592,10 @@ export async function parseBtf(text, progressCallback, { includeUxEvents = true 
   await yieldToHost()
 
   const drawn = drawableTimeRange(segments, stiEvents, tickStiTimes)
-  if (drawn) {
+  if (isSlice) {
+    timeMin = Math.min(sliceLo, drawn?.lo ?? sliceLo)
+    timeMax = Math.max(sliceHi, drawn?.hi ?? sliceHi)
+  } else if (drawn) {
     timeMin = drawn.lo
     timeMax = drawn.hi
   }

@@ -7,6 +7,7 @@ import { RULER_H, RULER_W, rowBandHeight, colBandWidth } from './TimelineRendere
 import { getTimelineLayout } from '../utils/timelineLayout.js'
 import { intervalColor } from '../utils/intervalAnalysis.js'
 import { stripeColorForBand } from '../utils/timelineStripes.js'
+import { tagAlias } from '../utils/tagAnalysis.js'
 
 const LABEL_TOP = 16
 const LABEL_BOTTOM = 8
@@ -56,6 +57,11 @@ function drawSwatch(ctx, x, y, size, color, darkMode) {
   ctx.strokeRect(x + 0.5, y + 0.5, size - 1, size - 1)
 }
 
+/** Label of a row or column, with the name the user gave to a tag channel. */
+function bandLabel(band, tagRepresentations) {
+  return (band.type === 'sti' && tagAlias(band.key, tagRepresentations)) || band.label
+}
+
 function labelColorForRow(row, colors) {
   if (row.type === 'sti') return colors.sti
   if (row.type === 'core') return colors.coreLabel
@@ -63,7 +69,7 @@ function labelColorForRow(row, colors) {
   return colors.fg
 }
 
-function drawLabelRow(ctx, row, screenY, rowH, width, colors, expanded, stiExpanded, darkMode) {
+function drawLabelRow(ctx, row, screenY, rowH, width, colors, expanded, stiExpanded, darkMode, tagRepresentations) {
   ctx.fillStyle = stripeColorForBand(row, darkMode)
   ctx.fillRect(0, screenY, width, rowH)
 
@@ -111,7 +117,7 @@ function drawLabelRow(ctx, row, screenY, rowH, width, colors, expanded, stiExpan
   ctx.fillStyle = labelColor
   ctx.font = `${row.type === 'core' ? 12 : labelFontSize()}px monospace`
   ctx.textBaseline = 'middle'
-  ctx.fillText(truncateLabel(row.label, width - textX - 4), textX, midY)
+  ctx.fillText(truncateLabel(bandLabel(row, tagRepresentations), width - textX - 4), textX, midY)
 }
 
 /**
@@ -126,6 +132,7 @@ export function drawLabelColumn(ctx, {
   darkMode = true,
   expanded = null,
   stiExpanded = null,
+  tagRepresentations = {},
 }) {
   const colors = themeColors(darkMode)
   const rows = rowLayout?.rows
@@ -157,7 +164,7 @@ export function drawLabelColumn(ctx, {
     const rowH = rowBandHeight(row)
     const screenY = bodyTop + row.y - scrollY
     if (screenY + rowH < bodyTop || screenY > height) continue
-    drawLabelRow(ctx, row, screenY, rowH, width, colors, expanded, stiExpanded, darkMode)
+    drawLabelRow(ctx, row, screenY, rowH, width, colors, expanded, stiExpanded, darkMode, tagRepresentations)
   }
   ctx.restore()
 
@@ -199,6 +206,7 @@ export function drawColumnHeader(ctx, {
   headerH,
   darkMode = true,
   expanded = null,
+  tagRepresentations = {},
 }) {
   const colors = themeColors(darkMode)
   const cols = columnLayout?.cols
@@ -262,7 +270,7 @@ export function drawColumnHeader(ctx, {
     const labelColor = col.type === 'sti'
       ? colors.sti
       : (col.type === 'interval' ? (col.color || intervalColor(col.key)) : colors.fg)
-    drawVerticalColumnLabel(ctx, col.label, cx, LABEL_TOP, labelTrackH, cw - 4, labelColor)
+    drawVerticalColumnLabel(ctx, bandLabel(col, tagRepresentations), cx, LABEL_TOP, labelTrackH, cw - 4, labelColor)
   }
 }
 

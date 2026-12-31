@@ -912,6 +912,7 @@ class TimelineView(QGraphicsView):
         self._dragging_cursor_idx = -1  # index of cursor being dragged, or -1
         self._cursor_drag_threshold = 8 # px - click-zone around a cursor line
         self._dragging_mark_idx = -1    # index into _mark_data being dragged, or -1
+        self._line_drag_moved = False   # held cursor/mark left the click distance
         self._mark_drag_threshold = 6   # px - click-zone around a mark line
 
         # Label-column resize drag state
@@ -933,13 +934,15 @@ class TimelineView(QGraphicsView):
         self._measurement_drags = False           # past the first few pixels
 
         # Double-click rollback: cursor is placed immediately on left-click;
-        # if a doubleClickEvent follows, _dbl_click_undo_ns holds the time so
-        # we can remove that cursor before zooming (zero latency on single-click).
-        self._dbl_click_undo_ns: Optional[int] = None
+        # if a doubleClickEvent follows, _dbl_click_undo_cursors holds the cursors
+        # from before (one more may have pushed the oldest out), so we can put
+        # them back before zooming (zero latency on single-click).
+        self._dbl_click_undo_cursors: Optional[List[int]] = None
 
         # Zoom history for double-click toggle: each _zoom_to_segment() call
-        # pushes (timescale_per_px, center_ns, orth_coord, fit_mode, seg_key)
-        # so that double-clicking the same segment again restores the prior view.
+        # pushes (timescale_per_px, center_ns, orth_coord, fit_mode, seg_key,
+        # timescale_per_px after the zoom) so that double-clicking the same
+        # segment again restores the prior view.
         self._zoom_history: list = []
         self._ai_enabled: bool = True
 
@@ -1133,6 +1136,22 @@ class TimelineView(QGraphicsView):
         else:
             super().centerOn(x, y - half_lw)
 
+    def orth_range_in_sight(self) -> Tuple[float, float]:
+        """Scene range of the task axis between the ruler and the overlays at
+        the far edge (CPU load, scrollbar)."""
+        rect = self.viewport().rect()
+        lo, hi = self.mapToScene(rect.topLeft()), self.mapToScene(rect.bottomRight())
+        gutter = self.orth_scroll_gutter_px()
+        if self._scene._horizontal:
+            return lo.y() + RULER_HEIGHT, hi.y() + 1 - gutter
+        return lo.x() + RULER_WIDTH, hi.x() + 1 - gutter
+
+    def orth_center_for(self, orth: float) -> float:
+        """What ``centerOn`` needs to bring *orth* to the middle of the range
+        in sight, which is not the middle of the viewport."""
+        ruler = RULER_HEIGHT if self._scene._horizontal else RULER_WIDTH
+        return orth + (self.orth_scroll_gutter_px() - ruler) / 2
+
     def _timeline_offset_px(self, vp_pos: QPoint) -> float:
         """Pixels from the viewport origin to *vp_pos* along the time axis (past labels)."""
         lw = float(self._scene._label_width)
@@ -1179,6 +1198,35 @@ class TimelineView(QGraphicsView):
             self.centerOn(new_coord + offset, orth_scene)
         else:
             self.centerOn(orth_scene, new_coord + offset)
+
+    def center_time_on(self, ns: int, orth: Optional[float] = None) -> None:
+        """Bring *ns* to the middle of the time area and, if given, the task
+        axis to *orth*, also after a change of scale.
+
+        ``centerOn()`` alone is not enough: zoomed in, it stops at the end of
+        the part of the trace that is loaded.
+        """
+        self._reposition_time_at_viewport(
+            ns, self.time_area_center(), orth_scene=orth, force_window=True)
+        if orth is not None:
+            self._center_orth_on(orth)
+
+    def request_page_around(self, ns: int) -> None:
+        """Have the next rebuild load the page around *ns*, for center_time_on()."""
+        trace = self._scene._trace
+        if trace is None:
+            return
+        half = int(self._timeline_viewport_px() * self._scene._timescale_per_px / 2) + 1
+        self._scene.request_time_window(
+            max(trace.time_min, ns - half), min(trace.time_max, ns + half))
+
+    def _center_orth_on(self, orth: float) -> None:
+        """Bring *orth* to the middle of the viewport; the time stays."""
+        vp = self.viewport().rect()
+        if self._scene._horizontal:
+            self.verticalScrollBar().setValue(int(orth - vp.height() / 2))
+        else:
+            self.horizontalScrollBar().setValue(int(orth - vp.width() / 2))
 
     def _set_virt_from_time_anchor(self, anchor_ns: int, vp_pos: QPoint) -> None:
         """Update canonical scroll px so *anchor_ns* stays at *vp_pos*."""
@@ -1646,7 +1694,15 @@ class TimelineView(QGraphicsView):
         self._sync_native_scene_scrollbar()
         bar = self._native_time_axis_bar()
         ideal = self._ideal_native_scroll_for_ns_lo(ns_lo)
-        if ideal >= bar.minimum() and ideal <= bar.maximum():
+        # The scene can reach further than what is loaded: a rebuild may widen
+        # the window to the left while the origin stays.
+        loaded = (self._scene._vp_ns_lo <= ns_lo + tpp
+                  and self._scene._vp_ns_hi >= ns_hi - tpp)
+        if loaded and ideal >= bar.minimum() and ideal <= bar.maximum():
+            # A shift still waiting would take the view away again.
+            self._window_shift_timer.stop()
+            self._pending_shift_ns_lo = None
+            self._pending_shift_ns_hi = None
             self._virt_time_scroll_px = virt_px
             moved = self._set_native_time_scroll_local(ideal)
             if not moved and abs(virt_px - prev_virt) >= 0.5:
@@ -1707,11 +1763,18 @@ class TimelineView(QGraphicsView):
         dx, dy = self._wheel_pan_deltas(event)
         shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         horiz = self._scene._horizontal
+        if shift:
+            # Shift turns the wheel sideways. macOS has done so already, the
+            # others report the upright turn: take the axis that moved.
+            side = dx if abs(dx) > abs(dy) else dy
+            if horiz:
+                return side != 0, side, False, 0
+            return False, 0, side != 0, side
         if horiz:
-            mag_time, mag_orth = (dy, dx) if shift else (dx, dy)
+            mag_time, mag_orth = dx, dy
             ad_time, ad_orth = ad.x(), ad.y()
         else:
-            mag_time, mag_orth = (dx, dy) if shift else (dy, dx)
+            mag_time, mag_orth = dy, dx
             ad_time, ad_orth = ad.y(), ad.x()
 
         if mag_time == 0 and ad_time != 0:
@@ -1806,7 +1869,9 @@ class TimelineView(QGraphicsView):
         left_ns = int(round(max(trace.time_min, min(trace.time_max, ns_lo))))
         self._sync_native_scene_scrollbar()
         end_loaded = (self._native_scroll_for_ns_lo(float(max_left_ns))
-                      <= self._native_time_axis_bar().maximum())
+                      <= self._native_time_axis_bar().maximum()
+                      and self._scene._vp_ns_lo <= max_left_ns + tpp
+                      and self._scene._vp_ns_hi >= trace.time_max)
         if (ns_hi >= trace.time_max - edge_ns
                 and left_ns >= max_left_ns - edge_ns
                 and end_loaded):
@@ -1970,16 +2035,27 @@ class TimelineView(QGraphicsView):
         self._scene.set_trace(trace, self._fit_viewport_size())
         self.zoom_changed.emit(self._scene.timescale_per_px)
 
-    def _apply_label_width_drag(self, new_w: int) -> None:
-        """Live label-column resize during splitter drag."""
-        self._scene.set_label_width(int(new_w))
-        if self._scene._horizontal:
+    def set_label_width(self, width: int) -> None:
+        """Change the label column's width; a fitted trace stays fitted."""
+        sc = self._scene
+        old_w = sc._label_width
+        with sc.suspend_rebuild():
+            sc.set_label_width(int(width))
+            if sc._trace is None or sc._label_width == old_w:
+                return
+            if self._fit_mode:
+                sc.fit_to_width(self._fit_viewport_size())
+            else:
+                self._refresh_fit_limit()
+        if sc._horizontal:
             self._reposition_frozen()
-            if self._fit_mode and self._scene._trace is not None:
-                self._scene.fit_to_width(self._fit_viewport_size())
-                self.zoom_changed.emit(self._scene.timescale_per_px)
         else:
             self._reposition_frozen_top()
+        self.zoom_changed.emit(sc.timescale_per_px)
+
+    def _apply_label_width_drag(self, new_w: int) -> None:
+        """Live label-column resize during splitter drag."""
+        self.set_label_width(int(new_w))
         self.label_width_resizing.emit(int(self._scene._label_width))
 
     def _finish_label_width_drag(self) -> None:
@@ -2079,15 +2155,11 @@ class TimelineView(QGraphicsView):
         center = sc.measure_row_center(m.row)
         if center is None:
             return
-        view_lo, view_hi = (self.mapToScene(QPoint(0, 0)),
-                            self.mapToScene(self.viewport().rect().bottomRight()))
-        if sc._horizontal:
-            hidden = not view_lo.y() + RULER_HEIGHT < center < view_hi.y() - 10
-        else:
-            hidden = not view_lo.x() + RULER_WIDTH < center < view_hi.x() - 10
-        if hidden:
+        orth_lo, orth_hi = self.orth_range_in_sight()
+        if not orth_lo < center < orth_hi:
             at = self.mapToScene(self.time_area_center())
-            self.centerOn(*((at.x(), center) if sc._horizontal else (center, at.y())))
+            orth = self.orth_center_for(center)
+            self.centerOn(*((at.x(), orth) if sc._horizontal else (orth, at.y())))
 
     def time_at_left_edge(self) -> float:
         """Time at the left (vertical layout: upper) end of the time area."""
@@ -2167,18 +2239,14 @@ class TimelineView(QGraphicsView):
 
         time_span = max(trace.time_max - trace.time_min, 1)
         half_span = max(self._visible_time_span_ns() // 2, time_span // 100)
-        self._scene._ns_range_hint = (
+        self._scene.request_time_window(
             max(trace.time_min, target_ns - half_span),
             min(trace.time_max, target_ns + half_span),
         )
 
         self._scene.rebuild()
 
-        new_time_coord = self._scene.ns_to_scene_coord(target_ns)
-        if horizontal:
-            self.centerOn(new_time_coord, target_orth)
-        else:
-            self.centerOn(target_orth, new_time_coord)
+        self.center_time_on(target_ns, target_orth)
         self.resetTransform()
         self.zoom_changed.emit(self._scene._timescale_per_px)
         self.viewport().update()
@@ -2282,13 +2350,10 @@ class TimelineView(QGraphicsView):
         is_horiz = self._scene._horizontal
         vp_px = max(vp.width() if is_horiz else vp.height(), 100)
         self._scene.zoom_to_range(ns_lo, ns_hi, vp_px)
-        ns_lo_scene = self._scene.ns_to_scene_coord(ns_lo)
-        center_coord = ns_lo_scene + self._timeline_viewport_px() / 2
-        cur_scene = self.mapToScene(self.time_area_center())
-        if is_horiz:
-            self.centerOn(center_coord, cur_scene.y())
-        else:
-            self.centerOn(cur_scene.x(), center_coord)
+        # C1 to the left end, also when the range is too short to fill the page.
+        lw = int(self._scene._label_width)
+        self._reposition_time_at_viewport(
+            ns_lo, QPoint(lw, 0) if is_horiz else QPoint(0, lw), force_window=True)
         self.resetTransform()
         self.zoom_changed.emit(self._scene.timescale_per_px)
         return True
@@ -2575,16 +2640,8 @@ class TimelineView(QGraphicsView):
             pick_forward = True
 
         if sc._view_mode == "core":
-            core_names = tr.core_names
-            core_tasks = tr.core_task_order
-            if sc._task_filter_q:
-                _fcn, _fct = [], {}
-                for _c in core_names:
-                    _ts = [t for t in core_tasks[_c] if sc._task_raw_name_matches_filter(t)]
-                    if _ts:
-                        _fcn.append(_c)
-                        _fct[_c] = _ts
-                core_names, core_tasks = _fcn, _fct
+            # Only the cores and tasks that have a row (Core Filter, task filters).
+            core_names, core_tasks = sc._filtered_core_view_tasks()
             if not core_names:
                 return False
 
@@ -2639,6 +2696,7 @@ class TimelineView(QGraphicsView):
         visible_rect = self.mapToScene(self.viewport().rect()).boundingRect()
 
         orth_span = sc.task_orth_scene_span(target_task, target_core)
+        orth_lo, orth_hi = self.orth_range_in_sight()
         if sc._horizontal:
             content_left = visible_rect.left() + sc._label_width
             time_in_view = (content_left <= time_coord and
@@ -2649,11 +2707,10 @@ class TimelineView(QGraphicsView):
             orth_center = vp_center_scene.y()
             if orth_span is not None:
                 orth_top, orth_bottom = orth_span
-                orth_center = (orth_top + orth_bottom) / 2
-                orth_out_of_view = (orth_bottom <= visible_rect.top() or
-                                    orth_top >= visible_rect.bottom())
+                orth_center = self.orth_center_for((orth_top + orth_bottom) / 2)
+                orth_out_of_view = orth_bottom <= orth_lo or orth_top >= orth_hi
         else:
-            content_top = visible_rect.top() + RULER_WIDTH
+            content_top = visible_rect.top() + sc._label_width
             time_in_view = (content_top <= time_coord and
                             time_end_coord <= visible_rect.bottom())
             if first_stop and content_top <= time_coord <= visible_rect.bottom():
@@ -2662,25 +2719,15 @@ class TimelineView(QGraphicsView):
             orth_center = vp_center_scene.x()
             if orth_span is not None:
                 orth_left, orth_right = orth_span
-                orth_center = (orth_left + orth_right) / 2
-                content_left = visible_rect.left() + RULER_WIDTH
-                orth_out_of_view = (orth_right <= content_left or
-                                    orth_left >= visible_rect.right())
+                orth_center = self.orth_center_for((orth_left + orth_right) / 2)
+                orth_out_of_view = orth_right <= orth_lo or orth_left >= orth_hi
 
-        if not time_in_view or orth_out_of_view:
-            if self._should_use_virtual_scroll() and not orth_out_of_view:
-                vp_center_pt = self.time_area_center()
-                vp_scene = self.mapToScene(vp_center_pt)
-                orth_keep = vp_scene.y() if sc._horizontal else vp_scene.x()
-                self._reposition_time_at_viewport(
-                    target_ns, vp_center_pt, orth_scene=orth_keep)
-            elif sc._horizontal:
-                keep_x = vp_center_scene.x() if time_in_view else time_coord
-                self.centerOn(keep_x, orth_center if orth_out_of_view else vp_center_scene.y())
-            else:
-                keep_y = vp_center_scene.y() if time_in_view else time_coord
-                self.centerOn(orth_center if orth_out_of_view else vp_center_scene.x(),
-                              keep_y)
+        # The two axes on their own: zoomed in, the time may lie outside the part
+        # that is loaded, whether the row is in sight or not.
+        if not time_in_view:
+            self.center_time_on(target_ns)
+        if orth_out_of_view:
+            self._center_orth_on(orth_center)
         return True
 
     def focusNextPrevChild(self, next: bool) -> bool:
@@ -2831,21 +2878,15 @@ class TimelineView(QGraphicsView):
             save_ns   = self._scene.scene_to_ns(vp_cur.y())
             save_orth = vp_cur.x()
         seg_key = (seg.start, seg.end, seg.task, seg.core)
-        self._zoom_history.append((
-            self._scene._timescale_per_px,
-            save_ns,
-            save_orth,
-            self._fit_mode,
-            seg_key,
-        ))
+        before = (self._scene._timescale_per_px, save_ns, save_orth, self._fit_mode)
 
         dur    = seg.end - seg.start
         margin = max(1, dur // 10)
         ns_lo  = seg.start - margin
         ns_hi  = seg.end   + margin
-        vp_px  = vp.width() if self._scene._horizontal else vp.height()
         self._fit_mode = False
-        self._scene.zoom_to_range(ns_lo, ns_hi, max(vp_px, 100))
+        self._scene.zoom_to_range(ns_lo, ns_hi, max(self._time_axis_viewport_px(), 100))
+        self._zoom_history.append(before + (seg_key, self._scene._timescale_per_px))
         self.zoom_changed.emit(self._scene.timescale_per_px)
         center_ns = (seg.start + seg.end) // 2
         self._navigate_time_to_ns(center_ns)
@@ -2854,10 +2895,10 @@ class TimelineView(QGraphicsView):
         """Pop the zoom history and restore the previous view."""
         if not self._zoom_history or self._scene._trace is None:
             return
-        tpp, center_ns, orth, fit_mode, _seg_key = self._zoom_history.pop()
+        tpp, center_ns, orth, fit_mode, _seg_key, _zoomed_tpp = self._zoom_history.pop()
         self._fit_mode = fit_mode
         if fit_mode:
-            self._scene.fit_to_width(self._fit_viewport_size())
+            self.zoom_fit()     # also leaves the sliding window of a zoomed view
         else:
             trace = self._scene._trace
             _span = max(trace.time_max - trace.time_min, 1)
@@ -2875,12 +2916,15 @@ class TimelineView(QGraphicsView):
 
     def mouseDoubleClickEvent(self, event) -> None:
         """Double-click on a segment to zoom the timeline to fit that segment."""
+        # The release still to come is not a click of its own.
+        self._press_pos = None
         # Roll back the cursor placed by the preceding mouseReleaseEvent so
         # double-click only zooms and does not leave a cursor behind.
-        if self._dbl_click_undo_ns is not None:
-            self._scene.remove_nearest_cursor(self._dbl_click_undo_ns)
+        if self._dbl_click_undo_cursors is not None:
+            self._scene._cursor_times[:] = self._dbl_click_undo_cursors
+            self._scene._draw_cursors()
             self.cursors_changed.emit(self._scene.cursor_times())
-            self._dbl_click_undo_ns = None
+            self._dbl_click_undo_cursors = None
 
         # Double-click on label-column resize border -> auto-fit column width
         lw = self._scene._label_width
@@ -2915,6 +2959,10 @@ class TimelineView(QGraphicsView):
         # If this segment was the last one double-click-zoomed into, restore
         # the previous zoom level instead of zooming in again.
         seg_key = (hit_seg.start, hit_seg.end, hit_seg.task, hit_seg.core)
+        # Zoomed by other means since then (Fit, wheel, preset): nothing to undo.
+        if (self._zoom_history
+                and self._zoom_history[-1][5] != self._scene._timescale_per_px):
+            self._zoom_history.clear()
         if (self._zoom_history
                 and self._zoom_history[-1][4] == seg_key):
             self._restore_zoom()
@@ -2936,11 +2984,7 @@ class TimelineView(QGraphicsView):
                 if w > max_w:
                     max_w = w
         new_w = max(60, min(max_w, 600))
-        sc.set_label_width(new_w)
-        if sc._horizontal:
-            self._reposition_frozen()
-        else:
-            self._reposition_frozen_top()
+        self.set_label_width(new_w)
         self.label_width_changed.emit(int(sc._label_width))
 
     def _snap_to_boundary(self, ns: int) -> int:
@@ -3020,6 +3064,8 @@ class TimelineView(QGraphicsView):
             self.setFocus(Qt.FocusReason.MouseFocusReason)
         self._press_pos = event.position().toPoint()
         self._press_btn = event.button()
+        # Only the first click of the same double-click may be rolled back.
+        self._dbl_click_undo_cursors = None
 
         if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
             if self._try_start_measure(event):
@@ -3073,13 +3119,19 @@ class TimelineView(QGraphicsView):
                 event.accept()
                 return
 
+            # Lines scrolled below the label column can't be held there.
+            lw = self._scene._label_width
+            in_vp_label = (event.position().x() < lw if self._scene._horizontal
+                           else event.position().y() < lw)
+            self._line_drag_moved = False
+
             # --- Check if we're starting a cursor drag ---
             th = self._cursor_drag_threshold
-            for idx, cursor_ns in enumerate(self._scene._cursor_times):
+            for idx, cursor_ns in enumerate(
+                    [] if in_vp_label else self._scene._cursor_times):
                 cursor_coord = self._scene.ns_to_scene_coord(cursor_ns)
                 press_coord  = scene_pt.x() if self._scene._horizontal else scene_pt.y()
                 if abs(press_coord - cursor_coord) <= th:
-                    self.pre_change.emit()
                     self._dragging_cursor_idx = idx
                     self.setDragMode(QGraphicsView.NoDrag)
                     _HoverCursor.show(Qt.CursorShape.SizeHorCursor
@@ -3091,11 +3143,11 @@ class TimelineView(QGraphicsView):
             # --- Check if we're starting a mark drag ---
             mth = self._mark_drag_threshold
             press_coord = scene_pt.x() if self._scene._horizontal else scene_pt.y()
-            for idx, mdata in enumerate(self._scene._mark_data):
+            for idx, mdata in enumerate(
+                    [] if in_vp_label else self._scene._mark_data):
                 mark_ns    = mdata[0]
                 mark_coord = self._scene.ns_to_scene_coord(mark_ns)
                 if abs(press_coord - mark_coord) <= mth:
-                    self.pre_change.emit()
                     self._dragging_mark_idx = idx
                     self.setDragMode(QGraphicsView.NoDrag)
                     _HoverCursor.show(Qt.CursorShape.SizeHorCursor
@@ -3108,9 +3160,6 @@ class TimelineView(QGraphicsView):
             #     _TaskLabelItem (and _CoreHeaderItem) can receive the click.
             #     If the click does NOT land on any _TaskLabelItem, cancel the
             #     current highlight (click on empty label-column area). ---
-            lw = self._scene._label_width
-            in_vp_label = (event.position().x() < lw if self._scene._horizontal
-                           else event.position().y() < lw)
             if in_vp_label:
                 self.setDragMode(QGraphicsView.NoDrag)
                 scene_pt2 = self.mapToScene(event.position().toPoint())
@@ -3120,6 +3169,18 @@ class TimelineView(QGraphicsView):
                     self._scene.set_highlighted_task(None)
 
         super().mousePressEvent(event)
+
+    def _line_drag_started(self, event) -> bool:
+        """Whether the held cursor or mark follows the pointer: not before it
+        has gone further than a click may."""
+        if not self._line_drag_moved:
+            if (self._press_pos is not None
+                    and (event.position().toPoint() - self._press_pos).manhattanLength()
+                    <= self._drag_threshold):
+                return False
+            self._line_drag_moved = True
+            self.pre_change.emit()
+        return True
 
     def _measurement_under(self, pos: QPointF) -> Optional[Tuple[TraceMeasurement, str]]:
         """A copy of the kept measurement at *pos* of the viewport, and which
@@ -3255,12 +3316,14 @@ class TimelineView(QGraphicsView):
             _over = self._measurement_under(event.position())
             _hover_coord = (self.mapToScene(event.position().toPoint()).x() if self._scene._horizontal
                             else self.mapToScene(event.position().toPoint()).y())
-            if self._scene._cursor_times:
+            _in_label = (event.position().x() < lw if self._scene._horizontal
+                         else event.position().y() < lw)
+            if self._scene._cursor_times and not _in_label:
                 _near_cursor = any(
                     abs(_hover_coord - self._scene.ns_to_scene_coord(ns)) <= self._cursor_drag_threshold
                     for ns in self._scene._cursor_times
                 )
-            if self._scene._mark_data:
+            if self._scene._mark_data and not _in_label:
                 _near_mark = any(
                     abs(_hover_coord - self._scene.ns_to_scene_coord(m[0])) <= self._mark_drag_threshold
                     for m in self._scene._mark_data
@@ -3314,6 +3377,9 @@ class TimelineView(QGraphicsView):
             return
 
         if self._dragging_cursor_idx >= 0 or self._dragging_mark_idx >= 0:
+            if not self._line_drag_started(event):
+                event.accept()
+                return
             # The dragged line shows the time; the pointer's own would stay behind.
             self._scene.clear_hover_line()
 
@@ -3468,14 +3534,7 @@ class TimelineView(QGraphicsView):
                 self._scene.zoom_to_range(ns_lo, ns_hi, self._time_axis_viewport_px())
                 self.zoom_changed.emit(self._scene.timescale_per_px)
                 # Scroll so the selected range is centred
-                center_ns   = (ns_lo + ns_hi) // 2
-                new_coord   = self._scene.ns_to_scene_coord(center_ns)
-                vp_center   = self.time_area_center()
-                cur_scene   = self.mapToScene(vp_center)
-                if self._scene._horizontal:
-                    self.centerOn(new_coord, cur_scene.y())
-                else:
-                    self.centerOn(cur_scene.x(), new_coord)
+                self.center_time_on((ns_lo + ns_hi) // 2)
             event.accept()
             return
 
@@ -3487,7 +3546,14 @@ class TimelineView(QGraphicsView):
             return
 
         if self._dragging_cursor_idx >= 0:
-            self._dragging_cursor_idx = -1
+            idx, self._dragging_cursor_idx = self._dragging_cursor_idx, -1
+            if (not self._line_drag_moved and event.button() == Qt.MouseButton.LeftButton
+                    and idx < len(self._scene._cursor_times)):
+                # Only a click: remove the cursor (matches web viewer).
+                self.pre_change.emit()
+                self._scene.remove_cursor_at_index(idx)
+            self._dbl_click_undo_cursors = None
+            self._press_pos = None
             self.setDragMode(QGraphicsView.ScrollHandDrag)
             self._set_view_hover_cursor(None)
             self.cursors_changed.emit(self._scene.cursor_times())
@@ -3501,9 +3567,12 @@ class TimelineView(QGraphicsView):
             kind    = tup[3]
             mark_id = tup[4]
             self._dragging_mark_idx = -1
+            self._dbl_click_undo_cursors = None
+            self._press_pos = None
             self.setDragMode(QGraphicsView.ScrollHandDrag)
             self._set_view_hover_cursor(None)
-            self.mark_moved.emit(kind, mark_id, new_ns)
+            if self._line_drag_moved:
+                self.mark_moved.emit(kind, mark_id, new_ns)
             self._show_pointer_line(event)
             event.accept()
             return
@@ -3540,7 +3609,7 @@ class TimelineView(QGraphicsView):
                         self._scene.set_highlighted_segment(None)
                     else:
                         self._scene.set_highlighted_segment(hit_seg)
-                    self._dbl_click_undo_ns = None
+                    self._dbl_click_undo_cursors = None
                 else:
                     # Click on ruler or empty area -> place or remove cursor.
                     if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
@@ -3553,16 +3622,17 @@ class TimelineView(QGraphicsView):
                             self.pre_change.emit()
                             self._scene.remove_cursor_at_index(_ci)
                             self.cursors_changed.emit(self._scene.cursor_times())
-                            self._dbl_click_undo_ns = None
+                            self._dbl_click_undo_cursors = None
                             _removed = True
                             break
                     if not _removed:
                         # Place cursor immediately; mouseDoubleClickEvent will roll it
                         # back if this click turns out to be the first of a double-click.
                         self.pre_change.emit()
+                        before = self._scene.cursor_times()
                         self._scene.add_cursor(ns)
                         self.cursors_changed.emit(self._scene.cursor_times())
-                        self._dbl_click_undo_ns = ns
+                        self._dbl_click_undo_cursors = before
             # Right-click is handled in contextMenuEvent (Shift clears all
             # cursors there): Qt delivers that event on press on macOS/X11,
             # where the menu would otherwise swallow this release.
@@ -3782,6 +3852,9 @@ class TimelineView(QGraphicsView):
     def wheelEvent(self, event: QWheelEvent) -> None:
         if _ctrl_like_held(event.modifiers()):
             angle  = event.angleDelta().y()
+            if angle == 0:   # sideways, or the start or end of a gesture
+                event.accept()
+                return
             factor = 1.15 if angle > 0 else 1 / 1.15
             # Accumulate factor; record anchor from the *first* event in the
             # batch so the zoom stays anchored at the initial cursor position.
@@ -3803,7 +3876,7 @@ class TimelineView(QGraphicsView):
                 self._set_virtual_scroll_enabled(True)
             do_time, time_d, do_orth, orth_d = self._wheel_gesture_plan(event)
             if do_time and time_d != 0:
-                self._scroll_time_axis_virt_by(-time_d)
+                self._scroll_time_axis_virt_by(time_d)
             if do_orth and orth_d != 0:
                 self._scroll_orth_axis_by(orth_d)
                 self._pan_timer.start()
@@ -4145,7 +4218,9 @@ class TimelineView(QGraphicsView):
                   frozenset(sc._core_expanded.items()),
                   frozenset(sc._heatmap_filter_mks or ()),
                   sc._migrated_only_filter,
-                  sc._task_filter_q)
+                  sc._task_filter_q,
+                  frozenset(sc._core_filter_keys or ()),
+                  _RENDER_RUNTIME.colorblind_active)
         if bg_key != self._nav_bg_key or self._nav_bg_pix is None:
             self._nav_bg_pix = self._build_nav_bg(W, H, sc, tr, float(v_total))
             self._nav_bg_key = bg_key
@@ -4545,9 +4620,9 @@ class TimelineView(QGraphicsView):
     def _apply_orth_only_resize_chrome(self) -> None:
         """Reposition frozen chrome after a height-only viewport change.
 
-        Does not call ``rebuild()`` and does not force ``viewport().update()`` —
-        a forced full paint here made CPU-load toggle slower than letting Qt
-        expose only the damaged region.
+        Calls ``rebuild()`` only when rows are missing in the new viewport and
+        does not force ``viewport().update()`` — a forced full paint here made
+        CPU-load toggle slower than letting Qt expose only the damaged region.
         """
         if self._scene._trace is None:
             return
@@ -4556,6 +4631,8 @@ class TimelineView(QGraphicsView):
             self._scene._trace.time_max - self._scene._trace.time_min, 1)
         avail = max(vsize - self._scene._label_width, 100)
         self._scene._timescale_per_px_fit = time_span / avail
+        if self._needs_rebuild_for_scroll(strict=True):
+            self._scene.rebuild()
         self._reposition_frozen()
         self._reposition_frozen_top()
         self._update_virt_trace_bar_range()
@@ -4613,9 +4690,12 @@ class TimelineView(QGraphicsView):
         else:
             # Zoom mode: preserve zoom level and canonical scroll position.
             self._scene._timescale_per_px_fit = new_fit
-            # Horizontal: height-only changes are chrome-only.  Vertical: the
-            # time axis is height, so orth-fill / coverage rebuilds still apply.
-            if (not self._scene._horizontal) and self._needs_orth_fill_rebuild():
+            # Horizontal: height-only changes are chrome-only while the built
+            # rows cover them.  Vertical: the time axis is height, so orth-fill
+            # rebuilds apply too.
+            if (self._needs_rebuild_for_scroll(strict=True)
+                    or (not self._scene._horizontal
+                        and self._needs_orth_fill_rebuild())):
                 self._scene.rebuild()
             self._reposition_frozen()
             self._reposition_frozen_top()

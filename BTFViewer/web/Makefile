@@ -44,7 +44,7 @@ clean:
 
 ## Remove build output and installed dependencies
 dist-clean: clean
-	-rm -rf node_modules package-lock.json
+	-rm -rf node_modules
 
 ## Overlay draw smoke tests (node --test)
 test: node_modules

@@ -9,7 +9,7 @@
 use crate::names::NumOrd;
 use super::pyx::{dict_items, py_max, py_min, round_half_even};
 use crate::ai::evidence::pyv::{head, pystr, s, s_or};
-use crate::ai::investigation::planner::{self, items, task_of, PATTERN_KEYS};
+use crate::ai::investigation::planner::{self, items, patterns, task_of, PATTERN_KEYS};
 use crate::ai::investigation::py::{has, obj, py_float, raw};
 use crate::ai::truthy;
 use crate::compare::pyfmt::{lower, strip, upper};
@@ -28,12 +28,6 @@ fn dict(pairs: Vec<(&str, Value)>) -> Dict {
 /// `_blob(finding)` (lowered, as ai_planner's).
 fn blob(f: &Value) -> String {
     lower(&planner::blob(f))
-}
-
-/// `_patterns(text)`: the pattern families whose keywords the text has.
-pub(super) fn patterns(text: &str) -> Vec<&'static str> {
-    let b = lower(text);
-    PATTERN_KEYS.iter().filter(|(_, keys)| keys.iter().any(|k| b.contains(k))).map(|p| p.0).collect()
 }
 
 /// `_band(count)`.
@@ -200,11 +194,8 @@ pub(super) fn detect_contradictions(findings: &[Value], hypothesis: &str, metric
     let metrics = if metrics.is_object() { metrics } else { &empty };
     // `_num(key)`: `float(metrics[key])`, None when missing or not a number.
     let num = |key: &str| metrics.get(key).and_then(py_float);
-    // `_num(a) or _num(b)`: a zero (falsy) first value gives way to the second.
-    let either = |a: &str, b: &str| match num(a) {
-        Some(x) if x != 0.0 => Some(x),
-        _ => num(b),
-    };
+    // `_num(a, b)`: the first that is a number; 0 is a measured value.
+    let either = |a: &str, b: &str| num(a).or_else(|| num(b));
     let blocking = either("blocking", "blocking_pct");
     let execution = either("execution", "execution_pct");
     let mutex = either("mutex_hold", "hold");
@@ -699,9 +690,35 @@ mod tests {
     }
 
     #[test]
+    fn a_measured_zero_is_a_value() {
+        let findings = [json!({"title": "Mutex contention"})];
+        let hit = detect_contradictions(&findings, "mutex contention", &json!({"mutex_hold": 0, "execution": 50, "blocking": 0}));
+        assert_eq!(hit["verdict"], "CONTRADICTED");
+        assert_eq!(hit["reasons"].as_array().unwrap().len(), 2);
+        // A missing value still falls back to the other key.
+        let hit = detect_contradictions(&[], "mutex contention", &json!({"mutex_hold": null, "hold": 0}));
+        assert_eq!(hit["verdict"], "CONTRADICTED");
+    }
+
+    #[test]
     fn pattern_families_and_bands() {
         assert_eq!(patterns("Mutex LOCK and a Ping-Pong; deadline late"), ["migration", "mutex", "deadline"]);
         assert!(patterns("nothing here").is_empty());
+        // Not found inside other words.
+        for (text, want) in [
+            ("missed≈5. Investigate large TICK gaps", &["tick"][..]),
+            ("why is latency high", &[]),
+            ("p99 above the threshold", &[]),
+            ("Largest blocking of CS[1]", &["blocking"]),
+            ("clock drift", &[]),
+            ("This is deadline-to-handler lateness, including interrupt masking.", &["preemption"]),
+            ("Spinlock held, holding mutex", &["mutex", "blocking"]),
+            ("Deadlock, unlock missing", &["mutex"]),
+            ("CS[22] missed its deadline", &["deadline"]),
+            ("why does CS[22] run late?", &["deadline"]),
+        ] {
+            assert_eq!(patterns(text), want, "{text}");
+        }
         assert_eq!([0, 1, 2, 3, 9].map(band), ["LOW", "MEDIUM", "MEDIUM", "HIGH", "HIGH"]);
     }
 

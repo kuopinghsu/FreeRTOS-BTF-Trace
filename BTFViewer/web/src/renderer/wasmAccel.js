@@ -11,6 +11,8 @@ let _i32 = null
 let _scratch = 0          // i32 pair / index output
 let _uploadBase = 4096    // uploaded trace arrays start here
 let _uploadEnd = 4096
+let _packedRows = null    // row layout that lies in the memory now (packRowLayoutWasm)
+let _packedEnd = 0
 
 const SCRATCH_I32 = 0
 const PARSE_UPLOAD_BASE = 65536  // parse-time uploads (LOD, gather) — above timeline scratch
@@ -151,6 +153,8 @@ function uploadLodTier(segs) {
 export function registerTraceWasmAccel(trace) {
   if (!_wasm || !trace) return
   _uploadEnd = _uploadBase
+  _packedRows = null // the uploads go where the rows were
+  _packedEnd = 0
   const task = new Map()
   for (const mk of trace.tasks || []) {
     task.set(mk, {
@@ -200,8 +204,9 @@ export function wasmParseReady() {
 
 function parseScratchBase() {
   // Timeline LOD uploads grow from `_uploadBase`. Parse scratch must sit past
-  // `_uploadEnd` so gather/lod-summary cannot clobber already-uploaded starts.
-  return align8(Math.max(PARSE_UPLOAD_BASE, _uploadEnd + 8))
+  // `_uploadEnd` so gather/lod-summary cannot clobber already-uploaded starts,
+  // and past the packed rows behind them.
+  return align8(Math.max(PARSE_UPLOAD_BASE, _uploadEnd + 8, _packedEnd))
 }
 
 function ensureParseMem(totalBytes) {
@@ -214,25 +219,6 @@ function ensureParseMem(totalBytes) {
     _i32 = new Int32Array(_mem.buffer)
   }
   return base
-}
-
-/**
- * WASM LOD bin de-duplication on sorted segment start times.
- * @param {Float64Array} starts
- * @returns {Uint32Array|null} indices into starts/segs
- */
-export function wasmLodSummaryIndices(starts, binSpan, timeMin, maxOut = 8192) {
-  if (!_wasm?.lod_summary_indices || !starts?.length) return null
-  const len = starts.length
-  const bytesIn = len * 8
-  const bytesOut = maxOut * 4
-  const base = ensureParseMem(bytesIn + bytesOut)
-  const inPtr = base
-  new Float64Array(_mem.buffer, inPtr, len).set(starts)
-  const outPtr = inPtr + bytesIn
-  const count = _wasm.lod_summary_indices(inPtr, len, timeMin, binSpan, outPtr, maxOut)
-  if (count <= 0) return new Uint32Array(0)
-  return new Uint32Array(_mem.buffer, outPtr, count).slice()
 }
 
 /**
@@ -296,13 +282,16 @@ export function packRowLayoutWasm(rows, rowBandHeightFn) {
     ptr = _uploadEnd
     new Float64Array(_mem.buffer, ptr, n).set(ys)
     new Float64Array(_mem.buffer, ptr + n * 8, n).set(hs)
+    _packedEnd = ptr + bytes
   }
-  return { ys, hs, ptr, len: n }
+  _packedRows = { ys, hs, ptr, len: n }
+  return _packedRows
 }
 
 export function accelVisibleRowRange(rows, scrollY, bodyH, buffer, rowBandHeightFn, packed) {
-  // Packed rows of the layout before this one would give rows it lacks.
-  if (!_wasm || !packed?.ptr || packed.len !== rows.length) {
+  // Packed rows of the layout before this one would give rows it lacks, and
+  // rows that something else was written over are no positions any more.
+  if (!_wasm || !packed?.ptr || packed !== _packedRows || packed.len !== rows.length) {
     return jsVisibleRowRange(rows, scrollY, bodyH, buffer, rowBandHeightFn)
   }
   _wasm.visible_row_range(

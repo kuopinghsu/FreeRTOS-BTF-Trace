@@ -67,6 +67,25 @@ class RcFileTests(unittest.TestCase):
         self.assertEqual((self._marks(third, "/a.btf"), self._marks(third, "/b.btf")),
                          (["note"], ["other"]))
 
+    def test_the_icon_of_a_damaged_or_hand_edited_file(self) -> None:
+        """main() looks up the icon before the settings are read and repaired."""
+        from btf_viewer_pkg import config
+        folder = self.rc.parent
+        icon = folder / "100%.png"
+        icon.write_bytes(b"x")
+        good = "[app]\nicon_path = 100%.png\n"
+        with mock.patch.object(config, "_APP_DIR", str(folder)), \
+                mock.patch.object(config, "_APP_ICON_CANDIDATES", ()), \
+                mock.patch.dict(os.environ, {"BTF_VIEWER_ICON": ""}):
+            for raw, want in (
+                    (good.encode(), str(icon)),
+                    (b"\xef\xbb\xbf" + good.encode(), str(icon)),
+                    (b"[view]\na = 1\n[view]\nb = 2\n", None),
+                    (b"no section\n", None),
+                    (b"[app]\nicon_path = \xff\n", None)):
+                self.rc.write_bytes(raw)
+                self.assertEqual(config._resolve_app_icon_path(), want, raw)
+
     def test_removed_keys_and_sections_go_from_the_file(self) -> None:
         one, two = _stats._RcSettings(), _stats._RcSettings()
         one.set("stats", "a", "1")

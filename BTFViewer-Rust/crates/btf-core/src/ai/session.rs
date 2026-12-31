@@ -9,6 +9,7 @@
 //! [`Session::on_cancelled`] / [`Session::apply_tool_results`].
 use super::client::{ChatRequest, ChatTurn};
 use super::prompt::{self, with_language_reminder, AiContext};
+use super::redact;
 use super::settings::{self, AiSettingsMap};
 use super::tools;
 use super::ui_model::{self, CostMeter, Entry, ToolCard};
@@ -17,7 +18,6 @@ use super::{get_str, prompt_text, template_by_id};
 use crate::compare::pyfmt::{lower, strip};
 use indexmap::IndexMap;
 use serde_json::{json, Value};
-use std::sync::LazyLock;
 use std::time::Instant;
 
 /// `_NB_CONTEXT_SEP`: the Notebook digest follows the question after this
@@ -26,9 +26,6 @@ pub const NB_CONTEXT_SEP: &str = "\n\n---\nInvestigation context (this is exactl
 /// `NB_PROPOSAL_REPLY_TOKENS`: reply budget floor while collaborating so a
 /// full `btf-viewer-nb-proposal` JSON fits.
 pub const NB_PROPOSAL_REPLY_TOKENS: i64 = 4096;
-
-static NB_FENCE_RE: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"(?i)```(?:json)?\s*([\s\S]*?)```").unwrap());
 
 /// Host state the session reads when it builds a request.
 #[derive(Clone, Debug, Default)]
@@ -41,7 +38,17 @@ pub struct HostState {
     pub loaded_tabs: usize,
     /// Trace has more than one core.
     pub multi_core: bool,
+    /// Display names of the tasks of all open traces, to redact them. Needed
+    /// also while "Redact task names" is off: a chat may go on with it on.
+    pub task_names: Vec<String>,
+    /// The trace in front, where the tools run (`BtfTrace::uid`, 0 without
+    /// one), and its name.
+    pub trace: u64,
+    pub trace_name: String,
 }
+
+/// Tools that name their traces, so it does not matter which one is in front.
+const ANY_TRACE_TOOLS: [&str; 3] = ["analyze_traces", "compare_performance", "trigger_compare"];
 
 /// The parts above the conversation that are to be seen.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -158,7 +165,21 @@ pub struct Session {
     pub nb_collab_digest: String,
     /// `_pending_nb_context`: digest folded into the next sent query.
     pending_nb_context: String,
-    /// A `btf-viewer-nb-proposal/*` object parsed from the final reply while
+    /// `(question, Notebook digest)` as sent, and of a request that failed.
+    sent_nb_context: (String, String),
+    failed_nb_context: (String, String),
+    /// Task name → alias, the same for the whole conversation.
+    task_aliases: redact::Aliases,
+    /// All tasks that the conversation may name, also of traces closed since.
+    chat_tasks: indexmap::IndexSet<String>,
+    /// The tasks that the last question was about (Compare: of both traces).
+    asked_tasks: Vec<String>,
+    /// The trace in front when it was asked (0 without one), its name, and
+    /// the context of the question.
+    asked_trace: u64,
+    asked_trace_name: String,
+    asked_context: AiContext,
+    /// A `btf-viewer-nb-proposal/*` object parsed from a reply while
     /// collaborating (`_maybe_emit_notebook_proposal` → proposal sink).
     pub nb_proposal_out: Option<Value>,
     /// The final reply text while collaborating (`_notify_notebook_reply`).
@@ -286,6 +307,18 @@ impl Session {
         ctx.findings.iter().filter(|f| f.is_object()).cloned().collect()
     }
 
+    /// `_asked_trace_left`: another trace is in front now than when the
+    /// question was asked.
+    fn asked_trace_left(&self, host: &HostState) -> bool {
+        self.asked_trace != 0 && self.asked_trace != host.trace
+    }
+
+    /// `_question_context`: the context of the trace that the question is
+    /// about; `ctx` is that of the trace in front.
+    fn question_context(&self, host: &HostState, ctx: &AiContext) -> AiContext {
+        if self.asked_trace_left(host) { &self.asked_context } else { ctx }.clone()
+    }
+
     fn request_context_extra(&self) -> Option<Value> {
         self.last_request_context.clone()
     }
@@ -327,26 +360,22 @@ impl Session {
         self.ask(&p, host, ctx)
     }
 
+    /// `_maybe_emit_notebook_proposal`.
+    fn emit_notebook_proposal(&mut self, text: &str) {
+        if self.nb_collab.is_none() {
+            return;
+        }
+        if let Some(proposal) = crate::notebook::ai::extract_notebook_proposal(text) {
+            self.nb_proposal_out = Some(proposal);
+        }
+    }
+
     /// `_maybe_emit_notebook_proposal` + `_notify_notebook_reply`.
     fn emit_notebook_outputs(&mut self, text: &str) {
         if self.nb_collab.is_none() {
             return;
         }
-        let blocks: Vec<String> = {
-            let found: Vec<String> = NB_FENCE_RE.captures_iter(text).map(|c| c[1].to_string()).collect();
-            if found.is_empty() { vec![text.to_string()] } else { found }
-        };
-        for b in blocks {
-            let Ok(obj) = serde_json::from_str::<Value>(strip(&b)) else { continue };
-            let schema_ok = obj.get("schema").map(|v| match v {
-                Value::String(s) => s.starts_with("btf-viewer-nb-proposal/"),
-                _ => false,
-            }) == Some(true);
-            if obj.is_object() && schema_ok && obj.get("operations").is_some_and(Value::is_array) {
-                self.nb_proposal_out = Some(obj);
-                break;
-            }
-        }
+        self.emit_notebook_proposal(text);
         self.nb_reply_out = Some(text.to_string());
     }
 
@@ -383,8 +412,27 @@ impl Session {
         (n != 0).then_some(n)
     }
 
-    fn plan_request(&self, host: &HostState, messages: Vec<Value>, tools: Vec<Value>) -> Effect {
+    /// `_note_chat_tasks`: remember the tasks of the question and of all open
+    /// traces.
+    pub fn note_chat_tasks(&mut self, host: &HostState) {
+        for n in self.asked_tasks.iter().chain(&host.task_names) {
+            if !self.chat_tasks.contains(n) {
+                self.chat_tasks.insert(n.clone());
+            }
+        }
+    }
+
+    fn plan_request(&mut self, host: &HostState, messages: Vec<Value>, tools: Vec<Value>) -> Effect {
         let active = settings::resolve_settings(&host.cfg, None);
+        // `_outgoing_messages`: history and tool results are redacted like the question.
+        // Noted also without redaction: it may be switched on later in the chat.
+        self.note_chat_tasks(host);
+        let messages = if host.flag("redact_task_names") && !settings::is_local_host(&active.base_url) {
+            let names: Vec<String> = self.chat_tasks.iter().cloned().collect();
+            redact::anonymize_chat_messages(&messages, &names, &mut self.task_aliases)
+        } else {
+            messages
+        };
         Effect::Request(Box::new(ChatRequestPlan {
             messages,
             tools,
@@ -625,13 +673,27 @@ impl Session {
         let active = settings::resolve_settings(&host.cfg, None);
         let local = settings::is_local_host(&active.base_url);
         // §9 — fold the Notebook digest in before cloud privacy.
-        let nb_context = std::mem::take(&mut self.pending_nb_context);
+        let mut nb_context = std::mem::take(&mut self.pending_nb_context);
+        if nb_context.is_empty() && self.nb_collab.is_some() && query == self.failed_nb_context.0 {
+            nb_context = self.failed_nb_context.1.clone(); // Send again after an error
+        }
         let full_query = if nb_context.is_empty() { query.to_string() } else { format!("{query}{NB_CONTEXT_SEP}{nb_context}") };
-        let privacy = ui_model::apply_cloud_privacy(&ctx.findings_text, &full_query, local, host.flag("redact_task_names"), host.flag("trace_sensitive"));
+        let privacy = ui_model::apply_cloud_privacy(
+            &ctx.findings_text,
+            &full_query,
+            &ctx.tasks,
+            &mut self.task_aliases,
+            local,
+            host.flag("redact_task_names"),
+            host.flag("trace_sensitive"),
+        );
         if privacy.blocked {
             self.set_status(&privacy.note, false);
             return Effect::None;
         }
+        self.asked_tasks = ctx.tasks.clone();
+        (self.asked_trace, self.asked_trace_name) = (host.trace, host.trace_name.clone());
+        self.asked_context = ctx.clone();
         let mut ctx = ctx.clone();
         if !privacy.findings_text.is_empty() {
             ctx.findings_text = privacy.findings_text.clone();
@@ -645,10 +707,14 @@ impl Session {
                 None => query.to_string(),
             }
         };
+        // As the user wrote it: without the digest, and with the real names.
+        self.last_failed_query = query.to_string();
+        self.sent_nb_context = (query.to_string(), nb_context);
+        self.failed_nb_context = Default::default();
         let query = sent_query;
-        self.last_failed_query = query.clone();
-        self.append(Entry::new("user", &shown));
+        self.append(Entry::new("user", &redact::restore_text(&shown, &self.task_aliases, &self.asked_tasks)));
         self.tool_round = 0;
+        self.evidence.fresh = false;
         self.last_analysis_findings = ctx.findings.iter().filter(|f| f.is_object()).cloned().collect();
         let mode = host.context_mode();
         let inv_summary = self.evidence.context_summary();
@@ -676,8 +742,11 @@ impl Session {
 
     /// `_on_ok`: a chat round finished.
     /// `host` / `ctx`: the current viewer state and `get_context()` (the
-    /// evidence layer validates the final reply against them).
+    /// evidence layer validates the final reply against them, or against the
+    /// context of the question if another trace is in front now).
     pub fn on_ok(&mut self, turn: &ChatTurn, host: &HostState, ctx: &AiContext) -> Effect {
+        let left = self.asked_trace_left(host);
+        let ctx = &self.question_context(host, ctx);
         self.auth_forced = false;
         let text = strip(&turn.content).to_string();
         let calls = &turn.tool_calls;
@@ -696,6 +765,8 @@ impl Session {
         } else if !text.is_empty() {
             self.chat_messages.push(json!({"role": "assistant", "content": text}));
         }
+        // The model writes aliases for redacted tasks; only it knows them.
+        let text = redact::restore_text(&text, &self.task_aliases, &self.asked_tasks);
         let mut tools_norm: Vec<ToolCard> = vec![];
         for c in calls.iter().filter(|c| c.is_object()) {
             let raw = get_str(c, "name");
@@ -704,10 +775,20 @@ impl Session {
                 continue;
             }
             let args = c.get("arguments").filter(|a| a.is_object()).cloned().unwrap_or(json!({}));
-            let (ok_args, err) = match tools::validate_tool_call(&name, &args) {
+            // The model knows a redacted task by its alias only.
+            let args = redact::restore_task_names(&args, &self.task_aliases, &self.asked_tasks);
+            let (ok_args, mut err) = match tools::validate_tool_call(&name, &args) {
                 Ok(v) => (v, String::new()),
                 Err(e) => (Value::Null, e),
             };
+            if left && err.is_empty() && !ANY_TRACE_TOOLS.contains(&name.as_str()) {
+                // The tool would read, and mark, the trace in front.
+                err = format!(
+                    "Not run: the question is about the trace “{}”, but the user has switched to another one. \
+Ask the user to go back to that trace and to ask again.",
+                    self.asked_trace_name
+                );
+            }
             let id = { let i = get_str(c, "id"); if i.is_empty() { format!("call_{}", tools_norm.len()) } else { i } };
             tools_norm.push(ToolCard {
                 id,
@@ -739,6 +820,8 @@ impl Session {
             e.batch_id = batch_id.clone();
             e.request_context = self.request_context_extra();
             self.append(e);
+            // A Notebook proposal may come along with a tool call.
+            self.emit_notebook_proposal(&text);
             // GUI actions from the model always auto-apply.
             self.busy = false;
             return Effect::ExecuteTools { batch_id, tools: tools_norm };
@@ -752,6 +835,7 @@ impl Session {
     /// answered with `tool_result_payload(false, error)`).
     pub fn apply_tool_results(&mut self, batch_id: &str, results: &[Value], host: &HostState, ctx: &AiContext) -> Effect {
         let Some(batch) = self.pending_batches.get(batch_id).cloned() else { return Effect::None };
+        let ctx = &self.question_context(host, ctx);
         let mut tools = batch.tools.clone();
         // Missing / non-dict results → "missing tool result" (Python parity).
         let results: Vec<Value> = (0..tools.len())
@@ -860,14 +944,16 @@ impl Session {
 
     /// `_on_err`. Returns the prompt to restore into an empty composer.
     pub fn on_err(&mut self, msg: &str, host: &HostState, ctx: &AiContext) {
-        if self.evidence.has_payload() {
+        if self.evidence.fresh {
+            let ctx = &self.question_context(host, ctx);
             self.complete_final_assistant_reply("", host, ctx);
             if evidence::is_empty_assistant_message_error(msg) {
                 return;
             }
-        } else {
-            self.append(Entry::new("assistant", &format!("(Error) {msg}")));
         }
+        self.append(Entry::new("assistant", &format!("(Error) {msg}")));
+        self.stamp_query_complete();
+        self.failed_nb_context = self.sent_nb_context.clone();
         let mut tip: String = msg.split('\n').next().unwrap_or("").chars().take(160).collect();
         let last = strip(&self.last_failed_query).to_string();
         if !last.is_empty() && strip(&self.input).is_empty() {
@@ -1050,6 +1136,201 @@ mod fold_tests {
         s.apply_tool_results("b1", &[json!({"ok": true, "message": "done"})], &HostState::default(), &AiContext::default());
         let status = |i: usize| s.entries[i].tools.iter().map(|t| t.status.as_str()).collect::<Vec<_>>();
         assert_eq!((status(0), status(1)), (vec![], vec!["applied"]));
+    }
+
+    fn host_at(url: &str, redact: bool) -> HostState {
+        let mut host = HostState::default();
+        let redact = if redact { "true" } else { "false" };
+        for (k, v) in [("enabled", "true"), ("preset", "custom"), ("custom_base_url", url), ("custom_model", "m"), ("redact_task_names", redact)] {
+            host.cfg.insert(k.into(), v.into());
+        }
+        host
+    }
+
+    const CLOUD: &str = "https://ai.example.com/v1";
+
+    fn reply(text: &str, calls: Value) -> ChatTurn {
+        ChatTurn { content: text.into(), tool_calls: calls.as_array().cloned().unwrap_or_default(), ..Default::default() }
+    }
+
+    /// The messages a request sends, without the system prompt.
+    fn sent(e: Effect) -> String {
+        let Effect::Request(plan) = e else { panic!("no request: {e:?}") };
+        Value::Array(plan.messages.into_iter().filter(|m| m["role"] != "system").collect()).to_string()
+    }
+
+    fn shown(s: &Session) -> String {
+        s.entries.iter().map(|e| e.text.as_str()).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn redaction_covers_tool_results_and_history() {
+        let ctx = AiContext {
+            findings_text: "Motor[7] waits".into(),
+            tasks: vec!["Motor[7]".into(), "Pump[8]".into()],
+            ..Default::default()
+        };
+        let mut host = host_at(CLOUD, true);
+        host.task_names = vec!["感測[9]".into()];
+        let mut s = Session::default();
+        let mut out = vec![sent(s.send_query("Why Motor?", &host, &ctx))];
+        let call = json!([{"id": "c", "name": "query_raw_metric", "arguments": {"task": "Task-1", "metric": "execution"}}]);
+        let Effect::ExecuteTools { batch_id, tools } = s.on_ok(&reply("I look at Task-1.", call), &host, &ctx) else { panic!() };
+        assert_eq!(tools[0].arguments["task"], "Motor[7]");
+        let result = json!({"ok": true, "message": "2 slices for Motor[7]", "data": {"task": "Motor[7]", "next": "Pump[8]"}});
+        out.push(sent(s.apply_tool_results(&batch_id, &[result], &host, &ctx)));
+        s.on_ok(&reply("Task-1 is late.", json!([])), &host, &ctx);
+        out.push(sent(s.send_query("And 感測[9]?", &host, &ctx)));
+        for text in &out {
+            assert!(!["Motor", "Pump", "感測"].iter().any(|n| text.contains(n)), "{text}");
+        }
+        assert!(out[1].contains("2 slices for Task-1"), "{}", out[1]);
+        assert!(out[2].contains("Task-1 is late.") && out[2].contains("And Task-3?"), "{}", out[2]);
+        // Only for the model: the screen shows the real names.
+        let log = shown(&s);
+        for text in ["Why Motor[7]?", "I look at Motor[7].", "Motor[7] is late.", "And 感測[9]?"] {
+            assert!(log.contains(text), "{log}");
+        }
+        assert!(!log.contains("Task-"), "{log}");
+        // A server on this computer gets the real names.
+        let mut s = Session::default();
+        assert!(sent(s.send_query("Why Motor?", &host_at("http://127.0.0.1:9/v1", true), &ctx)).contains("Motor[7] waits"));
+    }
+
+    #[test]
+    fn redaction_covers_what_was_said_without_it() {
+        let ctx = AiContext { findings_text: "High load".into(), tasks: vec!["Motor[7]".into(), "感測[9]".into()], ..Default::default() };
+        let mut s = Session::default();
+        let local = host_at("http://127.0.0.1:9/v1", true);
+        assert!(sent(s.send_query("Why does Motor miss?", &local, &ctx)).contains("Motor miss"));
+        s.on_ok(&reply("Motor waits for 感測.", json!([])), &local, &ctx);
+        let text = sent(s.send_query("And now?", &host_at(CLOUD, true), &ctx));
+        assert!(!text.contains("Motor") && !text.contains("感測"), "{text}");
+        assert!(text.contains("Why does Task-1 miss?") && text.contains("Task-1 waits for Task-2."), "{text}");
+    }
+
+    #[test]
+    fn redaction_knows_the_tasks_of_a_closed_trace() {
+        let ctx = |tasks: &[&str]| AiContext { findings_text: "x".into(), tasks: tasks.iter().map(|n| n.to_string()).collect(), ..Default::default() };
+        // The first question goes out without redaction.
+        let mut open = host_at(CLOUD, false);
+        open.task_names = vec!["Net Task[3]".into(), "Motor Ctrl".into(), "Pump[8]".into()];
+        let mut s = Session::default();
+        s.send_query("Which tasks?", &open, &ctx(&["感測[9]"]));
+        s.on_ok(&reply("Net Task[3], Motor Ctrl and 感測[9].", json!([])), &open, &ctx(&["感測[9]"]));
+        let mut left = host_at(CLOUD, true);
+        left.task_names = vec!["Pump[8]".into()];
+        let text = sent(s.send_query("And Pump?", &left, &ctx(&["Pump[8]"])));
+        assert!(!["Net Task", "Motor", "感測", "Pump"].iter().any(|n| text.contains(n)), "{text}");
+        // They are forgotten with the conversation.
+        s.clear();
+        assert!(s.chat_tasks.is_empty());
+    }
+
+    /// The answer to a question belongs to the trace it was asked about.
+    #[test]
+    fn tools_do_not_run_on_a_trace_that_was_not_asked_about() {
+        let on = |trace: u64, name: &str| HostState { trace, trace_name: name.into(), ..host_at(CLOUD, false) };
+        let (a, b) = (on(1, "a.btf"), on(2, "b.btf"));
+        let of = |unit: &str| AiContext { findings_text: "x".into(), trace_time_unit: unit.into(), ..Default::default() };
+        let (ctx_a, ctx_b) = (of("us"), of("ms"));
+        let batch = || {
+            reply("", json!([
+                {"id": "c0", "name": "add_annotation", "arguments": {"time": 5, "note": "spike"}},
+                {"id": "c1", "name": "add_annotation", "arguments": {}},
+                {"id": "c2", "name": "export_report", "arguments": {}},
+                {"id": "c3", "name": "compare_performance", "arguments": {"tab_a": "0", "tab_b": "1"}},
+            ]))
+        };
+        let mut s = Session::default();
+        s.send_query("why?", &a, &ctx_a);
+        let Effect::ExecuteTools { batch_id, tools } = s.on_ok(&batch(), &b, &ctx_b) else { panic!("no tools") };
+        let not_run: Vec<bool> = tools.iter().map(|t| t.error.starts_with("Not run: the question is about the trace “a.btf”, but")).collect();
+        assert_eq!(not_run, [true, false, true, false]);
+        assert!(!tools[1].error.is_empty() && tools[3].error.is_empty());
+        // Its times are still in the unit of the trace that was asked about.
+        s.apply_tool_results(&batch_id, &[], &b, &ctx_b);
+        assert_eq!(s.evidence.time_unit, "us");
+        // Back on that trace the tools run again.
+        let Effect::ExecuteTools { batch_id, tools } = s.on_ok(&batch(), &a, &ctx_a) else { panic!("no tools") };
+        assert!(tools[0].error.is_empty() && tools[2].error.is_empty());
+        s.apply_tool_results(&batch_id, &[], &a, &ctx_a);
+        // A question on the other trace is about that one.
+        s.busy = false;
+        s.send_query("why?", &b, &ctx_b);
+        let Effect::ExecuteTools { tools, .. } = s.on_ok(&batch(), &b, &ctx_b) else { panic!("no tools") };
+        assert!(tools[0].error.is_empty());
+    }
+
+    #[test]
+    fn notebook_proposal_in_prose_or_with_a_tool_call() {
+        let text = r#"{"schema": "btf-viewer-nb-proposal/1", "summary": "s", "operations": [{"op": "add_note"}]}"#;
+        let (host, ctx) = (host_at(CLOUD, false), AiContext::default());
+        let call = json!([{"id": "c", "name": "rank_root_causes", "arguments": {}}]);
+        for r in [reply(&format!("Here is my proposal: {text} Done."), json!([])), reply(&format!("```json\n{text}\n```"), json!([])), reply(text, call)] {
+            let mut s = Session::default();
+            s.set_notebook_collab(Some(json!({"title": "x"})), "DIGEST");
+            s.ask_notebook("Help", "DIGEST", &host, &ctx);
+            let final_reply = r.tool_calls.is_empty();
+            s.on_ok(&r, &host, &ctx);
+            assert_eq!(s.nb_proposal_out.take().unwrap()["operations"], json!([{"op": "add_note"}]), "{}", r.content);
+            assert_eq!(s.nb_reply_out.is_some(), final_reply);
+        }
+    }
+
+    #[test]
+    fn a_failed_notebook_question_comes_back_without_the_digest() {
+        let ctx = AiContext { findings_text: "x".into(), tasks: vec!["Motor[7]".into()], ..Default::default() };
+        let host = host_at(CLOUD, true);
+        let mut s = Session::default();
+        s.set_notebook_collab(Some(json!({"title": "x"})), "DIGEST");
+        assert!(sent(s.ask_notebook("Why Motor?", "DIGEST", &host, &ctx)).contains("DIGEST"));
+        s.on_err("HTTP 503: x", &host, &ctx);
+        assert_eq!(s.input, "Why Motor?");
+        // Send again: the digest goes along, but not into the log.
+        assert!(sent(s.send_current(&host, &ctx)).contains("DIGEST"));
+        assert!(!shown(&s).contains("DIGEST"));
+        s.on_ok(&reply("Done.", json!([])), &host, &ctx);
+        s.clear();
+        assert!(!sent(s.send_query("Why Motor?", &host, &ctx)).contains("DIGEST"));
+    }
+
+    /// The case of tests/test_ai_conversation.py.
+    #[test]
+    fn an_error_is_not_answered_with_the_last_evidence() {
+        let mut host = HostState::default();
+        for (k, v) in [("enabled", "true"), ("preset", "custom"), ("custom_base_url", "http://127.0.0.1:9/v1"), ("custom_model", "m")] {
+            host.cfg.insert(k.into(), v.into());
+        }
+        let ctx = AiContext::default();
+        let mut s = Session::default();
+        let tool = ChatTurn { tool_calls: vec![json!({"id": "c", "name": "rank_root_causes", "arguments": {}})], ..Default::default() };
+        let text = |t: &str| ChatTurn { content: t.into(), ..Default::default() };
+        // The answers to a question, whose replies are a tool call or not, and then the last one.
+        let ask = |s: &mut Session, query: &str, with_tool: bool, last: Result<ChatTurn, &str>| -> Vec<String> {
+            let before = s.entries.iter().filter(|e| e.role == "assistant" && !e.text.is_empty()).count();
+            s.ask(query, &host, &ctx);
+            if with_tool {
+                let Effect::ExecuteTools { batch_id, .. } = s.on_ok(&tool, &host, &ctx) else { panic!("no tool") };
+                s.apply_tool_results(&batch_id, &[json!({"ok": true, "message": "Mutex stall", "data": {"causes": []}})], &host, &ctx);
+            }
+            match last {
+                Ok(turn) => drop(s.on_ok(&turn, &host, &ctx)),
+                Err(e) => s.on_err(e, &host, &ctx),
+            }
+            assert!(s.entries.iter().rev().find(|e| e.role == "user").unwrap().turn_complete);
+            s.entries.iter().filter(|e| e.role == "assistant" && !e.text.is_empty()).skip(before).map(|e| e.text.clone()).collect()
+        };
+        let error = "HTTP 503: overloaded";
+        ask(&mut s, "Why?", true, Ok(text("The mutex stalls.")));
+        assert_eq!(s.evidence.payload.as_ref().unwrap()["conclusion"], "Mutex stall");
+        assert_eq!(ask(&mut s, "How long does Idle run?", false, Err(error)), ["(Error) HTTP 503: overloaded"]);
+        // Nor is a question that gets no text.
+        assert!(!ask(&mut s, "How long does Tick run?", false, Ok(text(""))).join("\n").contains("Mutex stall"));
+        // Evidence of the question itself is shown, and the error too.
+        let new = ask(&mut s, "Why again?", true, Err(error));
+        assert_eq!((new.len(), new[1].as_str()), (2, "(Error) HTTP 503: overloaded"));
+        assert!(new[0].contains("Mutex stall"), "{new:?}");
     }
 
     #[test]

@@ -69,6 +69,19 @@ describe('loadBalanceGauge', () => {
     assert.doesNotMatch(svg, /system-ui/)
   })
 
+  it('keeps the captions inside the picture', () => {
+    const svg = loadBalanceGaugeSvg({ score: 85, gini: 0.15, stddev: 12 })
+    const texts = [...svg.matchAll(/<text x="([\d.]+)" y="([\d.]+)"[^>]*font-size="(\d+)"[^>]*>([^<]*)<\/text>/g)]
+      .map(([, x, y, size, text]) => ({ x: Number(x), y: Number(y), size: Number(size), text }))
+    assert.deepEqual(texts.filter(t => t.x === 70 && t.y > 88).map(t => [t.y, t.text]),
+      [[104, '100 = evenly distributed'], [115, '0 = highly uneven']])
+    // About half the font size per character; the old caption needed 174 units.
+    for (const { x, size, text } of texts) {
+      const half = text.length * size * 0.45 / 2
+      assert.ok(x - half >= 0 && x + half <= 300, text)
+    }
+  })
+
   it('alerts Unbalanced in red zone SVG', () => {
     const svg = loadBalanceGaugeSvg({
       score: 42,

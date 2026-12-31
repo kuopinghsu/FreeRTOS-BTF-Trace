@@ -140,6 +140,10 @@ def recompute_find_hits(
             matched = (q.lower() == mk.lower()
                        or q.lower() == raw.lower()
                        or q.lower() == disp.lower())
+        elif regex_obj is not None:
+            # One name at a time, so that ^ and $ mean its start and end.
+            name = mk.rsplit("\x00", 1)[-1]
+            matched = any(regex_obj.search(n) for n in (raw, disp, name))
         else:
             hay = f"{mk} {raw} {disp}"
             matched = _haystack_matches(q, mode_key, hay, regex_obj)

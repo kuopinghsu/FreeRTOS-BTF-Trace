@@ -17,8 +17,11 @@ from btf_viewer_pkg._bootstrap import install  # noqa: E402
 
 install()
 
+from PySide6.QtCore import QPoint, Qt  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
+from btf_viewer_pkg.config import CPU_LOAD_TITLE_H  # noqa: E402
 from btf_viewer_pkg.mainwindow import MainWindow, _CpuLoadGraph  # noqa: E402
 from btf_viewer_pkg.parser import _parse_btf, _task_merge_key  # noqa: E402
 from btf_viewer_pkg.stats import _RcSettings  # noqa: E402
@@ -83,6 +86,51 @@ class CpuLoadHighlightTabTest(unittest.TestCase):
         graph.set_trace(trace)
         self.assertEqual(graph._selected_task, mk)
         self.assertNotIn("total", [row[0] for row in graph._get_rows()])
+
+    def _graph(self, mode: str):
+        if not EXAMPLE_BTF.is_file():
+            self.skipTest(f"missing {EXAMPLE_BTF}")
+        trace = _parse_btf(str(EXAMPLE_BTF))
+        view = TimelineView()
+        self.addCleanup(view.deleteLater)
+        view.load_trace(trace)
+        graph = _CpuLoadGraph(view)
+        self.addCleanup(graph.deleteLater)
+        graph.set_trace(trace)
+        graph.set_view_mode(mode)
+        graph.resize(800, 200)
+        return trace, view, graph
+
+    def test_the_cores_of_a_selected_task_fold_in_task_view(self) -> None:
+        trace, _view, graph = self._graph("task")
+
+        def click() -> None:
+            QTest.mouseClick(graph, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                             QPoint(20, CPU_LOAD_TITLE_H + 8))
+
+        click()
+        self.assertEqual(graph._collapsed_cores, set(), "the one row of all tasks does not fold")
+        graph.set_task(_first_user_mk(trace), True)
+        click()
+        self.assertEqual(graph._collapsed_cores, {trace.core_names[0]})
+        click()
+        self.assertEqual(graph._collapsed_cores, set())
+
+    def test_another_core_or_font_size_is_painted_at_once(self) -> None:
+        trace, view, graph = self._graph("core")
+
+        def picture():
+            return graph.grab().toImage()
+
+        view._scene.set_core_filter([trace.core_names[0]])
+        first = picture()
+        view._scene.set_core_filter([trace.core_names[1]])
+        second = picture()
+        self.assertNotEqual(first, second)
+        graph.invalidate_color_cache()
+        self.assertEqual(picture(), second)
+        graph.set_font_size(16)
+        self.assertNotEqual(picture(), second)
 
     def test_tab_switch_keeps_highlighted_task_cpu_load(self) -> None:
         if not EXAMPLE_BTF.is_file():

@@ -254,6 +254,39 @@ class CycleHighlightedTaskFirstStopTest(_QtTestBase):
         self.assertLessEqual(sc._locked_ns, mid_ns)
 
 
+class TabFollowsTheSegmentTest(_QtTestBase):
+    def test_zoomed_in_with_rows_out_of_sight(self) -> None:
+        """The time followed only if the row was in sight already."""
+        for horizontal, size, label_width in (
+                (True, (1000, 160), 160), (False, (300, 700), 300)):
+            with self.subTest(horizontal=horizontal):
+                view, sc, trace = self._make_timeline(*size)
+                sc.set_label_width(label_width)
+                view.set_horizontal(horizontal)
+                mid = (trace.time_min + trace.time_max) // 2
+                view._fit_mode = False
+                sc.zoom_to_range(mid, mid + 3000, view._time_axis_viewport_px())
+                view.center_time_on(mid)
+                self._app.processEvents()
+                far_rows = 0
+                for step in range(25):
+                    rows = view.orth_range_in_sight()
+                    self.assertTrue(view._cycle_highlighted_task(False))
+                    self._app.processEvents()
+                    coord = sc.ns_to_scene_coord(sc._locked_ns)
+                    at = (view.mapFromScene(coord, 0).x() if horizontal
+                          else view.mapFromScene(0, coord).y())
+                    self.assertGreaterEqual(at, label_width - 1, step)
+                    self.assertLessEqual(at, view._time_axis_viewport_px(), step)
+                    self.assertLessEqual(sc._vp_ns_lo, sc._locked_ns)
+                    self.assertGreaterEqual(sc._vp_ns_hi, sc._locked_ns)
+                    lo, hi = sc.task_orth_scene_span(sc._locked_task, sc._locked_core)
+                    far_rows += hi <= rows[0] or lo >= rows[1]
+                    rows = view.orth_range_in_sight()
+                    self.assertTrue(lo < rows[1] and hi > rows[0], step)
+                self.assertGreater(far_rows, 0)
+
+
 class CoreViewFallbackScopeTest(_QtTestBase):
     """When nothing is locked in Core view, the core to scope Tab/Shift+Tab
     to must be the core at the viewport's center - matching the web app's
@@ -357,6 +390,21 @@ class TabRespectsActiveFiltersTest(_QtTestBase):
 
         self.assertTrue(view._cycle_highlighted_task(True))
         self.assertEqual(sc._locked_task, target_mk)
+
+    def test_core_filter_keeps_tab_on_the_shown_cores(self) -> None:
+        view, sc, trace = self._make_2core_timeline()
+        view.set_view_mode("core")
+        sc.set_core_filter(["Core_1"])
+        self._app.processEvents()
+        moving = [mk for mk in trace.tasks if mk != _task_merge_key("TICK") and all(
+            any(_task_merge_key(t) == mk for t in trace.core_task_order[c])
+            for c in ("Core_0", "Core_1"))]
+        self.assertTrue(moving, "fixture needs a task that ran on both cores")
+        for start in (None, moving[0]):
+            sc.set_highlighted_task(start, locked=True)
+            for _ in range(5):
+                self.assertTrue(view._cycle_highlighted_task(True))
+                self.assertEqual(sc._locked_core, "Core_1")
 
     def test_migrated_only_filter_restricts_task_view_pick(self) -> None:
         view, sc, trace = self._make_2core_timeline()

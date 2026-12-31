@@ -360,9 +360,9 @@ pub(crate) fn join_strs(items: &[&Value], sep: &str) -> PyResult<String> {
 /// `serde_json` with `preserve_order` keeps the first position of a
 /// duplicated key and its last value, like a Python dict. Inputs Python
 /// accepts but serde does not (`NaN` / `Infinity`, integers beyond 64 bits,
-/// lone surrogate escapes, nesting deeper than 128) are treated as invalid.
+/// nesting deeper than 128) are treated as invalid.
 pub(crate) fn json_loads(text: &str) -> Option<Value> {
-    serde_json::from_str::<Value>(text).ok()
+    crate::ai::pyjson::loads(text).ok()
 }
 
 #[cfg(test)]

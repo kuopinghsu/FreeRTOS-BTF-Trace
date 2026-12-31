@@ -134,5 +134,6 @@ pub fn build_context(trace: Option<&BtfTrace>, vs: &ViewerState) -> AiContext {
         selection: vs.selection.clone(),
         selected_finding: vs.selected_finding.trim().to_string(),
         workflow_stage: String::new(),
+        tasks: super::task_alias::trace_task_names(t),
     }
 }

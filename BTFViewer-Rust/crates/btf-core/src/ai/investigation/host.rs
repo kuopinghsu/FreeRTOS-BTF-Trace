@@ -12,9 +12,12 @@
 //! has a `dispatch(name, args, host)` that returns `None` for a tool that is
 //! not its own.
 use super::py;
+use crate::ai::context::finding_value;
 use crate::ai::pyjson::{self, py_str};
 use crate::ai::tools::{tool_result_payload, validate_tool_call};
 use crate::ai::truthy;
+use crate::stats::findings::analysis_findings;
+use crate::stats::StatsCtx;
 use crate::BtfTrace;
 use serde_json::Value;
 
@@ -37,6 +40,25 @@ pub struct Stores {
     pub investigation_memory: Vec<Value>,
     /// `MainWindow._last_ai_compare`.
     pub last_compare: Option<Value>,
+    /// `_ai_current_hypotheses()`: those of the running investigation, with
+    /// the statuses set so far. The viewer sets them from the Evidence panel
+    /// before each round of calls.
+    pub hypotheses: Vec<Value>,
+}
+
+impl Stores {
+    /// The panel gets the results of a round only when all its calls are
+    /// done; a later call of the round goes on from the hypotheses of `result`.
+    pub fn note_result(&mut self, result: &Value) {
+        if !result.get("ok").is_some_and(truthy) {
+            return;
+        }
+        if let Some(Value::Array(h)) = result.pointer("/data/hypotheses") {
+            if !h.is_empty() {
+                self.hypotheses = h.clone();
+            }
+        }
+    }
 }
 
 /// The `[ai]` section of the settings file (`self._settings.get("ai", key,
@@ -75,12 +97,26 @@ pub struct ToolHost<'a> {
     pub tabs: Vec<TabRef<'a>>,
     /// `panel._task_deadlines_ns` (Trace Compare uses them).
     pub task_deadlines_ns: &'a indexmap::IndexMap<String, i64>,
+    /// `panel._cpu_budget_pct` (0: off).
+    pub cpu_budget_pct: f64,
     pub settings: &'a mut dyn AiSettings,
     pub stores: &'a mut Stores,
     pub effects: Vec<Effect>,
 }
 
 impl ToolHost<'_> {
+    /// `panel._analysis_findings(trace, rng)[0]`: the findings of a tab that
+    /// need not be the one in front.
+    pub(crate) fn findings_of(&self, trace: &BtfTrace, range: Option<(i64, i64)>) -> Vec<Value> {
+        let mut cx = StatsCtx::new(trace, range, 2);
+        // Two cursors at one time are no range there, but they are one for
+        // the comparison that these findings go with.
+        (cx.lo, cx.hi) = (range.map(|r| r.0), range.map(|r| r.1));
+        cx.cpu_budget_pct = self.cpu_budget_pct;
+        cx.task_deadlines_ns = self.task_deadlines_ns.clone();
+        analysis_findings(&cx).iter().map(finding_value).collect()
+    }
+
     /// `json.loads(self._settings.get("ai", key, ""))` when it is a list.
     pub fn settings_list(&self, key: &str) -> Option<Vec<Value>> {
         match serde_json::from_str::<Value>(&self.settings.get(key)) {
@@ -213,11 +249,75 @@ mod tests {
                 annotations: vec![],
                 tabs: vec![TabRef { name: "a".into(), trace: &trace, cursor_range: None }],
                 task_deadlines_ns: &deadlines,
+                cpu_budget_pct: 0.0,
                 settings: &mut settings,
                 stores: &mut stores,
                 effects: vec![],
             };
             assert!(dispatch(name, &serde_json::json!({}), &mut h).is_some(), "{name}");
+        }
+    }
+
+    /// Windows are given in ns, evidence times are in the unit of the trace.
+    #[test]
+    fn time_windows_are_converted_to_the_unit_of_the_trace() {
+        use serde_json::json;
+        let run = |unit: &str, name: &str, args: Value, times: [i64; 3]| {
+            let mut trace = crate::BtfTrace { time_scale: unit.into(), ..Default::default() };
+            trace.priority_episodes.push(crate::model::PriorityEpisode {
+                mk: "Runner[1]".into(),
+                task_label: "Runner[1]".into(),
+                base_pri: 1,
+                peak_pri: 3,
+                start_ns: 1000,
+                stop_ns: 3000,
+                inherited: true,
+                inversion_suspect: true,
+                medium_tasks: vec![],
+                pattern: String::new(),
+                truncated: false,
+            });
+            let findings: Vec<Value> = ["alpha", "bravo", "charlie"]
+                .iter()
+                .zip(times)
+                .map(|(w, t)| json!({"title": w, "text": format!("jump:{t}"), "severity": "warning", "evidence": [{"time": t}]}))
+                .collect();
+            let (deadlines, mut stores, mut settings) = (Default::default(), Stores::default(), NoSettings);
+            let mut h = ToolHost {
+                trace: &trace,
+                findings: &findings,
+                findings_text: "",
+                stats_range: None,
+                cursor_range: None,
+                annotations: vec![],
+                tabs: vec![],
+                task_deadlines_ns: &deadlines,
+                cpu_budget_pct: 0.0,
+                settings: &mut settings,
+                stores: &mut stores,
+                effects: vec![],
+            };
+            execute(name, &args, &mut h).unwrap()["data"].clone()
+        };
+        let far = [1_500_000, 2_200_000, 2_200_900];
+        let r = run("us", "cluster_incidents", json!({}), far);
+        let sizes: Vec<i64> = r["incidents"].as_array().unwrap().iter().map(|i| i["size"].as_i64().unwrap()).collect();
+        assert_eq!((sizes, &r["window_ns"]), (vec![2, 1], &json!(1e6)));
+        assert_eq!(run("ns", "cluster_incidents", json!({}), far)["incidents"].as_array().unwrap().len(), 1);
+
+        for (window, near) in [(1e6, vec!["bravo"]), (1e3, vec![])] {
+            let r = run("us", "find_related_findings", json!({"finding_id": "alpha", "window": window}), [1_000, 1_900, 900_000]);
+            let related = r["related"].as_array().unwrap();
+            let in_window: Vec<&str> = related
+                .iter()
+                .filter(|f| f["reasons"].to_string().contains("within time window"))
+                .map(|f| f["title"].as_str().unwrap())
+                .collect();
+            assert_eq!(in_window, near, "{window}");
+        }
+        for (window, count) in [(1e6, 1), (3e6, 0)] {
+            let r = run("us", "detect_priority_inversion", json!({"window": window}), far);
+            assert_eq!(r["count"], json!(count), "{window}");
         }
     }
 }

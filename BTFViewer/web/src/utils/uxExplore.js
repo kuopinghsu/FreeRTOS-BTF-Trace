@@ -2,11 +2,12 @@
  * Deterministic timeline explore helpers (anomalies, worst events, scope).
  * Keep in sync with btf_viewer_pkg/ux_explore.py.
  */
-import { parseTaskName, isIdleTaskName, taskDisplayName } from './colors.js'
+import { parseTaskName, isIdleTaskName, taskDisplayName, taskReprGet } from './colors.js'
 import { deadlineLimitNs } from './deadlineAnalysis.js'
 import { segFullyInRange } from './statsRange.js'
 import { maxNs, minNs, segOpenAtEnd } from './statsAnalysis.js'
-import { commonTimeScale, formatTimeFixed, nsToTraceUnits } from './timeFormat.js'
+import { commonTimeScale, formatTimeFixed, formatTimeTrim, nsToTraceUnits } from './timeFormat.js'
+import { roundHalfEven, toFixedEven } from './numericFormat.js'
 
 export const KIND_SECTION = Object.freeze({
   exec: 'exec',
@@ -184,10 +185,15 @@ function deadlineMisses(responses, deadlines, timeScale) {
   return misses
 }
 
-/** Long tails, bursts and missed `deadlines` (ns).
- *  `timeScale` is the unit of the event times (`trace.timeScale`). */
-export function detectTimelineAnomalies(events, limit = 12, mutexWaits = null, deadlines = null, timeScale = 'ns') {
-  const lim = Math.max(1, Math.min(40, Number(limit) || 12))
+/** Long tails, bursts and missed `deadlines` (ns): the longest `limit` (40 at
+ *  most), with null all. `timeScale` is the unit of the event times (`trace.timeScale`).
+ *  `cpuSlices` (harvestCpuSlices) and the range `lo` … `hi` are for the busy cores;
+ *  without them the slices that the range cuts are missing there. */
+export function detectTimelineAnomalies(
+  events, limit = 12, mutexWaits = null, deadlines = null, timeScale = 'ns',
+  cpuSlices = null, lo = null, hi = null,
+) {
+  const lim = limit === null ? Infinity : Math.max(1, Math.min(40, Number(limit) || 12))
   const rows = (events || []).filter(e => e && typeof e === 'object')
   const flagged = []
   const seen = new Set()
@@ -303,7 +309,7 @@ export function detectTimelineAnomalies(events, limit = 12, mutexWaits = null, d
     add({ ...ev, kind: 'deadline' },
       `deadline miss (${formatTimeFixed(Math.trunc(ev.duration), timeScale)} > ${formatTimeFixed(limitTu, timeScale)})`)
   }
-  for (const ev of coreBusyAnomalies(rows)) add(ev, ev.reason || 'CPU utilization spike')
+  for (const ev of coreBusyAnomalies(cpuSlices ?? rows, CORE_TIME_BINS, lo, hi)) add(ev, ev.reason || 'CPU utilization spike')
   for (const ev of idleGapAnomalies(rows)) add(ev, ev.reason || 'unusual idle')
   flagged.sort((a, b) => Number(b.duration || 0) - Number(a.duration || 0)
     || Number(a.start || 0) - Number(b.start || 0))
@@ -351,7 +357,7 @@ export function bestFindingScope(finding, events, timeMin, timeMax) {
         ))
       }
     }
-    if (!matched && (events || []).length) {
+    if (!matched && !task && (events || []).length) {
       const mid = (lo0 + hi0) / 2
       matched = (events || []).reduce((best, e) => {
         if (!e) return best
@@ -369,7 +375,8 @@ export function bestFindingScope(finding, events, timeMin, timeMax) {
       reason = `Worst episode for ${task}`
     }
   }
-  if (!matched && (events || []).length) {
+  // Not for a finding about a task: the longest episode is another task's.
+  if (!matched && !task && (events || []).length) {
     matched = (events || []).reduce((best, e) => {
       if (!e) return best
       if (!best) return e
@@ -583,9 +590,9 @@ export function compareSummaryStrip(tables, limit = 4, nameA = '', nameB = '') {
     }
   }
   const notable = compareNotableChanges(tables, limit, nameA, nameB)
-  const rows = [...(notable.rows || [])]
-  const regressions = rows.filter(r => r.status === 'Regressed')
-  const improvements = rows.filter(r => r.status === 'Improved')
+  // Not from notable.rows: larger changes the other way can fill those.
+  const regressions = [...(notable.regressions || [])]
+  const improvements = [...(notable.improvements || [])]
   const shared = [...(tables?.shared_patterns || tables?.sharedPatterns || [])]
   let why = String(notable.verdict || '').trim()
   const hint = compareWhy({ regressions, shared_patterns: shared })
@@ -893,7 +900,7 @@ export function compareNotableChanges(tables, limit = 8, nameA = '', nameB = '')
     let change = candTxt
     if (aMag && aMag > 0) {
       const rel = (-signed) * 100 / aMag
-      const relTxt = `${rel >= 0 ? '+' : ''}${rel.toFixed(1)}%`
+      const relTxt = `${rel >= 0 ? '+' : ''}${toFixedEven(rel, 1)}%`
       change = `${candTxt} / ${relTxt}`
     }
     classified.push({
@@ -996,10 +1003,12 @@ export function compareNotableChanges(tables, limit = 8, nameA = '', nameB = '')
     },
     cards,
     rows,
+    regressions: regs.slice(0, lim),
+    improvements: imps.slice(0, lim),
     warnings,
     next_investigation: nextInvestigation,
     small_omitted_count: smallOmitted,
-    investigate: compareInvestigateTarget({ rows }),
+    investigate: compareInvestigateTarget({ rows: (regs.length ? regs : imps).slice(0, 1) }),
   }
 }
 
@@ -1135,6 +1144,9 @@ export function compareP99DeltaChartRows(tables, limit = 12) {
 }
 
 
+/** Longest row label of a compare chart: "Response P99 (worst task)" has 25. */
+const COMPARE_CHART_LABEL_CHARS = 26
+
 /**
  * Diverging bars around zero (Candidate B − Baseline A). Bar paint follows
  * direction (left/minus → `--series-a`, right/plus → `--series-b`), matching
@@ -1151,8 +1163,12 @@ export function compareP99DeltaChartSvg(rows, width = 640, {
   const items = (rows || []).filter(r => r && typeof r === 'object')
   if (!items.length) return ''
   const w = Math.max(280, Number(width) || 640)
-  const labelW = 96
   const pad = 12
+  const labels = items.map((r) => {
+    const s = String(r.label || '')
+    return s.length <= COMPARE_CHART_LABEL_CHARS ? s : `${s.slice(0, COMPARE_CHART_LABEL_CHARS - 1)}…`
+  })
+  const labelW = Math.max(96, pad + 6 * Math.max(...labels.map(s => s.length)) + 4)
   const rowH = 22
   const header = 44
   const changeCol = Math.max(48, Number(changeW) || 88)
@@ -1177,7 +1193,7 @@ export function compareP99DeltaChartSvg(rows, width = 640, {
   ]
   items.forEach((row, i) => {
     const y = header + i * rowH
-    const lab = svgEscape(String(row.label || '').slice(0, 16))
+    const lab = svgEscape(labels[i])
     const cand = Number(row.cand || 0)
     const barW = Math.abs(cand) / maxV * half
     // Directional blue series (not improved/regressed green/red).
@@ -1315,7 +1331,7 @@ export function compareDirectionalDelta(label, delta, metric = '', aText = null)
   let head = candText
   if (aMag && aMag > 0) {
     pct = (-signed) * 100 / aMag
-    head = `${candText} · ${pct >= 0 ? '+' : '−'}${Math.abs(pct).toFixed(1)}%`
+    head = `${candText} · ${pct >= 0 ? '+' : '−'}${toFixedEven(Math.abs(pct), 1)}%`
   }
   return { signed, pct, status, arrow, word, text: `${head} ${arrow} ${word}` }
 }
@@ -1399,7 +1415,8 @@ export function compareSummaryChangeBarRows(tables, limit = 8) {
     if (!parsed || parsed.signed === 0) continue
     const aMag = cellMagnitude(aRaw)
     const bMag = cellMagnitude(bRaw)
-    const base = Math.max(Math.abs(aMag || 0), Math.abs(bMag || 0), Math.abs(parsed.signed), 1)
+    // signed is not 0 here, and a rate can be far below 1.
+    const base = Math.max(Math.abs(aMag || 0), Math.abs(bMag || 0), Math.abs(parsed.signed))
     const cand = -parsed.signed / base
     const relPct = 100 * cand
     const absTxt = flipDeltaText(delta)
@@ -1412,7 +1429,7 @@ export function compareSummaryChangeBarRows(tables, limit = 8) {
       family: compareDeltaScaleFamily(delta),
       status: compareRowDeltaStatus(label, delta) || 'Changed',
       delta: String(delta),
-      change: `${absTxt} / ${relPct >= 0 ? '+' : ''}${relPct.toFixed(1)}%`,
+      change: `${absTxt} / ${relPct >= 0 ? '+' : ''}${toFixedEven(relPct, 1)}%`,
     })
   }
   out.sort((a, b) => Math.abs(b.cand) - Math.abs(a.cand))
@@ -1426,10 +1443,7 @@ export function compareSummaryChangeBarRows(tables, limit = 8) {
  */
 export function compareSummaryChangeBarsSvg(rows, width = 640) {
   return compareP99DeltaChartSvg(
-    (rows || []).filter(r => r && typeof r === 'object').map(r => ({
-      ...r,
-      label: String(r.label || '').slice(0, 22),
-    })),
+    rows,
     width,
     {
       title: 'Summary changes',
@@ -1502,8 +1516,9 @@ function pairedBarItems(rows, {
  * Paired A/B bars for one compare table: Baseline A above Candidate B on a
  * single shared scale, so the pair can be read without doing arithmetic.
  * Reuses the report bar geometry (`--std-bar-*`) and series colours.
+ * With `timeScale` the values are times in this unit.
  */
-export function comparePairedBarsHtml(rows, { title, subtitle = '', digits = 1, ...opts } = {}) {
+export function comparePairedBarsHtml(rows, { title, subtitle = '', digits = 1, timeScale = '', ...opts } = {}) {
   const items = pairedBarItems(rows, opts)
   if (!items.length) return ''
   const peak = Math.max(1e-9, ...items.map(r => Math.max(r.a, r.b)))
@@ -1520,7 +1535,9 @@ export function comparePairedBarsHtml(rows, { title, subtitle = '', digits = 1, 
   )
   for (const r of items) {
     const lab = svgEscape(String(r.label))
-    const fmt = v => v.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })
+    const fmt = v => (timeScale
+      ? formatTimeTrim(v, timeScale)
+      : v.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits }))
     const tip = `${lab}: A ${fmt(r.a)} \u00b7 B ${fmt(r.b)}`
     parts.push(`<div class="paired-row" title="${tip}"><div class="paired-label">${lab}</div><div class="paired-pair">`)
     for (const [tag, val] of [['a', r.a], ['b', r.b]]) {
@@ -1528,7 +1545,7 @@ export function comparePairedBarsHtml(rows, { title, subtitle = '', digits = 1, 
       parts.push(
         `<div class="paired-line"><span class="paired-tag ${tag}">${tag.toUpperCase()}</span>`
         + `<span class="paired-track"><span class="paired-fill ${tag}" style="--w:${pct.toFixed(1)}%"></span></span>`
-        + `<span class="paired-value">${val.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}</span></div>`
+        + `<span class="paired-value">${fmt(val)}</span></div>`
       )
     }
     parts.push('</div></div>')
@@ -1603,7 +1620,21 @@ function uxEventsCache(trace) {
   return Array.isArray(cached) ? cached : null
 }
 
-function filterCachedUxEvents(events, lo, hi) {
+/** The in-range rules of a scoped harvest. An off-CPU gap counts if the slices
+ *  before and after it are complete, as in Off-CPU Gap and Preemption Chain;
+ *  `trace` tells the slices that the range cuts. */
+function filterCachedUxEvents(events, lo, hi, trace) {
+  const smap = trace.seg_map_by_merge_key || trace.segByMergeKey || new Map()
+  const cutEnds = new Set()
+  const cutStarts = new Set()
+  for (const [mk, segs] of typeof smap.entries === 'function' ? smap.entries() : Object.entries(smap)) {
+    for (const seg of segs || []) {
+      const start = Number(seg.start || 0)
+      const end = Number(seg.end || 0)
+      if (start < lo && lo <= end) cutEnds.add(`${mk}|${Math.trunc(end)}`)
+      if (start <= hi && hi < end) cutStarts.add(`${mk}|${Math.trunc(start)}`)
+    }
+  }
   const out = []
   for (const ev of events || []) {
     if (!ev) continue
@@ -1616,6 +1647,8 @@ function filterCachedUxEvents(events, lo, hi) {
       const jump = Math.trunc(ev.jump_ns || stop)
       if (start >= lo && jump >= lo && jump <= hi) out.push(ev)
     } else if (start >= lo && stop <= hi) {
+      if (kind === 'block'
+        && (cutEnds.has(`${ev.mk}|${start}`) || cutStarts.has(`${ev.mk}|${stop}`))) continue
       out.push(ev)
     }
   }
@@ -1626,7 +1659,7 @@ export function harvestUxEvents(trace, lo = null, hi = null) {
   const cached = uxEventsCache(trace)
   if (cached) {
     if (lo == null || hi == null) return cached
-    return filterCachedUxEvents(cached, lo, hi)
+    return filterCachedUxEvents(cached, lo, hi, trace)
   }
   return harvestUxEventsFromSegments(trace, lo, hi)
 }
@@ -1658,21 +1691,23 @@ function harvestUxEventsFromSegments(trace, lo, hi) {
     for (let i = 1; i < ordered.length; i++) {
       const prev = ordered[i - 1]
       const nxt = ordered[i]
-      if (lo != null && hi != null) {
-        if (!segFullyInRange(prev, lo, hi) || !segFullyInRange(nxt, lo, hi)) continue
-      }
+      // The rules of filterCachedUxEvents: a gap needs both slices complete,
+      // an interval only both starts in the range.
+      const scoped = lo != null && hi != null
+      const whole = !scoped || (segFullyInRange(prev, lo, hi) && segFullyInRange(nxt, lo, hi))
       const gap = Number(nxt.start) - Number(prev.end)
-      if (gap > 0) {
-        events.push(makeEvent(
+      if (gap > 0 && whole) {
+        const block = makeEvent(
           'block', name, String(mk), Number(prev.end), Number(nxt.start), gap,
           Number(nxt.start), nxt.core,
-        ))
+        )
+        // Preemptors ran on the core the task left.
+        block.prev_core = String(prev.core || '')
+        events.push(block)
       }
       const arr = Number(nxt.start) - Number(prev.start)
       if (arr > 0) {
-        if (lo != null && hi != null && (Number(nxt.start) < lo || Number(nxt.start) > hi)) {
-          continue
-        }
+        if (scoped && (Number(prev.start) < lo || Number(nxt.start) > hi)) continue
         events.push(makeEvent(
           'inter', name, String(mk), Number(prev.start), Number(nxt.start), arr,
           Number(nxt.start), nxt.core,
@@ -1694,6 +1729,44 @@ function harvestUxEventsFromSegments(trace, lo, hi) {
     ))
   }
   return events
+}
+
+/**
+ * Exec slices for time accounting, clipped to the range.
+ *
+ * harvestUxEvents (`uxEvents`, if at hand) keeps complete slices only, as
+ * duration samples need it. CPU time also counts the slices that the range
+ * cuts and the ones still running at trace end.
+ */
+export function harvestCpuSlices(trace, lo = null, hi = null, uxEvents = null) {
+  const scoped = lo != null && hi != null
+  const events = uxEvents || harvestUxEvents(trace, scoped ? lo : null, scoped ? hi : null)
+  const whole = (events || []).filter(e => e && e.kind === 'exec')
+  const smap = trace?.seg_map_by_merge_key || trace?.segByMergeKey
+  if (!smap || (!scoped && !trace.openAtEndTasks?.size)) return whole
+  const items = typeof smap.entries === 'function' ? smap.entries() : Object.entries(smap)
+  const reprMap = trace.task_repr || trace.taskRepr || new Map()
+  const first = []
+  const last = []
+  for (const [mk, segs] of items) {
+    const raw = String(mapGet(reprMap, mk, mk))
+    const { name: tname } = parseTaskName(raw)
+    if (isIdleTaskName(tname) || tname === 'TICK') continue
+    const name = taskDisplayName(raw)
+    for (const seg of segs || []) {
+      const start = Number(seg.start || 0)
+      const stop = Number(seg.end || 0)
+      if (stop <= start || (scoped && (stop <= lo || start >= hi))) continue
+      const complete = !scoped || (start >= lo && stop <= hi)
+      if (complete && !segOpenAtEnd(seg, trace)) continue
+      const a = scoped ? Math.max(start, lo) : start
+      const b = scoped ? Math.min(stop, hi) : stop
+      const ev = makeEvent('exec', name, String(mk), a, b, b - a, a, seg.core)
+      if (a > start) first.push(ev)
+      else last.push(ev)
+    }
+  }
+  return [...first, ...whole, ...last]
 }
 
 function makeEvent(kind, task, mk, start, stop, duration, jumpNs, core) {
@@ -1860,7 +1933,7 @@ export function analyzeTaskPeriods(events, minGaps = 3) {
     const n = ordered.length
     const mean = ordered.reduce((s, g) => s + g, 0) / n
     let expected = ordered[percentileIndex(n, 0.50)]
-    if (expected <= 0) expected = Math.round(mean) || 1
+    if (expected <= 0) expected = roundHalfEven(mean) || 1
     const p95 = ordered[percentileIndex(n, 0.95)]
     const p99 = ordered[percentileIndex(n, 0.99)]
     const minG = ordered[0]
@@ -1893,13 +1966,13 @@ export function analyzeTaskPeriods(events, minGaps = 3) {
       n,
       expected_ns: Math.trunc(expected),
       min_ns: minG,
-      avg_ns: Math.round(mean),
+      avg_ns: roundHalfEven(mean),
       max_ns: maxG,
       p50_ns: Math.trunc(expected),
       p95_ns: p95,
       p99_ns: p99,
       jitter_ns: maxG - minG,
-      rms_ns: Math.round(rms),
+      rms_ns: roundHalfEven(rms),
       cv: Math.round(cv * 10000) / 10000,
       missed,
       extra,
@@ -2027,6 +2100,23 @@ export function pairMutexWaits(holds, slackNs = MUTEX_HANDOFF_SLACK_NS, timeScal
   return waits
 }
 
+/**
+ * Mutex waits of `trace`, cut to the range. The holds are paired before the
+ * cut, so that a wait whose handoff is outside the range counts with its part
+ * inside.
+ */
+export function mutexWaitsInRange(trace, lo = null, hi = null) {
+  const waits = pairMutexWaits(harvestMutexHolds(trace), undefined, trace?.timeScale)
+  if (lo == null || hi == null) return waits
+  const out = []
+  for (const w of waits) {
+    const start = Math.max(w.start, lo)
+    const stop = Math.min(w.stop, hi)
+    if (stop > start) out.push({ ...w, start, stop, duration: stop - start, jump_ns: start })
+  }
+  return out
+}
+
 export function waiterOwnerMatrix(waits, limit = 16) {
   const totals = new Map()
   const names = new Map()
@@ -2036,7 +2126,7 @@ export function waiterOwnerMatrix(waits, limit = 16) {
     const ok = String(w.owner_mk || '')
     if (!wk || !ok) continue
     const key = `${wk}|${ok}`
-    const rec = totals.get(key) || { ns: 0, count: 0, worst: w }
+    const rec = totals.get(key) || { wk, ok, ns: 0, count: 0, worst: w }
     rec.ns += Math.trunc(w.duration || 0)
     rec.count += 1
     if (Math.trunc(w.duration || 0) > Math.trunc(rec.worst.duration || 0)) rec.worst = w
@@ -2045,8 +2135,8 @@ export function waiterOwnerMatrix(waits, limit = 16) {
     names.set(ok, String(w.owner || ok))
   }
   const invol = new Map()
-  for (const [key, rec] of totals) {
-    const [wk, ok] = key.split('|')
+  for (const rec of totals.values()) {
+    const { wk, ok } = rec
     invol.set(wk, (invol.get(wk) || 0) + rec.ns)
     invol.set(ok, (invol.get(ok) || 0) + rec.ns)
   }
@@ -2057,7 +2147,7 @@ export function waiterOwnerMatrix(waits, limit = 16) {
   const taskSet = new Set(tasks)
   const cells = {}
   for (const [key, rec] of totals) {
-    const [wk, ok] = key.split('|')
+    const { wk, ok } = rec
     if (!taskSet.has(wk) || !taskSet.has(ok)) continue
     const worst = rec.worst
     cells[key] = {
@@ -2079,22 +2169,30 @@ export function waiterOwnerMatrix(waits, limit = 16) {
   }
 }
 
-export function healthInputsFromEvents(events, spanNs = 0, deadlineMks = []) {
+/**
+ * Fold harvested episodes into the inputs taskHealthScores expects.
+ * `cpuSlices` (harvestCpuSlices) are for the CPU share; without them it comes
+ * from the complete slices in `events`.
+ */
+export function healthInputsFromEvents(events, spanNs = 0, deadlineMks = [], cpuSlices = null) {
   const byMk = new Map()
-  for (const ev of events || []) {
-    if (!ev) continue
-    const mk = String(ev.mk || ev.task || '')
-    if (!mk) continue
+  const record = (ev) => {
+    const mk = String(ev?.mk || ev?.task || '')
+    if (!mk) return null
     if (!byMk.has(mk)) {
       byMk.set(mk, {
         task: ev.task || mk, mk, exec: [], block: [], inter: [], mig: 0, cpuNs: 0,
       })
     }
-    const rec = byMk.get(mk)
+    return byMk.get(mk)
+  }
+  for (const ev of events || []) {
+    const rec = record(ev)
+    if (!rec) continue
     const dur = Math.trunc(ev.duration || 0)
     if (ev.kind === 'exec' && dur > 0) {
       rec.exec.push(dur)
-      rec.cpuNs += dur
+      if (!cpuSlices) rec.cpuNs += dur
     } else if (ev.kind === 'block' && dur > 0) {
       rec.block.push(dur)
     } else if (ev.kind === 'inter' && dur > 0) {
@@ -2103,11 +2201,15 @@ export function healthInputsFromEvents(events, spanNs = 0, deadlineMks = []) {
       rec.mig += 1
     }
   }
+  for (const ev of cpuSlices || []) {
+    const rec = record(ev)
+    if (rec) rec.cpuNs += Math.trunc(ev.duration || 0)
+  }
   const span = Math.max(1, Math.trunc(spanNs || 0))
   const dead = new Set((deadlineMks || []).map(x => String(x || '')).filter(Boolean))
   const out = []
   for (const [mk, rec] of byMk) {
-    if (!rec.exec.length) continue
+    if (!rec.exec.length && !rec.cpuNs) continue
     const [eCv, eRatio, eN] = sampleCvRatio(rec.exec)
     const [bCv, bRatio] = sampleCvRatio(rec.block)
     const [pCv] = sampleCvRatio(rec.inter)
@@ -2281,7 +2383,7 @@ function durationStats(samples) {
   return {
     n,
     min_ns: ordered[0],
-    avg_ns: Math.round(mean),
+    avg_ns: roundHalfEven(mean),
     max_ns: ordered[n - 1],
     p50_ns: ordered[percentileIndex(n, 0.50)],
     p90_ns: ordered[percentileIndex(n, 0.90)],
@@ -2289,7 +2391,7 @@ function durationStats(samples) {
     p99_ns: ordered[percentileIndex(n, 0.99)],
     p999_ns: ordered[percentileIndex(n, 0.999)],
     jitter_ns: ordered[n - 1] - ordered[0],
-    std_ns: Math.round(std),
+    std_ns: roundHalfEven(std),
     cv: Math.round(((mean ? std / mean : 0) * 10000)) / 10000,
   }
 }
@@ -2432,28 +2534,44 @@ export function criticalPathRows(events, limit = 8) {
     let execEv = null
     let preemptEv = null
     const pools = core && byCore.has(core) ? [byCore.get(core)] : [...byCore.values()]
+    // What kept the task off the CPU ran on the core that it left, as in
+    // PreemptionPairs; the task may have resumed on another one.
+    const gap = (blocksByMk.get(mk) || [])
+      .find(b => b.prev_core && Math.trunc(b.start || 0) === lo)
+    let offHi = hi
+    let offPools = pools
+    if (gap) {
+      const offCore = String(gap.prev_core)
+      offHi = Math.min(hi, Math.trunc(gap.stop || hi))
+      offPools = byCore.has(offCore) ? [byCore.get(offCore)] : []
+    }
     for (const pool of pools) {
       for (const other of iterOverlapping(pool.rows, pool.starts, lo, hi)) {
         const a = Math.trunc(other.start || 0)
         const b = Math.trunc(other.stop || a)
         const overlap = Math.min(b, hi) - Math.max(a, lo)
-        if (overlap <= 0) continue
-        if (String(other.mk || '') === mk) {
-          execNs += overlap
-          if (!execEv || overlap > Math.trunc(execEv.duration || 0)) {
-            execEv = { ...other, duration: overlap }
-          }
-        } else {
-          preemptNs += overlap
-          if (!preemptEv || overlap > Math.trunc(preemptEv.duration || 0)) {
-            preemptEv = {
-              ...other,
-              start: Math.max(a, lo),
-              stop: Math.min(b, hi),
-              duration: overlap,
-              jump_ns: Math.max(a, lo),
-              section: 'preempt_matrix',
-            }
+        if (overlap <= 0 || String(other.mk || '') !== mk) continue
+        execNs += overlap
+        if (!execEv || overlap > Math.trunc(execEv.duration || 0)) {
+          execEv = { ...other, duration: overlap }
+        }
+      }
+    }
+    for (const pool of offPools) {
+      for (const other of iterOverlapping(pool.rows, pool.starts, lo, offHi)) {
+        const a = Math.trunc(other.start || 0)
+        const b = Math.trunc(other.stop || a)
+        const overlap = Math.min(b, offHi) - Math.max(a, lo)
+        if (overlap <= 0 || String(other.mk || '') === mk) continue
+        preemptNs += overlap
+        if (!preemptEv || overlap > Math.trunc(preemptEv.duration || 0)) {
+          preemptEv = {
+            ...other,
+            start: Math.max(a, lo),
+            stop: Math.min(b, offHi),
+            duration: overlap,
+            jump_ns: Math.max(a, lo),
+            section: 'preempt_matrix',
           }
         }
       }
@@ -2512,41 +2630,70 @@ export function criticalPathRows(events, limit = 8) {
   })
 }
 
-export function preemptionPairs(events) {
-  const byCore = indexExecs(events)
-  const pairs = []
-  for (const block of events || []) {
-    if (!block || block.kind !== 'block') continue
-    const blo = Math.trunc(block.start || 0)
-    const bhi = Math.trunc(block.stop || blo)
-    if (bhi <= blo) continue
-    const vmk = String(block.mk || '')
-    const core = String(block.core || '')
-    const pools = core && byCore.has(core) ? [byCore.get(core)] : [...byCore.values()]
-    for (const pool of pools) {
-      for (const other of iterOverlapping(pool.rows, pool.starts, blo, bhi)) {
-        if (String(other.mk || '') === vmk) continue
-        const a = Math.trunc(other.start || 0)
-        const b = Math.trunc(other.stop || a)
-        const overlap = Math.min(b, bhi) - Math.max(a, blo)
-        if (overlap <= 0) continue
-        pairs.push({
-          victim: block.task,
-          victim_mk: vmk,
-          preemptor: other.task,
-          preemptor_mk: String(other.mk || ''),
-          core: core || other.core || '',
-          start: Math.max(a, blo),
-          stop: Math.min(b, bhi),
-          duration: overlap,
-          jump_ns: Math.max(a, blo),
-          section: 'preempt_matrix',
-          kind: 'preempt',
-        })
+/**
+ * Victim block × overlapping exec on the core it left (or any core if unknown).
+ *
+ * Makes the pairs anew each time it is read and keeps none: nearly every slice
+ * lies in a gap of every other task, so there can be millions.
+ */
+export class PreemptionPairs {
+  constructor(events) {
+    this.byCore = indexExecs(events)
+    this.blocks = (events || []).filter(e => e && e.kind === 'block')
+    this.byVictim = new Map()
+    for (const block of this.blocks) {
+      const mk = String(block.mk || '')
+      const blocks = this.byVictim.get(mk)
+      if (blocks) blocks.push(block)
+      else this.byVictim.set(mk, [block])
+    }
+  }
+
+  [Symbol.iterator]() {
+    return this.scan(this.blocks)
+  }
+
+  forVictim(victimMk) {
+    return this.scan(this.byVictim.get(String(victimMk || '')) || [])
+  }
+
+  * scan(blocks) {
+    for (const block of blocks) {
+      const blo = Math.trunc(block.start || 0)
+      const bhi = Math.trunc(block.stop || blo)
+      if (bhi <= blo) continue
+      const vmk = String(block.mk || '')
+      const core = String(block.prev_core || block.core || '')
+      const pools = core ? [this.byCore.get(core)].filter(Boolean) : [...this.byCore.values()]
+      for (const pool of pools) {
+        for (const other of iterOverlapping(pool.rows, pool.starts, blo, bhi)) {
+          if (String(other.mk || '') === vmk) continue
+          const a = Math.trunc(other.start || 0)
+          const b = Math.trunc(other.stop || a)
+          const overlap = Math.min(b, bhi) - Math.max(a, blo)
+          if (overlap <= 0) continue
+          yield {
+            victim: block.task,
+            victim_mk: vmk,
+            preemptor: other.task,
+            preemptor_mk: String(other.mk || ''),
+            core: core || other.core || '',
+            start: Math.max(a, blo),
+            stop: Math.min(b, bhi),
+            duration: overlap,
+            jump_ns: Math.max(a, blo),
+            section: 'preempt_matrix',
+            kind: 'preempt',
+          }
+        }
       }
     }
   }
-  return pairs
+}
+
+/** All pairs as an array; use `PreemptionPairs` where a whole trace is added up. */
+export function preemptionPairs(events) {
+  return [...new PreemptionPairs(events)]
 }
 
 export function preemptionStory(pairs, victimMk, lo = null, hi = null) {
@@ -2597,15 +2744,17 @@ export function preemptorRanking(pairs, limit = 16) {
     rec.preemptors[pmk].total_ns += dur
   }
   const rows = [...byV.values()]
+    .sort((a, b) => (b.total_ns - a.total_ns) || String(a.task).localeCompare(String(b.task)))
+    .slice(0, Math.max(1, Math.min(40, limit)))
   for (const rec of rows) {
     rec.top = Object.values(rec.preemptors)
       .sort((a, b) => (b.count - a.count) || (b.total_ns - a.total_ns))
       .slice(0, 4)
     rec.top_label = rec.top.map(t => `${t.task} (${t.count})`).join(', ')
-    rec.story = preemptionStory(pairs, rec.mk)
+    rec.story = preemptionStory(
+      pairs instanceof PreemptionPairs ? pairs.forVictim(rec.mk) : pairs, rec.mk)
   }
-  rows.sort((a, b) => (b.total_ns - a.total_ns) || String(a.task).localeCompare(String(b.task)))
-  return rows.slice(0, Math.max(1, Math.min(40, limit)))
+  return rows
 }
 
 export function preemptionMatrix(pairs, limit = 12) {
@@ -2617,7 +2766,7 @@ export function preemptionMatrix(pairs, limit = 12) {
     const pk = String(p.preemptor_mk || '')
     if (!vk || !pk) continue
     const key = `${vk}|${pk}`
-    const rec = totals.get(key) || { count: 0, ns: 0, worst: p }
+    const rec = totals.get(key) || { vk, pk, count: 0, ns: 0, worst: p }
     rec.count += 1
     rec.ns += Math.trunc(p.duration || 0)
     if (Math.trunc(p.duration || 0) > Math.trunc(rec.worst.duration || 0)) rec.worst = p
@@ -2634,12 +2783,13 @@ export function preemptionMatrix(pairs, limit = 12) {
   const taskSet = new Set(tasks)
   const cells = {}
   for (const [key, rec] of totals) {
-    const [vk, pk] = key.split('|')
+    const { vk, pk } = rec
     if (!taskSet.has(vk) || !taskSet.has(pk)) continue
     cells[key] = {
       count: rec.count,
       ns: rec.ns,
       start: Math.trunc(rec.worst.start || 0),
+      stop: Math.trunc(rec.worst.stop || 0),
       jump_ns: Math.trunc(rec.worst.jump_ns || rec.worst.start || 0),
       victim: names.get(vk) || vk,
       preemptor: names.get(pk) || pk,
@@ -2649,6 +2799,7 @@ export function preemptionMatrix(pairs, limit = 12) {
   return { tasks: tasks.map(mk => ({ mk, task: names.get(mk) || mk })), cells }
 }
 
+/** Waits per task and mutex: the largest `limit` (60 at most), with null all. */
 export function mutexBlockingTable(waits, limit = 24) {
   const byKey = new Map()
   for (const w of waits || []) {
@@ -2673,7 +2824,18 @@ export function mutexBlockingTable(waits, limit = 24) {
   }
   return [...byKey.values()]
     .sort((a, b) => (b.total_ns - a.total_ns) || String(a.task).localeCompare(String(b.task)))
-    .slice(0, Math.max(1, Math.min(60, limit)))
+    .slice(0, limit === null ? Infinity : Math.max(1, Math.min(60, limit)))
+}
+
+/** Time every task waited, over all its mutexes (the table holds the largest pairs only). */
+function mutexWaitNsByTask(waits) {
+  const totals = new Map()
+  for (const w of waits || []) {
+    if (!w?.waiter_mk || !w.object) continue
+    const name = String(w.waiter || w.waiter_mk)
+    totals.set(name, (totals.get(name) || 0) + Math.trunc(w.duration || 0))
+  }
+  return totals
 }
 
 export function coreUtilOverTime(events, cores = [], lo = null, hi = null, bins = CORE_TIME_BINS) {
@@ -2728,8 +2890,8 @@ export function coreUtilOverTime(events, cores = [], lo = null, hi = null, bins 
   return { cores: coreList, bins: rows, bin_ns: Math.trunc(width), lo: t0, hi: t1, section: 'core_time' }
 }
 
-export function coreBusyAnomalies(events, bins = CORE_TIME_BINS) {
-  const grid = coreUtilOverTime(events, [], null, null, bins)
+export function coreBusyAnomalies(events, bins = CORE_TIME_BINS, lo = null, hi = null) {
+  const grid = coreUtilOverTime(events, [], lo, hi, bins)
   return (grid.bins || []).filter(row => Number(row.peak_pct || 0) >= 90).map(row => ({
     kind: 'cpu',
     task: row.peak_core || 'CPU',
@@ -2803,10 +2965,9 @@ export function distributionMetricSamples(events, kind, mk, dispatchByMk = null)
     return out
   }
   if (k === 'preempt') {
-    return preemptionPairs(events)
-      .filter(p => String(p.victim_mk || p.mk || '') === key)
-      .map(p => Math.trunc(p.duration || 0))
-      .filter(v => v > 0)
+    const out = []
+    for (const p of new PreemptionPairs(events).forVictim(key)) out.push(p.duration)
+    return out
   }
   return (events || [])
     .filter(e => e && e.kind === k && String(e.mk || e.task || '') === key)
@@ -2830,7 +2991,8 @@ export function distributionExplorer(events, kind, mk, dispatchByMk = null) {
   }
 }
 
-export function unifiedJitter(events, dispatchByMk = null) {
+/** Jitter per task. *taskRepr* names the tasks that have only dispatch samples. */
+export function unifiedJitter(events, dispatchByMk = null, taskRepr = null) {
   const byMk = new Map()
   const resp = analyzeResponseTimes(events).events || []
 
@@ -2859,7 +3021,7 @@ export function unifiedJitter(events, dispatchByMk = null) {
     }
   }
   for (const [mk, samples] of Object.entries(dispatchByMk || {})) {
-    const rec = ensure(String(mk), String(mk))
+    const rec = ensure(String(mk), taskDisplayName(String(taskReprGet(taskRepr, mk) ?? mk)))
     for (const s of samples || []) {
       const v = Math.trunc(s || 0)
       if (v > 0) rec.dispatch.push(v)
@@ -2918,9 +3080,8 @@ export function recurringPatterns(anomalies, minCount = 2) {
 }
 
 export function topBlockingContributors(events, mutexWaits = null, limit = 12) {
-  const pairs = preemptionPairs(events)
   const preempt = new Map()
-  for (const p of pairs) {
+  for (const p of new PreemptionPairs(events)) {
     const mk = String(p.victim_mk || '')
     if (!mk) continue
     const rec = preempt.get(mk) || { task: p.victim || mk, ns: 0, worst: p }
@@ -2991,7 +3152,7 @@ export function recurringPatternsAcross(anomaliesA, anomaliesB, minCount = 1) {
       const kind = String(ev.kind || '')
       if (!task || !kind) continue
       const key = `${task}|${kind}`
-      const rec = byKey.get(key) || { count: 0, worst: ev }
+      const rec = byKey.get(key) || { task, kind, count: 0, worst: ev }
       rec.count += 1
       if (Math.trunc(ev.duration || 0) > Math.trunc(rec.worst.duration || 0)) rec.worst = ev
       byKey.set(key, rec)
@@ -3005,7 +3166,7 @@ export function recurringPatternsAcross(anomaliesA, anomaliesB, minCount = 1) {
   for (const key of a.keys()) {
     if (!b.has(key)) continue
     if (a.get(key).count < need || b.get(key).count < need) continue
-    const [task, kind] = key.split('|')
+    const { task, kind } = a.get(key)
     const wa = a.get(key).worst
     const wb = b.get(key).worst
     const worst = Math.trunc(wa.duration || 0) >= Math.trunc(wb.duration || 0) ? wa : wb
@@ -3034,8 +3195,8 @@ export function recurringPatternsAcross(anomaliesA, anomaliesB, minCount = 1) {
 export function compareAnalysisTables(traceA, traceB, loA = null, hiA = null, loB = null, hiB = null, deadlines = null, rowLimit = 15) {
   const evsA = harvestUxEvents(traceA, loA, hiA)
   const evsB = harvestUxEvents(traceB, loB, hiB)
-  const waitsA = pairMutexWaits(harvestMutexHolds(traceA, loA, hiA), undefined, traceA.timeScale)
-  const waitsB = pairMutexWaits(harvestMutexHolds(traceB, loB, hiB), undefined, traceB.timeScale)
+  const waitsA = mutexWaitsInRange(traceA, loA, hiA)
+  const waitsB = mutexWaitsInRange(traceB, loB, hiB)
   const ra = analyzeResponseTimes(evsA).rows || []
   const rb = analyzeResponseTimes(evsB).rows || []
   const byA = new Map(ra.map(r => [String(r.task || r.mk), r]))
@@ -3064,16 +3225,14 @@ export function compareAnalysisTables(traceA, traceB, loA = null, hiA = null, lo
     if (pa || pb) responseRows.push({ name, p99_a: pa, p99_b: pb, delta_ns: pa - pb })
   }
   responseRows.sort((a, b) => Math.abs(b.delta_ns) - Math.abs(a.delta_ns))
-  const ma = mutexBlockingTable(waitsA)
-  const mb = mutexBlockingTable(waitsB)
-  const mutexA = new Map(ma.map(r => [String(r.task || r.mk), r]))
-  const mutexB = new Map(mb.map(r => [String(r.task || r.mk), r]))
+  const mutexA = mutexWaitNsByTask(waitsA)
+  const mutexB = mutexWaitNsByTask(waitsB)
   const mutexRows = []
   let mutexNsA = 0
   let mutexNsB = 0
   for (const name of [...new Set([...mutexA.keys(), ...mutexB.keys()])].sort()) {
-    const ta = Math.trunc(mutexA.get(name)?.total_ns || 0) * ka
-    const tb = Math.trunc(mutexB.get(name)?.total_ns || 0) * kb
+    const ta = (mutexA.get(name) || 0) * ka
+    const tb = (mutexB.get(name) || 0) * kb
     mutexNsA += ta
     mutexNsB += tb
     mutexRows.push({ name, total_a: ta, total_b: tb, delta_ns: ta - tb })
@@ -3085,8 +3244,10 @@ export function compareAnalysisTables(traceA, traceB, loA = null, hiA = null, lo
   const missesA = countMisses(evsA, scaleA)
   const missesB = countMisses(evsB, scaleB)
   const shared = recurringPatternsAcross(
-    detectTimelineAnomalies(evsA, 12, waitsA, deadlines, scaleA),
-    detectTimelineAnomalies(evsB, 12, waitsB, deadlines, scaleB),
+    detectTimelineAnomalies(evsA, null, waitsA, deadlines, scaleA,
+      harvestCpuSlices(traceA, loA, hiA, evsA), loA, hiA),
+    detectTimelineAnomalies(evsB, null, waitsB, deadlines, scaleB,
+      harvestCpuSlices(traceB, loB, hiB, evsB), loB, hiB),
   )
   let unlimited = rowLimit == null
   let n = 15

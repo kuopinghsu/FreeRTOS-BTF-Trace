@@ -577,6 +577,10 @@ pub fn compare_notable_changes(t: &CompareTables, limit: usize, name_a: &str, na
     let n_reg = classified.iter().filter(|r| r.status == "Regressed").count();
     let n_imp = classified.iter().filter(|r| r.status == "Improved").count();
     let rows: Vec<NotableRow> = classified.iter().take(lim).cloned().collect();
+    let of = |status: &str| -> Vec<NotableRow> {
+        classified.iter().filter(|r| r.status == status).take(lim).cloned().collect()
+    };
+    let (regressions, improvements) = (of("Regressed"), of("Improved"));
     let tick_note = if warnings.iter().any(|w| w.to_lowercase().contains("tick")) {
         " Tick-mode detection requires verification."
     } else {
@@ -640,7 +644,7 @@ pub fn compare_notable_changes(t: &CompareTables, limit: usize, name_a: &str, na
         warnings: warnings.len(),
         comparability: comparability_warnings.len(),
     };
-    let investigate = compare_investigate_target(&rows);
+    let investigate = compare_investigate_target(if regressions.is_empty() { &improvements } else { &regressions });
     Notable {
         verdict: strip(&verdict).to_string(),
         verdict_label: verdict_label.into(),
@@ -660,6 +664,8 @@ pub fn compare_notable_changes(t: &CompareTables, limit: usize, name_a: &str, na
         },
         cards,
         rows,
+        regressions,
+        improvements,
         warnings,
         next_investigation: next,
         small_omitted_count: small_omitted,
@@ -728,8 +734,9 @@ pub fn compare_summary_strip(t: &CompareTables, limit: usize, name_a: &str, name
         }
     }
     let notable = compare_notable_changes(t, limit, name_a, name_b);
-    let regs: Vec<NotableRow> = notable.rows.iter().filter(|r| r.status == "Regressed").cloned().collect();
-    let imps: Vec<NotableRow> = notable.rows.iter().filter(|r| r.status == "Improved").cloned().collect();
+    // Not from notable.rows: larger changes the other way can fill those.
+    let regs = notable.regressions.clone();
+    let imps = notable.improvements.clone();
     let mut why = strip(&notable.verdict).to_string();
     let hint = compare_why(&regs, t);
     if !hint.is_empty() && !hint.starts_with("No positive") {
@@ -832,8 +839,9 @@ pub fn compare_summary_change_bar_rows(t: &CompareTables, limit: usize) -> Vec<C
         }
         let a_mag = cell_magnitude(&row[1]).unwrap_or(0.0).abs();
         let b_mag = cell_magnitude(&row[2]).unwrap_or(0.0).abs();
+        // signed is not 0 here, and a rate can be far below 1.
         let mut base = a_mag;
-        for v in [b_mag, signed.abs(), 1.0] {
+        for v in [b_mag, signed.abs()] {
             if v > base {
                 base = v;
             }
@@ -1043,8 +1051,10 @@ pub fn filter_compare_migration_rows(rows: &Rows, view: &str, filt: &str, family
 // HTML chart components (export)
 // ---------------------------------------------------------------------------
 
+/// Longest row label of a compare chart: "Response P99 (worst task)" has 25.
+const COMPARE_CHART_LABEL_CHARS: usize = 26;
+
 /// `compare_p99_delta_chart_svg(rows, ...)` (rows carry `label`, `cand`, `change`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn p99_delta_chart_svg(
     rows: &[ChartRow],
     title: &str,
@@ -1052,14 +1062,24 @@ pub(crate) fn p99_delta_chart_svg(
     tint_axis: bool,
     subtitle: &str,
     change_w: i64,
-    label_cut: Option<usize>,
 ) -> String {
     if rows.is_empty() {
         return String::new();
     }
     let w: i64 = 640;
-    let label_w: i64 = 96;
     let pad: i64 = 12;
+    let labels: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            if r.label.chars().count() <= COMPARE_CHART_LABEL_CHARS {
+                r.label.clone()
+            } else {
+                format!("{}…", take_chars(&r.label, COMPARE_CHART_LABEL_CHARS - 1))
+            }
+        })
+        .collect();
+    let longest = labels.iter().map(|s| s.chars().count()).max().unwrap_or(0) as i64;
+    let label_w: i64 = 96.max(pad + 6 * longest + 4);
     let row_h: i64 = 22;
     let header: i64 = 44;
     let change_w = change_w.max(48);
@@ -1114,11 +1134,7 @@ pub(crate) fn p99_delta_chart_svg(
     ];
     for (i, r) in rows.iter().enumerate() {
         let y = header + i as i64 * row_h;
-        let lab_full = match label_cut {
-            Some(n) => take_chars(&r.label, n).to_string(),
-            None => r.label.clone(),
-        };
-        let lab = html_escape(take_chars(&lab_full, 16));
+        let lab = html_escape(&labels[i]);
         let cand = r.cand.unwrap_or(0.0);
         let bar_w = cand.abs() / max_v * half;
         let tone = if cand >= 0.0 { "plus" } else { "minus" };

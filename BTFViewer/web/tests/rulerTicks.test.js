@@ -4,9 +4,41 @@ import {
   formatTime,
   firstTickOnOrBefore,
   firstTickOnOrAfter,
+  gridTicks,
   niceStep,
+  render,
+  renderVertical,
   tickOrigin,
 } from '../src/renderer/TimelineRenderer.js'
+import { renderToSvg } from '../src/renderer/SvgExporter.js'
+import { parseBtf } from '../src/parser/btfParser.js'
+import { createMockCanvas } from './mockCanvas.js'
+
+if (typeof globalThis.Path2D === 'undefined') {
+  globalThis.Path2D = class { rect() {} }
+}
+
+describe('ticks at large times', () => {
+  it('counts on where a step is below the spacing of doubles', () => {
+    assert.deepEqual([...gridTicks(0, 5, 12)], [0, 5, 10])
+    const t = 1_790_000_000_000_000   // the next double is 0.25 higher
+    assert.deepEqual([...gridTicks(t, 0.1, t + 0.5)], [t, t + 0.25, t + 0.5])
+  })
+
+  it('draws a view of one unit of an epoch trace', async () => {
+    const t = 1_790_000_000_000_000
+    const trace = await parseBtf(
+      `#timeScale us\n${t},Core_0,0,T,[0/1]A,0,resume\n${t + 1000},Core_0,0,T,[0/1]A,0,preempt\n`)
+    const vp = { timeStart: t + 499, timeEnd: t + 500, scrollX: 0, scrollY: 0, canvasW: 1000, canvasH: 300 }
+    for (const draw of [render, renderVertical]) {
+      const { ctx, log } = createMockCanvas()
+      Object.assign(ctx, { translate() {}, rotate() {}, strokeRect() {} })
+      draw(ctx, trace, vp, { showGrid: true })
+      assert.ok(log.fillTexts.length >= 2)
+    }
+    assert.match(renderToSvg(trace, vp, { showGrid: true }), /<svg/)
+  })
+})
 
 describe('ruler ticks anchored at timeMin', () => {
   it('example-8cores start is 1.014 s, not 1.000 s', () => {

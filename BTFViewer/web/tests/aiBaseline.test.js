@@ -21,6 +21,7 @@ import {
   recommendExperimentsFinding,
 } from '../src/utils/aiTools.js'
 import { AI_TEMPLATE_QUESTIONS } from '../src/utils/aiClient.js'
+import { loadAiBaselineProfile } from '../src/utils/settingsStore.js'
 
 describe('Historical baseline learning', () => {
   it('updateBaselineProfile merges running mean/variance (Welford)', () => {
@@ -44,6 +45,30 @@ describe('Historical baseline learning', () => {
     assert.deepEqual(profile.tasks, {})
   })
 
+  it('drops the durations of a profile stored by an older version', () => {
+    // They were 1000 times too small for traces timed in microseconds.
+    const stat = { n: 3, mean: 0.3, m2: 0 }
+    const old = { version: 1, samples: 3, tasks: { 'CS[28]': { wcet_us: stat, blocking_us: stat, migrations: stat } } }
+    const now = { tasks: { 'CS[28]': { wcet_us: 300 } } }
+    const profile = updateBaselineProfile(old, now)
+    assert.equal(profile.samples, 4)
+    assert.deepEqual(profile.tasks['CS[28]'], { wcet_us: { n: 1, mean: 300, m2: 0 }, migrations: stat })
+    // And kept from then on.
+    assert.equal(updateBaselineProfile(profile, now).tasks['CS[28]'].wcet_us.n, 2)
+
+    const store = new Map([['btf-viewer-ai-baseline-v1', JSON.stringify(old)]])
+    const before = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: k => store.get(k) ?? null } })
+    try {
+      assert.deepEqual(loadAiBaselineProfile().tasks, { 'CS[28]': { migrations: stat } })
+      store.clear()
+      assert.deepEqual(loadAiBaselineProfile(), {})
+    } finally {
+      if (before) Object.defineProperty(globalThis, 'localStorage', before)
+      else delete globalThis.localStorage
+    }
+  })
+
   it('scoreAgainstBaseline flags |z| > threshold outliers', () => {
     let profile = null
     for (const wcet of [100, 102, 98, 101, 99]) {
@@ -57,6 +82,22 @@ describe('Historical baseline learning', () => {
     assert.equal(row.flag, true)
     assert.equal(result.flagged.length, 1)
     assert.ok(result.suggested_tools.length)
+  })
+
+  it('scoreAgainstBaseline flags a change from a constant baseline', () => {
+    // Equal samples have no spread, so any other value is a change.
+    const snap = (migrations) => ({ tasks: { 'CS[28]': { wcet_us: 0.1, migrations } } })
+    let profile = null
+    for (let i = 0; i < 3; i++) profile = updateBaselineProfile(profile, snap(3))
+    const same = scoreAgainstBaseline(profile, snap(3))
+    assert.deepEqual(same.scores.map(r => r.z), [0, 0])
+    assert.deepEqual(same.flagged, [])
+    assert.equal(same.message, '2 metric score(s); 0 flagged (|z|>2)')
+    const worse = scoreAgainstBaseline(profile, snap(500))
+    assert.deepEqual(worse.flagged.map(r => [r.metric, r.z, r.mean]), [['migrations', null, 3]])
+    assert.equal(worse.message,
+      '2 metric score(s); 1 flagged (|z|>2, or changed from a constant baseline)')
+    assert.ok(worse.suggested_tools.length)
   })
 
   it('scoreAgainstBaseline reports z=null with fewer than 2 samples', () => {

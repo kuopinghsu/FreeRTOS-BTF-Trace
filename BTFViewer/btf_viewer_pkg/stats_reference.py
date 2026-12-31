@@ -512,11 +512,19 @@ class StatsReferenceViewer(QDialog):
                     handle.setTransientParent(owner_handle)
         super().show()
 
-    def closeEvent(self, event) -> None:  # noqa: N802
+    def _restore_app_filter(self) -> None:
         app = QApplication.instance()
         main_window = self._owner()
         if (app is not None and main_window is not None
                 and not getattr(main_window, "_shutting_down", False)):
             app.installEventFilter(main_window)
             main_window._app_filter_on = True
+
+    def done(self, result: int) -> None:
+        # Esc ends the dialog without a close event.
+        super().done(result)
+        self._restore_app_filter()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._restore_app_filter()
         super().closeEvent(event)

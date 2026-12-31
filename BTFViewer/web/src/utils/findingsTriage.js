@@ -4,6 +4,8 @@
  */
 
 import { evidenceStrengthBadge, normalizeEvidenceStrength } from './evidenceStrength.js'
+// These two modules import each other: use this only inside functions.
+import { ruleSpec } from './investigationFindings.js'
 
 const SEVERITY_ORDER = { error: 0, warning: 1, info: 2, ask: 3 }
 
@@ -28,6 +30,10 @@ export function findingCategory(finding) {
   // Interrupt latency text says "deadline-to-handler" and "jitter"; route by id
   // so it is not mistaken for a task deadline or period finding.
   if (finding?.id === 'irq_latency') return 'general'
+  // The words below are a guess: the load rule also names Core Migrations.
+  // A known rule says its category itself.
+  const spec = ruleSpec(String(finding.rule_id || finding.id || '').replace(/-\d+$/, ''))
+  if (spec && spec.category !== 'general' && FINDING_CATEGORIES.includes(spec.category)) return spec.category
   const blob = `${finding.title || ''} ${finding.text || ''}`.toLowerCase()
   if (/migrat|thrash|bounce/.test(blob)) return 'migration'
   if (/block|mutex|wait/.test(blob)) return 'blocking'

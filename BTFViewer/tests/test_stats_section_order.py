@@ -100,6 +100,27 @@ class StatsSectionOrderLayoutTest(unittest.TestCase):
              "sep_block", "hdr_block", "body_block"],
         )
 
+    def test_a_section_dragged_to_the_end_is_kept(self) -> None:
+        from types import SimpleNamespace
+        from btf_viewer_pkg.config import (
+            default_stats_section_order, stats_section_order_from_rc)
+        from btf_viewer_pkg.mainwindow import MainWindow
+        panel = _StatsPanel()
+        last = default_stats_section_order()[-1]
+        panel._on_section_drop("exec", last)
+        self.assertEqual(panel.section_order()[-2:], [last, "exec"])
+        self.assertTrue(panel._btn_stats_reset_order.isEnabled())
+        saved = {}
+        win = SimpleNamespace(
+            _restoring_settings=False, _shutting_down=False, _stats_panel=panel,
+            _settings=SimpleNamespace(
+                set_many=lambda section, pairs, flush=True: saved.update(pairs)))
+        MainWindow._on_section_order_changed(win, panel.section_order())
+        again = _StatsPanel()
+        again.set_section_order(stats_section_order_from_rc(
+            saved["section_order"], saved["section_order_version"]))
+        self.assertEqual(again.section_order(), panel.section_order())
+
     def test_scroll_tail_is_zero_at_rest(self) -> None:
         """Last section must not leave blank space (web parity: height 0 at rest)."""
         panel = _StatsPanel()

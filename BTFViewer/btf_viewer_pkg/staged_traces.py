@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 import tempfile
 import time
 from typing import Dict, Iterable, List, Optional, Set
@@ -74,15 +75,43 @@ def use_stage(path: str) -> None:
     _stages_in_use.add(folder)
 
 
+def _process_lives(pid: int) -> bool:
+    if sys.platform == "win32":
+        import ctypes  # os.kill() would end the process here
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        handle = ctypes.c_void_p(kernel.OpenProcess(0x1000, False, ctypes.c_ulong(pid)))
+        if not handle:
+            return ctypes.get_last_error() == 5  # access denied
+        code = ctypes.c_ulong()
+        known = kernel.GetExitCodeProcess(handle, ctypes.byref(code))
+        kernel.CloseHandle(handle)
+        return not known or code.value == 259  # still active
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, OverflowError):
+        return False
+    except OSError:
+        pass
+    return True
+
+
+def _use_mark_counts(entry: "os.DirEntry") -> bool:
+    """Whether the mark is of a running program, or too new to be sure."""
+    if time.time() - entry.stat().st_mtime < _STAGE_USE_LASTS_S:
+        return True
+    pid = entry.name[len(_STAGE_USE_PREFIX):].split("-")[0]
+    return pid.isdigit() and int(pid) > 0 and _process_lives(int(pid))
+
+
 def _drop_stage(folder: str, settings_path: str) -> bool:
     """Delete *folder* if it belongs to *settings_path* and nobody uses it."""
     if _stage_owner(folder).get("settings") != os.path.abspath(settings_path):
         return False
-    now = time.time()
     try:
         with os.scandir(folder) as entries:
-            if any(e.name.startswith(_STAGE_USE_PREFIX)
-                   and now - e.stat().st_mtime < _STAGE_USE_LASTS_S for e in entries):
+            if any(e.name.startswith(_STAGE_USE_PREFIX) and _use_mark_counts(e)
+                   for e in entries):
                 return False
     except OSError:
         return False

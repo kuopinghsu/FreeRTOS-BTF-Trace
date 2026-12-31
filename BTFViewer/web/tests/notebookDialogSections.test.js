@@ -32,6 +32,16 @@ describe('4-step Notebook shell (replaces the six-section master/detail)', () =>
     assert.match(dlg, /grid-template-columns: minmax\(0, 1fr\) 360px/)
   })
 
+  it('Details name the model that proposed the evidence', () => {
+    assert.match(dlg, />Proposed by<\/span><span class="v">\{\{ cardProposedBy\(it\) \}\}/)
+    const code = /^function cardProposedBy\(it\) \{[\s\S]*?^\}$/m.exec(dlg)[0]
+    const proposedBy = new Function(`${code}\nreturn cardProposedBy`)()
+    assert.equal(proposedBy({ card: { ai_provenance: { provider: 'openai', model: 'm1' } } }), 'openai · m1')
+    assert.equal(proposedBy({ card: { ai_provenance: { provider: '', model: 'm1' } } }), 'm1')
+    assert.equal(proposedBy({ card: {} }), '')
+    assert.equal(proposedBy({}), '')
+  })
+
   it('keeps History restore, Import/Export, Evidence package, and adds Close investigation', () => {
     assert.match(dlg, /History…/)
     assert.match(dlg, /emit\('restore'/)
@@ -254,6 +264,21 @@ describe('Keyboard behavior', () => {
     }
   })
 
+  it('Escape saves the text of the field that has the focus', () => {
+    const code = /^function onEscape\(\) \{[\s\S]*?^\}$/m.exec(dlg)[0]
+    const calls = []
+    const field = { blur: () => calls.push('blur') }
+    const none = () => ({ value: null })
+    const scope = {
+      stepSelectorOpen: none(), moreMenuOpen: none(), addEvidenceMenuOpen: none(),
+      linkPickerFor: none(), historyOpen: none(), restoreConfirmFor: none(),
+      shellRef: { value: { ownerDocument: { activeElement: field }, contains: el => el === field } },
+      emit: name => calls.push(name),
+    }
+    new Function(...Object.keys(scope), `${code}\nonEscape()`)(...Object.values(scope))
+    assert.deepEqual(calls, ['blur', 'close'])
+  })
+
   it('Escape has one path: App.vue asks the dialog, which has no key handler of its own', () => {
     const keys = app.slice(app.indexOf('function onGlobalKeydown(e) {'))
     assert.match(keys, /if \(notebookDialogRef\.value\) notebookDialogRef\.value\.onEscape\(\)/)
@@ -340,8 +365,8 @@ describe('App.vue wiring stays intact for the redesigned dialog', () => {
   })
 
   it('threads selectedEvidenceIds through onNotebookCollaborate into collaborateContext', () => {
-    assert.match(app, /onNotebookCollaborate\(\{ action = '', selectedEvidenceIds = null, sourceStep = '' \}/)
-    assert.match(app, /collaborateContext\(investigation\.value, \{ action, findings, selectedEvidenceIds \}\)/)
+    assert.match(app, /onNotebookCollaborate\(\{ action = '', selectedEvidenceIds = null, sourceStep = '', question = '' \}/)
+    assert.match(app, /collaborateContext\(inv, \{ action, findings, selectedEvidenceIds \}\)/)
   })
 
   it('collaborate() helper tags every request with the source step; App.vue threads it back as lastAiReply', () => {
@@ -355,6 +380,15 @@ describe('App.vue wiring stays intact for the redesigned dialog', () => {
     assert.match(dlg, /lastAiReply: \{ type: Object, default: null \}/)
     assert.match(app, /notebookCollab\.value\.lastReplyText = replyText/)
     assert.match(app, /:last-ai-reply="notebookCollab \? \{ step: notebookCollab\.sourceStep, text: notebookCollab\.lastReplyText \} : null"/)
+  })
+})
+
+describe('Notebook AI request without an answer', () => {
+  it('shows no reply, not the answer to an earlier question', () => {
+    const ask = aiPanel.slice(aiPanel.indexOf('async function askNotebook('))
+    assert.match(ask, /finalReply = ''\s+await send\(\)\s+return finalReply/)
+    assert.match(aiPanel, /finalReply = content/)
+    assert.match(app, /replyText = await aiPanelRef\.value\.askNotebook\(prompt, digest\) \|\| ''/)
   })
 })
 

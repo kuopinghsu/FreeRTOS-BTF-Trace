@@ -6,6 +6,8 @@ import {
   wheelPanDeltas,
   physicalVerticalDominant,
   mappedWheelDeltas,
+  applyPanPlotX,
+  applyPanPlotY,
   applyWheelPlanToViewport,
   clampViewportScrollY,
   clampViewportScrollX,
@@ -86,6 +88,19 @@ describe('wheelGesturePlan — horizontal orientation', () => {
     assert.equal(plan.doOrth, false)
   })
 
+  it('shift+mouse wheel pans time where the system turns it sideways', () => {
+    const e = wheelEvent({ deltaX: 120, deltaY: 0, wheelDeltaX: -360, wheelDeltaY: 0, shiftKey: true })
+    assert.deepEqual(wheelGesturePlan(e, true),
+      { doTime: true, timeDelta: 120, doOrth: false, orthDelta: 0 })
+    assert.deepEqual(wheelGesturePlan(e, false),
+      { doTime: false, timeDelta: 0, doOrth: true, orthDelta: 120 })
+    // The same turn of the wheel where the axes were left alone.
+    const plain = wheelEvent({ deltaY: 120, shiftKey: true })
+    for (const horizontal of [true, false]) {
+      assert.deepEqual(wheelGesturePlan(e, horizontal), wheelGesturePlan(plain, horizontal))
+    }
+  })
+
   it('shift+horizontal swipe scrolls rows', () => {
     const plan = wheelGesturePlan(wheelEvent({ deltaX: 14, deltaY: 2, shiftKey: true }), true)
     assert.equal(plan.doOrth, true)
@@ -161,6 +176,25 @@ describe('applyWheelPlanToViewport (integration)', () => {
     const vp = applyWheelPlanToViewport(plan, baseVp, true)
     assert.notEqual(vp.timeStart, baseVp.timeStart)
     assert.equal(vp.scrollY, baseVp.scrollY)
+  })
+
+  it('right, down and Shift + down go to later times, like the scroll bar', () => {
+    const trace = { timeMin: 0, timeMax: 1000 }
+    const moves = [
+      [true, { deltaX: 24 }], [true, { deltaY: 24, shiftKey: true }], [false, { deltaY: 24 }],
+    ]
+    for (const [horizontal, delta] of moves) {
+      const { timeDelta } = wheelGesturePlan(wheelEvent(delta), horizontal)
+      const later = applyWheelPlanToViewport({ doTime: true, timeDelta }, baseVp, horizontal)
+      assert.ok(later.timeStart > baseVp.timeStart && later.timeEnd > baseVp.timeEnd)
+      const earlier = applyWheelPlanToViewport({ doTime: true, timeDelta: -timeDelta }, baseVp, horizontal)
+      assert.ok(earlier.timeStart < baseVp.timeStart)
+      // The CPU load panel.
+      const pan = horizontal
+        ? applyPanPlotX(baseVp, trace, timeDelta, baseVp.canvasW)
+        : applyPanPlotY(baseVp, trace, timeDelta, baseVp.canvasH, 28)
+      assert.equal(pan.timeStart, later.timeStart)
+    }
   })
 
   it('vertical: vertical swipe pans time, not scrollX', () => {

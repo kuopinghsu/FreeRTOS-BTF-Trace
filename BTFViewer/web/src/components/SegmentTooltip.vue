@@ -1,8 +1,9 @@
 <template>
   <div
     v-if="lines && lines.length"
+    ref="boxEl"
     class="seg-tooltip"
-    :style="{ left: x + 'px', top: y + 'px' }"
+    :style="boxStyle"
   >
     <div
       v-for="(row, i) in lines"
@@ -19,11 +20,17 @@
 </template>
 
 <script setup>
-defineProps({
+import { ref } from 'vue'
+import { useHoverBox } from '../composables/useHoverBox.js'
+
+const props = defineProps({
   lines: { type: Array, default: () => [] },
   x:     { type: Number, default: 0 },
   y:     { type: Number, default: 0 },
 })
+
+const boxEl = ref(null)
+const boxStyle = useHoverBox(boxEl, () => [props.x, props.y, props.lines])
 </script>
 
 <style scoped>
@@ -40,7 +47,6 @@ defineProps({
   max-width: 420px;
   white-space: nowrap;
   box-shadow: 0 4px 16px rgba(0,0,0,0.4);
-  transform: translate(10px, -50%);
 }
 
 .seg-row {

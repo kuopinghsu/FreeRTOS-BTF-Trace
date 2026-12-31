@@ -26,11 +26,18 @@ static NON_ID_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[^A-Za-z0-9_.-]").unwr
 static NON_SCOPE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[^A-Za-z0-9_. -]").unwrap());
 static MERMAID_STRIP_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"["\[\]{}()|]"#).unwrap());
 static WS_RUN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[\s\x1c-\x1f]+").unwrap());
+static LINE_BREAK_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[\s\x1c-\x1f]*[\r\n]+[\s\x1c-\x1f]*").unwrap());
 static DETAILS_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)^<details\b").unwrap());
 static OPEN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\bopen\b").unwrap());
 static END_DETAILS_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)^</details>[\s\x1c-\x1f]*$").unwrap());
 static SUMMARY_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)^<summary>").unwrap());
 static END_SUMMARY_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)</summary>[\s\x1c-\x1f]*$").unwrap());
+
+/// `_evidence_table_cell(text)`: text of a trace for one Markdown table cell;
+/// a note may hold "|".
+fn table_cell(text: &str) -> String {
+    LINE_BREAK_RE.replace_all(text, " ").replace('|', "\\|")
+}
 
 /// All label tables in `EVIDENCE_PANEL_LABELS` order.
 fn all_labels() -> Vec<&'static Value> {
@@ -313,7 +320,9 @@ pub(crate) fn conclusion_status(payload: &Value) -> &'static str {
     let validation = obj_or_empty(payload, "validation");
     let conf = lower(strip(&s(payload, "confidence")));
     let has_conclusion = !strip(&s(payload, "conclusion")).is_empty();
-    let val_failed = truthy(&validation) && validation.get("ok") == Some(&Value::Bool(false));
+    // The check of the final reply replaces the validation, not the verdict.
+    let val_failed = truthy(&validation) && validation.get("ok") == Some(&Value::Bool(false))
+        || super::payload::failed_verdict(payload.get("verification"));
     if band == "insufficient" {
         return "insufficient";
     }
@@ -472,7 +481,7 @@ fn direct_evidence_table(evidence: &Value, labels: &Value, time_unit: &str) -> (
     let sep: Vec<&str> = idxs.iter().map(|i| if *i == 4 { "---:" } else { "---" }).collect();
     let mut lines = vec![format!("| {} |", headers.join(" | ")), format!("| {} |", sep.join(" | "))];
     for f in &fields {
-        let cells: Vec<&str> = idxs.iter().map(|i| f[*i].as_str()).collect();
+        let cells: Vec<String> = idxs.iter().map(|i| table_cell(&f[*i])).collect();
         lines.push(format!("| {} |", cells.join(" | ")));
     }
     (lines, false, fields.len())
@@ -845,7 +854,7 @@ pub fn format_evidence_panel_markdown(data: &Value, language: &str) -> String {
             "| --- | --- |".to_string(),
         ];
         for (name, cell) in check_rows.iter().take(12) {
-            body.push(format!("| {name} | {cell} |"));
+            body.push(format!("| {} | {} |", table_cell(name), table_cell(cell)));
         }
         lines.push(String::new());
         lines.extend(wrap_fold(

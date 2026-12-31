@@ -1181,8 +1181,9 @@ fn accept(app: &mut BtfApp, st: &mut SettingsUi) {
     app.rc.set("view", "timescale_per_px_default", format!("{:?}", app.cfg.tpp_ns));
     app.rc.set("view", "max_cursors", app.cfg.max_cursors);
     // Not while the dialog is open: Cancel gives the limit back.
-    for tab in &mut app.tabs {
-        tab.doc.keep_cursors(app.cfg.max_cursors);
+    for d in app.tabs.iter_mut().map(|t| &mut t.doc).filter(|d| d.cursors.len() > app.cfg.max_cursors) {
+        d.push_undo();
+        d.keep_cursors(app.cfg.max_cursors);
     }
     app.rc.set("view", "cpu_load_row_h", app.cfg.cpu_row_h as i64);
     app.rc.set("view", "time_decimals", app.cfg.time_decimals);

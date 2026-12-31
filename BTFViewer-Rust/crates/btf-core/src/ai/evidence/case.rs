@@ -448,7 +448,7 @@ pub(crate) fn compute_next_steps(
 
 // ---- claims / validation -------------------------------------------------------
 
-fn known_metrics() -> Vec<String> {
+pub(crate) fn known_metrics() -> Vec<String> {
     spec_strs("known_metrics").iter().map(|m| lower(strip(m))).collect()
 }
 
@@ -617,21 +617,43 @@ pub(crate) fn investigation_mode_plan(mode: &str) -> Value {
     plans.get(&want).cloned().unwrap_or_else(|| plans["diagnose"].clone())
 }
 
+/// A pattern of Python with `re.ASCII | re.DOTALL`.
+fn ascii_re(pattern: &str) -> Regex {
+    let p = pattern.replace(r"\b", r"(?-u:\b)").replace(r"\s", r"[\t\n\x0b\x0c\r ]").replace(r"\w", "[A-Za-z0-9_]");
+    Regex::new(&format!("(?s){p}")).unwrap()
+}
+
+/// "before" / "after" alone is mostly about a moment in the trace ("after
+/// boot"). "fix" and "patch" are mostly verbs: only "after the fix" is about a
+/// version.
+static COMPARE_QUERY_RE: Lazy<Regex> = Lazy::new(|| {
+    let version = r"\b(?:builds?|versions?|firmware|commits?|upgrade|baseline|traces|recordings)\b";
+    ascii_re(&format!(
+        r"compar|regress|\b(?:vs|versus)\b|\bbefore\s*(?:/|&|and|or)\s*after\b|\b(?:before|after)\s+(?:(?:the|my|our|this|that|a)\s+(?:\w+\s+){{0,2}})?(?:fix|patch)\b|\b(?:before|after)\b.*{version}|{version}.*\b(?:before|after)\b"
+    ))
+});
+static OPTIMIZE_QUERY_RE: Lazy<Regex> =
+    Lazy::new(|| ascii_re(r"optimi|faster|improve|what[- ]if|\b(?:un)?pin(?:s|ned|ning)?\b"));
+static REPORT_QUERY_RE: Lazy<Regex> = Lazy::new(|| ascii_re(r"\breports?\b|write-up|summary for"));
+static WHY_QUERY_RE: Lazy<Regex> = Lazy::new(|| ascii_re(r"\bwhy\b"));
+
 /// `interpret_investigation_query(question, findings=, cursor_lo=, cursor_hi=)`
 /// — the returned dict (`ok` first).
 pub fn interpret_investigation_query(query: &str, findings: &[Value], cursor_lo: Option<f64>, cursor_hi: Option<f64>) -> Value {
     let q = strip(query).to_string();
     let blob = lower(&q);
     let items: Vec<&Value> = findings.iter().filter(|f| f.is_object()).collect();
-    let any = |ws: &[&str]| ws.iter().any(|w| blob.contains(w));
+    // A task name such as Compare[1] says nothing about the kind of question.
+    let words = lower(strip(&TASK_NAME_RE.replace_all(&q, " ")));
+    let any = |ws: &[&str]| ws.iter().any(|w| words.contains(w));
     let (mut kind, mut scopes): (&str, Vec<&str>) = ("diagnose", vec!["execution", "blocking"]);
-    if any(&["compar", "regress", "vs ", "versus", "before", "after"]) {
+    if COMPARE_QUERY_RE.is_match(&words) {
         kind = "compare";
         scopes = vec!["execution", "blocking", "migrations", "tick"];
-    } else if any(&["optimi", "faster", "improve", "what-if", "what if", "pin"]) {
+    } else if OPTIMIZE_QUERY_RE.is_match(&words) && !WHY_QUERY_RE.is_match(&words) {
         kind = "optimize";
         scopes = vec!["migrations", "blocking", "execution"];
-    } else if any(&["report", "write-up", "summary for"]) {
+    } else if REPORT_QUERY_RE.is_match(&words) && WHY_QUERY_RE.find(&words).map_or(true, |m| m.start() > 0) {
         kind = "report";
         scopes = vec!["findings"];
     } else if any(&["why", "cause", "root", "investigat", "slow"]) {
@@ -826,8 +848,14 @@ pub(crate) fn record_tool_usage(usage: Option<&Value>, name: &str, result: &Valu
     json!({"calls": prev})
 }
 
+/// The names in a list of tools, each a name or a dict with one.
+pub(crate) fn tool_names(tools: &[Value]) -> Vec<String> {
+    let name = |tv: &Value| if tv.is_object() { s(tv, "name") } else if truthy(tv) { pystr(tv) } else { String::new() };
+    tools.iter().map(|tv| strip(&name(tv)).to_string()).filter(|n| !n.is_empty()).collect()
+}
+
 /// `seed_tool_usage(names)`.
-fn seed_tool_usage(names: &[String]) -> Value {
+pub(crate) fn seed_tool_usage(names: &[String]) -> Value {
     let mut out = json!({"calls": []});
     for nm in names {
         if !strip(nm).is_empty() {
@@ -1000,13 +1028,7 @@ pub(crate) fn build_investigation_case(ctx: &Value, score: i64, breakdown: &[Val
             .collect();
         set(&mut falsify, "supporting", Value::Array(supporting));
     }
-    let mut tool_names: Vec<String> = Vec::new();
-    for tv in py_list(tools_run.filter(|v| truthy(v)).or_else(|| ctx.get("tools_executed"))) {
-        let n = if tv.is_object() { strip(&s(&tv, "name")).to_string() } else { strip(&if truthy(&tv) { pystr(&tv) } else { String::new() }).to_string() };
-        if !n.is_empty() {
-            tool_names.push(n);
-        }
-    }
+    let tool_names = tool_names(&py_list(tools_run.filter(|v| truthy(v)).or_else(|| ctx.get("tools_executed"))));
     let reasons: Vec<Value> = tool_names.iter().map(|n| json!({"tool": n, "reason": tool_call_reason(n, f_opt)})).collect();
     let tool_usage = match get_obj(ctx, "tool_usage") {
         Some(u) if truthy(&raw(u, "calls")) => json!({"calls": py_list(u.get("calls"))}),
@@ -1206,7 +1228,7 @@ pub(crate) fn compute_evidence_coverage(claims: Option<&[Value]>, evidence: Opti
         0
     };
     if !ev.is_empty() && (claim_items.is_empty() || observed == 0) {
-        observed = (ev.len() as i64).min(7);
+        observed = ev.len() as i64;
         total = (ev.len() as i64).max(7);
         timeline = timed.len() as i64;
         pct = (100.0 * (observed as f64 / total.max(1) as f64).min(1.0)).round_ties_even() as i64;

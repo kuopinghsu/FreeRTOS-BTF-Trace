@@ -60,12 +60,11 @@ function interArrivalSamples(store, indices, lo, hi) {
 }
 
 /**
- * Slice durations plus their sum. Slices still open at trace end (cut at
- * timeMax) count toward `totalNs` for CPU% but not toward `samples`.
+ * Durations of the complete slices: not those cut by the range or still open at
+ * trace end (cut at timeMax).
  */
 function execSamples(store, indices, lo, hi, openAtEndTasks = null, timeMax = null) {
   const samples = []
-  let totalNs = 0
   const { starts, ends, taskIds, taskStrings } = store
   const checkOpen = !!openAtEndTasks?.size
   for (let i = 0; i < indices.length; i++) {
@@ -76,11 +75,10 @@ function execSamples(store, indices, lo, hi, openAtEndTasks = null, timeMax = nu
       const s = store.getSeg(si)
       if (!segFullyInRange(s, lo, hi)) continue
     }
-    totalNs += d
     if (checkOpen && ends[si] === timeMax && openAtEndTasks.has(taskStrings[taskIds[si]])) continue
     samples.push(d)
   }
-  return { samples, totalNs }
+  return samples
 }
 
 function countRuns(store, indices, lo, hi) {
@@ -136,15 +134,14 @@ export function computeStatsTables(store, {
 
     const disp = taskDisplayName(repr)
 
-    const { samples: execS, totalNs: execNs } = execSamples(
-      store, indices, lo, hi, openAtEndTasks, timeMax)
+    const execS = execSamples(store, indices, lo, hi, openAtEndTasks, timeMax)
     const execSum = summarizeNumeric(execS)
     if (execSum) {
       exec.push({
         mk,
         name: disp,
         runs: execS.length,
-        cpuPct: totalNs > 0 ? (100 * execNs / totalNs) : 0,
+        cpuPct: totalNs > 0 ? (100 * cpuNs / totalNs) : 0,
         ...execSum,
       })
     }

@@ -2,18 +2,34 @@
 
 import { roundHalfEven } from './numericFormat.js'
 
-const TASK_RE = /([A-Za-z_][\w.-]*\s*\[[^\]]+\])/
+// An item of the viewer's own lists ("…: Tmr Svc[3] (n=5), net-rx[4] (n=2)") is a
+// whole name, spaces included. In other text a name is one word.
+const FINDING_TASK_RE = /(?<=[:;,] )[^\s:;,()[\]][^:;,()[\]]{0,31}\[[^\]]+\](?=\s\(|[;,.])|[A-Za-z_][\p{L}\p{N}_.-]*\s*\[[^\]]+\]/gu
+// "block" and "clock" are no lock, "threshold" is no hold, and neither "latency"
+// nor a missed tick is a missed deadline.
 const PATTERN_KEYS = [
-  ['migration', ['migrat', 'thrash', 'bounce', 'ping-pong']],
-  ['mutex', ['mutex', 'lock', 'contention', 'sync']],
-  ['blocking', ['block', 'wait', 'hold']],
-  ['deadline', ['deadline', 'miss', 'late']],
-  ['load', ['imbalance', 'load', 'util']],
-  ['inversion', ['inversion', 'inherit', 'boost']],
-  ['preemption', ['preempt', 'interrupt']],
-  ['wcet', ['wcet', 'execution', 'runtime']],
-  ['tick', ['tick', 'tickless']],
+  ['migration', /migrat|thrash|bounce|ping-pong/],
+  ['mutex', /mutex|(?:^|[^bc])lock|contention|sync/],
+  ['blocking', /block|wait|(?:^|[^s])hold/],
+  ['deadline', /deadline|\blate\b/],
+  ['load', /imbalance|load|util/],
+  ['inversion', /inversion|inherit|boost/],
+  ['preemption', /preempt|interrupt/],
+  ['wcet', /wcet|execution|runtime/],
+  ['tick', /tick/],
 ]
+// Words of a question that say nothing about which finding it means.
+const QUESTION_WORDS = new Set([
+  'about', 'after', 'also', 'analyze', 'because', 'been', 'before', 'being',
+  'between', 'cause', 'causes', 'check', 'could', 'does', 'during', 'explain',
+  'find', 'from', 'happen', 'happened', 'happening', 'happens', 'have', 'here',
+  'into', 'issue', 'issues', 'just', 'look', 'made', 'make', 'many', 'more',
+  'most', 'much', 'need', 'only', 'other', 'over', 'please', 'problem',
+  'problems', 'reason', 'same', 'should', 'show', 'some', 'such', 'take',
+  'task', 'tasks', 'tell', 'than', 'that', 'their', 'them', 'then', 'there',
+  'these', 'they', 'this', 'those', 'trace', 'very', 'were', 'what', 'when',
+  'where', 'which', 'while', 'will', 'with', 'would', 'wrong', 'your',
+])
 
 let OUTCOMES = []
 
@@ -44,16 +60,21 @@ function blob(finding) {
   return `${finding?.title || ''} ${finding?.text || ''}`.toLowerCase()
 }
 
+/** Names (`Name[id]`) of the tasks that the text of a finding mentions. */
+export function tasksInFindingText(text) {
+  return (String(text || '').match(FINDING_TASK_RE) || []).map((name) => name.replace(/\s+\[/, '['))
+}
+
 function taskOf(finding) {
   const t = String(finding?.task || '').trim()
   if (t) return t
-  const m = TASK_RE.exec(String(finding?.text || finding?.title || ''))
-  return m ? m[1].replace(/ /g, '') : ''
+  return tasksInFindingText(finding?.text || finding?.title)[0] || ''
 }
 
 function patterns(text) {
-  const b = String(text || '').toLowerCase()
-  return PATTERN_KEYS.filter(([, keys]) => keys.some((k) => b.includes(k))).map(([n]) => n)
+  // The deadline in "deadline-to-handler" is that of the tick timer.
+  const b = String(text || '').toLowerCase().replaceAll('deadline-to-handler', '')
+  return PATTERN_KEYS.filter(([, re]) => re.test(b)).map(([n]) => n)
 }
 
 function band(count, high = 3, mid = 1) {
@@ -159,13 +180,30 @@ export function suggestScope(question = '', findings = [], { cursorLo = null, cu
   const q = String(question || '').trim()
   let focus = list[0] || {}
   const qlow = q.toLowerCase()
-  for (const f of list) {
-    const b = blob(f)
-    if (qlow.split(/\s+/).some((tok) => tok.length > 3 && b.includes(tok))) { focus = f; break }
-    const t = taskOf(f)
-    if (t && qlow.includes(t.toLowerCase())) { focus = f; break }
+  // The finding about a task that the question names, else one that mentions
+  // such a task. The longest name wins: "LP[1]" is also a part of "HLP[1]".
+  let named = ''
+  for (const namesOf of [
+    (f) => [taskOf(f)],
+    (f) => tasksInFindingText(`${f.title || ''} ${f.text || ''}`),
+  ]) {
+    for (const f of list) {
+      for (const name of namesOf(f)) {
+        if (name.length > named.length && qlow.includes(name.toLowerCase())) {
+          named = name
+          focus = f
+        }
+      }
+    }
+    if (named) break
   }
-  const task = taskOf(focus)
+  if (!named) {
+    const words = qlow.split(/\s+/)
+      .map((w) => w.replace(/^[?!.,;:()"']+|[?!.,;:()"']+$/g, ''))
+      .filter((w) => w.length > 3 && !QUESTION_WORDS.has(w))
+    focus = list.find((f) => words.some((w) => blob(f).includes(w))) || focus
+  }
+  const task = named || taskOf(focus)
   const related = []
   for (const f of list) {
     const t = taskOf(f)
@@ -214,7 +252,8 @@ export function detectContradictions(findings = [], { hypothesis = '', metrics =
   const reasons = []
   let verdict = 'INSUFFICIENT'
   const num = (key) => {
-    const n = Number(m[key])
+    // Number(null) and Number('') are 0, but nothing was measured.
+    const n = m[key] == null || m[key] === '' ? NaN : Number(m[key])
     return Number.isFinite(n) ? n : null
   }
   const blocking = num('blocking') ?? num('blocking_pct')

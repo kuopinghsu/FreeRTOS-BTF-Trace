@@ -92,6 +92,30 @@ class DemoVoiceLangTests(unittest.TestCase):
             )
             self.assertEqual(got_en.resolve(), fallback.resolve())
 
+    def test_folders_with_a_region_are_played(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            xml_dir = Path(tmp)
+            for name in ("en", "zh-CN", "pt-BR"):
+                (xml_dir / "voice" / name).mkdir(parents=True)
+                (xml_dir / "voice" / name / "01.mp3").write_bytes(b"x")
+            self.assertEqual(sorted(dr.discover_voice_langs(xml_dir)), ["en", "pt", "zh"])
+            runner = dr.InAppDemoRunner.__new__(dr.InAppDemoRunner)
+            runner._xml_path = xml_dir / "script.xml"
+            runner.languages = {"defaultId": "en"}
+            runner._defaults = {}
+            runner._paused = False
+            runner._check = lambda: None
+            for lang, folder in (("zh", "zh-CN"), ("pt", "pt-BR"), ("en", "en"), ("ja", "en")):
+                vars_ = {"XML_DIR": str(xml_dir), "LANG": lang, "VOICE_DEFAULT": "en"}
+                want = xml_dir / "voice" / folder / "01.mp3"
+                for rel in ("voice/01.mp3", "${XML_DIR}/voice/01.mp3"):
+                    self.assertEqual(dr.resolve_media_path(rel, vars_), want)
+                    runner._voice_lang = lang
+                    runner._vars = vars_
+                    with mock.patch.object(runner, "_play_audio") as play:
+                        runner._run_action(dr.ET.Element("audio", {"file": rel}))
+                    play.assert_called_once_with(want, False)
+
     def test_discover_and_merge(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             xml_dir = Path(tmp)

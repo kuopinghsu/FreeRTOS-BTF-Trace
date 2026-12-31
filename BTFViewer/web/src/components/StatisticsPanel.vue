@@ -198,15 +198,15 @@
           data-demo-target="stats_summary"
         >
           <div class="summary-line">
-            Span: {{ spanStr }}{{ scopeSuffixStr }} | Tasks: {{ summaryTaskCount.toLocaleString() }}
+            Span: {{ spanStr }}{{ scopeSuffixStr }} | Tasks: {{ summaryTaskCount.toLocaleString('en-US') }}
           </div>
           <div class="summary-line">
-            Segments: {{ summarySegCount.toLocaleString() }} | STI events: {{ summaryStiCount.toLocaleString() }}
+            Segments: {{ summarySegCount.toLocaleString('en-US') }} | STI events: {{ summaryStiCount.toLocaleString('en-US') }}
           </div>
           <template v-if="schedulingSummary">
             <div class="stats-sep summary-sep" />
             <div class="summary-line">
-              Context switches: {{ schedulingSummary.contextSwitches.toLocaleString() }}{{ scopeSuffixStr }}
+              Context switches: {{ schedulingSummary.contextSwitches.toLocaleString('en-US') }}{{ scopeSuffixStr }}
               <template v-if="schedulingSummary.hasGaps">
                 | Core gap avg: {{ schedulingSummary.gapAvg }} | max: {{ schedulingSummary.gapMax }}
               </template>
@@ -671,10 +671,10 @@
                           {{ fmtTime(row.start) }}
                         </td>
                         <td>{{ row.ctx }}</td>
-                        <td>{{ Math.round(row.ctxPerS).toLocaleString() }}</td>
+                        <td>{{ roundHalfEven(row.ctxPerS).toLocaleString('en-US') }}</td>
                         <td>{{ row.busiestCore || '—' }}</td>
-                        <td>{{ row.sigmaPct.toFixed(1) }}%</td>
-                        <td>{{ row.lbScore == null ? '—' : Math.round(row.lbScore) }}</td>
+                        <td>{{ toFixedEven(row.sigmaPct, 1) }}%</td>
+                        <td>{{ row.lbScore == null ? '—' : roundHalfEven(row.lbScore) }}</td>
                       </tr>
                     </tbody>
                   </table>
@@ -937,7 +937,7 @@
                         <td>{{ fmtTime(row.totalNs) }}</td>
                         <td>{{ fmtTime(row.avgNs) }}</td>
                         <td>{{ fmtTime(row.p95Ns) }}</td>
-                        <td>{{ Math.round(row.preemptPct) }}%</td>
+                        <td>{{ roundHalfEven(row.preemptPct) }}%</td>
                       </tr>
                     </tbody>
                   </table>
@@ -1366,7 +1366,7 @@
                 <div class="health-banner-row">
                   <div
                     class="health-banner"
-                    :class="'health-' + tickHealth.health"
+                    :class="'health-' + (tickHealthSeverity(tickHealth) === 'warning' ? 'warning' : tickHealth.health)"
                   >
                     {{ tickHealth.health.toUpperCase() }}
                     · <span
@@ -1376,7 +1376,7 @@
                         ? `Tickless mode detected (interval CV=${(tickHealth.tickCv * 100).toFixed(1)}%): tick intervals vary because the scheduler suppresses ticks during idle periods.`
                         : `Tick mode detected (interval CV=${(tickHealth.tickCv * 100).toFixed(1)}%): tick intervals are constant.`"
                     >{{ tickHealth.isTickless ? 'TICKLESS' : 'TICK' }} · CV {{ (tickHealth.tickCv * 100).toFixed(1) }}%</span>
-                    · {{ tickHealth.tickCount.toLocaleString() }} ticks
+                    · {{ tickHealth.tickCount.toLocaleString('en-US') }} ticks
                     · avg {{ fmtTime(tickHealth.avgPeriod) }}
                     · max gap {{ fmtTime(tickHealth.maxGap) }}
                   </div>
@@ -1457,6 +1457,12 @@
                         <tr
                           v-for="(g, i) in sortedTickHealthGaps"
                           :key="i"
+                          class="stats-table-row clickable"
+                          title="Click to jump to this gap in the timeline"
+                          tabindex="0"
+                          @keydown.enter.prevent="emit('segmentJump', g.start)"
+                          @keydown.space.prevent="emit('segmentJump', g.start)"
+                          @click="emit('segmentJump', g.start)"
                         >
                           <td>{{ fmtTime(g.start) }}</td>
                           <td>{{ fmtTime(g.end) }}</td>
@@ -1619,7 +1625,7 @@
                         <td>{{ row.migrRate }}</td>
                         <td>{{ row.avgDwell }}</td>
                         <td>{{ row.coreCount }}</td>
-                        <td>{{ row.primary }} ({{ row.primaryPct.toFixed(0) }}%)</td>
+                        <td>{{ row.primary }} ({{ toFixedEven(row.primaryPct, 0) }}%)</td>
                         <td>{{ row.pingPong }}</td>
                         <td>{{ row.stiNear }}</td>
                         <td>{{ row.gapAfter }}</td>
@@ -1767,7 +1773,7 @@
                         </td>
                         <td>{{ row.count }}</td>
                         <td>{{ row.bounces }}</td>
-                        <td>{{ row.bouncePct.toFixed(1) }}%</td>
+                        <td>{{ toFixedEven(row.bouncePct, 1) }}%</td>
                         <td>{{ formatMigGapNs(row.avgGapNs) }}</td>
                       </tr>
                     </tbody>
@@ -2365,7 +2371,7 @@
                           {{ row.name }}
                         </td>
                         <td>{{ row.runs }}</td>
-                        <td>{{ row.cpuPct.toFixed(1) }}%</td>
+                        <td>{{ toFixedEven(row.cpuPct, 1) }}%</td>
                         <td
                           class="extreme-col"
                           :title="`Jump to shortest slice for ${row.name}`"
@@ -3296,7 +3302,7 @@
                           {{ formatTime(row.p99_ns, timeScale) }}
                         </td>
                         <td>{{ formatTime(row.rms_ns, timeScale) }}</td>
-                        <td>{{ (row.cv * 100).toFixed(1) }}%</td>
+                        <td>{{ toFixedEven(row.cv * 100, 1) }}%</td>
                         <td
                           class="extreme-col"
                           @click="onPeriodCellClick(row, 'miss_ev')"
@@ -3500,7 +3506,7 @@
                         >
                           {{ formatTime(row.jitter_ns, timeScale) }}
                         </td>
-                        <td>{{ ((row.cv || 0) * 100).toFixed(1) }}%</td>
+                        <td>{{ toFixedEven((row.cv || 0) * 100, 1) }}%</td>
                       </tr>
                     </tbody>
                   </table>
@@ -3655,7 +3661,7 @@
                           class="extreme-col"
                           @click="onJitterCellClick(row, 'exec')"
                         >
-                          {{ ((row.exec_cv || 0) * 100).toFixed(1) }}%
+                          {{ toFixedEven((row.exec_cv || 0) * 100, 1) }}%
                         </td>
                         <td
                           class="extreme-col"
@@ -3667,7 +3673,7 @@
                           class="extreme-col"
                           @click="onJitterCellClick(row, 'block')"
                         >
-                          {{ ((row.block_cv || 0) * 100).toFixed(1) }}%
+                          {{ toFixedEven((row.block_cv || 0) * 100, 1) }}%
                         </td>
                         <td
                           class="extreme-col"
@@ -3679,7 +3685,7 @@
                           class="extreme-col"
                           @click="onJitterCellClick(row, 'inter')"
                         >
-                          {{ ((row.inter_cv || 0) * 100).toFixed(1) }}%
+                          {{ toFixedEven((row.inter_cv || 0) * 100, 1) }}%
                         </td>
                         <td
                           class="extreme-col"
@@ -3691,7 +3697,7 @@
                           class="extreme-col"
                           @click="onJitterCellClick(row, 'response')"
                         >
-                          {{ ((row.response_cv || 0) * 100).toFixed(1) }}%
+                          {{ toFixedEven((row.response_cv || 0) * 100, 1) }}%
                         </td>
                         <td
                           class="extreme-col"
@@ -3703,7 +3709,7 @@
                           class="extreme-col"
                           @click="onJitterCellClick(row, 'dispatch')"
                         >
-                          {{ ((row.dispatch_cv || 0) * 100).toFixed(1) }}%
+                          {{ toFixedEven((row.dispatch_cv || 0) * 100, 1) }}%
                         </td>
                         <td
                           class="extreme-col"
@@ -3715,7 +3721,7 @@
                           class="extreme-col"
                           @click="onJitterCellClick(row, 'block')"
                         >
-                          {{ ((row.wakeup_cv || 0) * 100).toFixed(1) }}%
+                          {{ toFixedEven((row.wakeup_cv || 0) * 100, 1) }}%
                         </td>
                       </tr>
                     </tbody>
@@ -3934,7 +3940,7 @@
                   v-if="preemptionTruncated"
                   class="range-hint"
                 >
-                  Showing top {{ PREEMPTION_CHAIN_MAX_ROWS.toLocaleString() }} pairs by total preemption time.
+                  Showing top {{ PREEMPTION_CHAIN_MAX_ROWS.toLocaleString('en-US') }} pairs by total preemption time.
                 </div>
                 <div
                   class="stats-table-wrap"
@@ -4095,9 +4101,9 @@
                           class="stats-table-row clickable"
                           :title="'Jump to the longest preemption of ' + row.task"
                           tabindex="0"
-                          @keydown.enter.prevent="onUxEventClick(row.worst)"
-                          @keydown.space.prevent="onUxEventClick(row.worst)"
-                          @click="onUxEventClick(row.worst)"
+                          @keydown.enter.prevent="onUxEventClick({ ...row.worst, mk: row.mk, task: row.task })"
+                          @keydown.space.prevent="onUxEventClick({ ...row.worst, mk: row.mk, task: row.task })"
+                          @click="onUxEventClick({ ...row.worst, mk: row.mk, task: row.task })"
                         >
                           <td class="task-col" :title="String(row.task ?? '')">
                             {{ row.task }}
@@ -4689,6 +4695,12 @@
                 v-else
                 class="stats-table-block"
               >
+                <div
+                  v-if="allMutexBlockRows.length > mutexBlockRows.length"
+                  class="range-hint"
+                >
+                  Showing top {{ mutexBlockRows.length }} of {{ allMutexBlockRows.length.toLocaleString('en-US') }} pairs by total wait. The exports list all.
+                </div>
                 <div
                   class="stats-table-wrap"
                   :style="{ maxHeight: tableHeight('mutex_block') + 'px' }"
@@ -6086,8 +6098,8 @@
   <Teleport :to="plotTarget || 'body'" :disabled="!plotTarget">
   <div
     v-if="openPlotRef"
+    v-backdrop-close="closePlot"
     class="plot-dialog-overlay"
-    @click.self="closePlot"
     @keydown.esc.stop.prevent="closePlot"
   >
     <div
@@ -6177,7 +6189,7 @@
       >
         <div class="plot-card plot-card-scatter">
           <div
-            v-if="plotData && plotData.points.length === 0"
+            v-if="!plotData || plotData.points.length === 0"
             class="plot-empty"
           >
             No data in selected range
@@ -6421,7 +6433,7 @@
 
         <div class="plot-card plot-card-histogram">
           <div
-            v-if="plotData && plotData.points.length === 0"
+            v-if="!plotData || plotData.points.length === 0"
             class="plot-empty"
           >
             No data in selected range
@@ -6681,11 +6693,14 @@
 <script setup>
 import { tagAxisBounds, tagTransform, tagInverse } from '../utils/tagAnalysis.js'
 import TagFormatControl from './TagFormatControl.vue'
+import { vBackdropClose } from '../utils/backdropClose.js'
+import { isImeKey } from '../utils/imeKeys.js'
 import { ref, computed, watch, onBeforeUnmount, nextTick, provide } from 'vue'
 import DomSelect from './DomSelect.vue'
 import { toBlob as domToBlob, toSvg as domToSvg } from 'html-to-image'
 import { formatTime, isStiTagChannel } from '../renderer/TimelineRenderer.js'
 import { formatTimeFixed } from '../utils/timeFormat.js'
+import { roundHalfEven, toFixedEven } from '../utils/numericFormat.js'
 import { emptyStateMessage, emptyStateParts } from '../utils/emptyState.js'
 import { taskDisplayName, parseTaskName, taskMergeKey, isIdleTaskName, taskColor, taskReprGet, taskLabelForMergeKey, coreColor } from '../utils/colors.js'
 import {
@@ -6714,6 +6729,8 @@ import {
   findPercentileBlockingSegment,
   findPercentileInterArrivalSegment,
   extremeSegmentNote,
+  percentileSampleIndex,
+  percentileSegmentNote,
   preemptionChainRows,
   preemptionChainPlotPoints,
   PREEMPTION_CHAIN_MAX_ROWS,
@@ -6755,7 +6772,7 @@ import {
 } from '../utils/syncObjectAnalysis.js'
 import { buildTaskLifecycleRows, formatLifecycleSpan } from '../utils/lifecycleAnalysis.js'
 import { buildCoreAffinityRows } from '../utils/coreAffinityAnalysis.js'
-import { plotPointEndpoints } from '../utils/plotPointEndpoints.js'
+import { plotPointEndpoints, plotPointSegment } from '../utils/plotPointEndpoints.js'
 import {
   PERCENTILE_METHOD_NOTE,
   percentileSampleNote,
@@ -6770,7 +6787,7 @@ import { formatMigrationGapTime } from '../utils/timeFormat.js'
 import { computeDeadlineViolations, deadlineSliceAnnotationNote } from '../utils/deadlineAnalysis.js'
 import { intervalInstanceDetailRows } from '../utils/intervalAnalysis.js'
 import { EVIDENCE_GLYPH, EVIDENCE_TOOLTIP, resolveTimestampEvidence } from '../utils/evidenceNav.js'
-import { migrationRows, buildCorePairRows, summarizeMigrations, buildCoreTimeBreakdown, migrationDwellPlotPoints, migrationRatePlotPoints, migrationGapPlotPoints, pairGapPlotPoints, pairRatePlotPoints, pairPlotKey, pairMigrations, pairBouncePrefer, buildLockBounceNsSet } from '../utils/migrationAnalysis.js'
+import { migrationRows, buildCorePairRows, summarizeMigrations, buildCoreTimeBreakdown, migrationDwellPlotPoints, migrationRatePlotPoints, migrationGapPlotPoints, pairGapPlotPoints, pairRatePlotPoints, pairPlotKey, pairMigrations, pairBouncePrefer, buildLockBounceNsSet, lockBounceKey } from '../utils/migrationAnalysis.js'
 import { dispatchLatencyRows, switchOverheadRows, concurrentCoreActiveRows, dispatchLatencyPlotPoints, switchOverheadPlotPoints, concurrencyLevelPlotPoints, collectDispatchLatencyByMk } from '../utils/schedulerSmpMetrics.js'
 import { formatInterruptLatencyNs, formatInterruptLatencyRejected, interruptLatencyRejectedCount, interruptLatencyRows, interruptLatencyPlotPoints, irqLatencyPlotKey, parseIrqLatencyPlotKey } from '../utils/irqLatency.js'
 import { coreUtilPctRows } from '../utils/traceCompare.js'
@@ -6790,7 +6807,7 @@ import {
   STATS_UTIL_ROW_GAP,
   STATS_UTIL_ROW_H,
 } from '../config.js'
-import { tickHealthReport } from '../utils/tickHealth.js'
+import { tickHealthReport, tickHealthSeverity } from '../utils/tickHealth.js'
 import { requestStatsCompute } from '../utils/statsWorkerClient.js'
 import { computeStatsTables, segIndicesMapFromTrace } from '../parser/statsCompute.js'
 import {
@@ -6843,7 +6860,7 @@ import StatsSectionBlock from './StatsSectionBlock.vue'
 import StatsEmptyHint from './StatsEmptyHint.vue'
 import PlotZoomButtons from './PlotZoomButtons.vue'
 import { normalizeStatsPins, normalizeStatsSectionOrder, moveStatsSection, toggleStatsPin, isDefaultStatsSectionOrder, defaultStatsSectionOrder, mergeSectionCollapsed, STATS_SECTION_CATEGORIES, STATS_SECTION_CATEGORY, STATS_PINNABLE_SECTIONS, findStatsSections } from '../utils/statsPins.js'
-import { buildHistogramModel, histogramBarTooltip, percentile } from '../utils/histogramModel.js'
+import { buildHistogramModel, histogramBarTooltip } from '../utils/histogramModel.js'
 import { usePlotSize } from '../composables/usePlotSize.js'
 import { usePlotZoom } from '../composables/usePlotZoom.js'
 import { buildPlotTimeAxis, spreadNames } from '../utils/plotTimeAxis.js'
@@ -6880,7 +6897,7 @@ import {
 import { reportTextAnonymizer, traceTaskAliasMap } from '../utils/anonymizeExport.js'
 import { buildTraceHealthResult, traceHealthStatusLabel } from '../utils/traceHealth.js'
 import { buildInvestigationFindings } from '../utils/investigationFindings.js'
-import { conclusionEvidenceChains, detectBrokenReferences, traceIdentity } from '../utils/investigationNotebook.js'
+import { conclusionEvidenceChains, detectBrokenReferences, topFindingsForStart, traceIdentity } from '../utils/investigationNotebook.js'
 import {
   HEALTH_BAND_SECTION,
   analyzeResponseTimes,
@@ -6891,14 +6908,14 @@ import {
   detectTimelineAnomalies,
   distributionExplorer,
   distributionMetricSamples,
-  harvestMutexHolds,
+  harvestCpuSlices,
   harvestUxEvents,
   healthInputsFromEvents,
   KIND_LABEL,
   mutexBlockingTable,
-  pairMutexWaits,
+  mutexWaitsInRange,
+  PreemptionPairs,
   preemptionMatrix,
-  preemptionPairs,
   preemptorRanking,
   recurringPatterns,
   topBlockingContributors,
@@ -6933,13 +6950,12 @@ const props = defineProps({
   sectionOrder: { type: Array, default: () => [] },
   activeFilterLabel: { type: String, default: null },
   traceFileName: { type: String, default: '' },
-  topFinding: { type: Object, default: null },
   investigation: { type: Object, default: null },
   onClearFilters: { type: Function, default: null },
 })
 
 const emit = defineEmits([
-  'highlightTask', 'coreClick', 'plotPointActivate', 'segmentJump', 'update:openPlot', 'update:sectionHeights',
+  'highlightTask', 'selectTask', 'coreClick', 'plotPointActivate', 'segmentJump', 'update:openPlot', 'update:sectionHeights',
   'update:scopeToCursors', 'update:sectionCollapsedState', 'update:sectionPins',
   'update:sectionOrder',
   'openPairHeatmap', 'openPairChord', 'openSettings',
@@ -7221,6 +7237,14 @@ async function scrollDemoSectionIntoView(scroll, ids, expand) {
   }
 }
 
+/** Switch the categories of these sections on again if a pill hides them. */
+function showSectionCategories(ids) {
+  const next = new Set(statsHiddenCategories.value)
+  for (const id of ids) next.delete(STATS_SECTION_CATEGORY[id])
+  if (next.size !== statsHiddenCategories.value.size) statsHiddenCategories.value = next
+}
+
+/** Open, close and show sections. `remember` keeps the result, as after a click on the headers. */
 async function applyDemoSections(payload = {}) {
   const ids = parseDemoSectionIds(payload.id ?? payload.ids ?? payload.section)
   const expand = payload.expand !== false
@@ -7230,6 +7254,7 @@ async function applyDemoSections(payload = {}) {
   let scroll = String(payload.scroll || '').trim().toLowerCase()
   if (!scroll && expand && ids.length) scroll = 'section'
 
+  if (expand) showSectionCategories(ids)
   if (collapseOthers) {
     for (const [id, flag] of Object.entries(SECTION_COLLAPSE_REFS)) {
       if (ids.includes(id) || pinnedSet.value.has(id)) continue
@@ -7240,6 +7265,7 @@ async function applyDemoSections(payload = {}) {
     const flag = SECTION_COLLAPSE_REFS[id]
     if (flag && !pinnedSet.value.has(id)) flag.value = !expand
   }
+  if (payload.remember) emitCollapsedState()
   await nextTick()
   // Do not grow the tail here — scrollDemoSectionIntoView pins with forPin=true.
   await scrollDemoSectionIntoView(scroll, ids, expand)
@@ -7279,12 +7305,7 @@ function goToStatsCategory(cat) {
   // one to the top of the viewport.
   const ids = STATS_PINNABLE_SECTIONS.filter((sid) => STATS_SECTION_CATEGORY[sid] === cat)
   if (!ids.length) return
-  if (statsHiddenCategories.value.has(cat)) {
-    const next = new Set(statsHiddenCategories.value)
-    next.delete(cat)
-    statsHiddenCategories.value = next
-  }
-  applyDemoSections({ id: ids.join(','), expand: true, scroll: ids[0], collapse_others: false })
+  applyDemoSections({ id: ids.join(','), expand: true, scroll: ids[0], collapse_others: false, remember: true })
 }
 
 function goToStatsSection(sid) {
@@ -7296,7 +7317,7 @@ function goToStatsSection(sid) {
     goToStatsCategory(id.slice(4))
     return
   }
-  applyDemoSections({ id, expand: true, scroll: id, collapse_others: false })
+  applyDemoSections({ id, expand: true, scroll: id, collapse_others: false, remember: true })
 }
 
 function onSectionFindEnter() {
@@ -7307,6 +7328,7 @@ function onSectionFindEnter() {
 }
 
 function onSectionFindKeydown(e) {
+  if (isImeKey(e)) return
   const hits = sectionFindMatches.value
   if (e.key === 'Escape') {
     e.preventDefault()
@@ -7652,7 +7674,14 @@ watch(plotDialogEl, (dialog, _, onCleanup) => {
     if (plotDialogEl.value === dialog) setPlotOffset(plotOffset.value.x, plotOffset.value.y)
   })
   observer.observe(dialog.parentElement)
-  onCleanup(() => observer.disconnect())
+  // Esc closes the plot only with the focus in it; the row gets it back.
+  const opener = document.activeElement
+  dialog.focus({ preventScroll: true })
+  onCleanup(() => {
+    observer.disconnect()
+    const active = document.activeElement
+    if (opener?.isConnected && (!active || active === document.body)) opener.focus({ preventScroll: true })
+  })
 })
 
 const plotContentRef = ref(null)
@@ -7869,13 +7898,18 @@ const symptomCards = computed(() => availableSymptomCards({
   singleCore: (props.trace?.coreNames?.length || 0) <= 1,
 }))
 
-const recommendedSymptomId = computed(() =>
-  recommendSymptomFromFinding(props.topFinding))
+/** Only read while the guide is open: collecting the findings takes time. */
+const recommendedSymptomId = computed(() => {
+  const top = topFindingsForStart(analysisFindings.value, 1)[0]
+  // An "info" is no problem to look into, such as a load in good balance.
+  return top?.severity === 'info' ? null : recommendSymptomFromFinding(top)
+})
 
 function openSymptom(card) {
   if (!card || card.disabled) return
   symptomGuideOpen.value = false
   const section = symptomSectionId(card)
+  showSectionCategories([section])
   const collapsedRef = {
     cores: coresCollapsed,
     exec: execSliceCollapsed,
@@ -7889,7 +7923,10 @@ function openSymptom(card) {
     anomalies: anomaliesCollapsed,
     response: responseCollapsed,
   }[section]
-  if (collapsedRef) collapsedRef.value = false
+  if (collapsedRef) {
+    collapsedRef.value = false
+    emitCollapsedState()
+  }
   nextTick(() => {
     const el = statsBodyRef.value?.querySelector(`[data-section-id="${section}"]`)
     el?.scrollIntoView?.({ block: 'start', behavior: 'smooth' })
@@ -7901,6 +7938,7 @@ watch(() => props.trace, (tr) => {
     symptomGuideOpen.value = false
   }
   taskCoreSelection.value = null
+  lastAnomaly.value = null
 }, { immediate: true })
 
 const scopeSuffixStr = computed(() => scopeSuffix(statsRange.value))
@@ -7980,6 +8018,13 @@ const uxEvents = computed(() => {
   const r = statsRange.value
   return harvestUxEvents(tr, r?.lo ?? null, r?.hi ?? null)
 })
+// Like uxEvents, with the slices that CPU time is counted from.
+const cpuSlices = computed(() => {
+  const tr = props.trace
+  if (!tr) return []
+  const r = statsRange.value
+  return harvestCpuSlices(tr, r?.lo ?? null, r?.hi ?? null, uxEvents.value)
+})
 const dispatchSampleMap = computed(() => {
   const tr = props.trace
   if (!tr) return {}
@@ -7995,12 +8040,13 @@ const mutexWaitRows = computed(() => {
   const tr = props.trace
   if (!tr) return []
   const r = statsRange.value
-  return pairMutexWaits(harvestMutexHolds(tr, r?.lo ?? null, r?.hi ?? null), undefined, tr.timeScale)
+  return mutexWaitsInRange(tr, r?.lo ?? null, r?.hi ?? null)
 })
-const anomalyRows = computed(() => detectTimelineAnomalies(
-  uxEvents.value, 12, mutexWaitRows.value, props.analysisSettings?.taskDeadlines || {},
-  props.trace?.timeScale,
+const allAnomalyRows = computed(() => detectTimelineAnomalies(
+  uxEvents.value, null, mutexWaitRows.value, props.analysisSettings?.taskDeadlines || {},
+  props.trace?.timeScale, cpuSlices.value, statsRange.value?.lo ?? null, statsRange.value?.hi ?? null,
 ))
+const anomalyRows = computed(() => allAnomalyRows.value.slice(0, 12))
 const sortedAnomalyRows = computed(() =>
   sortStatsRows(anomalyRows.value, tableSort.value.anomalies, ANOMALY_SORT_ACCESSORS))
 const worstRows = computed(() => collectWorstEvents(uxEvents.value, 12))
@@ -8013,11 +8059,11 @@ const sortedResponseRows = computed(() =>
 const critPathRows = computed(() => criticalPathRows(uxEvents.value, 8))
 const sortedCritPathRows = computed(() =>
   sortStatsRows(critPathRows.value, tableSort.value.crit_path, CRIT_PATH_SORT_ACCESSORS))
-const preemptPairRows = computed(() => preemptionPairs(uxEvents.value))
-const preemptRankRows = computed(() => preemptorRanking(preemptPairRows.value, 16))
+const preemptPairs = computed(() => new PreemptionPairs(uxEvents.value))
+const preemptRankRows = computed(() => preemptorRanking(preemptPairs.value, 16))
 const sortedPreemptRankRows = computed(() =>
   sortStatsRows(preemptRankRows.value, tableSort.value.preempt_rank, PREEMPT_RANK_SORT_ACCESSORS))
-const preemptMatrixModel = computed(() => preemptionMatrix(preemptPairRows.value, 12))
+const preemptMatrixModel = computed(() => preemptionMatrix(preemptPairs.value, 12))
 const sortedPreemptMatrixTasks = computed(() => {
   const tasks = preemptMatrixModel.value.tasks || []
   const cells = preemptMatrixModel.value.cells || {}
@@ -8027,7 +8073,8 @@ const sortedPreemptMatrixTasks = computed(() => {
   }
   return sortStatsRows(tasks, tableSort.value.preempt_matrix, acc)
 })
-const mutexBlockRows = computed(() => mutexBlockingTable(mutexWaitRows.value))
+const allMutexBlockRows = computed(() => mutexBlockingTable(mutexWaitRows.value, null))
+const mutexBlockRows = computed(() => allMutexBlockRows.value.slice(0, 24))
 const sortedMutexBlockRows = computed(() =>
   sortStatsRows(mutexBlockRows.value, tableSort.value.mutex_block, MUTEX_BLOCK_SORT_ACCESSORS))
 const blockerRows = computed(() => topBlockingContributors(uxEvents.value, mutexWaitRows.value, 12))
@@ -8037,7 +8084,7 @@ const coreTimeModel = computed(() => {
   const tr = props.trace
   const r = statsRange.value
   return coreUtilOverTime(
-    uxEvents.value,
+    cpuSlices.value,
     tr?.coreNames || tr?.core_names || [],
     r?.lo ?? null,
     r?.hi ?? null,
@@ -8051,18 +8098,19 @@ const sortedCoreTimeBins = computed(() => {
   }
   return sortStatsRows(coreTimeModel.value.bins || [], tableSort.value.core_time, acc)
 })
-const jitterRows = computed(() => unifiedJitter(uxEvents.value, dispatchSampleMap.value))
+const jitterRows = computed(() => unifiedJitter(uxEvents.value, dispatchSampleMap.value, props.trace?.taskRepr))
 const sortedJitterRows = computed(() =>
   sortStatsRows(jitterRows.value, tableSort.value.jitter, JITTER_SORT_ACCESSORS))
 watch(jitterRows, (rows) => {
-  if (distribMk.value || !rows.length) return
-  distribMk.value = String(rows[0].mk || '')
+  // A task without samples in the scope stays chosen; one of another trace doesn't.
+  if (props.trace?.segByMergeKey?.has(distribMk.value)) return
+  distribMk.value = String(rows[0]?.mk || '')
 }, { immediate: true })
 const distribTaskOptions = computed(() => [
   { value: '', label: '(select)' },
   ...jitterRows.value.map(row => ({ value: row.mk, label: row.task })),
 ])
-const patternRows = computed(() => recurringPatterns(anomalyRows.value, 2))
+const patternRows = computed(() => recurringPatterns(allAnomalyRows.value, 2))
 const sortedPatternRows = computed(() =>
   sortStatsRows(patternRows.value, tableSort.value.patterns, PATTERN_SORT_ACCESSORS))
 
@@ -8081,7 +8129,7 @@ const sortedPeriodRows = computed(() =>
 const taskCoreModel = computed(() => {
   const tr = props.trace
   const cores = tr?.coreNames || tr?.core_names || []
-  return taskCoreMatrix(uxEvents.value, cores, statsSpanNs.value)
+  return taskCoreMatrix(cpuSlices.value, cores, statsSpanNs.value)
 })
 const sortedTaskCoreRows = computed(() => {
   const cores = taskCoreModel.value.cores || []
@@ -8092,12 +8140,7 @@ const sortedTaskCoreRows = computed(() => {
   return sortStatsRows(taskCoreModel.value.rows || [], tableSort.value.task_core, acc)
 })
 
-const waitOwnerModel = computed(() => {
-  const tr = props.trace
-  if (!tr) return { tasks: [], cells: {} }
-  const r = statsRange.value
-  return waiterOwnerMatrix(pairMutexWaits(harvestMutexHolds(tr, r?.lo ?? null, r?.hi ?? null), undefined, tr.timeScale))
-})
+const waitOwnerModel = computed(() => waiterOwnerMatrix(mutexWaitRows.value))
 const sortedWaitOwnerTasks = computed(() => {
   const tasks = waitOwnerModel.value.tasks || []
   const cells = waitOwnerModel.value.cells || {}
@@ -8175,7 +8218,7 @@ const taskCoreSelectionLabel = computed(() => {
 
 function onTaskCoreHighlight() {
   const mk = taskCoreSelection.value?.mk
-  if (mk) emit('highlightTask', mk)
+  if (mk) emit('selectTask', mk)
 }
 
 function onTaskCoreFilter() {
@@ -8187,8 +8230,8 @@ function onTaskCoreFilter() {
 
 function onTaskCoreShowMigrations() {
   const mk = taskCoreSelection.value?.mk
-  if (mk) emit('highlightTask', mk)
-  applyDemoSections({ id: 'migrations', expand: true, scroll: 'migrations', collapse_others: false })
+  if (mk) emit('selectTask', mk)
+  applyDemoSections({ id: 'migrations', expand: true, scroll: 'migrations', collapse_others: false, remember: true })
 }
 
 function onWaitOwnerCellClick(cell) {
@@ -8244,9 +8287,9 @@ function onCoreTimeClick(row) {
 
 function onTaskHealthClick(row, band) {
   if (!row) return
-  if (row.mk) emit('highlightTask', row.mk)
+  if (row.mk) emit(band ? 'selectTask' : 'highlightTask', row.mk)
   const sid = band ? (HEALTH_BAND_SECTION[band] || 'task_health') : 'task_health'
-  applyDemoSections({ id: sid, expand: true, scroll: sid, collapse_others: false })
+  applyDemoSections({ id: sid, expand: true, scroll: sid, collapse_others: false, remember: true })
 }
 
 function uxKindLabel(kind) {
@@ -8262,7 +8305,6 @@ function onUxEventClick(ev) {
     || segs[0]
     || null
   emit('plotPointActivate', { ns: jump, note, segment: seg })
-  emit('highlightTask', ev.mk)
   emit('exploreRange', {
     lo: ev.start,
     hi: Math.max(ev.stop || ev.start + 1, ev.start + 1),
@@ -8280,7 +8322,11 @@ function onAnomalyRowClick(row) {
 
 function onInvestigateAnomaly() {
   if (!aiFeatureEnabled.value) return
-  const ev = lastAnomaly.value || anomalyRows.value[0]
+  let ev = lastAnomaly.value
+  const r = statsRange.value
+  // The cursors may have moved away from it.
+  if (ev && r && (ev.start > r.hi || (ev.stop ?? ev.start) < r.lo)) ev = null
+  ev = ev || anomalyRows.value[0]
   if (!ev) return
   const extra = `Investigate this timeline anomaly: kind=${ev.kind || ''} task=${ev.task || ev.mk || ''} jump:${Math.trunc(ev.jump_ns || ev.start || 0)} duration=${Math.trunc(ev.duration || 0)} why=${ev.reason || ''}.`
   emit('query-ai', { template: 'investigate', extra })
@@ -8326,8 +8372,7 @@ function onOpenDistributionPlot() {
   const model = distributionExplorer(uxEvents.value, distribKind.value, mk, dispatchSampleMap.value) || {}
   const kind = model.plot_kind || distribKind.value
   if (kind === 'preempt') {
-    const rec = preemptorRanking(preemptionPairs(uxEvents.value), 16)
-      .find(r => String(r.mk || '') === String(mk))
+    const rec = preemptRankRows.value.find(r => String(r.mk || '') === String(mk))
     const top = (rec?.top || [])[0]
     const label = String(top?.task || top?.mk || '')
     if (!label) return
@@ -8372,10 +8417,6 @@ const scopeRangeLabel = computed(() => {
   }
   const scale = props.trace.timeScale
   return `C1–C${r.nCursors}: ${formatTime(r.lo, scale)} … ${formatTime(r.hi, scale)} (${formatTime(r.hi - r.lo, scale)})`
-})
-
-watch(placedCursorCount, (n) => {
-  if (n < 2) emit('update:scopeToCursors', false)
 })
 
 const spanStr = computed(() => {
@@ -8433,7 +8474,7 @@ const schedulingSummary = computed(() => {
   const scale = tr.timeScale
   const hasGaps = coreGaps.length > 0
   const avg = hasGaps
-    ? Math.round(coreGaps.reduce((a, b) => a + b, 0) / coreGaps.length)
+    ? roundHalfEven(coreGaps.reduce((a, b) => a + b, 0) / coreGaps.length)
     : 0
   return {
     contextSwitches,
@@ -8551,14 +8592,14 @@ const migrationSummaryText = computed(() => {
 function onMigrationSummaryTask() {
   const top = migrationSummary.value?.topTask
   if (!top?.mk) return
-  emit('highlightTask', top.mk)
-  applyDemoSections({ id: 'task_core', expand: true, scroll: 'task_core', collapse_others: false })
+  emit('selectTask', top.mk)
+  applyDemoSections({ id: 'task_core', expand: true, scroll: 'task_core', collapse_others: false, remember: true })
 }
 
 function onMigrationSummaryPair() {
   const pair = migrationSummary.value?.topPair
   if (!pair?.from || !pair?.to) return
-  applyDemoSections({ id: 'core_pairs', expand: true, scroll: 'core_pairs', collapse_others: false })
+  applyDemoSections({ id: 'core_pairs', expand: true, scroll: 'core_pairs', collapse_others: false, remember: true })
   emit('openPairHeatmap', { fromCore: pair.from, toCore: pair.to })
 }
 
@@ -8727,7 +8768,7 @@ const corePairSelectionLabel = computed(() => {
   const s = corePairSelection.value
   if (!s) return 'Select a core pair for investigation actions'
   const pct = s.count ? (100 * s.bounces / s.count) : 0
-  return `${s.fromCore} → ${s.toCore}  ·  count ${s.count}  ·  bounce ${s.bounces} (${pct.toFixed(1)}%)  ·  avg gap ${formatMigGapNs(s.avgGapNs)}`
+  return `${s.fromCore} → ${s.toCore}  ·  count ${s.count}  ·  bounce ${s.bounces} (${toFixedEven(pct, 1)}%)  ·  avg gap ${formatMigGapNs(s.avgGapNs)}`
 })
 
 function selectCorePair(row) {
@@ -8753,7 +8794,7 @@ function onCorePairShowEvents() {
   })
   if (!target.ok) return
   emit('segmentJump', target.ns)
-  if (mk) emit('highlightTask', mk)
+  if (mk) emit('selectTask', mk)
 }
 
 function onCorePairFilterTimeline() {
@@ -8778,7 +8819,7 @@ function onCorePairOpenStatistics() {
   const s = corePairSelection.value
   if (!s) return
   skipScrollRestore.value = true
-  applyDemoSections({ id: 'core_pairs', expand: true, scroll: 'core_pairs', collapse_others: false })
+  applyDemoSections({ id: 'core_pairs', expand: true, scroll: 'core_pairs', collapse_others: false, remember: true })
   openPairPlot(s.fromCore, s.toCore)
 }
 
@@ -8817,7 +8858,7 @@ const schedLoadStats = computed(() => {
   const tr = props.trace
   if (!tr) return []
   const r = statsRange.value
-  return schedLoadOverTimeRows(tr, uxEvents.value, r?.lo ?? null, r?.hi ?? null)
+  return schedLoadOverTimeRows(tr, cpuSlices.value, r?.lo ?? null, r?.hi ?? null)
 })
 const sortedSchedLoadStats = computed(() =>
   sortStatsRows(schedLoadStats.value, tableSort.value.sched_load, SCHED_LOAD_SORT_ACCESSORS))
@@ -8975,7 +9016,7 @@ const taskHealthRows = computed(() => {
     ...deadlineViolations.value.sliceViolations.map(v => v.mk),
     ...deadlineViolations.value.cpuViolations.map(v => v.mk),
   ]
-  return taskHealthScores(healthInputsFromEvents(uxEvents.value, statsSpanNs.value, dead))
+  return taskHealthScores(healthInputsFromEvents(uxEvents.value, statsSpanNs.value, dead, cpuSlices.value))
 })
 const sortedTaskHealthRows = computed(() =>
   sortStatsRows(taskHealthRows.value, tableSort.value.task_health, TASK_HEALTH_SORT_ACCESSORS))
@@ -9045,7 +9086,7 @@ function onLifecycleRowClick(row) {
   // Matches desktop's _on_lifecycle_row: jump to the task's creation time,
   // then highlight the task (no annotation is added for this camera-only jump).
   if (row.createNs != null) emit('segmentJump', row.createNs)
-  emit('highlightTask', row.mk)
+  emit('selectTask', row.mk)
 }
 
 function onDeadlineSliceClick(v) {
@@ -9094,16 +9135,22 @@ function jumpToPercentile(mk, kind, p) {
   const r = statsRange.value
   const lo = r?.lo ?? null
   const hi = r?.hi ?? null
+  if (kind === 'dispatch') {
+    const ranked = dispatchLatencyPlotPoints(tr, mk, lo, hi).sort((a, b) => a.yValue - b.yValue)
+    const point = ranked[percentileSampleIndex(ranked.length, p)]
+    if (!point) return
+    const name = taskDisplayName(taskReprGet(tr, mk) || mk)
+    const note = `${name} — p${Math.round(p * 100)} dispatch latency (${formatTime(point.yValue, tr.timeScale)} ready→run)`
+    emit('plotPointActivate', { ns: point.payload.start, note, segment: point.payload })
+    return
+  }
   const segs = tr.segByMergeKey?.get(mk) || []
   let seg = null
   if (kind === 'exec') seg = findPercentileExecSegment(segs, p, lo, hi, props.trace)
   else if (kind === 'block') seg = findPercentileBlockingSegment(segs, p, lo, hi)
   else if (kind === 'inter') seg = findPercentileInterArrivalSegment(segs, p, lo, hi)
   if (!seg) return
-  const pct = Math.round(p * 100)
-  const name = taskDisplayName(taskReprGet(tr, mk) || mk)
-  const note = `${name} p${pct} ${kind}: ${formatTime(seg.end - seg.start, tr.timeScale)} at ${formatTime(seg.start, tr.timeScale)}`
-  emit('plotPointActivate', { ns: seg.start, note, segment: seg })
+  emit('plotPointActivate', { ns: seg.start, note: percentileSegmentNote(tr, mk, kind, seg, p), segment: seg })
 }
 
 function jumpToSegment(mk, kind, findMax) {
@@ -9154,9 +9201,9 @@ function _summarizeNumericSamples(samples) {
     stddev: Math.sqrt(
       values.reduce((sum, value) => sum + ((value - avg) ** 2), 0) / n,
     ),
-    p50: values[Math.min(n - 1, Math.floor(n * 0.5))],
-    p5: values[Math.min(n - 1, Math.floor(n * 0.05))],
-    p95: values[Math.min(n - 1, Math.floor(n * 0.95))],
+    p50: values[percentileSampleIndex(n, 0.5)],
+    p5: values[percentileSampleIndex(n, 0.05)],
+    p95: values[percentileSampleIndex(n, 0.95)],
   }
 }
 
@@ -9191,7 +9238,7 @@ function _buildExecPlot(trace, mk, range) {
     segs = segs.filter(s => segFullyInRange(s, range.lo, range.hi))
   }
   const points = segs
-    .filter(seg => seg.end > seg.start)
+    .filter(seg => seg.end > seg.start && !segOpenAtEnd(seg, trace))
     .map((seg, index) => ({
       index,
       xNs: seg.start,
@@ -9265,7 +9312,6 @@ function _buildResponsePlot(trace, mk, range) {
     .filter(e => e && e.kind === 'exec' && String(e.mk || '') === String(mk))
   const model = analyzeResponseTimes(evs)
   const events = model.events || []
-  if (!events.length) return null
   const repr = trace.taskRepr.get(mk) || mk
   const suffix = scopeSuffix(range)
   const points = events.map((ev, index) => ({
@@ -9357,13 +9403,13 @@ function _pairHeader(trace, fromCore, toCore, range) {
   const lo = range?.lo ?? null
   const hi = range?.hi ?? null
   const migs = pairMigrations(trace, fromCore, toCore, lo, hi)
-  if (!migs.length) return null
+  if (!migs.length) return `${fromCore} → ${toCore} · 0 migr`
   const bounceNs = buildLockBounceNsSet(trace)
-  const bounces = migs.filter(m => bounceNs.has(m.ns)).length
+  const bounces = migs.filter(m => bounceNs.has(lockBounceKey(m))).length
   const bouncePct = 100 * bounces / migs.length
   const avgGap = Math.floor(migs.reduce((s, m) => s + (m.gapNs || 0), 0) / migs.length)
   return (
-    `${fromCore} → ${toCore} · ${migs.length} migr · Bounce ${bouncePct.toFixed(1)}% · ` +
+    `${fromCore} → ${toCore} · ${migs.length} migr · Bounce ${toFixedEven(bouncePct, 1)}% · ` +
     `Avg Gap ${formatMigrationGapTime(avgGap, trace.timeScale)}`
   )
 }
@@ -9373,12 +9419,10 @@ function _buildPairGapPlot(trace, fromCore, toCore, range) {
   const hi = range?.hi ?? null
   const suffix = scopeSuffix(range)
   const hdr = _pairHeader(trace, fromCore, toCore, range)
-  if (!hdr) return null
   const rawPoints = pairGapPlotPoints(trace, fromCore, toCore, lo, hi)
-  if (!rawPoints.length) return null
   const bounceNs = buildLockBounceNsSet(trace)
   const points = rawPoints.map((pt, index) => {
-    const bounce = bounceNs.has(pt.payload.ns) ? ' · bounce' : ''
+    const bounce = bounceNs.has(lockBounceKey(pt.payload)) ? ' · bounce' : ''
     return {
       index,
       xNs: pt.xNs,
@@ -9404,9 +9448,7 @@ function _buildPairRatePlot(trace, fromCore, toCore, range) {
   const hi = range?.hi ?? null
   const suffix = scopeSuffix(range)
   const hdr = _pairHeader(trace, fromCore, toCore, range)
-  if (!hdr) return null
   const rawPoints = pairRatePlotPoints(trace, fromCore, toCore, lo, hi)
-  if (!rawPoints.length) return null
   const points = rawPoints.map((pt, index) => ({
     index,
     xNs: pt.xNs,
@@ -9452,15 +9494,19 @@ function _buildPreemptPlot(trace, victimMk, preemptor, range) {
 function _buildTickDistPlot(trace, range) {
   const suffix = scopeSuffix(range)
   let times = trace?.tickStiTimes || []
+  let counts = trace?.tickStiCounts || []
   if (range) {
-    times = times.filter(t => t >= range.lo && t <= range.hi)
+    const inScope = (_, i) => trace.tickStiTimes[i] >= range.lo && trace.tickStiTimes[i] <= range.hi
+    times = times.filter(inScope)
+    counts = counts.filter(inScope)
   }
-  if (times.length < 2) return null
   const points = []
   for (let i = 1; i < times.length; i++) {
+    // The same count again is a caught-up tick, not an interval, as in analyzeTickHealth.
+    if (counts[i] != null && counts[i] === counts[i - 1]) continue
     const delta = times[i] - times[i - 1]
     points.push({
-      index: i - 1,
+      index: points.length,
       xNs: times[i],
       yValue: delta,
       payload: null,
@@ -9484,7 +9530,6 @@ function _buildDispatchPlot(trace, mk, range) {
   const lo = range?.lo ?? null
   const hi = range?.hi ?? null
   const rawPoints = dispatchLatencyPlotPoints(trace, mk, lo, hi)
-  if (!rawPoints.length) return null
   const points = rawPoints.map((pt, index) => ({
     index,
     xNs: pt.xNs,
@@ -9508,7 +9553,6 @@ function _buildIrqLatencyPlot(trace, key, range) {
   const lo = range?.lo ?? null
   const hi = range?.hi ?? null
   const rawPoints = interruptLatencyPlotPoints(trace, parsed.core, parsed.irq, lo, hi)
-  if (!rawPoints.length) return null
   const points = rawPoints.map((pt, index) => ({
     index,
     xNs: pt.xNs,
@@ -9532,7 +9576,6 @@ function _buildSwitchOverheadPlot(trace, core, range) {
   const lo = range?.lo ?? null
   const hi = range?.hi ?? null
   const rawPoints = switchOverheadPlotPoints(trace, core, lo, hi)
-  if (!rawPoints.length) return null
   const points = rawPoints.map((pt, index) => ({
     index,
     xNs: pt.xNs,
@@ -9556,7 +9599,6 @@ function _buildConcurrencyPlot(trace, activeCores, range) {
   const hi = range?.hi ?? null
   const n = Number(activeCores)
   const rawPoints = concurrencyLevelPlotPoints(trace, n, lo, hi)
-  if (!rawPoints.length) return null
   const points = rawPoints.map((pt, index) => ({
     index,
     xNs: pt.xNs,
@@ -9770,7 +9812,6 @@ function _buildActivationPlot(trace, mk, range) {
   const lo = range?.lo ?? null
   const hi = range?.hi ?? null
   const rawPoints = activationLatencyPlotPoints(trace, mk, uxEvents.value, lo, hi)
-  if (!rawPoints.length) return null
   const repr = trace.taskRepr.get(mk) || mk
   const points = rawPoints.map((pt, index) => ({
     index,
@@ -9793,7 +9834,6 @@ function _buildReadyGapPlot(trace, mk, range) {
   const lo = range?.lo ?? null
   const hi = range?.hi ?? null
   const rawPoints = readyGapPlotPoints(trace, mk, lo, hi)
-  if (!rawPoints.length) return null
   const repr = trace.taskRepr.get(mk) || mk
   const points = rawPoints.map((pt, index) => ({
     index,
@@ -9816,7 +9856,6 @@ function _buildIdlePlot(trace, core, range) {
   const lo = range?.lo ?? null
   const hi = range?.hi ?? null
   const rawPoints = idleFragmentPlotPoints(trace, core, lo, hi)
-  if (!rawPoints.length) return null
   const points = rawPoints.map((pt, index) => ({
     index,
     xNs: pt.xNs,
@@ -9839,7 +9878,6 @@ function _buildSyncHoldPlot(trace, objKey, range) {
   const lo = range?.lo ?? null
   const hi = range?.hi ?? null
   const rawPoints = syncHoldPlotPoints(trace, objKey, lo, hi)
-  if (!rawPoints.length) return null
   const points = rawPoints.map((pt, index) => ({
     index,
     xNs: pt.xNs,
@@ -9860,9 +9898,8 @@ function _buildMutexWaitPlot(trace, mk, objKey, range) {
   const suffix = scopeSuffix(range)
   const lo = range?.lo ?? null
   const hi = range?.hi ?? null
-  const waits = pairMutexWaits(harvestMutexHolds(trace, lo, hi), undefined, trace.timeScale)
+  const waits = mutexWaitsInRange(trace, lo, hi)
   const rawPoints = mutexWaitPlotPoints(waits, mk, objKey)
-  if (!rawPoints.length) return null
   const repr = trace.taskRepr.get(mk) || mk
   const points = rawPoints.map((pt, index) => ({
     index,
@@ -9894,8 +9931,7 @@ function openTaskPlot(mk, kind) {
   else if (kind === 'activation') plot = _buildActivationPlot(props.trace, mk, range)
   else if (kind === 'ready_gap') plot = _buildReadyGapPlot(props.trace, mk, range)
   else if (kind === 'preempt') {
-    const rec = preemptorRanking(preemptionPairs(uxEvents.value), 16)
-      .find(r => String(r.mk || '') === String(mk))
+    const rec = preemptRankRows.value.find(r => String(r.mk || '') === String(mk))
     const top = (rec?.top || [])[0]
     const label = String(top?.task || top?.mk || '')
     if (!label) return
@@ -10012,9 +10048,7 @@ function onPlotPointClick(point) {
   const ns = annotationNsForPlotPoint(point)
   const note = point.label || ''
   const kind = openPlotRef.value?.kind
-  const segment = (point.payload?.start != null && kind !== 'interval' && kind !== 'priority')
-    ? point.payload
-    : null
+  const segment = plotPointSegment(props.trace, kind, point.payload)
   const interval = (kind === 'interval' && point.payload?.startNs != null) ? point.payload : null
   const tagSample = ((kind === 'tag' || kind === 'tag_interval') && point.payload?.timeNs != null) ? point.payload : null
   const priorityRange = (kind === 'priority' && point.payload?.startNs != null)
@@ -10077,7 +10111,7 @@ const scatterModel = computed(() => {
   const showVariability = PLOT_VARIABILITY_KINDS.has(plot.kind)
   const yFormat = plot.kind === 'tag'
     ? (v) => formatTagValue(v)
-    : (v) => formatTime(yMax < 10 ? v : Math.round(v), props.trace.timeScale)
+    : (v) => formatTime(v, props.trace.timeScale)
 
   const scaleY = value => margin.top + plotH - ((transform(value) - transform(yMin)) / ySpan) * plotH
 
@@ -10357,9 +10391,9 @@ function _migrationCountHtml(rows, total, suffix, baselineNote = '') {
     kpis = [
       { label: 'Total migrations', value: total.toLocaleString('en-US') },
       { label: 'Highest task', value: String(topName), hint: `${topCount.toLocaleString('en-US')} migrations` },
-      { label: 'Average / task', value: avg.toFixed(1) },
+      { label: 'Average / task', value: toFixedEven(avg, 1) },
       { label: 'Median', value: median.toFixed(1) },
-      { label: 'Top 5 share', value: `${top5Share.toFixed(0)}%` },
+      { label: 'Top 5 share', value: `${toFixedEven(top5Share, 0)}%` },
     ]
   }
   const top12 = rows.slice(0, 12).map(r => [String(r.name), Number(r.migrations) || 0, (Number(r.migrations) || 0).toLocaleString('en-US')])
@@ -10367,7 +10401,7 @@ function _migrationCountHtml(rows, total, suffix, baselineNote = '') {
     + 'necessarily a problem. Check migration rate, dwell time, '
     + 'ping-pong count, and the Core-Pair Migration Summary.</p>'
   const rowsHtml = n
-    ? rows.map(r => `<tr><td>${_htmlCell(r.name)}</td><td>${_htmlCell(r.migrations)}</td><td>${_htmlCell(r.migrRate)}</td><td>${_htmlCell(r.avgDwell)}</td><td>${_htmlCell(r.coreCount)}</td><td>${_htmlCell(`${r.primary} (${r.primaryPct.toFixed(0)}%)`)}</td><td>${_htmlCell(r.pingPong)}</td><td>${_htmlCell(r.stiNear)}</td><td>${_htmlCell(r.gapAfter)}</td><td>${_htmlCell(r.gapOther)}</td></tr>`).join('')
+    ? rows.map(r => `<tr><td>${_htmlCell(r.name)}</td><td>${_htmlCell(r.migrations)}</td><td>${_htmlCell(r.migrRate)}</td><td>${_htmlCell(r.avgDwell)}</td><td>${_htmlCell(r.coreCount)}</td><td>${_htmlCell(`${r.primary} (${toFixedEven(r.primaryPct, 0)}%)`)}</td><td>${_htmlCell(r.pingPong)}</td><td>${_htmlCell(r.stiNear)}</td><td>${_htmlCell(r.gapAfter)}</td><td>${_htmlCell(r.gapOther)}</td></tr>`).join('')
     : '<tr><td colspan="10" class="empty">No migrated tasks</td></tr>'
   return '<section class="report-card" id="sec-core-migrations">'
     + `<h2>Core Migration Count${_htmlCell(suffix)}</h2>`
@@ -10424,7 +10458,7 @@ function _corePairMigrationSummaryHtml(pairRows, suffix, timeScale) {
   const pairBody = pairRows.length
     ? pairRows.map(r =>
         `<tr><td>${_htmlCell(r.fromCore)}</td><td>${_htmlCell(r.toCore)}</td>` +
-        `<td>${r.count}</td><td>${r.bounces}</td><td>${r.bouncePct.toFixed(1)}%</td>` +
+        `<td>${r.count}</td><td>${r.bounces}</td><td>${toFixedEven(r.bouncePct, 1)}%</td>` +
         `<td>${_htmlCell(formatMigrationGapTime(r.avgGapNs, timeScale))}</td></tr>`
       ).join('')
     : '<tr><td colspan="6" class="empty">No migrations in scope</td></tr>'
@@ -10547,11 +10581,11 @@ function _summarizeSamplesReport(samples, scale) {
   )
   return {
     min: formatTime(sorted[0], scale),
-    avg: formatTime(Math.round(mean), scale),
-    trimMean: formatTime(Math.round(trimSum / trimVals.length), scale),
+    avg: formatTime(roundHalfEven(mean), scale),
+    trimMean: formatTime(roundHalfEven(trimSum / trimVals.length), scale),
     max: formatTime(sorted[n - 1], scale),
     jitter: formatTime(jitter, scale),
-    stddev: formatTime(Math.round(stddev), scale),
+    stddev: formatTime(roundHalfEven(stddev), scale),
     p50: formatTime(sorted[p50Idx], scale),
     p95: formatTime(sorted[p95Idx], scale),
   }
@@ -10574,8 +10608,8 @@ function _execSliceRowsForReport(tr, range) {
     for (const s of segs) {
       const d = s.end - s.start
       if (d <= 0) continue
+      taskTotal += range ? segOverlapNs(s, range.lo, range.hi) : d
       if (range && !segFullyInRange(s, range.lo, range.hi)) continue
-      taskTotal += d
       if (segOpenAtEnd(s, tr)) continue
       samples.push(d)
     }
@@ -10684,7 +10718,7 @@ function _renderHtmlTableReport(title, rows, includeCpu = false, note = '') {
     : '<tr><th>Task</th><th>Runs</th><th>Min</th><th>Avg</th><th>TrimMean(5%)</th><th>Max</th><th>Jitter</th><th>σ</th><th>p50</th><th>p95</th></tr>'
   const body = rows.length
     ? rows.map(r => includeCpu
-      ? `<tr><td>${_htmlCell(r.name)}</td><td>${_htmlCell(r.runs)}</td><td>${_htmlCell(r.cpuPct.toFixed(1))}%</td><td>${_htmlCell(r.min)}</td><td>${_htmlCell(r.avg)}</td><td>${_htmlCell(r.trimMean)}</td><td>${_htmlCell(r.max)}</td><td>${_htmlCell(r.jitter)}</td><td>${_htmlCell(r.stddev)}</td><td>${_htmlCell(r.p50)}</td><td>${_htmlCell(r.p95)}</td></tr>`
+      ? `<tr><td>${_htmlCell(r.name)}</td><td>${_htmlCell(r.runs)}</td><td>${_htmlCell(toFixedEven(r.cpuPct, 1))}%</td><td>${_htmlCell(r.min)}</td><td>${_htmlCell(r.avg)}</td><td>${_htmlCell(r.trimMean)}</td><td>${_htmlCell(r.max)}</td><td>${_htmlCell(r.jitter)}</td><td>${_htmlCell(r.stddev)}</td><td>${_htmlCell(r.p50)}</td><td>${_htmlCell(r.p95)}</td></tr>`
       : `<tr><td>${_htmlCell(r.name)}</td><td>${_htmlCell(r.runs)}</td><td>${_htmlCell(r.min)}</td><td>${_htmlCell(r.avg)}</td><td>${_htmlCell(r.trimMean)}</td><td>${_htmlCell(r.max)}</td><td>${_htmlCell(r.jitter)}</td><td>${_htmlCell(r.stddev)}</td><td>${_htmlCell(r.p50)}</td><td>${_htmlCell(r.p95)}</td></tr>`,
     ).join('')
     : `<tr><td colspan="${includeCpu ? 11 : 10}" class="empty">No data</td></tr>`
@@ -10970,10 +11004,7 @@ function _buildReportHtml() {
   const lbKpi = loadBalanceScore.value
   const worstRt = [...(responseRows.value || [])].sort((a, b) => (b.p99_ns || 0) - (a.p99_ns || 0))[0]
   const tickLabel = tick.tickCount ? String(tick.health || 'n/a').toUpperCase() : 'No TICK'
-  const tickHealthKind = tick.tickCount
-    ? (String(tick.health || '').toLowerCase() === 'bad' ? 'error'
-      : (tick.health && String(tick.health).toLowerCase() !== 'good' ? 'warn' : 'ok'))
-    : 'ok'
+  const tickHealthKind = { error: 'error', warning: 'warn' }[tickHealthSeverity(tick)] || 'ok'
   const dlN = hasDeadlineConfig.value
     ? ((deadlineViolations.value.sliceViolations || []).length
       + (deadlineViolations.value.cpuViolations || []).length)
@@ -11133,13 +11164,13 @@ function _buildReportHtml() {
         `<tbody>${body}</tbody></table></section>`
     })()}
     ${(() => {
-      const slRows = schedLoadOverTimeRows(tr, harvestUxEvents(tr, lo, hi), lo, hi)
+      const slRows = schedLoadOverTimeRows(tr, harvestCpuSlices(tr, lo, hi), lo, hi)
       const body = slRows.length
         ? slRows.map(r =>
             `<tr><td>${_htmlCell(formatTime(r.start, tr.timeScale))}</td><td>${r.ctx}</td>` +
-            `<td>${Math.round(r.ctxPerS).toLocaleString()}</td>` +
-            `<td>${_htmlCell(r.busiestCore || '—')}</td><td>${r.sigmaPct.toFixed(1)}%</td>` +
-            `<td>${r.lbScore == null ? '—' : Math.round(r.lbScore)}</td></tr>`
+            `<td>${roundHalfEven(r.ctxPerS).toLocaleString('en-US')}</td>` +
+            `<td>${_htmlCell(r.busiestCore || '—')}</td><td>${toFixedEven(r.sigmaPct, 1)}%</td>` +
+            `<td>${r.lbScore == null ? '—' : roundHalfEven(r.lbScore)}</td></tr>`
           ).join('')
         : '<tr><td colspan="6" class="empty">No on-CPU slices in scope</td></tr>'
       const slChart = htmlSchedulingBalanceChart(slRows.map(r => ({
@@ -11167,7 +11198,7 @@ function _buildReportHtml() {
         const totSw = swRows.reduce((s, r) => s + r.switches, 0)
         const totNs = swRows.reduce((s, r) => s + r.totalNs, 0)
         const meanPct = swRows.reduce((s, r) => s + r.pctOfCore, 0) / swRows.length
-        swNote = `<p class="detail-note">Total: ${totSw.toLocaleString()} switches · `
+        swNote = `<p class="detail-note">Total: ${totSw.toLocaleString('en-US')} switches · `
           + `${_htmlCell(formatTime(totNs, tr.timeScale))} scheduler overhead across `
           + `${swRows.length} core(s) · ${meanPct.toFixed(2)}% of core time on average.</p>`
       }
@@ -11235,7 +11266,8 @@ function _buildReportHtml() {
       // so normal task variation stays distinguishable, and say so under the
       // matrix (values above the cap still show their real number, only the
       // color saturates).
-      const tcCap = tcNonzero.length ? percentile(tcNonzero, 0.90) : 0
+      // Rounded down, so that the hottest cell of a few is left out.
+      const tcCap = tcNonzero.length ? tcNonzero[Math.floor(0.90 * (tcNonzero.length - 1))] : 0
       const heat = htmlMatrixHeatmap(
         tcMatrixRows.map(row => row.task || ''),
         cores,
@@ -11420,7 +11452,7 @@ function _buildReportHtml() {
             `<td>${_htmlCell(formatTime(r.totalNs, tr.timeScale))}</td>` +
             `<td>${_htmlCell(formatTime(r.avgNs, tr.timeScale))}</td>` +
             `<td>${_htmlCell(formatTime(r.p95Ns, tr.timeScale))}</td>` +
-            `<td>${Math.round(r.preemptPct)}%</td></tr>`
+            `<td>${roundHalfEven(r.preemptPct)}%</td></tr>`
           ).join('')
         : '<tr><td colspan="7" class="empty">No ready-gaps in scope</td></tr>'
       return `<section class="report-card"><h2>Ready-Gap (Starvation)${_htmlCell(suffix)}</h2>` +
@@ -11443,7 +11475,7 @@ function _buildReportHtml() {
             `<td>${_htmlCell(formatTime(r.p95_ns, tr.timeScale))}</td>` +
             `<td>${_htmlCell(formatTime(r.p99_ns, tr.timeScale))}</td>` +
             `<td>${_htmlCell(formatTime(r.rms_ns, tr.timeScale))}</td>` +
-            `<td>${(r.cv * 100).toFixed(1)}%</td><td>${r.missed}</td><td>${r.extra}</td>` +
+            `<td>${toFixedEven(r.cv * 100, 1)}%</td><td>${r.missed}</td><td>${r.extra}</td>` +
             `<td>${r.burst || 0}</td><td>${_htmlCell(r.spark || '')}</td></tr>`
           ).join('')
         : '<tr><td colspan="14" class="empty">Need at least 3 inter-arrival gaps per task</td></tr>'
@@ -11467,7 +11499,7 @@ function _buildReportHtml() {
             `<td>${_htmlCell(formatTime(r.p99_ns, tr.timeScale))}</td>` +
             `<td>${_htmlCell(formatTime(r.p999_ns, tr.timeScale))}</td>` +
             `<td>${_htmlCell(formatTime(r.jitter_ns, tr.timeScale))}</td>` +
-            `<td>${((r.cv || 0) * 100).toFixed(1)}%</td></tr>`
+            `<td>${toFixedEven((r.cv || 0) * 100, 1)}%</td></tr>`
           ).join('')
         : '<tr><td colspan="12" class="empty">Need at least one on-CPU slice</td></tr>'
       return `<section class="report-card"><h2>Response Time${_htmlCell(suffix)}</h2>` +
@@ -11484,17 +11516,17 @@ function _buildReportHtml() {
         ? rows.map(r =>
             `<tr><td>${_htmlCell(r.task)}</td>` +
             `<td>${_htmlCell(formatTime(r.exec_jitter_ns, tr.timeScale))}</td>` +
-            `<td>${((r.exec_cv || 0) * 100).toFixed(1)}%</td>` +
+            `<td>${toFixedEven((r.exec_cv || 0) * 100, 1)}%</td>` +
             `<td>${_htmlCell(formatTime(r.block_jitter_ns, tr.timeScale))}</td>` +
-            `<td>${((r.block_cv || 0) * 100).toFixed(1)}%</td>` +
+            `<td>${toFixedEven((r.block_cv || 0) * 100, 1)}%</td>` +
             `<td>${_htmlCell(formatTime(r.inter_jitter_ns, tr.timeScale))}</td>` +
-            `<td>${((r.inter_cv || 0) * 100).toFixed(1)}%</td>` +
+            `<td>${toFixedEven((r.inter_cv || 0) * 100, 1)}%</td>` +
             `<td>${_htmlCell(formatTime(r.response_jitter_ns, tr.timeScale))}</td>` +
-            `<td>${((r.response_cv || 0) * 100).toFixed(1)}%</td>` +
+            `<td>${toFixedEven((r.response_cv || 0) * 100, 1)}%</td>` +
             `<td>${_htmlCell(formatTime(r.dispatch_jitter_ns, tr.timeScale))}</td>` +
-            `<td>${((r.dispatch_cv || 0) * 100).toFixed(1)}%</td>` +
+            `<td>${toFixedEven((r.dispatch_cv || 0) * 100, 1)}%</td>` +
             `<td>${_htmlCell(formatTime(r.wakeup_jitter_ns, tr.timeScale))}</td>` +
-            `<td>${((r.wakeup_cv || 0) * 100).toFixed(1)}%</td></tr>`
+            `<td>${toFixedEven((r.wakeup_cv || 0) * 100, 1)}%</td></tr>`
           ).join('')
         : '<tr><td colspan="13" class="empty">No timing samples in this scope</td></tr>'
       return `<section class="report-card"><h2>Unified Jitter${_htmlCell(suffix)}</h2>` +
@@ -11550,7 +11582,7 @@ function _buildReportHtml() {
         `<table><thead>${head}</thead><tbody>${body}</tbody></table></section>`
     })()}
     ${(() => {
-      const rows = mutexBlockRows.value
+      const rows = allMutexBlockRows.value
       const body = rows.length
         ? rows.map(r =>
             `<tr><td>${_htmlCell(r.task)}</td><td>${_htmlCell(r.object)}</td>` +
@@ -11665,7 +11697,7 @@ function _computeRangeStats(cursors) {
   if (durations.length > 0) {
     const minD = minNs(durations)
     const maxD = maxNs(durations)
-    const avgD = Math.round(durations.reduce((a, b) => a + b, 0) / durations.length)
+    const avgD = roundHalfEven(durations.reduce((a, b) => a + b, 0) / durations.length)
     result.dMin = formatTime(minD, scale)
     result.dMax = formatTime(maxD, scale)
     result.dAvg = formatTime(avgD, scale)
@@ -12576,6 +12608,10 @@ defineExpose({
   border-radius: var(--app-r-xl);
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
   overflow: hidden;
+}
+
+.plot-dialog:focus {
+  outline: none;
 }
 
 .plot-dialog-header,

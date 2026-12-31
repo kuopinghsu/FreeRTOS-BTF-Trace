@@ -53,5 +53,20 @@ class MacosQpaOverrideTests(unittest.TestCase):
         self.assertNotIn("QT_QPA_PLATFORM", os.environ)
         self.assertIn("offscreen", err.getvalue())
 
+    def test_a_command_called_from_another_program_keeps_offscreen(self) -> None:
+        """Without it, a report made in a test run brought the windows of all
+        later tests to the screen of the Mac."""
+        from btf_viewer_pkg import platform
+
+        with mock.patch.object(sys, "argv", ["python -m unittest", "tests.test_x"]), \
+                mock.patch.object(platform, "QApplication"), \
+                mock.patch.object(platform, "_application_ui_font"):
+            platform._bootstrap_qt_app(headless=True)
+        self.assertEqual(os.environ.get("QT_QPA_PLATFORM"), "offscreen")
+
+    def test_every_command_asks_for_it(self) -> None:
+        cli = (BTF_ROOT / "btf_viewer_pkg" / "cli.py").read_text(encoding="utf-8")
+        self.assertNotIn("_bootstrap_qt_app()", cli)
+
 if __name__ == "__main__":
     unittest.main()

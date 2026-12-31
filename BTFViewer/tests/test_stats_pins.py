@@ -11,12 +11,14 @@ from btf_viewer_pkg.config import (  # noqa: E402
     STATS_PINNABLE_SECTIONS,
     STATS_SECTION_TITLES,
     command_palette_stats_section_actions,
+    STATS_SECTION_ORDER_VERSION,
     find_stats_sections,
     move_stats_section,
     normalize_stats_pins,
     normalize_stats_section_order,
     resolve_stats_section_id,
     stats_pins_to_rc,
+    stats_section_order_from_rc,
     stats_section_order_to_rc,
     stats_section_title,
 )
@@ -80,14 +82,20 @@ class StatsSectionOrderTest(unittest.TestCase):
         self.assertEqual(len(order), len(STATS_PINNABLE_SECTIONS))
         self.assertEqual(set(order), set(STATS_PINNABLE_SECTIONS))
 
-    def test_normalize_heals_appended_sections(self) -> None:
+    def test_loading_heals_appended_sections(self) -> None:
         """An order that is the catalogue with a couple of IDs tacked on at the
         end (what older builds wrote when the catalogue grew) snaps back to the
-        catalogue so the new sections sit in their own group, not at the bottom."""
+        catalogue so the new sections sit in their own group, not at the bottom.
+        One saved by this version is what the user chose."""
         cat = list(STATS_PINNABLE_SECTIONS)
         stale = cat[:22] + cat[24:] + cat[22:24]  # two mid catalogue IDs tacked on last
         self.assertNotEqual(stale, cat)
-        self.assertEqual(normalize_stats_section_order(stale), cat)
+        self.assertEqual(stats_section_order_from_rc(",".join(stale)), cat)
+        self.assertEqual(
+            stats_section_order_from_rc(",".join(stale), STATS_SECTION_ORDER_VERSION), stale)
+        far = [cat[7]] + [s for s in cat if s != cat[7]]
+        self.assertEqual(stats_section_order_from_rc(",".join(far)), far)
+        self.assertEqual(stats_section_order_from_rc(""), cat)
 
     def test_normalize_splices_missing_sections_into_group(self) -> None:
         """A catalogue-ordered order that simply predates a newer section gets
@@ -108,6 +116,15 @@ class StatsSectionOrderTest(unittest.TestCase):
         moved = move_stats_section(base, "tags", "cores")
         self.assertEqual(moved.index("tags") + 1, moved.index("cores"))
         self.assertEqual(len(moved), len(base))
+
+    def test_a_dropped_section_takes_the_place_of_the_target(self) -> None:
+        base = list(STATS_PINNABLE_SECTIONS)
+        for i, src in enumerate(base):
+            for j, dst in enumerate(base):
+                moved = move_stats_section(base, src, dst)
+                self.assertEqual(moved.index(src), j, (src, dst))
+                self.assertEqual(normalize_stats_section_order(moved), moved)
+                self.assertEqual([s for s in moved if s != src], base[:i] + base[i + 1:])
 
     def test_rc_roundtrip(self) -> None:
         order = ["tags", "intervals", "cores"]

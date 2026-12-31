@@ -146,6 +146,14 @@ export function analyzeTickHealth(tickTimes, tickCounts = null, expectedPeriod =
   }
 }
 
+/** `ok` / `warning` / `error` for a tick health report.
+ *  Tickless idle leaves long gaps, so these alone are no error in that mode. */
+export function tickHealthSeverity(tick) {
+  const health = String(tick?.health || '').toLowerCase()
+  if (!tick?.tickCount || !health || health === 'good') return 'ok'
+  return health === 'critical' && !tick.isTickless ? 'error' : 'warning'
+}
+
 /** Scoped tick health (respects cursor range). */
 export function tickHealthReport(trace, lo = null, hi = null) {
   if (!trace) return analyzeTickHealth([])

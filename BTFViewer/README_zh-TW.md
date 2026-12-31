@@ -141,7 +141,7 @@ python builds/btf_viewer.py builds/demo_8cores.btfw
 - 開啟 `demo_8cores.btfw`，或將它拖放至 BTFViewer。
 - 開啟示範 XML 檔案，並在系統要求時選取其套件資料夾。
 
-預設語音為英文。可從示範列的 **Voice** 選單選取其他語言。按 **Space** 可暫停或繼續；在 2.5 秒內按兩次 **Esc** 可停止示範。
+預設語音為英文。可從示範列的 **Voice** 選單選取其他語言。按 **Space** 可暫停或繼續；在 2.5 秒內按兩次 **Esc** 可停止示範。切換到其他追蹤資料或關閉其分頁時，示範也會停止。
 
 ### 建置可攜式示範套件
 
@@ -270,7 +270,7 @@ BTFViewer 使用一致的檢視介面、控制項目與分析流程。判讀結�
 | 清除所有游標 | 按 `Shift+C`，或按住 Shift 再按滑鼠右鍵 |
 | 對齊事件邊界 | 按住 Shift 再點選 |
 
-請在需要檢查的區段前後至少放置兩個游標。啟用 Statistics 的 **Limit to C1–Cn**、工具列上的 **C1–Cn** 狀態晶片，或命令面板，計算會使用最早–最晚區間。晶片在限定開啟時使用 Scope 色彩，關閉時使用較淡色彩。狀態列中的分析範圍會立即更新。**Fit Cursors**（`Ctrl+R`）只顯示此區段；**Save cursor range as BTF** 可將該區段匯出為較小的 trace。
+請在需要檢查的區段前後至少放置兩個游標。啟用 Statistics 的 **Limit to C1–Cn**、工具列上的 **C1–Cn** 狀態晶片，或命令面板，計算會使用最早–最晚區間。晶片在限定開啟時使用 Scope 色彩，關閉時使用較淡色彩。狀態列中的分析範圍會立即更新。**Fit Cursors**（`Ctrl+R`）只顯示此區段；**Save cursor range as BTF** 可將該區段匯出為較小的 trace，並保留所選區段作為其時間範圍，即使其中部分時間沒有任何記錄。
 
 ### 標記、書籤、註解、量測與搜尋
 
@@ -406,7 +406,7 @@ p95 很重要，因為只看平均值無法完整判斷即時效能。即使平�
 |---|---|---|
 | 1 | **標頭** | 標題（記錄的問題）與狀態標籤（**Open** / **Needs evidence** / **Ready to conclude** / **Closed**），以及 **⋯ More** 選單——**Add from Findings**、**History…**、**Import / Export JSON**、**Evidence package…**、**New investigation…**、**Close investigation**。在標頭空白處拖曳即可移動視窗。 |
 | 2 | **步驟導覽** | **Question → Evidence → Verify → Conclusion**；打勾圖示代表該步驟已完成。視窗變窄時會收合成 **Step N of 4** 選單。 |
-| 3 | **內容列** | 新增每個項目當下的追蹤資料、記錄的 **Scope** 與 **Filters**。**Context details** 會顯示實際會傳送給 AI 的內容。 |
+| 3 | **內容列** | 追蹤資料、記錄的 **Scope**，以及目前作用中的 **Filters**。**Context details** 會顯示實際會傳送給 AI 的內容。 |
 | 4 | **工作區** | 目前步驟的內容——問題表單、證據卡片、解釋，或結論編輯器。詳見下方的**調查步驟**。 |
 | 5 | **AI 協助** | 目前步驟專屬的單一 AI 動作；請求得到回覆後，內容會直接顯示在此卡片中——不需切換到 AI Assistant 面板閱讀。 |
 | 6 | **底部列** | **Undo** / **Redo** 可還原或重做 Notebook 的任何修改，並顯示儲存狀態說明，以及可在步驟間移動的 **Back** / **Next**。 |
@@ -416,7 +416,7 @@ p95 很重要，因為只看平均值無法完整判斷即時效能。即使平�
 1. **Question** — 記錄你想了解的問題；此文字會成為條目標題。可選擇從目前的分析結果之一開始，或選取 **Help refine question** 讓 AI 建議更清楚的問法——在你選取 **Use this question** 前不會有任何變更。**Start investigation** 會在一個可還原的步驟中記錄該問題。
 2. **Evidence** — 建立證據集合。卡片內的 **Add evidence → From Findings** 一次新增一項分析結果；標頭的 **⋯ → Add from Findings** 則可一次加入最多 8 項依嚴重度排序的結果。每張卡片也可以從目前量測值或自由文字備註開始。每張卡片都有可隨時編輯的 **Explanation (your words)** 欄位——在這裡寫下你自己的解讀，或複製貼上 AI 回覆中相關的部分（詳見下方的**與 AI 協同作業**）。用核取方塊選取卡片後，可使用 **View source** / **Ask AI about this** / **Details**（唯讀來源資訊：追蹤資料、工作／核心、記錄時的分析範圍、時間戳記、來源與新增者）。
 3. **Verify** — 草擬可能的解釋（**Add explanation**，或選取 **Suggest explanations** 讓 AI 針對這個開放性問題提出候選解釋——回覆會顯示在本步驟的 AI 協助卡片上；請將想保留的解釋，以自己的文字寫入該卡片的 **Reasoning（推論）** 欄位），將證據連結到各項解釋作為支持或反駁，並用 **Add a check** / **Link evidence** 追蹤待辦事項。解釋的狀態（**Open** / **Supported** / **Contradicted**）只依你建立的連結而定——絕不會自動假設。
-4. **Conclusion** — 寫下證據所支持的結論；即使仍有未完成的檢查項目也能匯出。**Cited evidence（引用證據）**、**Unresolved checks（未完成檢查）**、**Stale references（失效引用）**與 **Limitations（限制）** 都會由已記錄的資料自動產生，不會自行補出不存在的內容。
+4. **Conclusion** — 寫下證據所支持的結論；即使仍有未完成的檢查項目也能匯出。**Cited evidence（引用證據）**、**Unresolved checks（未完成檢查）**、**Stale references（失效引用）**與 **Limitations（限制）** 都會由已記錄的資料自動產生，不會自行補出不存在的內容。若調查是針對另一份追蹤資料記錄的，**Limitations** 也會說明。
 
 ![Investigation Notebook — Question step](../images/btfviewer-web-notebook-question.png)
 ![Investigation Notebook — Verify step](../images/btfviewer-web-notebook-verify.png)
@@ -594,7 +594,7 @@ python builds/btf_viewer.py slice trace.btf -o window.btf --lo 100000 --hi 50000
 | `Ctrl+0` / `F` | Fit Trace（完整擷取） |
 | `Ctrl+R` | Fit Cursors（最早–最晚游標區間） |
 | `Ctrl+F` / `F3` / `Shift+F3` | 搜尋、下一個結果或上一個結果 |
-| `Ctrl+G` | 跳至指定時間點 |
+| `Ctrl+G` | 跳至指定時間點；輸入時間時請加上單位，例如 `1.5 ms`、`200 us` 或 `2 s`。沒有單位的數字會視為追蹤資料本身時間單位的時間戳記 |
 | `Ctrl+K` | 開啟指令選單（快捷鍵、同義詞、最近／常用；停用項目會說明原因） |
 | `C` / `Shift+C` | 放置游標或清除所有游標 |
 | `Ctrl+B` | 新增書籤 |
@@ -602,6 +602,7 @@ python builds/btf_viewer.py slice trace.btf -o window.btf --lo 100000 --hi 50000
 | `Ctrl+S` | 開啟 Snapshot editor（快照編輯器） |
 | `Ctrl+Shift+S` | 儲存 SVG |
 | `Ctrl+Shift+E` | 匯出 Perfetto JSON |
+| `Shift+F` | 開啟或關閉 Focus Mode（只顯示時間軸）。開啟追蹤資料時會維持此模式；要求顯示面板時（例如按 `Ctrl+F`）則會結束 |
 | `?` / `F1` | 顯示鍵盤與滑鼠快速鍵參考 |
 
 ### 滑鼠操作

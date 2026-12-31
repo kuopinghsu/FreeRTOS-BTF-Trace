@@ -162,20 +162,17 @@ impl Canvas {
         }
     }
 
-    /// The part in view: a line of 1.5 pixels, lightly filled.
+    /// The part in view: a line of one pixel, lightly filled.
     fn frame(&mut self, r: [f64; 4], ink: &Ink) {
-        const PEN: i32 = 48;
+        // Half a pixel, in 1/64 pixels.
+        const PEN: i32 = 32;
         let (x1, y1, x2, y2) = (fixed(r[0]), fixed(r[1]), fixed(r[0] + r[2]), fixed(r[1] + r[3]));
         let (pen, fill) = (ink.pen, ink.fill);
         for y in 0..H as i32 {
             for x in 0..W as i32 {
                 let (cx, cy) = (x * 64 + 32, y * 64 + 32);
                 let within = |by: i32| x1 - by < cx && cx <= x2 + by && y1 - by < cy && cy <= y2 + by;
-                // The corners are cut (`Qt::BevelJoin`).
-                let (dx, dy) = ((x1 - cx).max(cx - x2).max(0), (y1 - cy).max(cy - y2).max(0));
-                let corner = dx > 0 && dy > 0;
-                let outside = if corner { dx + dy > PEN || (dx + dy == PEN && cx < x2) } else { !within(PEN) };
-                if outside {
+                if !within(PEN) {
                     continue;
                 }
                 if !within(-PEN) {
@@ -572,15 +569,7 @@ pub(crate) fn test_map(doc: &Doc, cfg: &ViewCfg, dark: bool, total_h: f32) -> Ve
     let mut colors = ColorCache::default();
     colors.reset_if(dark, cfg.colorblind);
     let (rows, _) = crate::timeline::build_rows(doc, cfg);
-    let hex = crate::theme::hex;
-    let (gray, alpha) = if dark { (30, 230) } else { (245, 235) };
-    let ink = Ink {
-        back: premul(Color32::from_gray(gray), alpha),
-        wave: premul(hex(0x5BC8FF), 255),
-        dot: premul(hex(0x80DFFF), 255),
-        pen: premul(hex(0xFF8C00), 255),
-        fill: premul(hex(0xFF8C00), 35),
-    };
+    let ink = Ink::new(dark);
     let mut img = background(doc, &rows, &mut colors, cfg, &ink);
     img.frame(indicator(doc, total_h), &ink);
     img.0

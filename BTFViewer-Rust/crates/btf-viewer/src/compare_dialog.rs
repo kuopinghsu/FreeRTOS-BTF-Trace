@@ -84,13 +84,14 @@ const MIG_FILTERS: [(&str, &str); 4] = [
 ];
 const MIG_SORTS: [(&str, &str); 2] = [("Sort |Δ|", "abs"), ("Sort relative", "rel")];
 
-/// (key, title, a_idx, b_idx, limit, sort_by_delta, unit) — stats.py paired charts.
-const PAIRED: [(&str, &str, usize, bool, &str); 5] = [
-    ("top", "Top CPU consumers", 12, false, "%"),
-    ("execution", "Largest execution-time changes", 10, true, " ns"),
-    ("blocking", "Largest blocking-time changes", 10, true, " ns"),
-    ("inter_arrival", "Largest inter-arrival changes", 10, true, " ns"),
-    ("mutex_block", "Largest mutex-blocking totals", 10, false, " ns"),
+/// (key, title, limit, sort_by_delta) — stats.py paired charts. "top" is in
+/// percent, the others are times.
+const PAIRED: [(&str, &str, usize, bool); 5] = [
+    ("top", "Top CPU consumers", 12, false),
+    ("execution", "Largest execution-time changes", 10, true),
+    ("blocking", "Largest blocking-time changes", 10, true),
+    ("inter_arrival", "Largest inter-arrival changes", 10, true),
+    ("mutex_block", "Largest mutex-blocking totals", 10, false),
 ];
 
 /// One open trace tab offered in the A / B combos.
@@ -103,6 +104,9 @@ pub struct CompareTab {
 }
 
 pub enum CompareEvent {
+    /// `on_compare` → `MainWindow._remember_trace_compare`: these tabs were
+    /// compared, each in its range.
+    Compared { a: usize, b: usize, range_a: Option<(i64, i64)>, range_b: Option<(i64, i64)> },
     /// `_investigate_side("b")` → `MainWindow._investigate_compare_side`.
     Investigate {
         tab: usize,
@@ -709,7 +713,7 @@ impl CompareDialog {
             None,
             None,
         );
-        for (i, (key, _, limit, delta, _)) in PAIRED.iter().enumerate() {
+        for (i, (key, _, limit, delta)) in PAIRED.iter().enumerate() {
             self.charts.paired[i] = tables
                 .charts
                 .get(*key)
@@ -854,6 +858,8 @@ impl CompareDialog {
         if self.key.as_ref() != Some(&key) {
             self.key = Some(key);
             self.refresh(tabs, deadlines);
+            let range = |i: usize| if self.scope { tabs[i].range } else { None };
+            ev.push(CompareEvent::Compared { a: self.idx_a, b: self.idx_b, range_a: range(self.idx_a), range_b: range(self.idx_b) });
         }
         let p = pal(tk);
         let mut open = true;
@@ -1157,25 +1163,25 @@ impl CompareDialog {
                 self.decision_ui(ui, p, ev);
                 self.evidence_block(ui, "trace_comparability", p);
                 self.evidence_block(ui, "task_presence", p);
-                chart_ui(ui, ChartKind::Summary, "", "", &self.charts.summary, p);
+                chart_ui(ui, ChartKind::Summary, "", None, &self.charts.summary, p);
                 self.evidence_block(ui, "relative_changes", p);
                 table_ui(ui, self.t.get_mut(&Tid::Summary).unwrap(), TMode::Fit, p, "cmp_t_sum");
                 page_note(ui, cmp::COMPARE_NOTE_SIGMA, p);
             }
             2 => {
-                chart_ui(ui, ChartKind::Util, "Core Utilization", "%", &self.charts.core_util, p);
+                chart_ui(ui, ChartKind::Util, "Core Utilization", None, &self.charts.core_util, p);
                 table_ui(ui, self.t.get_mut(&Tid::CoreUtil).unwrap(), TMode::Fit, p, "cmp_t_util");
             }
             3 => {
                 self.mig_controls(ui, p);
-                chart_ui(ui, ChartKind::Heatmap, "", "", &self.charts.mig_heat, p);
+                chart_ui(ui, ChartKind::Heatmap, "", None, &self.charts.mig_heat, p);
                 table_ui(ui, self.t.get_mut(&Tid::Mig).unwrap(), TMode::Fit, p, "cmp_t_mig");
                 page_note(ui, cmp::COMPARE_NOTE_MIGRATION, p);
                 self.evidence_block(ui, "core_distribution", p);
                 self.evidence_block(ui, "migration_concentration", p);
             }
             9 => {
-                chart_ui(ui, ChartKind::P99, "", "", &self.charts.response, p);
+                chart_ui(ui, ChartKind::P99, "", None, &self.charts.response, p);
                 table_ui(ui, self.t.get_mut(&Tid::Response).unwrap(), TMode::Fit, p, "cmp_t_resp");
                 page_note(ui, cmp::COMPARE_NOTE_P99, p);
                 self.evidence_block(ui, "timing_change_candidates", p);
@@ -1188,12 +1194,17 @@ impl CompareDialog {
                     6 => (3, Tid::Inter),
                     _ => (4, Tid::Mutex),
                 };
-                let (_, title, _, _, unit) = PAIRED[pi];
-                chart_ui(ui, ChartKind::Util, title, unit, &self.charts.paired[pi], p);
+                chart_ui(ui, ChartKind::Util, PAIRED[pi].1, self.chart_time_scale(pi), &self.charts.paired[pi], p);
                 table_ui(ui, self.t.get_mut(&tid).unwrap(), TMode::Fixed, p, &format!("cmp_t_pair{pi}"));
             }
         }
         let _ = w;
+    }
+
+    /// The unit of a paired chart's times: the common one of both traces.
+    fn chart_time_scale(&self, pi: usize) -> Option<&str> {
+        let tables = self.tables.as_ref().filter(|_| PAIRED[pi].0 != "top")?;
+        Some(&tables.shape.time_scale)
     }
 
     /// Migrations view / filter / sort / family combos + "N of M tasks".
@@ -1700,8 +1711,16 @@ enum ChartKind {
     Heatmap,
 }
 
+/// `_CompareBarChart._value_text`: a time in the unit `time_scale`, or percent.
+fn value_text(v: f64, time_scale: Option<&str>) -> String {
+    match time_scale {
+        Some(ts) => btf_core::timefmt::format_time_trim(v, ts),
+        None => format!("{}%", py_fmt1(v)),
+    }
+}
+
 /// `_CompareBarChart.paintEvent`.
-fn chart_ui(ui: &mut egui::Ui, kind: ChartKind, title: &str, unit: &str, rows: &[ChartRow], p: &Pal) {
+fn chart_ui(ui: &mut egui::Ui, kind: ChartKind, title: &str, time_scale: Option<&str>, rows: &[ChartRow], p: &Pal) {
     if rows.is_empty() {
         return;
     }
@@ -1722,7 +1741,12 @@ fn chart_ui(ui: &mut egui::Ui, kind: ChartKind, title: &str, unit: &str, rows: &
     let (base, cand) = trace_colors(&p.tk, p.win_base);
     let pad = 14.0;
     let label_w = 11.0 * px;
-    let right_w = if util { 5.0 * px } else { 8.0 * px };
+    let right_w = if util {
+        let texts = rows.iter().flat_map(|r| [r.a, r.b]).map(|v| text_w(ui, &value_text(v.max(0.0), time_scale), px) + 8.0);
+        texts.fold(5.0 * px, f32::max)
+    } else {
+        8.0 * px
+    };
     let plot_x = pad + label_w;
     let plot_w = (w - plot_x - right_w - pad).max(40.0);
     let f = font(px);
@@ -1753,7 +1777,7 @@ fn chart_ui(ui: &mut egui::Ui, kind: ChartKind, title: &str, unit: &str, rows: &
             for (k, (v, c)) in [(a_v, base), (b_v, cand)].into_iter().enumerate() {
                 let y = y + k as f32 * line;
                 pa.rect_filled(Rect::from_min_size(o + Vec2::new(plot_x, y + (line - bar) / 2.0), Vec2::new(bw(v), bar)), bar / 2.0, c);
-                left_vc(plot_x + plot_w + 8.0, y, line, &format!("{}{unit}", py_fmt1(v)), c);
+                left_vc(plot_x + plot_w + 8.0, y, line, &value_text(v, time_scale), c);
             }
         }
     } else {
@@ -1798,6 +1822,26 @@ fn chart_ui(ui: &mut egui::Ui, kind: ChartKind, title: &str, unit: &str, rows: &
 /// Python `f"{v:.1f}"` (round-half-even on the binary value, like `format`).
 fn py_fmt1(v: f64) -> String {
     format!("{v:.1}")
+}
+
+#[cfg(test)]
+mod chart_tests {
+    use super::*;
+
+    #[test]
+    fn time_charts_use_the_unit_of_the_trace() {
+        let text = "#version 1.0.0\n#timeScale us\n0,Core_0,0,T,A[1],0,resume,\n150,Core_0,0,T,A[1],0,preempt,\n";
+        let trace = Arc::new(btf_core::parser::parse_btf_text(text, &mut |_, _| {}).unwrap());
+        let tab = |name: &str| CompareTab { name: name.into(), trace: trace.clone(), range: None };
+        let mut dlg = CompareDialog::new();
+        dlg.open_with(Some(0), Some(1), 2);
+        dlg.refresh(&[tab("a.btf"), tab("b.btf")], &IndexMap::new());
+        for (pi, chart) in PAIRED.iter().enumerate() {
+            let want = if chart.0 == "top" { "110223.0%" } else { "110.223 ms" };
+            assert_eq!(value_text(110_223.0, dlg.chart_time_scale(pi)), want, "{}", chart.0);
+        }
+        assert_eq!(value_text(12.34, None), "12.3%");
+    }
 }
 
 #[cfg(test)]

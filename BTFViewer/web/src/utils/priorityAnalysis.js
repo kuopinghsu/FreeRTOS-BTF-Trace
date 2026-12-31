@@ -157,14 +157,15 @@ export function buildPriorityData(stiEvents, createPriByRaw, timeMax, rawToMk = 
       const prev = effective
       effective = ch.priority
       const isInherit = ch.kind === 'priority_inherit'
-      const isDisinherit = ch.kind === 'priority_disinherit'
 
       if (effective > basePri && prev <= basePri) {
         open = { startNs: ch.timeNs, peakPri: effective, inherited: isInherit }
       } else if (open) {
         if (effective > open.peakPri) open.peakPri = effective
         if (isInherit) open.inherited = true
-        if (effective <= basePri || isDisinherit) closeEpisode(ch.timeNs)
+        // Lowered in steps, for example when one of several waiters times out,
+        // the boost goes on.
+        if (effective <= basePri) closeEpisode(ch.timeNs)
       }
     }
     if (open) closeEpisode(timeMax, true)

@@ -50,6 +50,7 @@ from .zip_container import (
     CONTAINER_MAX_COMPRESSION_RATIO,
     CONTAINER_MAX_ENTRIES,
     CONTAINER_MAX_UNCOMPRESSED_BYTES,
+    ZIP_DAMAGE_ERRORS,
     is_safe_member,
     read_zip_container,
     safe_extract_all,
@@ -412,13 +413,16 @@ def read_manifest(path: str) -> Dict[str, Any]:
     """Read + migrate just the manifest (fast inspection)."""
     if not zipfile.is_zipfile(path):
         raise ValueError("not a .btfw / ZIP container")
-    with zipfile.ZipFile(path, "r") as zf:
-        if MANIFEST not in zf.namelist():
-            raise ValueError("workspace has no manifest.json")
-        info = zf.getinfo(MANIFEST)
-        if info.file_size > MANIFEST_MAX_BYTES:
-            raise ValueError("manifest.json is implausibly large")
-        raw = json.loads(zf.read(MANIFEST).decode("utf-8"))
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            if MANIFEST not in zf.namelist():
+                raise ValueError("workspace has no manifest.json")
+            info = zf.getinfo(MANIFEST)
+            if info.file_size > MANIFEST_MAX_BYTES:
+                raise ValueError("manifest.json is implausibly large")
+            raw = json.loads(zf.read(MANIFEST).decode("utf-8"))
+    except ZIP_DAMAGE_ERRORS as exc:
+        raise ValueError(f"archive is corrupt or cannot be read: {exc}") from exc
     manifest, _ = migrate_manifest(raw)
     return manifest
 

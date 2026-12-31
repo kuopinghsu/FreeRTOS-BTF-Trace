@@ -10,6 +10,8 @@ import unittest
 from btf_viewer_pkg.investigation_notebook import (
     add_bookmark,
     add_evidence,
+    dump_investigation,
+    load_investigation,
     new_investigation,
 )
 from btf_viewer_pkg.investigation_ai import (
@@ -26,6 +28,7 @@ from btf_viewer_pkg.investigation_ai import (
     nb_ai_action_reason,
     parse_question_suggestion,
     proposal_diff,
+    proposal_with_bookmark_ids,
     strip_model_secrets,
     validate_proposal,
 )
@@ -67,6 +70,18 @@ class CollaborateEntryPointTests(unittest.TestCase):
             "Why does it stall?")
         self.assertEqual(
             parse_question_suggestion("Here is a general review of your investigation."), "")
+        for reply in ("**Suggested question:** Why is T late?",
+                      "**Suggested question: Why is T late?**",
+                      "**Suggested question**: *Why is T late?*",
+                      "**Suggested question:**\n\nWhy is T late?",
+                      '__Suggested question:__ "Why is **T** late?"',
+                      "Suggested question: **Why is `T` late?**",
+                      "Suggested question: _Why is T late?_"):
+            self.assertEqual(parse_question_suggestion(reply), "Why is T late?", reply)
+        self.assertEqual(
+            parse_question_suggestion("**Suggested question:** Why is _init_task late?"),
+            "Why is _init_task late?")
+        self.assertEqual(parse_question_suggestion("**Suggested question:**"), "")
         self.assertEqual(parse_question_suggestion(""), "")
         self.assertEqual(parse_question_suggestion(None), "")
 
@@ -122,8 +137,82 @@ class CollaborateEntryPointTests(unittest.TestCase):
         # empty / bad input is a harmless empty-ish string, never a throw
         self.assertIsInstance(collaborate_digest(None), str)
 
+    def test_digest_numbers_the_cards_as_the_notebook_does(self) -> None:
+        inv = add_evidence(_inv(), title="Wait 5 ms", note="on Mutex_1")
+        d = collaborate_digest(collaborate_context(inv, action="draft_hypotheses"))
+        self.assertIn("- E1 _[Measured]_ 120 migrations", d)
+        self.assertIn("- E2 _[", d)
+        self.assertIn("- H1 core thrash", d)
+        # A selection keeps the numbers of the whole list.
+        only = next(b["id"] for b in inv["bookmarks"] if b["title"] == "Wait 5 ms")
+        d = collaborate_digest(collaborate_context(
+            inv, action="review_investigation", selected_evidence_ids=[only]))
+        self.assertIn("**Evidence (1)**", d)
+        self.assertIn("- E2 _[", d)
+        self.assertNotIn("E1", d)
+
 
 class ProposalValidationTests(unittest.TestCase):
+    def _numbered_inv(self):
+        inv = new_investigation(title="Why late?")
+        inv = add_evidence(inv, title="Migrations 42")
+        inv = add_evidence(inv, title="Wait 5 ms")
+        return add_bookmark(inv, type="hypothesis", title="Lock is held")
+
+    def test_cited_numbers_find_their_cards(self) -> None:
+        inv = self._numbered_inv()
+        e1, e2, h1 = (b["id"] for b in inv["bookmarks"])
+        v = validate_proposal(inv, {"operations": [
+            {"op": "add", "role": "hypothesis", "title": "Bounce", "evidence_ids": ["E1", "[e2]"]},
+            {"op": "update", "bookmark_id": "E2", "changes": {"note": "waits for the lock"}},
+            {"op": "link", "from": "E1", "to": "H1", "relation": "supports"},
+            {"op": "add", "role": "supporting", "title": "x", "evidence_ids": "E1"},
+            {"op": "update", "bookmark_id": "E3", "changes": {"note": "x"}},
+            {"op": "add", "role": "hypothesis", "title": "y", "evidence_ids": ["E9"]},
+        ]})
+        self.assertEqual([o["status"] for o in v["operations"]],
+                         [OP_OK, OP_OK, OP_OK, OP_OK, OP_REJECTED, OP_OK])
+        self.assertNotIn("reason", v["operations"][0])
+        self.assertEqual(v["operations"][5]["reason"], "unknown evidence id: E9")
+        out, applied, _ = apply_proposal(inv, v, accept_all=True)
+        self.assertEqual(applied, [0, 1, 2, 3, 5])
+        new = next(b["id"] for b in out["bookmarks"] if b["title"] == "Bounce")
+        self.assertEqual(
+            {(k["from"], k["to"], k["relation"]) for k in out["links"]},
+            {(e1, new, "supports"), (e2, new, "supports"), (e1, h1, "supports")})
+        self.assertEqual(
+            next(b["note"] for b in out["bookmarks"] if b["id"] == e2), "waits for the lock")
+        self.assertEqual(
+            next(b["evidence"]["ai_provenance"]["source_evidence_ids"]
+                 for b in out["bookmarks"] if b["title"] == "x"), [e1])
+
+    def test_numbers_keep_the_cards_they_were_sent_with(self) -> None:
+        from btf_viewer_pkg.investigation_notebook import (
+            investigation_sections,
+            remove_bookmark,
+        )
+        inv = self._numbered_inv()
+        e1, e2, h1 = (b["id"] for b in inv["bookmarks"])
+        reply = {"operations": [
+            {"op": "link", "from": "E2", "to": "H1", "relation": "supports"},
+            {"op": "link", "from": "E1", "to": "H1", "relation": "supports"}]}
+        got = proposal_with_bookmark_ids(reply, investigation_sections(inv))
+        v = validate_proposal(remove_bookmark(inv, e1), got)
+        self.assertEqual([(o["status"], o["from"], o["to"]) for o in v["operations"]],
+                         [(OP_OK, e2, h1), (OP_REJECTED, e1, h1)])
+        self.assertEqual(proposal_with_bookmark_ids(None, None), {})
+
+    def test_a_conclusion_needs_no_bookmark(self) -> None:
+        op = {"op": "update", "changes": {"conclusion": "Low misses because of X"}}
+        v = validate_proposal(_inv(), {"operations": [op]})
+        self.assertEqual(v["operations"][0]["status"], OP_OK)
+        out, applied, _ = apply_proposal(_inv(), v, accept_all=True)
+        self.assertEqual((applied, out["conclusion"]), ([0], "Low misses because of X"))
+        # One that is there already is replaced only when the user confirms it.
+        v = validate_proposal(out, {"operations": [op]})
+        self.assertEqual(v["operations"][0]["status"], OP_CONFIRM)
+        self.assertEqual(v["operations"][0]["reason"], "replaces a conclusion")
+
     def test_ai_add_measured_is_downgraded_not_measured(self) -> None:
         v = validate_proposal(_inv(), {"operations": [
             {"op": "add", "role": "supporting", "title": "AI: mask wrong",
@@ -278,6 +367,12 @@ class ProposalApplyTests(unittest.TestCase):
             ai[0]["evidence"]["ai_provenance"],
             {"model": "gpt-x", "provider": "openai", "source_evidence_ids": ["e1"]},
         )
+        # It is still there after saving and opening.
+        again = load_investigation(dump_investigation(inv))
+        self.assertEqual(
+            [b["evidence"].get("ai_provenance") for b in again["bookmarks"]
+             if b.get("evidence", {}).get("author") == "ai"],
+            [ai[0]["evidence"]["ai_provenance"]])
         e1 = next(b for b in inv["bookmarks"] if b["id"] == "e1")
         self.assertEqual(e1["evidence"]["value"], 120)  # measured value untouched
 

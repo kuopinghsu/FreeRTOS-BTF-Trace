@@ -25,7 +25,8 @@ import { hitTestSti, hitTestRow, hitTestStiVertical, hitTestColumn,
          hitTestSegment, hitTestSegmentVertical,
          findNearestCursorIndex, findNearestMark,
          RULER_H, RULER_W, HEADER_H } from './TimelineRenderer.js'
-import { wheelGesturePlan, applyWheelPlanToViewport } from '../utils/viewportWheel.js'
+import { wheelGesturePlan, applyWheelPlanToViewport, clampPan } from '../utils/viewportWheel.js'
+import { wheelZoomFactor } from '../utils/zoomPresets.js'
 import { taskMergeKey } from '../utils/colors.js'
 import { snapToBoundary } from '../utils/snapBoundary.js'
 import { movedMeasurement } from './measurements.js'
@@ -66,6 +67,7 @@ export class InteractionHandler {
     this._dragStartScrollX = 0
     this._draggingCursorIdx = -1
     this._draggingMarkId = null
+    this._markPressPos = null       // where a mark was pressed, until it moves
     this._lastActiveCursorIdx = -1  // index of most recently placed/moved cursor
     this._dragCursorPx = 8
     this._dragMarkPx = 6
@@ -158,6 +160,8 @@ export class InteractionHandler {
 
   setCursors(cursors) {
     const mc = maxCursorsFrom(this._opts)
+    // Undo can bring back more than the limit: the oldest go with the next change.
+    cursors = (cursors || []).filter(c => c != null).slice(-mc)
     // Compact like desktop's cursor list (older sessions may carry gaps).
     this._cursors = compactCursorSlots(cursors, mc)
   }
@@ -376,22 +380,14 @@ export class InteractionHandler {
   }
 
   /**
-   * Clamp a proposed [newStart, newEnd] pan so the viewport always overlaps
-   * the trace by at least 20% of the current span on each side.
+   * Clamp a proposed [newStart, newEnd] pan so the viewport stays inside the trace.
    * Returns { s, e } — the clamped start/end.
    */
   _clampPan(newStart, newEnd) {
     const trace = this._opts.getTrace()
     if (!trace) return { s: newStart, e: newEnd }
-    const span   = newEnd - newStart
-    const lo = trace.timeMin >= 0 ? Math.max(0, trace.timeMin) : trace.timeMin
-    const hi = trace.timeMax
-    const range = hi - lo
-    if (range <= 0) return { s: lo, e: hi }
-    if (span >= range) return { s: lo, e: hi }
-    if (newStart < lo) return { s: lo, e: lo + span }
-    if (newEnd   > hi) return { s: hi - span, e: hi }
-    return { s: newStart, e: newEnd }
+    const { timeStart, timeEnd } = clampPan(trace, newStart, newEnd)
+    return { s: timeStart, e: timeEnd }
   }
 
   _applyScrollY(vp, delta) {
@@ -459,7 +455,7 @@ export class InteractionHandler {
 
     if (e.ctrlKey || e.metaKey) {
       // Pinch-to-zoom (Ctrl-wheel). Zoom-out is capped at Fit in _applyZoomAround*.
-      const factor = e.deltaY > 0 ? 1.15 : 0.87
+      const factor = 1 / wheelZoomFactor(e)
       if (vert) this._queueViewport(vp => this._applyZoomAroundV(vp, cy, factor))
       else       this._queueViewport(vp => this._applyZoomAroundH(vp, cx, factor))
     } else {
@@ -557,8 +553,8 @@ export class InteractionHandler {
         const marks = this._opts.getMarks?.() || []
         const markHit = findNearestMark(marks, t, this._dragMarkPx * nsPerPx)
         if (markHit) {
-          this._opts.onBeforeMarkChange?.()
           this._draggingMarkId = markHit.id
+          this._markPressPos = { x: cx, y: cy }
           this._canvas.style.cursor = vert ? 'ns-resize' : 'ew-resize'
           e.preventDefault()
           return
@@ -685,6 +681,14 @@ export class InteractionHandler {
     }
 
     if (this._draggingMarkId !== null) {
+      const pp = this._markPressPos
+      if (pp) {
+        // A mere click moves nothing and leaves no step in Undo.
+        if (Math.abs(cx - pp.x) <= CURSOR_CLICK_THRESHOLD_PX
+            && Math.abs(cy - pp.y) <= CURSOR_CLICK_THRESHOLD_PX) return
+        this._markPressPos = null
+        this._opts.onBeforeMarkChange?.()
+      }
       const tDrag = this._canvasToTime(cx, cy)
       if (tDrag !== null) {
         this._opts.onMarkMove?.({ id: this._draggingMarkId, ns: tDrag })

@@ -22,7 +22,8 @@ use crate::model::{BtfTrace, PriorityEpisode, TaskSegment};
 use crate::names::{task_display_name, task_merge_key};
 use crate::stats::common::repr;
 use crate::stats::sched::migrations_in_range;
-use crate::stats::syncs::collect_preemption_events;
+use crate::stats::syncs::for_each_preemption_event;
+use crate::timefmt::from_ns;
 use engine::{DependencyContext, EpisodeRec, HoldRec, MigrationRec, PeriodicityInput, PreemptRec};
 use indexmap::IndexMap;
 use pytext::cmp_int;
@@ -52,17 +53,24 @@ pub(super) fn dispatch(name: &str, a: &Value, h: &mut ToolHost) -> Option<Result
             cursors,
         ))),
         "investigation_memory" => Ok(investigation_memory(a, h)),
-        "cluster_incidents" => Ok(wrap(engine::cluster_incidents(h.findings, arg_f64_or(a, "window_ns", 1e6)))),
+        "cluster_incidents" => {
+            let window_ns = arg_f64_or(a, "window_ns", 1e6);
+            // The evidence times are in the unit of the trace.
+            let mut out = engine::cluster_incidents(h.findings, from_ns(window_ns, &h.trace.time_scale));
+            out.insert("window_ns".into(), json!(window_ns));
+            Ok(wrap(out))
+        }
         "close_investigation" => {
             Ok(wrap(engine::close_investigation(&arg_str(a, "conclusion"), h.findings, &arg_str(a, "confidence"))))
         }
         "analyze_distribution" => analyze_distribution(a, h),
         "analyze_periodicity" => {
-            let releases = release_times(h.trace, &arg_str(a, "task"));
+            let (task, releases) = release_times(h.trace, &arg_str(a, "task"));
             let input = PeriodicityInput {
                 tick_times: &h.trace.tick_sti_times,
                 sti_events: &h.trace.sti_events,
                 release_times: &releases,
+                task: &task,
                 lo: cursors.map(|r| r.0),
                 hi: cursors.map(|r| r.1),
             };
@@ -163,13 +171,17 @@ fn dependency_trace_context(t: &BtfTrace, range: Option<(i64, i64)>) -> Dependen
         }
     }
     // Every (preemptor, victim) pair, the largest summed duration first.
-    let mut agg: IndexMap<(String, String), i64> = IndexMap::new();
-    for ev in collect_preemption_events(t, lo, hi) {
-        let victim = task_display_name(repr(t, &ev.victim_mk));
-        *agg.entry((ev.preemptor, victim)).or_insert(0) += ev.duration_ns;
-    }
-    let mut preemptions: Vec<PreemptRec> =
-        agg.into_iter().map(|((preemptor, victim), weight)| PreemptRec { preemptor, victim, weight }).collect();
+    let mut agg: IndexMap<(String, String), (i64, i64)> = IndexMap::new();
+    for_each_preemption_event(t, lo, hi, |ev| {
+        let victim = task_display_name(repr(t, ev.victim_mk));
+        let (count, weight) = agg.entry((ev.preemptor.to_string(), victim)).or_insert((0, 0));
+        *count += 1;
+        *weight += ev.duration_ns;
+    });
+    let mut preemptions: Vec<PreemptRec> = agg
+        .into_iter()
+        .map(|((preemptor, victim), (count, weight))| PreemptRec { preemptor, victim, count, weight })
+        .collect();
     preemptions.sort_by(|a, b| b.weight.cmp(&a.weight));
     let migrations = migrations_in_range(t, lo, hi)
         .into_iter()
@@ -178,17 +190,15 @@ fn dependency_trace_context(t: &BtfTrace, range: Option<(i64, i64)>) -> Dependen
     DependencyContext { sync_holds, preemptions, migrations, priority_episodes: gather_priority_episodes(t, lo, hi) }
 }
 
-/// `_gather_priority_episodes(trace, lo=lo, hi=hi)` (no task filter). The
-/// label is the raw `task_repr` text, as Python has it.
+/// `_gather_priority_episodes(trace, lo=lo, hi=hi)`.
 fn gather_priority_episodes(t: &BtfTrace, lo: Option<i64>, hi: Option<i64>) -> Vec<EpisodeRec> {
     t.priority_episodes
         .iter()
         .filter(|ep| overlaps_range(ep.start_ns, ep.stop_ns, lo, hi))
         .map(|ep| EpisodeRec {
-            task: t.task_repr.get(&ep.mk).filter(|s| !s.is_empty()).unwrap_or(&ep.mk).clone(),
+            task: task_display_name(t.task_repr.get(&ep.mk).filter(|s| !s.is_empty()).unwrap_or(&ep.mk)),
             inherited: ep.inherited,
-            inversion_suspect: ep.inversion_suspect,
-            medium_tasks: ep.medium_tasks.iter().filter(|s| !s.is_empty()).cloned().collect(),
+            start_ns: ep.start_ns,
         })
         .collect()
 }
@@ -310,16 +320,70 @@ fn distribution_trace_context(
     Ok(DistributionContext { values, metric: kind, truncated, task: resolved })
 }
 
-/// The `release_times` of `periodicity_trace_context(trace, task)`: the slice
-/// starts of the task, when it resolves (the tick and STI lists are read
-/// from the trace directly).
-fn release_times(t: &BtfTrace, task: &str) -> Vec<i64> {
+/// The `task` and `release_times` of `periodicity_trace_context(trace, task)`:
+/// its name in the trace and its slice starts; as asked and none when it does
+/// not resolve (the tick and STI lists are read from the trace directly).
+fn release_times(t: &BtfTrace, task: &str) -> (String, Vec<i64>) {
     let want = strip(task);
-    if want.is_empty() {
-        return Vec::new();
-    }
-    let Some(resolved) = resolve_task_key(want, &task_candidates_from_trace(t)).filter(|r| !r.is_empty()) else {
-        return Vec::new();
+    let resolved = if want.is_empty() { None } else { resolve_task_key(want, &task_candidates_from_trace(t)) };
+    let Some(resolved) = resolved.filter(|r| !r.is_empty()) else {
+        return (want.to_string(), Vec::new());
     };
-    segs_for(t, &task_merge_key(&resolved), &resolved).iter().map(|s| s.start).collect()
+    let starts = segs_for(t, &task_merge_key(&resolved), &resolved).iter().map(|s| s.start).collect();
+    (resolved, starts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_example_trace_inherits_from_the_waiting_task() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tracedata/example.btf.gz");
+        let t = crate::parser::parse_btf(path, None).unwrap();
+        let edges = engine::collect_dependency_edges(&dependency_trace_context(&t, None));
+        let mut from: Vec<(&str, &str, i64)> = edges
+            .iter()
+            .filter(|e| e.kind == "inherits-priority-from")
+            .map(|e| (e.from.as_str(), e.to.as_str(), e.count))
+            .collect();
+        from.sort_unstable();
+        assert_eq!(from, [("Low[63]", "High[65]", 3), ("Med[64]", "Low[63]", 3)]);
+        let hits = edges.iter().find(|e| e.kind == "preempts" && e.from == "Med[64]" && e.to == "Low[63]");
+        assert_eq!(hits.unwrap().count, 228);
+    }
+
+    /// The case of tests/test_ai_causal.py.
+    #[test]
+    fn the_period_of_a_task_is_not_that_of_the_tick() {
+        const MK: &str = "\u{0}22\u{0}CS";
+        let segs = [0, 300, 600, 900].map(|start| TaskSegment { task: "[0/22]CS".into(), start, end: start + 1, core: "Core_0".into() });
+        let t = BtfTrace {
+            time_scale: "ns".into(),
+            tasks: vec![MK.into()],
+            task_repr: [(MK.to_string(), "[0/22]CS".to_string())].into_iter().collect(),
+            seg_map_by_merge_key: [(MK.to_string(), segs.to_vec())].into_iter().collect(),
+            tick_sti_times: vec![0, 1000, 2000, 3000],
+            ..Default::default()
+        };
+        let run = |task: &str, source: &str, lo: Option<i64>| {
+            let (task, releases) = release_times(&t, task);
+            let input =
+                PeriodicityInput { tick_times: &t.tick_sti_times, sti_events: &[], release_times: &releases, task: &task, lo, hi: None };
+            engine::analyze_periodicity(&[], &[], None, source, &[], &input).unwrap()
+        };
+        for (task, source, want) in [
+            ("CS[22]", "auto", (300.0, "release", "CS[22]")),
+            ("CS[22]", "tick", (1000.0, "tick", "")),
+            ("", "auto", (1000.0, "tick", "")),
+        ] {
+            let out = run(task, source, None);
+            let got = (out["p50"].as_f64().unwrap(), out["source"].as_str().unwrap(), task_display_name(out["task"].as_str().unwrap()));
+            assert_eq!(got, (want.0, want.1, want.2.to_string()), "{task} {source}");
+        }
+        // Too few releases in the window, or an unknown task: no answer, not the tick's.
+        assert_eq!(run("CS[22]", "auto", Some(500))["ok"], json!(false));
+        let out = run("Nope[9]", "auto", None);
+        assert_eq!(out["message"], json!("No releases of Nope[9] in the trace; use source tick for the tick"));
+    }
 }

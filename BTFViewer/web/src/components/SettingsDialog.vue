@@ -1,8 +1,8 @@
 <template>
   <div
+    v-backdrop-close="onOverlayBackdropClick"
     class="settings-overlay"
     :class="{ 'settings-overlay-free': dialogPos }"
-    @click.self="onOverlayBackdropClick"
   >
     <div
       ref="dialogEl"
@@ -762,12 +762,13 @@
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import DomSelect from './DomSelect.vue'
+import { vBackdropClose } from '../utils/backdropClose.js'
 import {
   formatDeadlinesText,
   finishedNumbers,
   normalizeSettings,
+  settingsForDraft,
   settingsWhileTyping,
-  unfinishedNumbers,
   parseDeadlinesText,
   shouldReplaceDeadlinesText,
 } from '../utils/settingsStore.js'
@@ -1101,6 +1102,7 @@ function bindAiModelMenuChrome(open) {
   if (aiModelMenuCloser) {
     document.removeEventListener('mousedown', aiModelMenuCloser)
     document.removeEventListener('scroll', placeAiModelMenu, true)
+    document.removeEventListener('keydown', closeAiModelMenuOnEscape, true)
     window.removeEventListener('resize', placeAiModelMenu)
     aiModelMenuCloser = null
   }
@@ -1118,7 +1120,15 @@ function bindAiModelMenuChrome(open) {
   }
   document.addEventListener('mousedown', aiModelMenuCloser)
   document.addEventListener('scroll', placeAiModelMenu, true)
+  document.addEventListener('keydown', closeAiModelMenuOnEscape, true)
   window.addEventListener('resize', placeAiModelMenu)
+}
+
+/** Wherever the focus is: Esc must not reach the dialog, which would close. */
+function closeAiModelMenuOnEscape(ev) {
+  if (ev.key !== 'Escape') return
+  ev.preventDefault()
+  aiModelMenuOpen.value = false
 }
 
 watch(aiModelMenuOpen, bindAiModelMenuChrome)
@@ -1210,7 +1220,7 @@ async function onImportAiSettings(event) {
 }
 
 function onExportAiSettings() {
-  const json = JSON.stringify(buildAiSettingsJson(draft), null, 2)
+  const json = JSON.stringify(buildAiSettingsJson(normalizeSettings(draft)), null, 2)
   const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }))
   const a = document.createElement('a')
   a.href = url
@@ -1229,9 +1239,7 @@ const aiTestClass = computed(() => {
 
 watch(() => props.modelValue, (v) => {
   suppressPreview.value = true
-  const next = normalizeSettings(v)
-  for (const key of unfinishedNumbers(draft)) delete next[key]
-  Object.assign(draft, next)
+  Object.assign(draft, settingsForDraft(draft, v))
   // Live preview round-trips parse incomplete lines to {}. Replacing the
   // textarea with that empty result made typing impossible — only sync when
   // the parsed deadlines actually changed (Reset / external load).
@@ -1317,7 +1325,10 @@ async function onRefreshModels() {
   if (aiTesting.value || aiListing.value) return
   aiListing.value = true
   aiTestOk.value = null
-  const active = resolveAiSettings(draft)
+  // Another preset may be chosen while the list is loading.
+  const pid = aiPreset.value
+  const { label } = activePresetInfo.value
+  const active = resolveAiSettings(normalizeSettings(draft))
   aiTestStatus.value = `Listing models at ${active.baseUrl}…`
   if (aiAbort) aiAbort.abort()
   aiAbort = new AbortController()
@@ -1329,11 +1340,17 @@ async function onRefreshModels() {
       tlsVerify: active.tlsVerify,
       signal: aiAbort.signal,
     })).filter(Boolean).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }))
-    aiModelLists[aiPreset.value] = names
-    if (names.length) {
+    aiModelLists[pid] = names
+    if (aiPreset.value !== pid) {
+      aiTestOk.value = names.length > 0
+      aiTestStatus.value = names.length
+        ? `${names.length} model(s) from the ${label} endpoint. Choose that preset to pick one.`
+        : `The ${label} endpoint listed no models.`
+    } else if (names.length) {
       aiTestOk.value = true
       aiTestStatus.value = `${names.length} model(s) from the endpoint. Open the Model dropdown to pick one.`
-      aiModelMenuOpen.value = true
+      // The menu lies over the page: not without its field on another tab.
+      aiModelMenuOpen.value = activeTab.value === 'ai'
     } else {
       aiTestOk.value = false
       aiTestStatus.value = 'Endpoint listed no models.'
@@ -1344,7 +1361,8 @@ async function onRefreshModels() {
       aiTestOk.value = null
     } else {
       aiTestOk.value = false
-      aiTestStatus.value = err?.message || String(err)
+      const msg = err?.message || String(err)
+      aiTestStatus.value = aiPreset.value === pid ? msg : `${label}: ${msg}`
     }
   } finally {
     aiListing.value = false
@@ -1356,7 +1374,7 @@ async function onTestAi() {
   if (aiTesting.value || aiListing.value) return
   aiTesting.value = true
   aiTestOk.value = null
-  const active = resolveAiSettings(draft)
+  const active = resolveAiSettings(normalizeSettings(draft))
   aiTestStatus.value = `Starting test for ${active.baseUrl} / ${active.model}…`
   if (aiAbort) aiAbort.abort()
   aiAbort = new AbortController()
@@ -1367,6 +1385,7 @@ async function onTestAi() {
       apiKey: active.apiKey,
       apiKeyEnv: active.apiKeyEnv,
       preset: active.preset,
+      authMode: active.authMode,
       tlsVerify: active.tlsVerify,
       signal: aiAbort.signal,
       onProgress: (s) => {

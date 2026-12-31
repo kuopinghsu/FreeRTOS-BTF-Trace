@@ -67,7 +67,7 @@ Boundary effects are especially important for gaps, intervals, mutex holds, queu
 Sample validity rules applied by both desktop and web:
 
 - **Truncated at trace end.** A slice or priority episode still running when the trace stops is closed at the last timestamp. Its length is only a lower bound, so it is left out of slice-duration samples, Max/Min/percentile jumps, and priority plots. Detail rows show it as "open at trace end" with a `≥` duration. CPU% still counts its time.
-- **Both endpoints in range.** With a cursor range, Interval and Mutex / Semaphore hold statistics use only spans whose start and end are both inside the range. A note under each table counts the spans crossing the edge; detail rows and plots still show them.
+- **Both endpoints in range.** With a cursor range, Interval and Mutex / Semaphore hold statistics use only spans whose start and end are both inside the range. A note under each table counts the spans crossing the edge; detail rows and plots still show them. In the same way, an off-CPU gap of a preempted task counts only when the slices before and after it lie completely in the range.
 - **Zero-length spans** (interval start and stop on the same timestamp, a migration with no gap) are valid samples and are kept.
 - **Cross-task mutex give.** A mutex given back by a different task than the one that took it is reported as an issue and kept in detail rows, but it is not a hold-time sample.
 
@@ -163,7 +163,7 @@ Uses the time between consecutive TICK events to assess tick regularity and iden
 | **CV** | Relative variation of TICK intervals |
 | **Missed ticks (est.)** | Approximate number of nominal periods covered by unusually large gaps |
 
-A large gap can come from tickless idle, a long critical section, CPU pressure, or missing trace data. A `GOOD` status describes the observed TICK pattern; it is not a complete performance verdict.
+A large gap can come from tickless idle, a long critical section, CPU pressure, or missing trace data. A `GOOD` status describes the observed TICK pattern; it is not a complete performance verdict. `CRITICAL` means that a gap is longer than ten tick periods. Findings and reports show it as an error in `TICK` mode, and as a warning in `TICKLESS` mode, where long gaps are normal.
 
 **Calculation.** Consecutive TICK timestamps form the interval samples. The average, maximum, CV, and typical interval are calculated from that set. The missed-tick estimate compares unusually large intervals with the nominal period; it does not prove that the hardware tick failed.
 
@@ -191,7 +191,7 @@ Use the score to prioritize tasks for inspection. It is not an AI probability, a
 | Deadline | — | At least one configured violation | 30 |
 | CPU share | CPU% `≥ 80` | CPU% `≥ 95` | 8 / 16 |
 
-The final score is limited to 0–100. The thresholds are screening rules chosen by BTFViewer, not RTOS requirements. Missing components are not treated as confirmed failures.
+The final score is limited to 0–100. The thresholds are screening rules chosen by BTFViewer, not RTOS requirements. Missing components are not treated as confirmed failures. With a cursor range, a task whose slices all cross the edges of the range is judged by its CPU share only.
 
 **How to use it.** Open the score band or contributing metric with the strongest warning. Check its sample count and distribution, then inspect the corresponding event. A lower score can also result from richer instrumentation or a larger sample set, so compare tasks in context.
 
@@ -234,7 +234,7 @@ Groups repeated anomaly types by task and points to the worst instance of each g
 
 Repeated events are more likely to represent a systematic condition than a single isolated sample. Their cause still needs confirmation from timing, scheduling, or synchronization evidence.
 
-**Calculation.** Anomalies with the same task and type are grouped. The table reports recurrence and retains the worst representative instance.
+**Calculation.** Anomalies with the same task and type are grouped. The table reports recurrence and retains the worst representative instance. It counts all anomalies in the Scope, while **Timeline Anomalies** lists only the top 12.
 
 **How to use it.** Prefer patterns that recur across several workload cycles. Inspect the worst instance and at least one other instance to verify a consistent event order. Pair this section with **Period / Jitter** for periodic recurrence and **Core Utilization Over Time** for phase-related recurrence.
 
@@ -586,7 +586,7 @@ Summarizes overlap between an off-CPU **victim** and tasks that ran on the same 
 
 This is evidence of temporal overlap, not proof that one task directly caused another task to block.
 
-**Calculation.** During each victim off-CPU gap, BTFViewer finds task slices that run on the victim's previous core and sums their overlap. The matrix aggregates victim rows and possible preemptor columns.
+**Calculation.** During each victim off-CPU gap, BTFViewer finds task slices that run on the victim's previous core and sums their overlap. The matrix aggregates victim rows and possible preemptor columns. The desktop panel shows the top victims; its exports list all of them.
 
 **How to use it.** Large row totals identify tasks that lose substantial time; large cells identify recurring same-core interference pairs. Check priorities and the switch sequence on the timeline. A victim may have blocked voluntarily while another task happened to run, so the matrix alone does not prove preemption.
 
@@ -680,7 +680,7 @@ Summarizes estimated mutex wait time by task, object, and previous owner. The es
 
 Because the trace does not expose the kernel wait queue, this is not an exact record of which task was blocked on the mutex. Use it to locate likely contention and confirm the episode on the timeline.
 
-**Calculation.** Completed holds are ordered by object. When a different task acquires the object within 1 ms after the previous holder released it, BTFViewer treats the transition as a possible handoff and estimates the waiting interval from the observable hold/acquire sequence. Results are aggregated by possible waiter, object, and previous owner.
+**Calculation.** Completed holds are ordered by object. When a different task acquires the object within 1 ms after the previous holder released it, BTFViewer treats the transition as a possible handoff and estimates the waiting interval from the observable hold/acquire sequence. Results are aggregated by possible waiter, object, and previous owner. With a cursor range, each estimated wait is cut to the range.
 
 **How to use it.** Rank by Total to find accumulated contention and by Max or tail values to find a severe episode. Check **Mutex / Semaphore** pairing quality first. Then use **Waiter × Owner**, **Priority Inheritance**, and the timeline. Click a row to open the wait-time distribution. Treat a value as an upper-level contention estimate, not an exact kernel block time.
 
@@ -695,7 +695,7 @@ Shows an estimated handoff matrix. The next distinct task to acquire a mutex is 
 
 Large or frequent cells identify task pairs worth investigating. They do not prove a direct waiter–owner relationship when other unrecorded events occur between acquisitions.
 
-**Calculation.** Rows are possible waiters and columns are previous owners. The next distinct acquirer within 1 ms after a completed hold contributes to the corresponding cell. Re-acquisition by the same task does not establish a cross-task handoff.
+**Calculation.** Rows are possible waiters and columns are previous owners. The next distinct acquirer within 1 ms after a completed hold contributes to the corresponding cell. Re-acquisition by the same task does not establish a cross-task handoff. With a cursor range, each estimated wait is cut to the range.
 
 **How to use it.** A large cell shows a repeated relationship around one object or set of objects. Open the longest handoff, confirm that the tasks access the same object, and check whether priority and timing support the waiter–owner interpretation.
 
@@ -738,7 +738,7 @@ The table describes recorded queue activity; it does not reconstruct queue conte
 
 The running fill level of every queue and semaphore over the Scope, reconstructed from the STI event stream. For a queue this is the message backlog; for a counting semaphore it is the number of available tokens. Peak level flags a producer outrunning its consumer (or a token leak); a rising end-of-scope level is a slow leak.
 
-**Calculation.** Per object pointer, `give` / `send` add 1 and `take` / `recv` subtract 1, with the level floored at 0. **Peak** is the highest level reached, **Time at peak** is how long it sat there, and **End level** is the level at the end of the Scope. **Starved** counts `take` / `recv` events issued while the level was 0 — an attempt that would block (a genuine capacity limit or a lost `give`). Sorted by peak, then starved.
+**Calculation.** Per object pointer, `give` / `send` add 1 and `take` / `recv` subtract 1, with the level floored at 0. With a cursor range or viewport Scope, the level starts at what the events before the Scope left, so Peak can be the level at its start. **Peak** is the highest level reached, **Time at peak** is how long it sat there, and **End level** is the level at the end of the Scope. **Starved** counts `take` / `recv` events issued while the level was 0 — an attempt that would block (a genuine capacity limit or a lost `give`). Sorted by peak, then starved.
 
 **How to use it.** A high Peak with a large Time-at-peak on a queue means the consumer cannot keep up — check the consumer's **Dispatch / Scheduling Latency**, priority, and **Ready-Gap**. A non-zero End level that grows across runs is a leak. Frequent Starved counts on a semaphore point at a mis-sized token pool or a missing release path. Click a row to jump to peak onset (or the first starve when Peak is 0). This reconstruction assumes every `give`/`take` is instrumented; unmatched events (see **Mutex / Semaphore** issues) make the level approximate.
 
@@ -983,7 +983,7 @@ The HTML report can identify where to investigate, but it cannot preserve every 
 
 The AI evidence package uses the same definitions: when a statistic in the package names a measured metric (for example *Dispatch p95*), the matching definitions are attached under `definitions`, and `trace_health.availability` lists every metric that is limited or unavailable, with its reason.
 
-The machine-readable snapshot (`--format json`) uses schema `btf-viewer-stats/2`: each entry in `findings` gains a `rule_id`, and a new `investigation_findings` array carries the full structured finding (id, rule_id, severity, status, observation, category, comparison_basis, affected_range, entities, measured_values, evidence_refs, limitations, rank_score). When an investigation is attached it is echoed back under `investigation` with resolved `chains` and `broken_references`.
+The machine-readable snapshot (`--format json`) uses schema `btf-viewer-stats/2`: each entry in `findings` gains a `rule_id`, and a new `investigation_findings` array carries the full structured finding (id, rule_id, severity, status, observation, category, comparison_basis, affected_range, entities, measured_values, evidence_refs, limitations, rank_score). When an investigation is attached it is echoed back under `investigation` with resolved `chains` and `broken_references`. Fields whose name ends in `_ns` are always in nanoseconds; `scope.lo` and `scope.hi` are in the `time_scale` of the trace.
 
 ### Analysis flow
 
@@ -1034,7 +1034,7 @@ When Scope or Filters change after results were calculated, Findings and AI may 
 <a id="symptom-shortcuts" name="symptom-shortcuts"></a>
 ### Symptom shortcuts
 
-**Where should I start?** is an optional guide on the Statistics toolbar (Desktop and Web). It stays closed by default so familiar users see tables immediately. Open it to pick a symptom card (unknown issue, late task, spike, dispatch delay, blocking, jitter, load imbalance, migration, sync, deadline); each jumps to the first recommended metric. **Recommended from Findings** appears when a finding maps to a symptom.
+**Where should I start?** is an optional guide on the Statistics toolbar (Desktop and Web). It stays closed by default so familiar users see tables immediately. Open it to pick a symptom card (unknown issue, late task, spike, dispatch delay, blocking, jitter, load imbalance, migration, sync, deadline); each jumps to the first recommended metric. **Recommended from Findings** appears when a finding maps to a symptom; it follows the most severe error or warning.
 
 Use a finding to select the next measurement, not as the conclusion. Confirm the sample count, related distribution, and timeline event order before recording a root cause.
 

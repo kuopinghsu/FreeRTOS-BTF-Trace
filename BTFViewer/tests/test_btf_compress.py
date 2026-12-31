@@ -159,6 +159,26 @@ class CompressionHelpersTests(unittest.TestCase):
             with _open_btf_text(expanded[1]) as fh:
                 self.assertIn("[0/2]B", fh.read())
 
+    def test_zip_from_the_mac_finder(self):
+        """The Finder adds ``__MACOSX/._name`` for files with extended attributes."""
+        self.assertEqual(
+            _pick_zip_btf_member(["__MACOSX/._run.btf", "zz/", "zz/run.btf"]), "zz/run.btf")
+        self.assertEqual(
+            _list_zip_btf_members(["a.btf", "__MACOSX/._a.btf", "d/._b.btf", "d/b.btf"]),
+            ["a.btf", "d/b.btf"])
+        with self.assertRaises(ValueError):
+            _pick_zip_btf_member(["notes.txt", "__MACOSX/._a.btf"])
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "finder.zip"
+            with zipfile.ZipFile(path, "w") as zf:
+                zf.writestr("run1.btf", _MINI_BTF)
+                zf.writestr("__MACOSX/._run1.btf", b"\x00\x05\x16\x07")
+            # The member path, under which older versions saved the marks.
+            expanded = _expand_open_paths(str(path))
+            self.assertEqual(expanded, [f"{path}::run1.btf"])
+            with _open_btf_text(str(path)) as fh:
+                self.assertIn("[0/1]A", fh.read())
+
     def test_zip_member_path_helpers(self):
         z, m = _split_zip_member_path("/tmp/p.zip::dir/t.btf")
         self.assertEqual(z, "/tmp/p.zip")
